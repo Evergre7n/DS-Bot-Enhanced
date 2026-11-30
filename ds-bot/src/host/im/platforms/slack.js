@@ -1,3 +1,4 @@
+import { detectImageMediaType, FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes } from './media.js'
 // Slack: Socket Mode over a WebSocket for inbound (xapp- token opens a
 // connection URL with apps.connections.open, every envelope must be ACKed,
 // disconnect frames mean reconnect), the Web API (xoxb- token) for sends and
@@ -22,8 +23,10 @@ const toMrkdwn = (markdown) => String(markdown ?? '')
   .split(/(```[\s\S]*?```)/g)
   .map((part, index) => index % 2 === 1 ? part : part
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<$2|$1>')
-    .replace(/\*\*([^*]+)\*\*/g, '*$1*')
-    .replace(/(^|\s)\*([^*\n]+)\*/g, '$1_$2_'))
+    // Italic first: Slack spells bold *text* and italic _text_, so converting bold
+    // first would hand the italic rule a "*bold*" that it then rewrites to _bold_.
+    .replace(/(^|\s)\*([^*\n]+)\*/g, '$1_$2_')
+    .replace(/\*\*([^*]+)\*\*/g, '*$1*'))
   .join('')
 
 export default {
@@ -65,10 +68,13 @@ export default {
       const images = []
       const files = []
       for (const file of event.files ?? []) {
-        const mediaType = String(file.mimetype ?? '')
-        const bytes = await download(file.url_private, botToken, env).catch(() => undefined)
+        const declaredType = String(file.mimetype ?? '')
+        const cap = declaredType.startsWith('image/') ? IMAGE_LIMIT : FILE_LIMIT
+        if (Number.isFinite(file.size) && file.size > cap) continue
+        const bytes = await download(file.url_private, botToken, env, cap).catch(() => undefined)
         if (bytes === undefined) continue
-        if (mediaType.startsWith('image/')) images.push({ mediaType, data: Buffer.from(bytes).toString('base64') })
+        const detected = detectImageMediaType(bytes)
+        if (detected !== undefined) images.push({ mediaType: detected, data: Buffer.from(bytes).toString('base64') })
         else files.push({ name: String(file.name ?? 'file'), data: bytes })
       }
       const text = String(event.text ?? '').replaceAll(`<@${selfId}>`, '').trim()
@@ -84,8 +90,10 @@ export default {
       if (payload.type !== 'block_actions') return
       const action = payload.actions?.[0]
       if (action === undefined) return
+      const chId = String(payload.channel?.id ?? '')
+      const isDirect = chId.startsWith('D') || payload.channel?.is_im === true || payload.channel?.name === 'directmessage'
       await handlers.onAction({
-        chat: { key: String(payload.channel?.id ?? ''), kind: 'direct', title: '' },
+        chat: { key: chId, kind: isDirect ? 'direct' : 'group', title: String(payload.channel?.name ?? '') },
         sender: { id: String(payload.user?.id ?? ''), name: String(payload.user?.name ?? payload.user?.id ?? '') },
         data: String(action.value ?? action.action_id ?? ''),
         messageId: String(payload.message?.ts ?? ''),
@@ -175,6 +183,74 @@ export default {
         }
         return { messageId }
       },
+      sendImage: async (chat, image) => {
+        const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
+        if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
+        const name = image.name || 'image.png'
+        const metaResp = await env.fetch(`${apiBase(env)}files.getUploadURLExternal`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${botToken}`,
+            'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
+          },
+          body: new URLSearchParams({ filename: name, length: String(bytes.byteLength) }),
+          signal: AbortSignal.timeout(30_000),
+        })
+        const meta = await metaResp.json().catch(() => ({}))
+        if (metaResp.status === 429) throw Object.assign(new Error('Slack rate limited the send'), { retryAfter: Number(metaResp.headers.get('retry-after')) })
+        let uploadUrl
+        try { uploadUrl = meta?.upload_url ? new URL(String(meta.upload_url)) : undefined } catch { uploadUrl = undefined }
+        const customApiHost = (() => { try { return env.config?.api ? new URL(String(env.config.api)).host : '' } catch { return '' } })()
+        const trustedSlackHost = uploadUrl !== undefined && uploadUrl.username === '' && uploadUrl.password === ''
+          && ((customApiHost !== '' && uploadUrl.host === customApiHost && (uploadUrl.protocol === 'http:' || uploadUrl.protocol === 'https:'))
+            || (uploadUrl.protocol === 'https:' && (uploadUrl.port === '' || uploadUrl.port === '443')
+              && /(^|\.)(slack\.com|slack-edge\.com|slack-files\.com)$/i.test(uploadUrl.hostname)))
+        if (!meta?.ok || !meta.file_id || !trustedSlackHost) {
+          const error = fail(meta?.error ?? (!trustedSlackHost && meta?.ok ? 'untrusted_upload_url' : `HTTP ${metaResp.status}`))
+          error.status = metaResp.status
+          if (meta?.error === undefined && !(!trustedSlackHost && meta?.ok)) {
+            error.permanent = metaResp.status >= 400 && metaResp.status < 500 && metaResp.status !== 429
+          }
+          throw error
+        }
+        const upResp = await env.fetch(uploadUrl, {
+          method: 'POST',
+          headers: { 'content-type': image.mediaType || 'application/octet-stream' },
+          body: bytes,
+          redirect: 'error',
+          signal: AbortSignal.timeout(30_000),
+        })
+        if (!upResp.ok) {
+          const error = new Error(`Slack image upload answered ${upResp.status}`)
+          error.status = upResp.status
+          if (upResp.status === 429) error.retryAfter = Number(upResp.headers.get('retry-after'))
+          error.permanent = upResp.status >= 400 && upResp.status < 500 && upResp.status !== 429
+          throw error
+        }
+        let doneResp
+        try {
+          doneResp = await env.fetch(`${apiBase(env)}files.completeUploadExternal`, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${botToken}`, 'content-type': 'application/json; charset=utf-8' },
+            body: JSON.stringify({ files: [{ id: meta.file_id, title: image.alt || name }], channel_id: chat.key }),
+            signal: AbortSignal.timeout(30_000),
+          })
+        } catch (error) {
+          if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+            throw Object.assign(new Error('Slack did not answer the image send in time'), { unknown: true })
+          }
+          throw error
+        }
+        const done = await doneResp.json().catch(() => ({}))
+        if (doneResp.status === 429) throw Object.assign(new Error('Slack rate limited the send'), { retryAfter: Number(doneResp.headers.get('retry-after')) })
+        if (!doneResp.ok || !done?.ok) {
+          const error = fail(done?.error ?? `HTTP ${doneResp.status}`)
+          error.status = doneResp.status
+          if (done?.error === undefined) error.permanent = doneResp.status >= 400 && doneResp.status < 500 && doneResp.status !== 429
+          throw error
+        }
+        return { messageId: String(meta.file_id) }
+      },
       edit: async (chat, messageId, { text, buttons }) => {
         await api('chat.update', { channel: chat.key, ts: messageId, text: toMrkdwn(text).slice(0, TEXT_LIMIT), blocks: blocksFor(toMrkdwn(text).slice(0, TEXT_LIMIT), buttons) })
       },
@@ -203,8 +279,10 @@ async function call(env, fields, method, params) {
   return body
 }
 
-async function download(url, token, env) {
-  const response = await env.fetch(String(url ?? ''), { headers: { authorization: `Bearer ${token}` } })
+async function download(url, token, env, limit = FILE_LIMIT) {
+  if (!isHttpUrl(url)) return undefined
+  const response = await env.fetch(String(url), { headers: { authorization: `Bearer ${token}` }, signal: mediaSignal() })
   if (!response.ok) return undefined
-  return new Uint8Array(await response.arrayBuffer())
+  const capped = await readCappedBytes(response, limit)
+  return capped.overLimit || !capped.bytes ? undefined : new Uint8Array(capped.bytes)
 }

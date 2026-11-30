@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Resume: Bot work that DeepSeek Harness dropped when it closed or restarted. DSH closes
 // a turn it never finished as interrupted when the Session next opens, and a clean
 // shutdown also cancels the messages still waiting in a Session's inbox; nothing would
@@ -9,16 +10,23 @@
 // is settled from the Session's durable log: an answer that was produced goes to the Bot
 // that waits for it, and an outcome that cannot be read is said to be unknown. The
 // request itself is never sent again there.
+import { privateWorkReceiptStillPending, substantivePeerReply } from './peer-audience.js'
+import { finalScheduleReason, inspectScheduleHistory, isScheduleInput } from './schedule-lineage.js'
+import { scheduleDirectRecoveryIndex, assessScheduleDirectRecovery, missingDirectReplyRequestId } from '@deepseek-ai/dsh-agent-loop'
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { readFileSync, statSync } from 'node:fs'
+import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, STEER_CUT } from './constants.js'
-import { answerSender, cutOffText, failureLine, turnFailure } from './turns.js'
+import { HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, STEER_CUT } from './constants.js'
+import { answerSender, cutOffText, failureLine, standalonePeerReceiptSource, turnFailure } from './turns.js'
 import { textOf } from './text.js'
+import { threadCurrentOfPart, threadOfPart } from './threads.js'
+import { promptContentIdentity } from '@deepseek-ai/dsh-api-session-controller'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 
 // Long enough for DSH to finish opening its workspaces after a start.
 export const RESUME_DELAY_MS = 3000
+const RESUME_LOG_TIMEOUT_MS = 4000
 
 export const resumeText = record => [
   'DeepSeek Harness restarted while you were working on this, so your last turn stopped before it finished.',
@@ -33,7 +41,7 @@ export function turnsOf(events) {
   let current
   for (const event of events) {
     if (event.type === 'turn/start') {
-      current = { turn: event.data?.turn, took: [], texts: [], reason: undefined }
+      current = { turn: event.data?.turn, took: [], messages: {}, texts: [], reason: undefined, end: undefined }
       turns.push(current)
       continue
     }
@@ -43,8 +51,29 @@ export function turnsOf(events) {
       continue
     }
     if (event.type === 'user/message') {
-      const source = event.data?.source
-      if (source?.exchangeId !== undefined) current.took.push(source)
+      const incoming = event.data?.source
+      const source = incoming?.kind === 'dsbot-continuation' && incoming.version === 1 ? incoming.routing?.info : incoming
+      if (source?.exchangeId !== undefined) {
+        current.took.push(source)
+        // What the message held, for handing it back when its turn completed and no
+        // deferred delivery made it: text, and the attachments it carried.
+        if (incoming === source) current.messages[source.exchangeId] = { content: event.data?.content }
+      }
+      // A turn resumed across a part switch carries steered requests in source.joined
+      // ({ info, text }[]) instead of separate user/message events.
+      const joinedList = incoming?.kind === 'dsbot-continuation' && incoming.version === 1
+        ? incoming.routing?.joined
+        : source?.joined
+      if (Array.isArray(joinedList)) {
+        for (const item of joinedList) {
+          const info = item?.info
+          if (info?.exchangeId === undefined) continue
+          current.took.push(info)
+          if (current.messages[info.exchangeId] === undefined) {
+            current.messages[info.exchangeId] = { text: typeof item.text === 'string' ? item.text : '' }
+          }
+        }
+      }
       continue
     }
     if (event.type === 'assistant/message') {
@@ -52,7 +81,11 @@ export function turnsOf(events) {
       if (text !== '') current.texts.push(text)
       continue
     }
-    if (event.type === 'turn/end') current.reason = event.data?.reason
+    if (event.type === 'turn/end') {
+      current.reason = event.data?.reason
+      current.end = event.seq
+      current.terminalSeq = event.seq
+    }
   }
   return turns
 }
@@ -76,7 +109,7 @@ export function turnOf(events, exchangeId) {
     while (steerCut(found) && next < turns.length) {
       const follow = turns[next]
       const kept = finished(found)
-      found = { ...follow, took: [...found.took, ...follow.took], texts: [...kept, ...follow.texts], stepFrom: kept.length + (follow.stepFrom ?? follow.texts.length) }
+      found = { ...follow, took: [...found.took, ...follow.took], messages: { ...found.messages, ...follow.messages }, texts: [...kept, ...follow.texts], stepFrom: kept.length + (follow.stepFrom ?? follow.texts.length) }
       next += 1
     }
     return steerCut(found) ? { ...found, texts: finished(found), reason: undefined } : found
@@ -94,29 +127,286 @@ const triggerOf = info => ({
   role: info.role,
   ...(info.exchangeId ? { exchangeId: info.exchangeId } : {}),
   ...(info.senderSessionId ? { senderSessionId: info.senderSessionId } : {}),
+  ...(info.senderPart ? { senderPart: info.senderPart } : {}),
+  ...(info.peerRequest === true ? { peerRequest: true, replyOptional: info.replyOptional === true, ...(info.senderChatSessionId ? { senderChatSessionId: info.senderChatSessionId } : {}) } : {}),
   ...(info.roomId ? { roomId: info.roomId } : {}),
   ...(info.work ? { work: info.work } : {}),
+  ...(info.replyTo ? { replyTo: info.replyTo } : {}),
+  ...(info.peerOrigin ? { peerOrigin: info.peerOrigin } : {}),
+  ...(info.abandoned ? { abandoned: true } : {}),
+  ...(info.retried ? { retried: true } : {}),
+  ...(info.retryReason ? { retryReason: info.retryReason } : {}),
   ...(info.audience ? { audience: info.audience } : {}),
   ...(info.askedBy ? { askedBy: info.askedBy } : {}),
   ...(info.senderRoomId ? { senderRoomId: info.senderRoomId } : {}),
 })
 
+const NATIVE_HUMAN_DISPATCH = 'plugin:ds-bot/native-human-dispatch'
+
+const identityHash = identity => identity?.version === 1
+  && typeof identity.sha256 === 'string' && /^[0-9a-f]{64}$/.test(identity.sha256) ? identity.sha256 : undefined
+const durableAttachment = part => (part?.type === 'image' || part?.type === 'file')
+  && /^sha256:[0-9a-f]{64}$/.test(part.attachment?.attachmentId ?? '')
+
+function humanClaim(event, readQueue) {
+  const item = event?.data
+  const source = item?.source
+  const sha256 = identityHash(source?.promptIdentity)
+  if (event?.type !== 'user/message' || item?.role !== 'user' || source?.kind !== 'user'
+      || typeof item.id !== 'string' || typeof source.rpcId !== 'string' || !source.rpcId
+      || !Number.isSafeInteger(event.seq) || !sha256 || !Array.isArray(item.content)) return
+  const claim = { version: 1, id: item.id, rpcId: source.rpcId, seq: event.seq, sha256 }
+  const durableContentSHA256 = promptContentIdentity(item.content).sha256
+  if (!item.content.some(part => part?.type === 'image' || part?.type === 'file'))
+    return durableContentSHA256 === sha256 ? claim : undefined
+  if (!readQueue) return durableContentSHA256 === sha256 ? claim : undefined
+  if (!item.content.every(part => part?.type === 'text' || durableAttachment(part))) return
+  const clientIntentSHA256 = identityHash(source.clientIntentIdentity)
+  if (source.clientIntentIdentity !== undefined && !clientIntentSHA256) return
+  for (const entry of readQueue()) {
+    if (entry.seq >= event.seq) break
+    if (entry.type !== 'agent/inbox/spliced') continue
+    const matching = entry.data?.inserted?.filter(msg =>
+      msg?.id === item.id || (msg?.source?.kind === 'user' && msg.source.rpcId === source.rpcId)) ?? []
+    if (!matching.length) continue
+    const [queued] = matching
+    if (matching.length !== 1 || queued.id !== item.id || queued.role !== item.role
+        || queued.source?.kind !== source.kind || queued.source.rpcId !== source.rpcId
+        || queued.source.audience !== source.audience
+        || promptContentIdentity([queued.source.principal ?? null, queued.source.peerReplyIntent ?? null]).sha256
+          !== promptContentIdentity([source.principal ?? null, source.peerReplyIntent ?? null]).sha256
+        || identityHash(queued.source.promptIdentity) !== sha256
+        || identityHash(queued.source.clientIntentIdentity) !== clientIntentSHA256
+        || (queued.source.clientIntentIdentity === undefined) !== (source.clientIntentIdentity === undefined)
+        || !Array.isArray(queued.content) || promptContentIdentity(queued.content).sha256 !== durableContentSHA256) return
+    return { ...claim, durableContentSHA256 }
+  }
+}
+
+function recoveryLineage(sessionId, record, segment, later) {
+  const original = segment.find(event => event.type === 'user/message')?.data
+  const root = original?.source?.kind === 'dsbot-continuation' ? original.source.originTurn
+    : original?.source?.coldHumanRecovery?.originTurn ?? record.turn
+  const linked = new Set([record.turn])
+  const controlFor = (message, parent) => {
+    const source = message?.source
+    return message?.id === 'dsbot-yield:' + sessionId + ':' + parent
+      && source?.kind === 'dsbot-continuation' && source.version === 1 && source.sessionId === sessionId
+      && source.originTurn === root && source.previousTurn === parent
+  }
+  const stop = reason => reason?.kind === 'blocked'
+    || (reason?.kind === 'aborted' && ['user', 'parent'].includes(reason.reason?.kind))
+  let turn, stopped = false
+  for (const event of later) {
+    if (event.type === 'turn/start') turn = event.data?.turn
+    if (event.type === 'user/message' && Number.isSafeInteger(turn)) {
+      const source = event.data?.source, recovered = source?.coldHumanRecovery
+      const sameHuman = original?.source?.kind === 'user' && source?.kind === 'user'
+        && recovered?.version === 1 && recovered.sessionId === sessionId && recovered.originTurn === root
+        && event.data.id === original.id && recovered.inputId === original.id
+        && source.rpcId === original.source.rpcId && recovered.rpcId === source.rpcId
+        && source.promptIdentity?.sha256 === original.source.promptIdentity?.sha256
+      if (sameHuman || (linked.has(source?.previousTurn) && controlFor(event.data, source.previousTurn))) linked.add(turn)
+    }
+    if (event.type === 'turn/end' && linked.has(event.data?.turn) && stop(event.data.reason)) stopped = true
+  }
+  return { claimed: linked.size > 1, stopped, queued: item => controlFor(item, record.turn) }
+}
+
 const readNotes = (file) => {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'))
     const object = value => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {})
-    return { turns: object(parsed?.turns), queued: object(parsed?.queued) }
+    return { turns: object(parsed?.turns), queued: object(parsed?.queued), scheduleRecoveries: object(parsed?.scheduleRecoveries), recoveryTurns: Array.isArray(parsed?.recoveryTurns) ? parsed.recoveryTurns : [] }
   } catch {
-    return { turns: {}, queued: {} }
+    return { turns: {}, queued: {}, scheduleRecoveries: {}, recoveryTurns: [] }
   }
 }
 
+// 只从完整原始日志证明零外部动作的关机中断；缺证时绝不重发原件。
+function interruptedSchedule(events, sessionId, authorizedIds, activeTurn, prepared) {
+  if (authorizedIds && authorizedIds.size === 0) return { state: 'none' }
+  if (events.length && events[0].seq !== 0) return { state: 'unknown', reason: 'missing-prefix' }
+  const directIndex = prepared?.index ?? scheduleDirectRecoveryIndex(events, sessionId)
+  const lineage = prepared?.lineage ?? inspectScheduleHistory(events, sessionId, directIndex)
+  const turns = []; let current
+  for (const e of events) {
+    if (e.type === 'turn/start') { current = { turn: e.data.turn, events: [] }; turns.push(current) }
+    if (current) current.events.push(e)
+  }
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i]
+    const input = t.events.find(e => e.type === 'user/message' && isScheduleInput(e.data, sessionId) &&
+      (!authorizedIds || authorizedIds.has(e.data.id) || authorizedIds.has(lineage.claims.get(e.data.id)?.root)))
+    if (!input) continue
+    if (t.turn === activeTurn && !t.events.some(e => e.type === 'turn/end')) continue
+    const root = lineage.claims.get(input.data.id)?.root
+    if (authorizedIds && !authorizedIds.has(input.data.id) && !authorizedIds.has(root)) continue
+    if (!root) return { state: 'unknown', reason: 'schedule-origin-unverified', turn: t.turn }
+    if (lineage.held.has(root)) return { state: 'unknown', reason: 'pending-or-ambiguous-continuation', turn: t.turn }
+    if (lineage.settled.has(input.data.id) || lineage.roots.get(root)?.followed.has(t.turn)) continue
+    const source = input.data.source, end = t.events.find(e => e.type === 'turn/end'), reason = end?.data.reason
+    const cid = `dsbot-yield:${sessionId}:${t.turn}`
+    const existing = events.some(e => (e.type === 'agent/inbox/spliced' && e.data.inserted.some(m => m.id === cid)) || (e.type === 'user/message' && e.data.id === cid))
+    if (existing) { if (authorizedIds) continue; return { state: 'already-handled', turn: t.turn } }
+    if (finalScheduleReason(reason)) {
+      if (authorizedIds) continue
+      return { state: 'terminal', turn: t.turn }
+    }
+    if (reason && !['interrupted', 'yielded'].includes(reason.kind) && !(reason.kind === 'aborted' && reason.reason?.kind === 'disposed')) {
+      return { state: 'unknown', reason: 'unclassified-turn-end', turn: t.turn }
+    }
+    if (turns.slice(i + 1).some(x => x.events.some(e => e.type === 'turn/end' && (e.data.reason?.kind === 'blocked' || (e.data.reason?.kind === 'aborted' && ['user', 'parent'].includes(e.data.reason.reason?.kind)))))) return { state: 'stopped', turn: t.turn }
+    if (events.filter(e => e.type === 'user/message' && e.data.id === input.data.id).length !== 1) return { state: 'unknown', reason: 'duplicate-origin', turn: t.turn }
+    const directRecovery = assessScheduleDirectRecovery(directIndex, input.data)
+    if (directRecovery.blocked) return { state: directRecovery.state === 'explicitly-retired' ? 'stopped' : 'unknown', reason: 'direct-' + directRecovery.state, turn: t.turn, originMessageId: directRecovery.originalMessageIds[0] ?? input.data.id, directEvidence: directRecovery }
+    const stableOriginMessageId = directRecovery.originalMessageIds.length === 1 ? directRecovery.originalMessageIds[0] : (source.scheduleRecovery?.originMessageId ?? input.data.id)
+    const origin = source.originTurn ?? source.routing?.originTurn ?? t.turn
+    const historyTurns = new Set([...(source.history?.resumedTurns ?? []), t.turn, origin])
+    const segments = turns.filter(x => historyTurns.has(x.turn))
+    const calls = segments.flatMap(x => x.events.filter(e => e.type === 'tool/call' || e.type === 'tool/ptc-dispatch-start'))
+    const hasOutput = segments.some(x => x.events.some(e => e.type === 'assistant/message' && JSON.stringify(e.data.message?.content ?? []).includes('text')))
+    if (calls.length || hasOutput) return { state: 'unknown', reason: 'prior-output-or-tool-effects', turn: t.turn, originMessageId: input.data.id }
+    const last = t.events.filter(e => e.type !== 'turn/end' && e.type !== 'session/end-seed').at(-1)
+    const routing = { ...(source.routing ?? {}), originTurn: origin, patrolQuiet: source.routing?.patrolQuiet ?? source.kind === 'schedule', opened: true, joined: [], later: [], texts: [], shown: 0, answers: false, toolCount: 0 }
+    return { state: 'recoverable', turn: t.turn, inputMessageId: input.data.id, originMessageId: stableOriginMessageId, message: { id: cid, role: 'user', source: { kind: 'dsbot-continuation', version: 1, sessionId, originTurn: origin, previousTurn: t.turn, sourceClass: 'schedule', lane: source.lane ?? 'public', routing, history: { prefixEndSeq: source.history?.prefixEndSeq ?? last.seq, resumedTurns: [...(source.history?.resumedTurns ?? []), t.turn] }, scheduleRecovery: { version: 1, originMessageId: stableOriginMessageId, previousInputMessageId: input.data.id } }, content: [{ type: 'text', text: `Resume the interrupted scheduled task from turn ${t.turn}. No external action or assistant output was recorded. Continue only this original occurrence; preserve its audience and do not create or resend a scheduled request.` }] } }
+  }
+  return { state: 'none' }
+}
+
+function settledDirectRecord(events, sessionId, record, requestId) {
+  if (events[0]?.seq !== 0 || !Number.isSafeInteger(record.turn) ||
+      !Number.isSafeInteger(record.startSeq) || record.trigger !== undefined || record.approval !== undefined ||
+      record.scheduleOrigin !== undefined || record.scheduleInputId !== undefined) return false
+  const starts = events.filter(event => event.type === 'turn/start' &&
+    (event.seq === record.startSeq || event.data?.turn === record.turn))
+  const [start] = starts
+  if (starts.length !== 1 || start.seq !== record.startSeq || start.data?.turn !== record.turn ||
+      start.time !== record.since) return false
+  const next = events.find(event => event.type === 'turn/start' && event.seq > start.seq)
+  const segment = events.filter(event => event.seq > start.seq && (!next || event.seq < next.seq))
+  const inputs = segment.filter(event => event.type === 'user/message')
+  const ends = segment.filter(event => event.type === 'turn/end')
+  if (inputs.length !== 1 || ends.length !== 1 || ends[0].data?.turn !== record.turn) return false
+  const { id, source } = inputs[0].data ?? {}
+  const rpcId = source?.rpcId
+  if (source?.kind !== 'user' || typeof id !== 'string' || !id || typeof rpcId !== 'string' || !rpcId) return false
+  const linked = cp => cp?.originTurn === record.turn ||
+    (Array.isArray(cp?.originalInputIds) && cp.originalInputIds.includes(id)) ||
+    (Array.isArray(cp?.originalRpcIds) && cp.originalRpcIds.includes(rpcId))
+  if (events.some(event => event.type === 'plugin:ds-bot/direct-checkpoint' && linked(event.data) &&
+    (event.data.version !== 1 || event.data.sessionId !== sessionId ||
+      typeof event.data.id !== 'string' || !event.data.id))) return false
+  const index = scheduleDirectRecoveryIndex(events, sessionId)
+  const checkpoints = [...index.checkpoints.values()].filter(linked)
+  if (checkpoints.length === 0 || checkpoints.some(cp => cp.originTurn !== record.turn || cp.bucket !== 'human' ||
+      !Number.isSafeInteger(cp.originStep) || cp.originStep < 1 ||
+      !Array.isArray(cp.originalInputIds) || cp.originalInputIds.length !== 1 || cp.originalInputIds[0] !== id ||
+      !Array.isArray(cp.originalRpcIds) || cp.originalRpcIds.length !== 1 || cp.originalRpcIds[0] !== rpcId)) return false
+  const ids = new Set(checkpoints.map(cp => cp.id))
+  const associated = message => message?.id === id || message?.source?.rpcId === rpcId ||
+    (message?.source?.sessionId === sessionId && (
+      ids.has(message.source.directRequest?.id) || ids.has(message.source.completedDirectStep?.requestId) ||
+      message.source.originTurn === record.turn || message.source.previousTurn === record.turn ||
+      message.source.routing?.originTurn === record.turn))
+  if (index.pending.some(associated) || events.some(event =>
+    event.seq > ends[0].seq && event.type === 'user/message' && associated(event.data))) return false
+
+  const end = ends[0]
+  const reason = end.data.reason
+  if (requestId === undefined && checkpoints.length === 1 && reason?.kind === 'error' &&
+      reason.error?.code === 'DIRECT_VISIBLE_REPLY_MISSING' && reason.error.requestId === rpcId &&
+      missingDirectReplyRequestId(segment.filter(event => event.seq < end.seq), sessionId, record.turn) === rpcId) return true
+  const disposed = reason?.kind === 'interrupted' ||
+    (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')
+  let closed = false
+  for (const cp of checkpoints) {
+    if (cp.state === 'settled' && cp.submission === 'assistant-committed' && cp.tools === 'settled') continue
+    if (cp.state === 'cancelled' && disposed && cp.cancellation?.kind === 'user' &&
+        typeof cp.recoveryControlId === 'string' && cp.recoveryControlId === cp.cancelledControlId) {
+      const latest = events.findLast(event => event.type === 'plugin:ds-bot/direct-checkpoint' && event.data === cp)
+      const predecessor = events.findLast(event => event.type === 'plugin:ds-bot/direct-checkpoint' &&
+        event.seq < latest.seq && event.data?.sessionId === sessionId && event.data.id === cp.id)
+      const held = predecessor?.data
+      if (predecessor?.seq > end.seq && held?.state === 'recovered-held' && held.originTurn === record.turn &&
+          held.originStep === cp.originStep && held.recoveryControlId === cp.cancelledControlId &&
+          held.originalInputIds?.length === 1 && held.originalInputIds[0] === id &&
+          held.originalRpcIds?.length === 1 && held.originalRpcIds[0] === rpcId) {
+        if (!requestId || cp.id === requestId) closed = true
+        continue
+      }
+    }
+    const proof = cp.terminalAttempt
+    if (cp.state === 'retired' && cp.evidence === 'terminal-provider-attempt' &&
+        reason?.kind === 'error' && ['TIMEOUT', 'TRANSPORT'].includes(reason.error?.code) &&
+        proof?.turnEndSeq === end.seq && proof.code === reason.error.code &&
+        proof.turn === record.turn && proof.step === cp.originStep &&
+        segment.some(event => event.seq === proof.attemptSeq && event.type === 'plugin:ds-bot/direct-checkpoint' &&
+          event.data?.state === 'attempting' && event.data.sessionId === sessionId && event.data.id === cp.id)) {
+      if (!requestId || cp.id === requestId) closed = true
+      continue
+    }
+    return false
+  }
+  if (closed) return true
+  if (requestId !== undefined || reason?.kind !== 'completed') return false
+  const calls = new Set()
+  for (const event of segment) {
+    if (event.type === 'tool/call') {
+      const callId = event.data?.callId
+      if (typeof callId !== 'string' || !callId || calls.has(callId)) return false
+      calls.add(callId)
+    }
+    if (event.type === 'tool/result') {
+      if (event.data?.error?.code === 'TOOL_OUTCOME_UNKNOWN' ||
+          event.data?.error?.name === 'ToolOutcomeUnknownError' ||
+          event.data?.meta?.dsbotEffectRecovery?.kind === 'effect-unconfirmed' ||
+          !calls.delete(event.data?.message?.toolCallId ?? event.data?.callId)) return false
+    }
+  }
+  return calls.size === 0
+}
+
+function closedMissingReplyNote(events, sessionId, args) {
+  if (args?.role !== 'resume' || args.resumed !== true || args.sessionId !== sessionId ||
+      args.text !== resumeText({}) ||
+      Object.keys(args).some(key => !['toId', 'sessionId', 'exchangeId', 'role', 'resumed', 'text'].includes(key))) return false
+  const prefix = 'resume:' + sessionId + ':'
+  const turn = typeof args.exchangeId === 'string' && args.exchangeId.startsWith(prefix)
+    ? Number(args.exchangeId.slice(prefix.length)) : undefined
+  if (!Number.isSafeInteger(turn) || turn < 1 || args.exchangeId !== prefix + turn) return false
+  const start = events.find(event => event.type === 'turn/start' && event.data.turn === turn)
+  if (!start || !events.some(event => event.type === 'turn/end' && event.data.turn === turn &&
+      event.data.reason?.error?.code === 'DIRECT_VISIBLE_REPLY_MISSING')) return false
+  return settledDirectRecord(events, sessionId, { turn, startSeq: start.seq, since: start.time })
+}
+
 export function install(rt) {
-  const { ctx, home } = rt
+  const { ctx, home, state } = rt
   const file = join(home, 'inflight.json')
 
   // What the last run left; read before this run notes anything.
   let interrupted = readNotes(file)
+  // 原运行记录在得到终态或持久交接证明前独立保留；同会话的新真人回合不能覆盖它。
+  // recoveryTurns 同时保留跨第二次退出的旧义务，原 record/trigger 不改写。
+  const pendingRecoveryTurns = new Map()
+  const unknownRecoveryTurns = []
+  for (const row of [...(interrupted.recoveryTurns ?? []), ...Object.entries(interrupted.turns).map(([sessionId, record]) => ({ sessionId, record }))]) {
+    if (typeof row?.sessionId !== 'string' || !row.sessionId || !row.record || typeof row.record !== 'object' || Array.isArray(row.record)) {
+      unknownRecoveryTurns.push(row)
+      continue
+    }
+    pendingRecoveryTurns.set(JSON.stringify([row.sessionId, row.record]), row)
+  }
+  const scheduleRecoveries = interrupted.scheduleRecoveries ?? {}
+  let confirmedInterrupted = {}
+  try {
+    const migration = JSON.parse(readFileSync(join(home, 'schedule-recovery-once-v1.json'), 'utf8'))
+    if (migration.version === 1 && migration.sessions && typeof migration.sessions === 'object') {
+      for (const [id, ids] of Object.entries(migration.sessions)) if (Array.isArray(ids) && ids.every(x => typeof x === 'string')) confirmedInterrupted[id] = ids
+    }
+  } catch (error) { if (error.code !== 'ENOENT') rt.warn('ds-bot: invalid schedule recovery migration: %s', error) }
+  const recoveryIds = id => new Set([...(confirmedInterrupted[id] ?? []), ...Object.keys(scheduleRecoveries[id] ?? {})])
 
   /** @type {Record<string, {botId:string, roomId?:string, since:number, trigger?:any, approval?:{tool:string, reason:string}, resumed?:boolean}>} */
   let turns = {}
@@ -130,18 +420,27 @@ export function install(rt) {
   const persist = () => {
     // Only the host that saves the team runs its work again.
     if (stopped || rt.readOnly() !== undefined) return
-    latest = JSON.stringify({ turns, queued })
+    latest = JSON.stringify({ turns, queued, scheduleRecoveries, recoveryTurns: [...pendingRecoveryTurns.values(), ...unknownRecoveryTurns] })
     // One write waits at a time and takes the latest notes, so a busy round does not
     // write the file once per change.
     if (due) return
     due = true
-    // Written in place: a rename over the file fails on Windows while anything reads
-    // it, and a torn write only loses what one restart would pick up.
+    // 在同目录发布完整快照。退出时即使临时文件只写了一半，上一版仍能恢复。
     writing = writing.then(async () => {
       due = false
       const snapshot = latest
       await mkdir(home, { recursive: true })
-      await writeFile(file, snapshot, 'utf8')
+      const pending = file + '.pending'
+      await writeFile(pending, snapshot, { encoding: 'utf8', mode: 0o600 })
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await rename(pending, file)
+          break
+        } catch (error) {
+          if (!['EBUSY', 'EPERM', 'EACCES'].includes(error.code) || attempt === 4) throw error
+          await new Promise(resolve => setTimeout(resolve, 25 * (2 ** attempt)))
+        }
+      }
     }).catch(error => rt.warn('ds-bot: noting running turns failed: %s', error))
   }
   const update = (id, change) => {
@@ -153,43 +452,180 @@ export function install(rt) {
     persist()
   }
   const forgetQueued = (exchangeId) => {
+    if (!exchangeId) return
+    let changed = false
+    const next = {}
     for (const [sessionId, list] of Object.entries(queued)) {
-      const at = list.findIndex(item => item.args.exchangeId === exchangeId)
-      if (at === -1) continue
-      const rest = list.toSpliced(at, 1)
-      queued = { ...queued }
-      if (rest.length === 0) delete queued[sessionId]
-      else queued[sessionId] = rest
+      if (!Array.isArray(list)) continue
+      const rest = list.filter(item => item?.args?.exchangeId !== exchangeId)
+      if (rest.length !== list.length) changed = true
+      if (rest.length > 0) next[sessionId] = rest
+    }
+    if (changed) {
+      queued = next
       persist()
-      return
     }
   }
 
   const deliver = rt.deliver
+  // Deliveries on their way right now, by Session and exchangeId. A deferred delivery is
+  // one request handed back for a turn of its own; the normal path and a restart
+  // recovery can both reach it, and the later caller waits for the one already going.
+  // A failed delivery leaves the note (the next start sends it again) but not this
+  // entry, so a retry in this run really sends it.
+  const sending = new Map()
   rt.deliver = async (args) => {
     const noted = { ...args, exchangeId: args.exchangeId ?? randomUUID() }
     const sessionId = noted.sessionId ?? rt.chatOf(noted.toId)
+    const repeat = noted.deferred === true && noted.resent !== true
+    const key = `${sessionId}\u0000${noted.exchangeId}`
+    if (repeat) {
+      const running = sending.get(key)
+      if (running !== undefined) return running
+    }
     // Noted before it is sent: a turn may take it up before the send returns. Notes
-    // are kept whole; nothing waits out a delivery silently.
-    queued = { ...queued, [sessionId]: [...(queued[sessionId] ?? []), { at: Date.now(), args: noted }] }
+    // are kept whole; nothing waits out a delivery silently. A retry replaces its own
+    // note instead of stacking a second one, including across historical segment buckets.
+    const nextQueued = {}
+    for (const [bucketId, list] of Object.entries(queued)) {
+      if (bucketId === sessionId) continue
+      const filtered = list.filter(item => item.args?.exchangeId !== noted.exchangeId)
+      if (filtered.length > 0) nextQueued[bucketId] = filtered
+    }
+    const waiting = queued[sessionId] ?? []
+    const at = waiting.findIndex(item => item.args?.exchangeId === noted.exchangeId)
+    const note = { at: Date.now(), args: noted }
+    nextQueued[sessionId] = at === -1 ? [...waiting, note] : waiting.with(at, note)
+    queued = nextQueued
     persist()
+    const run = (async () => {
+      try {
+        return await deliver(noted)
+      } catch (error) {
+        // A delivery that never reached the inbox stays noted: the next start sends
+        // it again. One whose Bot is gone is dropped, since it can never be sent.
+        if (rt.botOf(noted.toId) === undefined) forgetQueued(noted.exchangeId)
+        throw error
+      }
+    })()
+    if (repeat) {
+      sending.set(key, run)
+      const done = () => { if (sending.get(key) === run) sending.delete(key) }
+      run.then(done, done)
+    }
+    return run
+  }
+
+  const recordsOf = id => [...pendingRecoveryTurns].filter(([, row]) => row.sessionId === id)
+  function retireSettledDirectRecovery(id, events, requestId) {
+    if (stopped || rt.readOnly() !== undefined) return
+    const liveAgent = ctx.get('agents')?.get(id)
+    const liveEvents = liveAgent?.session?.snapshotEvents()
+    let changed = false
+    for (const [key, { record }] of recordsOf(id)) {
+      if (!settledDirectRecord(events, id, record, requestId) ||
+          (liveEvents && !settledDirectRecord(liveEvents, id, record, requestId))) continue
+      pendingRecoveryTurns.delete(key)
+      changed = true
+    }
+    if (changed) persist()
+  }
+  rt.retireSettledDirectRecovery = (agent, requestId) => {
     try {
-      return await deliver(noted)
+      retireSettledDirectRecovery(agent.session.id, agent.session.snapshotEvents(), requestId)
     } catch (error) {
-      // A delivery that never reached the inbox stays noted: the next start sends
-      // it again. One whose Bot is gone is dropped, since it can never be sent.
-      if (rt.botOf(noted.toId) === undefined) forgetQueued(noted.exchangeId)
-      throw error
+      rt.warn('ds-bot: could not retire the cancelled restart note: %s', error)
     }
   }
 
   // What a Session was sent and no turn has read yet.
   rt.unreadOf = sessionId => (queued[sessionId] ?? []).map(item => item.args)
   rt.forgetDelivery = forgetQueued
+  let cutoverCache = { stamp: '', sessions: null, error: false }
+  const readCutoverSessions = () => {
+    const fp = join(home, 'queue-cutover-v1.json')
+    let st
+    try { st = statSync(fp, { throwIfNoEntry: false }) } catch { return { error: true } }
+    if (!st) {
+      cutoverCache = { stamp: 'ENOENT', sessions: null, error: false }
+      return cutoverCache
+    }
+    const stamp = `${st.size}:${st.mtimeMs}`
+    if (cutoverCache.stamp === stamp) return cutoverCache
+    try {
+      const parsed = JSON.parse(readFileSync(fp, 'utf8'))
+      cutoverCache = { stamp, sessions: parsed?.sessions ?? null, error: false }
+    } catch {
+      cutoverCache = { stamp, sessions: null, error: true }
+    }
+    return cutoverCache
+  }
+  rt.pendingGroupContextReview = sessionId => {
+    if (rt.state.switching?.[sessionId] || rt.state.questions?.[sessionId] || rt.state.views?.[sessionId] ||
+        turns[sessionId] || queued[sessionId]?.length || interrupted.queued[sessionId]?.length ||
+        Object.keys(scheduleRecoveries[sessionId] ?? {}).length ||
+        [...pendingRecoveryTurns.values(), ...unknownRecoveryTurns].some(row => row.sessionId === sessionId)) return true
+    const cached = readCutoverSessions()
+    if (cached.error) return true
+    return Boolean(cached.sessions?.[sessionId]?.length)
+  }
+
+  function clearSettledSchedules(id, settled) {
+    let changed = false
+    for (const key of Object.keys(scheduleRecoveries[id] ?? {})) {
+      if (!settled.has(key)) continue
+      delete scheduleRecoveries[id][key]
+      changed = true
+    }
+    if (scheduleRecoveries[id] && !Object.keys(scheduleRecoveries[id]).length) delete scheduleRecoveries[id]
+    if (confirmedInterrupted[id]) confirmedInterrupted[id] = confirmedInterrupted[id].filter(key => !settled.has(key))
+    if (changed) persist()
+  }
+
+  function privateNativeModel(sessionId, record) {
+    if (!record || record.roomId !== undefined || rt.chatOwners.get(sessionId) !== record.botId
+        || rt.groupOwners.has(sessionId) || rt.taskOwners?.has(sessionId)) return
+    const bot = rt.botOf(record.botId)
+    const model = bot?.model ?? bot?.appliedModel
+    if (rt.isLocalAgentRef?.(model) === true) return model
+  }
+
+  // An actual Cursor prompt may cause effects even if the process stops before
+  // its handedId is saved. Commit the exact human claim before native dispatch.
+  rt.fenceCursorHumanDispatch = async (sessionId, control, signal) => {
+    const record = turns[sessionId]
+    const owner = record?.nativeHuman
+    const cursorHuman = control?.source?.kind === 'user' && typeof control.source.rpcId === 'string'
+      && privateNativeModel(sessionId, { botId: rt.chatOwners.get(sessionId) })?.startsWith('local-cursor-cli/')
+    if (owner === undefined) return !cursorHuman
+    if (signal?.aborted || stopped || rt.readOnly() !== undefined || privateNativeModel(sessionId, record) !== owner.model
+        || !owner.model.startsWith('local-cursor-cli/')) return false
+    const session = ctx.get('agents').get(sessionId)?.session
+    if (!session) return false
+    const events = session.snapshotEvents(record.startSeq)
+    const start = events[0]
+    if (start?.type !== 'turn/start' || start.seq !== record.startSeq || start.data?.turn !== record.turn
+        || events.slice(1).some(event => event.type === 'turn/start' || event.type === 'turn/end')) return false
+    const claims = events.map(event => humanClaim(event, () => session.snapshotEvents())).filter(Boolean)
+    if (!claims.some(claim => Object.keys(claim).every(key => claim[key] === owner[key]))
+        || (cursorHuman && !claims.some(claim => claim.id === control.id && claim.rpcId === control.source.rpcId
+          && claim.sha256 === control.source.promptIdentity?.sha256))) return false
+    const recorded = events.some(event => event.type === NATIVE_HUMAN_DISPATCH
+      && event.data?.turn === record.turn && event.data?.id === owner.id && event.data?.rpcId === owner.rpcId)
+    if (!recorded) appendPluginRecord(session, NATIVE_HUMAN_DISPATCH, { ...owner, turn: record.turn, sessionId })
+    return await ctx.get('sessions').flush(session) === true
+      && turns[sessionId] === record && !signal?.aborted && !stopped
+  }
 
   // A message is done with once a turn takes it up, or once it leaves the inbox untaken
   // while DS Bot runs: the user stopped the Bot, or DS Bot moved or withdrew it.
   ctx.on('agent/inbox/discarded', ({ message } = {}) => {
+    const recovery = message?.source?.scheduleRecovery, sid = message?.source?.sessionId
+    if (recovery?.version === 1 && sid && scheduleRecoveries[sid]?.[recovery.originMessageId]) {
+      delete scheduleRecoveries[sid][recovery.originMessageId]
+      if (!Object.keys(scheduleRecoveries[sid]).length) delete scheduleRecoveries[sid]
+      persist()
+    }
     if (message?.source?.kind === SOURCE_KIND && message.source.exchangeId) forgetQueued(message.source.exchangeId)
   })
   // Exchanges a turn took up since this start, until the resends are done, so a resend
@@ -198,7 +634,7 @@ export function install(rt) {
   // The first turn event of each Session since this start, until the noted turns are
   // picked up. A turn that ends, or still runs, before one starts here outlived the
   // last run: only DS Bot restarted (the plugin reloaded) and DSH went on.
-  let firstTurn = Object.keys(interrupted.turns).length > 0 ? new Map() : undefined
+  let firstTurn = pendingRecoveryTurns.size > 0 ? new Map() : undefined
   ctx.on('session/event', (session, event) => {
     const id = session?.id
     if (id === undefined) return
@@ -210,17 +646,52 @@ export function install(rt) {
       forgetQueued(event.data.source.exchangeId)
     }
     if (!rt.isBotSession(id)) return
+    const retained = scheduleRecoveries[id]
+    if (retained && event.type === 'turn/end' && finalScheduleReason(event.data?.reason) &&
+        Object.values(retained).some(row => row.turn === event.data.turn)) {
+      const offsets = Object.values(retained).map(row => row.startSeq)
+      const from = offsets.every(Number.isSafeInteger) ? offsets.reduce((min, seq) => Math.min(min, seq)) : 0
+      const events = session.snapshotEvents(from)
+      const index = scheduleDirectRecoveryIndex(events, id)
+      clearSettledSchedules(id, inspectScheduleHistory(events, id, index).settled)
+    }
     switch (event.type) {
       case 'turn/start': {
         const owner = rt.groupOwners.get(id)
-        const botId = owner?.botId ?? rt.chatOwners.get(id)
+        const taskOwner = rt.taskOwners?.get(id)
+        const botId = owner?.botId ?? taskOwner?.botId ?? rt.chatOwners.get(id)
+        const roomId = owner?.roomId
         // turns.js runs first and has already claimed or restored the trigger.
         const info = rt.live.get(id)?.info
-        update(id, () => ({ botId, ...(owner ? { roomId: owner.roomId } : {}), since: event.time ?? Date.now(), ...(info !== undefined ? { trigger: triggerOf(info) } : {}) }))
+        update(id, () => ({ botId, ...(roomId ? { roomId } : {}), turn: event.data.turn, startSeq: event.seq, since: event.time ?? Date.now(), ...(info !== undefined ? { trigger: triggerOf(info) } : {}) }))
         break
       }
       case 'user/message': {
-        if (event.data?.source?.kind !== SOURCE_KIND) break
+        const source = event.data?.source
+        if (source?.kind === 'user') {
+          const record = turns[id], model = privateNativeModel(id, record)
+          const original = model ? humanClaim(event, () => session.snapshotEvents()) : undefined
+          if (original) update(id, current => current?.nativeHuman ? current : { ...current, nativeHuman: { ...original, model } })
+        }
+        if (isScheduleInput(event.data, id)) {
+          const entry = rt.live.get(id)
+          const record = turns[id]
+          const turn = record?.turn ?? entry?.turn
+          const previous = Object.values(scheduleRecoveries[id] ?? {}).filter(row => row.turn === source.previousTurn)
+          const roots = new Set(previous.map(row => row.rootMessageId).filter(Boolean))
+          const originId = source.kind === 'schedule' ? event.data.id :
+            source.scheduleRecovery?.originMessageId ?? (roots.size === 1 ? [...roots][0] : undefined)
+          ;(scheduleRecoveries[id] ??= {})[event.data.id] = {
+            rootMessageId: originId, turn, startSeq: record?.startSeq, at: event.time ?? Date.now()
+          }
+          update(id, current => ({ ...current, scheduleInputId: event.data.id, scheduleOrigin: {
+            messageId: originId ?? event.data.id, turn, source, routing: {
+              originTurn: source.originTurn ?? entry?.originTurn ?? turn, patrolQuiet: entry?.patrolQuiet === true
+            }
+          } }))
+          break
+        }
+        if (source?.kind !== SOURCE_KIND && !(source?.kind === 'dsbot-continuation' && source.version === 1 && source.sessionId === id)) break
         // turns.js, installed earlier, has already claimed the turn's trigger.
         const info = rt.live.get(id)?.info
         update(id, record => (record === undefined || record.trigger !== undefined || info === undefined ? record
@@ -231,6 +702,7 @@ export function install(rt) {
         // DSH stops every turn as it shuts down; that one is picked up at the next start.
         const reason = event.data?.reason
         if (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed') break
+        if (reason?.kind === 'interrupted' && turns[id]?.scheduleOrigin) break
         update(id, () => undefined)
         break
       }
@@ -241,29 +713,551 @@ export function install(rt) {
   rt.noteApproval = (sessionId, approval) => update(sessionId, record => (record === undefined ? record
     : approval === undefined ? (({ approval: _, ...rest }) => rest)(record) : { ...record, approval }))
 
+  function disposedNativeRead(events, start, segment, sessionId, nativeSessions, resumeId) {
+    const ofType = type => segment.filter(event => event.type === type)
+    const [end] = ofType('turn/end')
+    const [call] = ofType('tool/call')
+    const [asked] = ofType('approval/asked')
+    const [denied] = ofType('plugin:ds-bot/native-permission-denied')
+    const [decided] = ofType('approval/decided')
+    const [result] = ofType('tool/result')
+    if (![end, call, asked, denied, decided, result].every(Boolean)
+        || end.data?.reason?.kind !== 'aborted' || end.data.reason.reason?.kind !== 'disposed'
+        || end.data.turn !== start.data.turn) return false
+
+    const types = new Set(['step/start', 'step/end', 'user/message', 'assistant/message', 'tool/call', 'tool/result',
+      'approval/asked', 'approval/decided', 'turn/end', 'plugin:ds-bot/shutdown-drain', 'plugin:ds-bot/native-permission-denied'])
+    const splices = ofType('agent/inbox/spliced')
+    if (resumeId === undefined ? splices.length !== 0 : splices.length !== 1) return false
+    if (segment.some(event => event.seq <= end.seq ? !types.has(event.type)
+      : event.type !== 'session/end-seed' && event.type !== 'plugin:ds-bot/shutdown-drain'
+        && !(resumeId && event.type === 'agent/inbox/spliced' && event.data?.target === 'next-turn'
+          && event.data.inserted?.length === 1 && event.data.inserted[0].id === resumeId
+          && !(event.data.removed?.length)))) return false
+    for (const event of [end, call, asked, denied, decided, result]) if (ofType(event.type).length !== 1) return false
+    const [input] = ofType('user/message')
+    const [reply] = ofType('assistant/message')
+    const data = call.data
+    const card = asked.data
+    const failure = result.data
+    const receipt = denied.data
+    if (ofType('user/message').length !== 1 || ofType('assistant/message').length !== 1
+        || !reply?.data?.message?.content?.every(part => part.type === 'reasoning'
+          || (part.type === 'tool-call' && part.id === data?.callId && part.name === 'approve_agent_action'))) return false
+    if (!data?.callId || data.name !== 'approve_agent_action' || data.turn !== start.data.turn
+        || !card?.id || card.callId !== data.callId || card.toolName !== data.name || !card.reason?.startsWith('Read ')
+        || decided.data?.id !== card.id || decided.data.outcome !== 'cancelled'
+        || failure?.turn !== data.turn || failure.message?.toolCallId !== data.callId
+        || failure.message.source?.callId !== data.callId || failure.message.isError !== true
+        || failure.error?.code !== 'ABORTED' || failure.error.name !== 'AbortError'
+        || !(start.seq < input.seq && input.seq < call.seq && call.seq < asked.seq && asked.seq < denied.seq
+          && denied.seq < decided.seq && decided.seq < result.seq && result.seq < end.seq)) return false
+
+    let action
+    try { action = JSON.parse(data.arguments)?.action } catch { return false }
+    if (action !== card.reason || events.filter(event =>
+      (event.type === 'tool/call' && event.data?.callId === data.callId)
+      || (event.type === 'tool/result' && event.data?.message?.toolCallId === data.callId)
+      || ((event.type === 'approval/asked' || event.type === 'approval/decided') && event.data?.id === card.id)).length !== 4) return false
+
+    if (receipt?.source !== 'approval' || receipt.decision !== 'deny' || receipt.sessionId !== sessionId
+        || !receipt.nativeSessionId || !receipt.originalInputId || !receipt.nativeToolCallId
+        || receipt.deniedCount !== 1 || receipt.actionKind !== 'native-action' || receipt.preset !== 'read-only'
+        || !receipt.permissionIdSHA256 || input.data?.source?.routing?.nativeContext !== receipt.contextKey) return false
+    const native = nativeSessions?.[receipt.contextKey]
+    const proof = native?.nativePermissionResult
+    const checkpoint = native?.nativeCheckpoint
+    return native?.hostSessionId === sessionId && native.route === receipt.route && native.cliSessionId === receipt.nativeSessionId
+      && Object.values(nativeSessions).filter(row => row.hostSessionId === sessionId && row.cliSessionId === receipt.nativeSessionId).length === 1
+      && proof?.version === 1 && proof.sessionId === sessionId && proof.contextKey === receipt.contextKey
+      && proof.inputTurnId === receipt.inputTurnId && proof.originalInputId === receipt.originalInputId
+      && proof.deniedCount === 1 && proof.denialIds?.length === 1 && proof.denialIds[0] === receipt.permissionIdSHA256
+      && proof.afterDeniedText === false && proof.afterDeniedHostSuccess === false
+      && checkpoint?.version === 2 && checkpoint.state === 'unverified' && checkpoint.inputTurnId === receipt.inputTurnId
+      && checkpoint.events?.length === 0 && checkpoint.pendingCalls?.length === 0 && checkpoint.queuedInputs === 0
+  }
+
+  function retiredNativeApproval(sessionId, record, events, start, segment, nativeSessions) {
+    const trigger = record.trigger
+    const first = events[start]
+    const prefix = 'resume:' + sessionId + ':'
+    if (record.resumed !== true || record.botId !== sessionId || !Number.isSafeInteger(record.turn)
+        || !Number.isSafeInteger(record.startSeq) || record.startSeq !== first.seq || record.since !== first.time
+        || Object.keys(record).length !== 6 || trigger?.role !== 'resume' || Object.keys(trigger).length !== 2
+        || typeof trigger.exchangeId !== 'string' || !trigger.exchangeId.startsWith(prefix)
+        || events.filter(event => event.type === 'turn/start'
+          && (event.seq === record.startSeq || event.data?.turn === record.turn)).length !== 1
+        || Object.values(nativeSessions ?? {}).some(row => row.hostSessionId === sessionId
+          && Object.keys(row.nativeOutbox ?? {}).length !== 0)) return false
+    const original = Number(trigger.exchangeId.slice(prefix.length))
+    if (!Number.isSafeInteger(original) || original >= record.turn || trigger.exchangeId !== prefix + original) return false
+    const [origin] = events.filter(event => event.type === 'turn/start' && event.data?.turn === original)
+    if (!origin || events.filter(event => event.type === 'turn/start' && event.data?.turn === original).length !== 1) return false
+    const from = events.indexOf(origin)
+    const to = events.findIndex((event, index) => index > from && event.type === 'turn/start')
+    if (to < 0 || to > start) return false
+    const resume = segment.find(event => event.type === 'user/message')?.data?.source
+    const link = resume?.routing?.info
+    if (resume?.kind !== 'dsbot-continuation' || resume.sessionId !== sessionId || link?.kind !== 'bot'
+        || link.role !== 'resume' || link.resumed !== true || link.exchangeId !== trigger.exchangeId
+        || resume.routing.joined?.length !== 0 || resume.routing.later?.length !== 0) return false
+    const resumeId = segment.find(event => event.type === 'plugin:ds-bot/native-permission-denied')?.data?.originalInputId
+    if (!resumeId) return false
+    const inputs = events.filter(event => event.type === 'user/message' && event.data?.id === resumeId)
+    const [consumed] = inputs
+    if (inputs.length !== 1 || !(events[to].seq < consumed.seq && consumed.seq < first.seq)
+        || consumed.data.source?.role !== 'resume' || consumed.data.source.resumed !== true
+        || consumed.data.source.exchangeId !== trigger.exchangeId) return false
+    return disposedNativeRead(events, origin, events.slice(from + 1, to), sessionId, nativeSessions, resumeId)
+      && disposedNativeRead(events, first, segment, sessionId, nativeSessions)
+  }
+
+  function directReviewOwnsTurn(agent, sessionId, turn) {
+    return agent.session.id === sessionId && Number.isSafeInteger(turn) && turn > 0 &&
+      !!agent.inbox.heldDirectOwner?.({
+        source: { kind: 'dsbot-continuation', version: 1, sessionId, originTurn: turn },
+      })
+  }
+
+  async function closedStandaloneReceipt(sessionId, agent, record, trigger, events) {
+    const owner = rt.selfOf(sessionId)
+    const sender = trigger.senderSessionId
+    const isIdle = () => agent.status !== 'running' && !agent.inbox.hasPending && !turns[sessionId]
+      && !queued[sessionId]?.length && !state.questions?.[sessionId] && !state.views?.[sessionId]
+      && !Object.values(state.works ?? {}).some(work => work.from === owner || work.to === owner)
+    if (!isIdle() || record.approval !== undefined || record.roomId !== undefined
+      || trigger.peerOrigin !== undefined || trigger.work !== undefined || trigger.retried === true
+      || typeof trigger.replyTo !== 'string' || !trigger.replyTo || trigger.replyTo === trigger.exchangeId) return false
+    const start = events.findIndex(event => event.type === 'turn/start' && event.seq === record.startSeq
+      && event.data.turn === record.turn)
+    if (start < 0) return false
+    const after = events.slice(start + 1)
+    const stop = after.findIndex(event => event.type === 'turn/end' && event.data.turn === record.turn)
+    if (stop < 0 || after.slice(0, stop).some(event => event.type === 'turn/start')) return false
+    const segment = after.slice(0, stop)
+    const consumed = segment.filter(event => event.type === 'user/message')
+    if (consumed.length !== 1 || after.slice(stop + 1).some(event => event.type === 'user/message')
+      || segment.some(event => ['tool/call', 'tool/result', 'plugin:ds-bot/native-tool-outcome'].includes(event.type))) return false
+    const source = consumed[0].data.source
+    if (!standalonePeerReceiptSource(rt, sessionId, source) || source.peerOrigin !== undefined
+      || source.resumed === true || source.retried === true || source.exchangeId !== trigger.exchangeId
+      || source.senderSessionId !== sender || source.replyTo !== trigger.replyTo) return false
+    const reason = after[stop].data.reason
+    if (reason?.kind !== 'interrupted' && !(reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')) return false
+    const request = rt.exchangeOf?.(trigger.replyTo, owner, sender)
+    const reply = rt.exchangeOf?.(trigger.exchangeId, owner, sender)
+    if (request?.role !== 'request' || request.from !== owner || request.to !== sender
+      || reply?.role !== 'reply' || reply.from !== sender || reply.to !== owner || reply.replyTo !== request.id
+      || request.roomId !== undefined || reply.roomId !== undefined
+      || request.audience === 'user' || reply.audience === 'user') return false
+    const sourceLog = await logOf(rt.chatOf?.(sender) ?? sender, { exchangeId: request.id })
+    if (sourceLog === undefined) return false
+    const originating = turnOf(sourceLog, request.id)
+    return originating?.reason?.kind === 'completed' && originating.took.some(info =>
+      info.kind === SOURCE_KIND && info.role === 'request' && info.exchangeId === request.id
+      && info.senderSessionId === owner && info.audience !== 'user'
+      && info.roomId === undefined && info.senderRoomId === undefined) && isIdle()
+  }
+
+  async function recoverPrivateNativeHuman(sessionId, record, agent, turnStart, segment, later) {
+    const model = privateNativeModel(sessionId, record)
+    const stop = segment.findIndex(event => event.type === 'turn/end' && event.data?.turn === record.turn)
+    const activity = stop < 0 ? segment : segment.slice(0, stop)
+    const human = activity.filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user')
+    const saved = record.nativeHuman
+    if (!saved && (!model || !human.length)) return undefined
+    const hold = () => {
+      rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'NATIVE_HUMAN_RECOVERY_UNKNOWN', sessionId,
+        text: 'The original human request is retained for review. Its native outcome or safe continuation could not be proved.' })
+      return false
+    }
+    const end = stop < 0 ? undefined : segment[stop].data?.reason
+    if (end && end.kind !== 'interrupted' && !(end.kind === 'aborted' && end.reason?.kind === 'disposed')) return true
+    if (stopped || rt.readOnly() !== undefined || state.questions?.[sessionId] || state.views?.[sessionId]) return hold()
+    const hasUncertainStart = Object.values(state.localAgents?.sessions ?? {}).some(
+      row => row?.hostSessionId === sessionId && row.schedulerAudience === 'human' && row.startUncertain === true,
+    )
+    if (hasUncertainStart) return hold()
+    const [claim] = human
+    const original = claim ? humanClaim(claim, () => agent.session.snapshotEvents()) : undefined
+    const inert = new Set(['step/start', 'step/end', 'plugin:ds-bot/shutdown-drain', 'turn/end', 'request/header', 'request/context', 'system/message', 'developer/message'])
+    const hasPriorActivity = activity.some(event => event !== claim && !inert.has(event.type)
+      && !(event.type === 'assistant/attempt' && Array.isArray(event.data?.stream) && !event.data.stream.length))
+    const alreadyDispatchedToNative = Boolean(original?.id && Object.values(state.localAgents?.sessions ?? {}).some(
+      row => row?.hostSessionId === sessionId && row.schedulerAudience === 'human' && row.cliSessionId && row.handedId === original.id,
+    ))
+    // 若该原生 CLI 真人回合已进入多步执行或已送达原生会话（如 Chief / OpsBot1 / ZCode 执行中途被重启），
+    // 以 audience='user' 投递 resume 续跑指令，自动通过 session/load 接续同一原生会话，无需人工手发“已重启”。
+    if (hasPriorActivity || alreadyDispatchedToNative) {
+      if (!model || record.trigger !== undefined || record.approval !== undefined) return hold()
+      const bot = rt.botOf(record.botId)
+      if (!bot) return true
+      const recoveryId = 'resume:' + sessionId + ':' + (record.turn ?? record.since)
+      const matches = src => src?.role === 'resume' && src.exchangeId === recoveryId
+      if (agent.session.snapshotEvents().some(ev => ev.type === 'user/message' && matches(ev.data?.source))
+          || [...(agent.inbox.nextTurn ?? []), ...(agent.inbox.nextStep ?? [])].some(msg => matches(msg.source))) {
+        return true
+      }
+      const extraToolNote = activity.some(ev => ev.type === 'tool/call')
+        ? ' Inspect your recorded tool results and on-disk workspace files before repeating any side-effecting command.'
+        : ''
+      await rt.deliver({
+        toId: bot.id,
+        sessionId,
+        exchangeId: recoveryId,
+        role: 'resume',
+        resumed: true,
+        audience: 'user',
+        text: resumeText(record) + extraToolNote,
+      })
+      return true
+    }
+    if (!model || !saved || saved.model !== model
+        || !original || human.length !== 1 || record.trigger !== undefined || record.approval !== undefined
+        || !Number.isSafeInteger(record.startSeq) || record.startSeq !== turnStart.seq || !Number.isSafeInteger(record.turn)
+        || !end || Object.keys(original).some(key => original[key] !== saved[key])) return hold()
+    const message = claim.data
+    const previous = message.source.coldHumanRecovery
+    const origin = previous ?? { version: 1, sessionId, originTurn: record.turn, originalSeq: claim.seq, inputId: original.id, rpcId: original.rpcId }
+    if (previous) {
+      const history = agent.session.snapshotEvents()
+      const seed = humanClaim(history.find(event => event.seq === origin.originalSeq), () => history)
+      const seedTurn = history.findLast(event => event.type === 'turn/start' && event.seq < origin.originalSeq)?.data.turn
+      if (seed?.id !== original.id || seed.rpcId !== original.rpcId || seed.sha256 !== original.sha256
+          || seed.durableContentSHA256 !== original.durableContentSHA256
+          || origin.version !== 1 || origin.sessionId !== sessionId || origin.originTurn !== seedTurn
+          || origin.inputId !== original.id || origin.rpcId !== original.rpcId || origin.originalSeq >= claim.seq) return hold()
+    }
+    const same = candidate => candidate?.id === original.id && candidate.source?.kind === 'user'
+      && candidate.source.rpcId === original.rpcId && candidate.source.promptIdentity?.sha256 === original.sha256
+      && (original.durableContentSHA256 === undefined || promptContentIdentity(candidate.content).sha256 === original.durableContentSHA256)
+      && candidate.source.coldHumanRecovery?.version === 1 && candidate.source.coldHumanRecovery?.inputId === original.id
+      && candidate.source.coldHumanRecovery?.rpcId === original.rpcId
+      && candidate.source.coldHumanRecovery?.originTurn === origin.originTurn
+      && candidate.source.coldHumanRecovery?.originalSeq === origin.originalSeq
+      && candidate.source.coldHumanRecovery?.sessionId === sessionId
+    const existing = [...(agent.inbox.nextTurn ?? []), ...(agent.inbox.nextStep ?? [])]
+    if (later.some(event => event.type === 'user/message' && event.seq > claim.seq && same(event.data))
+        || existing.some(same)) return await ctx.get('sessions').flush(agent.session) === true
+    if (message.source.principal !== undefined || message.source.peerReplyIntent !== undefined
+      || agent.inbox.locate(message.id) || state.questions?.[sessionId] || state.views?.[sessionId]
+      || stopped || rt.readOnly() !== undefined) return hold()
+    agent.inbox.append('next-turn', { role: 'user', id: message.id,
+      content: message.content, source: { ...message.source, coldHumanRecovery: origin } })
+    return await ctx.get('sessions').flush(agent.session) === true
+  }
+
+  function peerReceiptOwner(sessionId, record, agent, events, segment) {
+    const trigger = record.trigger
+    if (trigger?.role !== 'reply' || !trigger.exchangeId || !trigger.replyTo || !trigger.senderSessionId ||
+        trigger.work || trigger.abandoned || trigger.audience === 'user' || trigger.senderRoomId || record.roomId ||
+        rt.chatOwners.get(sessionId) !== record.botId || agent.session.id !== sessionId) return
+    const same = info => info?.role === 'reply' && info.exchangeId === trigger.exchangeId &&
+      info.replyTo === trigger.replyTo && info.senderSessionId === trigger.senderSessionId &&
+      !info.work && !info.abandoned && !info.senderRoomId && info.audience !== 'user' &&
+      (info.retried === true) === (trigger.retried === true) && info.retryReason === trigger.retryReason
+    const route = message => {
+      const s = message?.source
+      if (s?.kind === SOURCE_KIND) return s
+      if (s?.kind === 'dsbot-continuation' && s.version === 1 && s.sessionId === sessionId)
+        return s.routing?.info
+    }
+    const input = segment.find(e => e.type === 'user/message' && same(route(e.data)))?.data
+    if (!input) return
+    const request = rt.exchangeOf?.(trigger.replyTo, record.botId, trigger.senderSessionId)
+    const reply = rt.exchangeOf?.(trigger.exchangeId, record.botId, trigger.senderSessionId)
+    if (request?.role !== 'request' || request.from !== record.botId || request.to !== trigger.senderSessionId ||
+        reply?.role !== 'reply' || reply.from !== request.to || reply.to !== request.from || reply.replyTo !== request.id ||
+        request.roomId || reply.roomId || request.audience === 'user' || reply.audience === 'user') return 'uncertain'
+    const index = scheduleDirectRecoveryIndex(events, sessionId)
+    const controls = [...agent.inbox.nextTurn, ...agent.inbox.nextStep]
+    const claims = [...index.messages.values()].filter(entry => entry.claimed &&
+      entry.message.source?.kind === SOURCE_KIND && same(entry.message.source))
+    const originals = claims.filter(entry => entry.message.source.resumed !== true)
+    if (events[0]?.seq !== 0 || originals.length !== 1) return 'uncertain'
+    const lane = 'exchange:' + trigger.exchangeId
+    const hasPendingOwner = index.pending.some(item => {
+      const s = item.source, direct = s?.directRequest
+      if (s?.kind !== 'dsbot-continuation' || s.version !== 1 || s.sessionId !== sessionId ||
+          s.lane !== lane || !same(s.routing?.info) || direct?.version !== 1 || direct.sessionId !== sessionId) return false
+      const cp = index.checkpoints.get(direct.id)
+      if (!cp || cp.originTurn !== direct.originTurn || cp.originStep !== direct.originStep || cp.lane !== lane ||
+          !same(cp.routing?.info) || !['attempting', 'recovered-held', 'response-ready', 'response-tool-review', 'response-commit-review'].includes(cp.state)) return false
+      const anchor = input.source.kind === 'dsbot-continuation' && claims.find(entry => entry.turn === input.source.originTurn)
+      const holdsInput = cp.originalInputIds?.includes(input.id) || (anchor && cp.originTurn === record.turn &&
+        cp.originalInputIds?.includes(anchor.message.id)) || (input.source.kind === 'dsbot-continuation' &&
+        input.source.directRequest?.id === cp.id && input.source.directRequest.sessionId === sessionId)
+      return holdsInput && controls.some(live => live.id === item.id && live.source?.directRequest?.id === cp.id &&
+        same(live.source.routing?.info))
+    }) || controls.some(live => live.source?.kind === 'dsbot-continuation' && live.source.version === 1 &&
+      live.source.sessionId === sessionId && live.source.lane === lane && same(live.source.routing?.info) &&
+      live.source.autoRecoveredDirect?.version === 1)
+    if (hasPendingOwner && record.approval === undefined) return 'owned'
+    if (claims.some(entry => entry.message.source.resumed === true) ||
+        [...index.checkpoints.values()].some(cp => cp.lane === lane && same(cp.routing?.info) &&
+          ['attempting', 'recovered-held', 'response-ready', 'response-tool-review', 'response-commit-review', 'cancelled', 'retired'].includes(cp.state)))
+      return 'uncertain'
+  }
+
+  function retainedPrivateAssignmentRecovery(sessionId, record, agent, events, segment) {
+    const trigger = record.trigger
+    if (trigger?.role !== 'request' || typeof trigger.exchangeId !== 'string' || typeof trigger.senderSessionId !== 'string'
+        || trigger.audience === 'user' || trigger.roomId || trigger.senderRoomId || trigger.abandoned
+        || record.roomId || record.approval !== undefined || agent.session.id !== sessionId
+        || rt.chatOwners.get(sessionId) !== record.botId || rt.chatOf(record.botId) !== sessionId
+        || rt.groupOwners.has(sessionId) || events[0]?.seq !== 0) return
+
+    const sameAssignment = info => info?.kind === SOURCE_KIND && info.role === 'request'
+      && info.exchangeId === trigger.exchangeId && info.senderSessionId === trigger.senderSessionId
+      && info.audience !== 'user' && !info.work && !info.roomId && !info.senderRoomId && !info.abandoned
+    const work = state.works?.[trigger.exchangeId]
+    const exchange = rt.exchangeOf?.(trigger.exchangeId, trigger.senderSessionId, record.botId)
+    if (!work || work.to !== record.botId || work.from !== trigger.senderSessionId || work.room || work.fromRoom
+        || exchange?.role !== 'request' || exchange.from !== work.from || exchange.to !== work.to
+        || exchange.audience === 'user' || exchange.roomId || exchange.fromRoomId) return
+
+    const inputs = segment.filter(event => event.type === 'user/message' && !isRecoveryAuxiliary(event.data.source))
+    if (inputs.length !== 1) return
+    const [input] = inputs
+    const source = input.data.source
+    if (source?.kind !== 'dsbot-continuation' || source.version !== 1 || source.sessionId !== sessionId
+        || source.lane !== 'exchange:' + trigger.exchangeId || !sameAssignment(source.routing?.info)
+        || !Number.isSafeInteger(source.originTurn) || source.originTurn < 1
+        || !Number.isSafeInteger(source.previousTurn) || source.previousTurn < source.originTurn
+        || source.previousTurn >= record.turn) return
+    const originalEnd = events.filter(event => event.type === 'turn/end' && event.data.turn === source.previousTurn
+        && event.seq < input.seq)
+    if (originalEnd.length !== 1 || originalEnd[0].data.reason?.kind !== 'yielded'
+        || originalEnd[0].data.reason.continuationId !== input.data.id) return
+
+    const index = scheduleDirectRecoveryIndex(events, sessionId)
+    const originals = (index.inputs.get(source.originTurn) ?? []).filter(message => !isRecoveryAuxiliary(message.source))
+    if (originals.length !== 1 || !sameAssignment(originals[0].source) || originals[0].source.resumed || originals[0].source.retried) return
+    const active = agent.inbox.heldDirectOwner?.(input.data)?.source?.directRequest
+    const checkpoint = index.checkpoints.get(active?.id)
+    if (checkpoint?.lane === source.lane && checkpoint.sessionId === sessionId
+        && (checkpoint.originTurn === source.originTurn || checkpoint.routing?.originTurn === source.originTurn)
+        && sameAssignment(checkpoint.routing?.info)
+        && checkpoint.originalInputIds?.includes(originals[0].id)
+        && ['recovered-held', 'response-ready', 'response-tool-review', 'response-commit-review', 'cancelled', 'retired'].includes(checkpoint.state)) {
+      return 'original-direct-review'
+    }
+    if (privateWorkReceiptStillPending(rt, sessionId, trigger.exchangeId, events)) return 'owned-child-receipt'
+  }
+
+  function isRecoveryAuxiliary(source) {
+    return source?.kind === 'working-directory' || (source?.kind === 'runtime-context' && source.form === 'snapshot')
+      || (source?.kind === 'time-context' && source.form === 'snapshot') || (source?.kind === 'skill-catalog' && source.form === 'catalog')
+      || (source?.kind === SOURCE_KIND && source.role === 'task-handoff')
+  }
+
   async function resumeTurn(sessionId, record) {
+    if (record.scheduleOrigin) return false
+    const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+    if (!agent) return false
+    const events = agent.session.snapshotEvents()
+    if (agent.session.id === sessionId && settledDirectRecord(events, sessionId, record)) {
+      if (!await ctx.get('sessions').flush(agent.session)) return false
+      return !stopped && rt.readOnly() === undefined &&
+        settledDirectRecord(agent.session.snapshotEvents(), sessionId, record)
+    }
+    const start = events.findLastIndex(ev => ev.type === 'turn/start' &&
+      (Number.isSafeInteger(record.turn) ? ev.data.turn === record.turn : ev.time === record.since))
+    if (start < 0) {
+      rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'QUEUE_TURN_HISTORY_UNKNOWN',
+        text: 'Interrupted turn retained because its original start could not be proven; no work was repeated.', sessionId })
+      return false
+    }
+    if (start >= 0) {
+      const num = events[start].data.turn
+      const later = events.slice(start + 1)
+      const boundary = later.findIndex(ev => ev.type === 'turn/start')
+      const segment = boundary < 0 ? later : later.slice(0, boundary)
+      const end = segment.find(ev => ev.type === 'turn/end')?.data?.reason
+      if (agent.status !== 'running' && !turns[sessionId] && !agent.inbox.hasPending && !queued[sessionId]?.length
+          && !Object.keys(scheduleRecoveries[sessionId] ?? {}).length
+          && !state.questions?.[sessionId] && !state.views?.[sessionId]
+          && retiredNativeApproval(sessionId, record, events, start, segment, state.localAgents?.sessions)) return true
+      const peerOwner = peerReceiptOwner(sessionId, record, agent, events, segment)
+      if (peerOwner) {
+        if (peerOwner === 'owned') {
+          if (!await ctx.get('sessions').flush(agent.session) || stopped || rt.readOnly() !== undefined) return false
+          return peerReceiptOwner(sessionId, record, agent, agent.session.snapshotEvents(), segment) === 'owned'
+        }
+        rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'PEER_RECEIPT_RECOVERY_REVIEW', sessionId,
+          text: 'The private reply retained its original checkpoint. Verify its interrupted work before retrying.' })
+        return false
+      }
+      const pending = [...(agent.inbox.nextTurn ?? []), ...(agent.inbox.nextStep ?? [])]
+      const lineage = recoveryLineage(sessionId, { ...record, turn: num }, segment, later)
+      const nativeInput = segment.find(event => event.type === 'user/message' && event.data.source?.nativeDelivery)?.data.source.nativeDelivery
+      const nativeOrigin = nativeInput?.receipt?.originTurn ?? num
+      const nativeOwner = item => item?.source?.kind === 'dsbot-continuation' && item.source.sessionId === sessionId && item.source.nativeDelivery?.receipt?.sessionId === sessionId && item.source.nativeDelivery.receipt.originTurn === nativeOrigin
+      const retainedNative = Object.values(state.localAgents?.sessions ?? {}).some(rec => rec.hostSessionId === sessionId && Object.values(rec.nativeOutbox ?? {}).some(cp => cp.version === 3 && cp.receipt?.sessionId === sessionId && cp.receipt.originTurn === nativeOrigin))
+      if (retainedNative || pending.some(nativeOwner)
+          || later.some(event => event.type === 'user/message' && nativeOwner(event.data))) return true
+      const recoveredStepControls = new Set(later.filter(event =>
+        event.type === 'plugin:ds-bot/direct-step-recovery' &&
+        event.data.sessionId === sessionId && event.data.state === 'continue' &&
+        events.some(checkpoint => checkpoint.type === 'plugin:ds-bot/direct-checkpoint' &&
+          checkpoint.data.id === event.data.requestId && checkpoint.data.sessionId === sessionId &&
+          checkpoint.data.originTurn === num && checkpoint.data.state === 'settled'))
+        .map(event => event.data.controlId))
+      if ([...(agent.inbox.nextTurn ?? []), ...(agent.inbox.nextStep ?? [])].some(message =>
+          (recoveredStepControls.has(message.id) && message.source?.completedDirectStep?.version === 1) ||
+          (message.source?.sessionId === sessionId && message.source?.autoRecoveredDirect?.version === 1 &&
+            (message.source.autoRecoveredDirect.originTurn === num || message.source.originTurn === num))) ||
+          later.some(event => event.type === 'user/message' && (
+            recoveredStepControls.has(event.data.id) ||
+            (event.data?.source?.sessionId === sessionId && event.data?.source?.autoRecoveredDirect?.version === 1 &&
+              (event.data.source.autoRecoveredDirect.originTurn === num || event.data.source.originTurn === num))
+          ))) return true
+
+      if (lineage.stopped || lineage.claimed || pending.some(lineage.queued)) return true
+      const retainedAssignment = retainedPrivateAssignmentRecovery(sessionId, record, agent, events, segment)
+      if (retainedAssignment) {
+        if (retainedAssignment === 'original-direct-review') {
+          rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'PRIVATE_ASSIGNMENT_RECOVERY_REVIEW', sessionId,
+            text: 'The original private assignment has a retained model checkpoint. Review that checkpoint; no replacement request was sent.' })
+        }
+        return false
+      }
+
+      if (end?.kind === 'yielded') {
+        rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'QUEUE_YIELDED_CONTINUATION_UNKNOWN', sessionId,
+          text: 'The original yielded turn has no confirmed continuation. It is retained for review.' })
+        return false
+      }
+      if (!segment.some(ev => ev.type === 'user/message') && agent.inbox.hasPending) return true
+      if (end?.kind === 'completed' && !record.trigger) return true
+      const open = new Set()
+      for (const ev of segment) {
+        if (ev.type === 'tool/call') open.add(ev.data.callId)
+        if (ev.type === 'tool/result') {
+          const call = ev.data.callId ?? ev.data.message?.toolCallId ?? ev.data.message?.source?.callId
+          if (ev.data.error?.name === 'ToolOutcomeUnknownError' || ev.data.error?.code === 'TOOL_OUTCOME_UNKNOWN') open.add(call)
+          else open.delete(call)
+        }
+      }
+      var midToolNote = open.size > 0
+        ? ' One or more tool calls were interrupted before recording a final result; verify on-disk files and team state before re-running any side-effecting tool.'
+        : ''
+      const human = await recoverPrivateNativeHuman(sessionId, record, agent, events[start], segment, later)
+      if (human !== undefined) return human
+    }
+    const pendingExchange = record.trigger?.exchangeId
+    if (pendingExchange && [...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])]
+      .some(message => message.source?.kind === SOURCE_KIND && message.source.resumed === true && message.source.exchangeId === pendingExchange)) return false
+    record = await restorePeerTrigger(sessionId, record)
+    if (record.trigger?.peerRequest === true && record.trigger.role === 'request' && record.trigger.work === undefined) {
+      const evs = await logOf(sessionId, { exchangeId: record.trigger.exchangeId })
+      const turn = evs === undefined ? undefined : turnOf(evs, record.trigger.exchangeId)
+      if (turn?.reason !== undefined && turn.reason.kind !== 'interrupted') {
+        return await reconcilePeerEnded(sessionId, record, { reason: turn.reason })
+      }
+    }
     const bot = rt.botOf(record.botId)
-    if (bot === undefined) return
-    const text = resumeText(record)
+    if (bot === undefined) return true
+    const text = resumeText(record) + (typeof midToolNote === 'string' ? midToolNote : '')
     if (record.roomId !== undefined) {
       const room = rt.roomOf(record.roomId)
-      if (room === undefined || !room.members.includes(bot.id)) return
+      if (room === undefined || !room.members.includes(bot.id)) return true
       await rt.postToRoom(room, bot, '', { resumed: true, quiet: true, ...(record.resumed ? { again: true } : {}) })
-      // A turn already picked up once and cut off again stays stopped: a restart loop
-      // must not run it forever.
-      if (record.resumed) return
+      if (record.resumed) return false
       await rt.deliver({ toId: bot.id, sessionId: room.sessions?.[bot.id] ?? sessionId, role: 'room', roomId: room.id, note: 'picking up after a restart', resumed: true, text, ...(record.trigger?.askedBy ? { askedBy: record.trigger.askedBy } : {}) })
-      return
+      return true
     }
-    if (record.resumed) return
-    const trigger = record.trigger
+    if (record.resumed) return false
+    const ownPart = rt.selfOf(sessionId) === bot.id && rt.isBotSession(sessionId) ? { sessionId } : {}
+    let trigger = record.trigger
+    if (trigger?.role === 'reply' && trigger.replyTo === undefined && trigger.exchangeId) {
+      const evs = await logOf(sessionId, { exchangeId: trigger.exchangeId })
+      const source = evs?.findLast(event => event.type === 'user/message'
+        && event.data?.source?.exchangeId === trigger.exchangeId && event.data.source.role === 'reply')?.data.source
+      if (source) trigger = { ...trigger, ...triggerOf(source) }
+    }
+    if (trigger?.role === 'reply' && trigger.exchangeId && trigger.audience !== 'user'
+      && !trigger.abandoned && !trigger.senderRoomId && rt.botOf(trigger.senderSessionId)) {
+      const evs = await logOf(sessionId, { exchangeId: trigger.exchangeId })
+      if (evs === undefined) {
+        update(sessionId, () => record)
+        return false
+      }
+      const receiptTurn = turnOf(evs, trigger.exchangeId)
+      if (receiptTurn === undefined) {
+        update(sessionId, () => record)
+        rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'PEER_RECEIPT_RECOVERY_UNKNOWN',
+          text: 'Receipt recovery retained its inflight record because no matching consumed exchange was found; no work was repeated.', sessionId })
+        return false
+      }
+      const ended = receiptTurn.reason
+      if (ended !== undefined && ended.kind !== 'interrupted'
+        && !(ended.kind === 'aborted' && ended.reason?.kind === 'disposed')) return true
+      const receiptOnly = await closedStandaloneReceipt(sessionId, agent, record, trigger, evs)
+      try {
+        await rt.deliver({ fromId: trigger.senderSessionId, toId: bot.id, sessionId, role: 'reply',
+          exchangeId: trigger.exchangeId, replyTo: trigger.replyTo, work: trigger.work, ...(trigger.peerOrigin ? { peerOrigin: trigger.peerOrigin } : {}),
+          retried: trigger.retried === true, retryReason: trigger.retryReason, resumed: true,
+          recordExchange: false, receiptOnly, text })
+      } catch (error) {
+        if (error?.code !== 'PEER_RECEIPT_PAYLOAD_UNVERIFIED') throw error
+        rt.noteFailure?.({ level: 'warn', source: 'turn', code: error.code, sessionId,
+          text: 'The original private receipt could not be verified. Recovery was retained for review.' })
+      }
+      return false
+    }
+    if (directReviewOwnsTurn(agent, sessionId, events[start].data.turn)) return false
     if ((trigger?.role === 'request' || trigger?.role === 'stopped') && trigger.senderSessionId && trigger.audience !== 'user' && rt.botOf(trigger.senderSessionId)) {
-      // The sender still waits for this turn's answer, so it goes on under the same exchange.
-      await rt.deliver({ fromId: trigger.senderSessionId, toId: bot.id, role: trigger.role, ...(trigger.exchangeId ? { exchangeId: trigger.exchangeId } : {}), ...(trigger.senderRoomId ? { fromRoomId: trigger.senderRoomId } : {}), resumed: true, text })
+      await rt.deliver({
+        fromId: trigger.senderSessionId,
+        toId: bot.id,
+        ...ownPart,
+        ...(trigger.senderPart ? { fromPart: trigger.senderPart } : {}),
+        ...(trigger.peerRequest === true ? { fromSessionId: trigger.senderChatSessionId, peerRequest: true, replyOptional: trigger.replyOptional === true } : {}),
+        role: trigger.role,
+        ...(trigger.exchangeId ? { exchangeId: trigger.exchangeId } : {}),
+        ...(trigger.senderRoomId ? { fromRoomId: trigger.senderRoomId } : {}),
+        resumed: true,
+        text,
+      })
+      return false
+    }
+    const recoveryId = 'resume:' + sessionId + ':' + (record.turn ?? record.since)
+    const matches = source => source?.role === 'resume' && source.exchangeId === recoveryId
+    if (agent.session.snapshotEvents().some(ev => ev.type === 'user/message' && matches(ev.data.source)) ||
+        [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(msg => matches(msg.source))) return true
+    await rt.deliver({ toId: bot.id, ...ownPart, sessionId: ownPart.sessionId ?? sessionId, exchangeId: recoveryId, role: 'resume', resumed: true, text, ...(trigger?.work ? { work: trigger.work } : {}) })
+    return true
+  }
+
+  const recoveredQueueWakes = new Set()
+  const recoveryStoppedSessions = new Set()
+  const recoveryApprovalSessions = new Set([...pendingRecoveryTurns.values()].filter(row => row.record?.approval !== undefined).map(row => row.sessionId))
+  ctx.on('session/event', (session, event) => {
+    const reason = event.type === 'turn/end' ? event.data?.reason : undefined
+    if (reason?.kind === 'blocked' || (reason?.kind === 'aborted' && ['user', 'parent'].includes(reason.reason?.kind))) recoveryStoppedSessions.add(session?.id)
+  })
+  async function wakeRecoveredQueue(sessionId, agent, exchanges) {
+    const ready = () => !stopped && rt.readOnly() === undefined && !recoveredQueueWakes.has(sessionId)
+      && !recoveryStoppedSessions.has(sessionId) && !recoveryApprovalSessions.has(sessionId)
+      && agent?.status === 'idle' && agent.phase?.kind === 'idle' && typeof agent.wakeDriver === 'function'
+      && agent.inbox?.hasPending === true
+      && [...(agent.inbox.nextStep ?? []), ...(agent.inbox.nextTurn ?? [])]
+        .some(message => message.source?.kind === SOURCE_KIND && exchanges.has(message.source.exchangeId))
+      && rt.state?.questions?.[sessionId] === undefined && rt.state?.views?.[sessionId] === undefined
+    if (!ready()) return
+    const events = await logOf(sessionId, { latestStop: true })
+    if (events === undefined) {
+      rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'QUEUED_WAKE_UNKNOWN',
+        text: 'A recovered inbox remains pending because its durable stop state could not be read.', sessionId })
       return
     }
-    // A turn that went on with work another Bot asked for still owes that Bot its answer.
-    await rt.deliver({ toId: bot.id, role: 'resume', resumed: true, text, ...(trigger?.work ? { work: trigger.work } : {}) })
+    const ending = events.findLast(event => event.type === 'turn/end')?.data?.reason
+    const cause = ending?.kind === 'aborted' ? ending.reason?.kind : undefined
+    if (cause === 'user' || cause === 'parent' || ending?.kind === 'blocked') return
+    if (!ready()) return
+    recoveredQueueWakes.add(sessionId)
+    agent.wakeDriver()
   }
 
   // Where a queued note goes now: its Session if it still is one, else the
@@ -271,60 +1265,335 @@ export function install(rt) {
   const sessionFor = (sessionId, args) => (rt.isBotSession(sessionId) ? sessionId
     : args?.roomId === undefined ? rt.chatOf(args?.toId) : rt.roomOf(args.roomId)?.sessions?.[args.toId])
 
-  // A hard stop keeps the inbox, which the Session runs once it wakes; only what DSH
-  // cancelled is sent again. The notes stay queued until a turn takes the messages
-  // up, so a send that fails here, or a Session that cannot be opened, leaves them
-  // for the next start instead of losing them.
   async function resendQueued(sessionId, list) {
-    const fresh = list.filter(item => rt.botOf(item.args?.toId) !== undefined
-      && sessionFor(sessionId, item.args) !== undefined && taken?.has(item.args.exchangeId) !== true)
-    if (fresh.length === 0) return
+    const active = new Set()
+    const seenBatch = new Set()
+    const fresh = list.filter((item) => {
+      const exId = item?.args?.exchangeId
+      if (!exId || seenBatch.has(exId)) return false
+      seenBatch.add(exId)
+      return rt.botOf(item.args?.toId) !== undefined
+        && sessionFor(sessionId, item.args) !== undefined && taken?.has(exId) !== true
+    })
+    if (fresh.length === 0) return active
     const target = sessionFor(sessionId, fresh[0].args)
     const agent = await rt.resolveAgent(target)
+    const received = new Set(agent.session.snapshotEvents().filter(ev => ev.type === 'user/message' &&
+      ev.data.source?.kind === SOURCE_KIND).map(ev => ev.data.source.exchangeId))
     const waiting = new Set([...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])].map(message => message.source?.exchangeId))
-    for (const { args } of fresh) {
-      if (waiting.has(args.exchangeId)) continue
+    const checkedPrimary = new Set([target])
+    for (const item of fresh) {
+      const primary = item.args?.roomId === undefined ? rt.chatOf(item.args?.toId) : undefined
+      if (!primary || checkedPrimary.has(primary)) continue
+      checkedPrimary.add(primary)
+      const primaryAgent = await rt.resolveAgent(primary).catch(() => undefined)
+      if (!primaryAgent) continue
+      for (const ev of primaryAgent.session.snapshotEvents()) {
+        if (ev.type === 'user/message' && ev.data?.source?.kind === SOURCE_KIND && ev.data.source.exchangeId) {
+          received.add(ev.data.source.exchangeId)
+        }
+      }
+      for (const msg of [...(primaryAgent.inbox?.nextStep ?? []), ...(primaryAgent.inbox?.nextTurn ?? [])]) {
+        if (msg?.source?.exchangeId) waiting.add(msg.source.exchangeId)
+      }
+    }
+    const existing = new Set(fresh.filter(item => waiting.has(item.args.exchangeId)).map(item => item.args.exchangeId))
+    for (const item of fresh) {
+      const { args } = item
+      const dest = sessionFor(sessionId, args)
+      if (received.has(args.exchangeId)) { forgetQueued(args.exchangeId); continue }
+      const primary = args?.roomId === undefined ? rt.chatOf(args?.toId) : undefined
+      const retiredHistoricalSegment = args?.resumed === true
+        && primary !== undefined && args?.sessionId !== undefined && args.sessionId !== primary
+        && rt.selfOf(args.sessionId) === args.toId && !rt.groupOwners.has(args.sessionId) && !(rt.taskOwners?.has(args.sessionId))
+        && recordsOf(args.sessionId).length === 0
+      if (retiredHistoricalSegment) {
+        forgetQueued(args.exchangeId)
+        continue
+      }
+      if (waiting.has(args.exchangeId)) {
+        if (dest !== undefined) active.add(dest)
+        continue
+      }
       if (taken?.has(args.exchangeId) === true) {
         forgetQueued(args.exchangeId)
         continue
       }
-      // A request that waited through a restart reaches its target late: the work
-      // it is for is marked, so the answer that comes back says so.
+      if (args.role === 'resume' && args.resumed === true && dest === target) {
+        if (agent.session.id === target && sessionId === target && rt.chatOf(args.toId) === target &&
+            closedMissingReplyNote(agent.session.snapshotEvents(), target, args)) {
+          if (!await ctx.get('sessions').flush(agent.session) || stopped || rt.readOnly() !== undefined ||
+              !closedMissingReplyNote(agent.session.snapshotEvents(), target, args)) continue
+          const notes = queued[target]
+          if (notes?.includes(item)) {
+            const remaining = notes.filter(note => note !== item)
+            queued = { ...queued }
+            if (remaining.length) queued[target] = remaining
+            else delete queued[target]
+            persist()
+          }
+          continue
+        }
+        const prefix = 'resume:' + target + ':'
+        const origin = typeof args.exchangeId === 'string' && args.exchangeId.startsWith(prefix)
+          ? Number(args.exchangeId.slice(prefix.length)) : undefined
+        if (args.exchangeId === prefix + origin && directReviewOwnsTurn(agent, target, origin)) {
+          rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'LEGACY_DIRECT_RESUME_HELD', sessionId: target,
+            text: 'Legacy recovery remains in the durable queue under its existing Direct review; no new work was delivered.' })
+          continue
+        }
+      }
       if (args.role === 'request' || args.role === 'stopped') rt.lateWork?.(args.exchangeId)
-      await deliver({ ...args, sessionId: sessionFor(sessionId, args), steer: false, resent: true })
-        .catch(error => rt.warn('ds-bot: sending again what %s was sent failed: %s', sessionId, error))
+      const ok = await deliver({ ...args, sessionId: dest, steer: false, resent: true })
+        .then(() => true, (error) => {
+          if (error?.code === 'PEER_RECEIPT_PAYLOAD_UNVERIFIED' || /^Unknown Bot /u.test(String(error?.message ?? ''))) {
+            rt.warn('ds-bot: retiring unrecoverable queued delivery for %s (%s): %s', sessionId, args.exchangeId, error?.message ?? error)
+            if (args.exchangeId) forgetQueued(args.exchangeId)
+          } else {
+            rt.warn('ds-bot: sending again what %s was sent failed: %s', sessionId, error)
+          }
+          return false
+        })
+      if (ok && dest !== undefined) active.add(dest)
+    }
+    if (existing.size > 0) await wakeRecoveredQueue(target, agent, existing)
+    return active
+  }
+
+  async function logOf(sessionId, { latestStop = false, exchangeId, replyTo, visit } = {}) {
+    const liveSession = ctx.get('sessions')?.get?.(sessionId) ?? ctx.get('agents')?.get?.(sessionId)?.session
+    if (typeof liveSession?.snapshotEvents === 'function') {
+      const memEvents = liveSession.snapshotEvents()
+      if (Array.isArray(memEvents) && memEvents.length > 0 && memEvents[0]?.seq === 0) {
+        const newestMem = []
+        let foundMemExchange = false
+        const finishMem = outcome => {
+          const chronological = newestMem.toReversed()
+          Object.defineProperty(chronological, 'historyOutcome', { value: outcome })
+          return chronological
+        }
+        for (let i = memEvents.length - 1; i >= 0; i -= 1) {
+          const event = memEvents[i]
+          if (visit) {
+            if (visit(event)) return finishMem('found')
+            continue
+          }
+          newestMem.push(event)
+          if (latestStop && event.type === 'turn/end') return finishMem('found')
+          if (replyTo !== undefined && event.type === 'user/message' && event.data?.source?.replyTo === replyTo) return finishMem('found')
+          if (exchangeId !== undefined && event.type === 'user/message' && event.data?.source?.exchangeId === exchangeId) foundMemExchange = true
+          if (foundMemExchange && event.type === 'turn/start') return finishMem('found')
+        }
+        return finishMem('exhausted')
+      }
+    }
+    const controller = ctx.sessionController
+    const read = controller?.events ?? controller?.page
+    if (typeof read !== 'function') {
+      const inspect = controller?.inspect
+      if (typeof inspect !== 'function') return undefined
+      const seen = await inspect(sessionId, AbortSignal.timeout(RESUME_LOG_TIMEOUT_MS)).catch(() => undefined)
+      return Array.isArray(seen?.events) ? seen.events : undefined
+    }
+    const signal = AbortSignal.timeout(RESUME_LOG_TIMEOUT_MS)
+    const newest = []
+    let throughSeq, beforeSeq, foundExchange = false
+    const finish = outcome => {
+      const chronological = newest.toReversed()
+      Object.defineProperty(chronological, 'historyOutcome', { value: outcome })
+      return chronological
+    }
+    try {
+      for (let pageNumber = 0; pageNumber < HISTORY_PAGES_MAX; pageNumber += 1) {
+        signal.throwIfAborted()
+        const page = await read.call(controller, {
+          address: { kind: 'session', sessionId }, maxMessages: latestStop ? 4 : HISTORY_PAGE,
+          ...(throughSeq === undefined ? {} : { throughSeq }),
+          ...(beforeSeq === undefined ? {} : { beforeSeq }),
+        }, signal)
+        if (!Number.isSafeInteger(page?.cursor) || page.cursor < -1 || !Array.isArray(page.records)
+          || typeof page.hasMore !== 'boolean') throw new Error('invalid Session history page')
+        if (throughSeq === undefined) throughSeq = page.cursor
+        else if (page.cursor !== throughSeq) throw new Error('Session history cut changed')
+        const events = page.records.map(record => record?.event)
+        let previous = -1
+        for (const event of events) {
+          if (!Number.isSafeInteger(event?.seq) || event.seq < 0 || event.seq > throughSeq
+            || event.seq <= previous || (beforeSeq !== undefined && event.seq >= beforeSeq)
+            || typeof event.type !== 'string') throw new Error('invalid Session history event order')
+          previous = event.seq
+        }
+        for (const event of events.toReversed()) {
+          if (visit) {
+            if (visit(event)) return finish('found')
+            continue
+          }
+          newest.push(event)
+          if (newest.length > 100_000) throw new Error('Session history event budget reached')
+          if (latestStop && event.type === 'turn/end') return finish('found')
+          if (replyTo !== undefined && event.type === 'user/message' && event.data?.source?.replyTo === replyTo) return finish('found')
+          if (exchangeId !== undefined && event.type === 'user/message' && event.data?.source?.exchangeId === exchangeId) foundExchange = true
+          if (foundExchange && event.type === 'turn/start') return finish('found')
+        }
+        if (!page.hasMore) return finish('exhausted')
+        if (events.length === 0) throw new Error('empty unfinished Session history page')
+        beforeSeq = events[0].seq
+      }
+      throw new Error('Session history page budget reached')
+    } catch {
+      rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'RESUME_HISTORY_UNKNOWN',
+        text: 'Session history recovery stopped before finding its target or exhausting the frozen history cut.', sessionId })
+      return undefined
     }
   }
 
-  // A Session's durable log, as DSH keeps it: what happened there, and what it said.
-  // Undefined when this DSH cannot read it, or when the Session is gone.
-  async function logOf(sessionId) {
-    const inspect = ctx.sessionController?.inspect
-    if (typeof inspect !== 'function') return undefined
-    const seen = await inspect(sessionId, AbortSignal.timeout(HISTORY_TIMEOUT_MS)).catch(() => undefined)
-    return Array.isArray(seen?.events) ? seen.events : undefined
+  async function restorePeerTrigger(sessionId, record) {
+    const trigger = record.trigger
+    if (trigger?.role !== 'request' || trigger.work !== undefined || trigger.peerRequest === true || !trigger.exchangeId) return record
+    const events = await logOf(sessionId, { exchangeId: trigger.exchangeId })
+    const source = events?.findLast(event => event.type === 'user/message'
+      && event.data?.source?.exchangeId === trigger.exchangeId && event.data.source.peerRequest === true)?.data.source
+    return source === undefined ? record : { ...record, trigger: { ...trigger, ...triggerOf(source) } }
+  }
+
+  async function reconcilePeerEnded(sessionId, record, ended) {
+    const asker = record.trigger
+    const exchangeId = asker.exchangeId
+    const sender = asker.senderSessionId
+    if (!exchangeId || !sender || !rt.botOf(sender)) return true
+    if (ended.reason?.kind === 'aborted' && ended.reason.reason?.kind === 'disposed') {
+      update(sessionId, () => record)
+      return false
+    }
+    const back = rt.chatOwners.get(asker.senderChatSessionId) === sender
+      ? asker.senderChatSessionId
+      : (asker.senderPart === undefined ? undefined : threadCurrentOfPart(rt.botOf(sender), asker.senderPart)) ?? rt.chatOf(sender)
+    const sameReply = args => args?.role === 'reply' && args.replyTo === exchangeId && args.toId === sender
+    if (Object.values(queued).some(list => list.some(item => sameReply(item.args)))) return true
+    const agent = await rt.resolveAgent(back).catch(() => undefined)
+    if ([...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
+      .some(message => message.source?.replyTo === exchangeId)) return false
+    const sent = await logOf(back, { replyTo: exchangeId })
+    if (sent !== undefined && answeredIn(sent, exchangeId)) return true
+    if (sent === undefined) {
+      rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'PEER_RECOVERY_UNCERTAIN',
+        text: 'Peer question recovery could not establish whether an answer already reached its sender; no duplicate answer was sent.', sessionId })
+      return false
+    }
+    const name = rt.botOf(record.botId)?.name ?? 'The other Bot'
+    const events = await logOf(sessionId, { exchangeId })
+    if (events === undefined) {
+      answerSender(rt, sessionId, asker, `${name} could not recover the answer to your question because its session log could not be read. The outcome is unknown; do not repeat completed work.`)
+      return false
+    }
+    const turn = turnOf(events, exchangeId)
+    if (turn === undefined) return false
+    const reason = turn.reason
+    if (reason?.kind === 'blocked') return true
+    if (reason === undefined || reason.kind === 'interrupted') {
+      return await resumeTurn(sessionId, record)
+    }
+    if (reason.kind === 'aborted' && reason.reason?.kind === 'disposed') {
+      update(sessionId, () => record)
+      return false
+    }
+    let answer = turn.texts.join('\n\n')
+    if (reason.kind === 'error') answer = `${name} could not answer your message: its model call failed (${failureLine(turnFailure(reason.error))}). Do not retry right away.`
+    else if (reason.kind === 'aborted') answer = `${name} was stopped before it could answer your message.`
+    else if (reason.kind === 'max-tokens') answer = cutOffText(answer)
+    else if (reason.kind === 'completed') {
+      if (privateWorkReceiptStillPending(rt, sessionId, exchangeId, events)) return true
+      const empty = answer.trim() === '' || answer.trim() === '[PASS]'
+      if (empty && asker.replyOptional === true) return true
+      if (empty) answer = `${name} ended without answering your question. No substantive answer was produced; the original work remains unfinished.`
+    } else return false
+    const long = answer.length > MESSAGE_INLINE_MAX ? await rt.attachLong(answer, `Answer from ${name}.txt`) : undefined
+    await answerSender(rt, sessionId, asker, answer, long,
+      reason.kind === 'completed' && substantivePeerReply(turn.texts.join('\n\n')) ? turn.terminalSeq : undefined)
+    return Object.values(queued).some(list => list.some(item => sameReply(item.args)))
+  }
+
+  const isTerminalReason = reason => reason !== undefined && reason.kind !== 'interrupted'
+    && !(reason.kind === 'aborted' && reason.reason?.kind === 'disposed')
+
+  const whereFor = (asker) => {
+    const sender = asker?.senderSessionId
+    if (sender === undefined) return { sender: undefined, back: undefined, where: undefined }
+    const back = rt.roomOf(asker.senderRoomId)?.sessions?.[sender]
+    const senderChat = back === undefined && rt.chatOwners.get(asker.senderChatSessionId) === sender
+      ? asker.senderChatSessionId
+      : undefined
+    // The answer would have gone to the part of the asking Bot's chat the request came
+    // from, which is not its foreground chat when that part is a background one.
+    const where = back ?? senderChat ?? (asker.senderPart === undefined ? undefined : threadCurrentOfPart(rt.botOf(sender), asker.senderPart)) ?? rt.chatOf(sender)
+    return { sender, back, where }
+  }
+
+  async function deliveredAnswer(botId, sender, workId) {
+    const delivered = rt.deliveredReplyOf?.(botId, sender, workId)
+    if (delivered === undefined) {
+      return { answered: rt.deliveredReplyOf === undefined && sender !== undefined && rt.wasReplyDelivered?.(botId, sender, workId) === true }
+    }
+    const file = delivered.files?.[0]
+    const stored = file === undefined ? undefined : await rt.fileText(file, delivered.length)
+    if (stored?.whole !== true) return { answered: true, text: delivered.text }
+    // Delivery warnings are prepended to the preview and included in its declared length.
+    const prefixLength = (delivered.length ?? stored.text.length) - stored.text.length
+    const prefix = prefixLength > 0 ? delivered.text.slice(0, prefixLength) : ''
+    return { answered: true, text: prefix + stored.text }
+  }
+
+  async function alreadyAnswered(botId, sender, where, back, roomId, workId) {
+    const delivered = await deliveredAnswer(botId, sender, workId)
+    if (delivered.answered) return delivered
+    if (where === undefined) return { answered: false }
+    const sent = await logOf(where, { replyTo: workId })
+    if (sent !== undefined && answeredIn(sent, workId)) return { answered: true }
+    const segments = back === undefined
+      ? (threadOfPart(rt.botOf(sender), where)?.segments ?? [])
+      : (rt.roomOf(roomId)?.segments?.[sender] ?? [])
+    for (const segment of [...segments].reverse()) {
+      if (segment?.sessionId === undefined || segment.sessionId === where) continue
+      const earlier = await logOf(segment.sessionId, { replyTo: workId })
+      if (earlier !== undefined && answeredIn(earlier, workId)) return { answered: true }
+    }
+    return { answered: false }
   }
 
   // A turn that ended while DS Bot was not watching it: its answer may exist and never
   // have gone to the Bot that waits for it. The Session's durable log says what it did;
   // the work it was for is settled once, the way a finished turn settles it.
-  async function reconcileEnded(sessionId, record, ended) {
+  async function reconcileEnded(sessionId, record, ended, prefetchedEvents) {
+    if (ended.reason?.kind === 'yielded') return false
+    record = await restorePeerTrigger(sessionId, record)
     const trigger = record.trigger
-    if (trigger === undefined) return
+    if (trigger === undefined) return true
+    if (trigger.role === 'request' && trigger.peerRequest === true && trigger.work === undefined && trigger.audience !== 'user') {
+      return await reconcilePeerEnded(sessionId, record, ended)
+    }
     const workId = rt.workOf(trigger)
-    if (!rt.ownsWork(record.botId, workId)) return
+    const ownsPrimary = rt.ownsWork(record.botId, workId)
+    const hasOwnedWork = ownsPrimary || Object.values(rt.state?.works ?? {}).some(work => work.to === record.botId)
+    if (!hasOwnedWork) return true
     const exchangeId = trigger.exchangeId
-    const asker = rt.workAsker(workId)
-    const sender = asker?.senderSessionId
-    if (exchangeId === undefined || sender === undefined || rt.botOf(sender) === undefined) return
-    const name = rt.botOf(rt.selfOf(sessionId))?.name ?? 'The other Bot'
+    if (exchangeId === undefined) return true
+    const primaryAsker = ownsPrimary ? rt.workAsker(workId) : undefined
+    const primarySender = primaryAsker?.senderSessionId
+    const canSettlePrimary = ownsPrimary && primarySender !== undefined && rt.botOf(primarySender) !== undefined
+    const name = rt.botOf(rt.selfOf(sessionId))?.name ?? rt.botOf(record.botId)?.name ?? 'The other Bot'
     // DSH stopped that turn as it shut down: it is picked up at the next start.
     if (ended.reason?.kind === 'aborted' && ended.reason.reason?.kind === 'disposed') {
       update(sessionId, () => record)
-      return
+      return false
     }
-    const events = await logOf(sessionId)
+    const events = prefetchedEvents ?? await logOf(sessionId, { exchangeId })
     if (events === undefined) {
+      if (!canSettlePrimary) return
+      const delivered = await deliveredAnswer(record.botId, primarySender, workId)
+      if (delivered.answered) {
+        rt.closeWork?.(workId, name, delivered.text || rt.answerText(workId, '', name))
+        return
+      }
       // The record of that work cannot be read: whether it answered cannot be
       // established. The sender is told that, and the work is not run again.
       const why = 'the record of that work could not be read'
@@ -338,7 +1607,7 @@ export function install(rt) {
         where: room === undefined ? 'own chat' : `group "${room.name}"`,
         sessionId,
       })
-      answerSender(rt, sessionId, asker, text)
+      answerSender(rt, sessionId, primaryAsker, text)
       return
     }
     const turn = turnOf(events, exchangeId)
@@ -346,118 +1615,561 @@ export function install(rt) {
     // waiting for it keeps what it had.
     if (turn === undefined) return
     const said = turn.texts.join('\n\n')
-    // The answer went up in another run: the work closes with what it said, and
-    // nothing is sent twice.
-    const back = rt.roomOf(asker.senderRoomId)?.sessions?.[sender]
-    const sent = await logOf(back ?? rt.chatOf(sender))
-    if (sent !== undefined && answeredIn(sent, workId)) {
-      rt.closeWork?.(workId, name, rt.answerText(workId, said, name))
-      return
+    let primarySettled = !canSettlePrimary
+    if (canSettlePrimary) {
+      // The answer went up in another run (even before a part switch): the work closes
+      // with what it said, and nothing is sent twice.
+      const { sender, back, where } = whereFor(primaryAsker)
+      const answered = await alreadyAnswered(record.botId, sender, where, back, primaryAsker.senderRoomId, workId)
+      if (answered.answered) {
+        rt.closeWork?.(workId, name, answered.text || rt.answerText(workId, said, name))
+        primarySettled = true
+      }
     }
     const reason = turn.reason
     // A turn that went on to a fresh part goes on there; it is not settled here.
-    if (reason?.kind === 'blocked') return
+    if (reason?.kind === 'blocked') return true
     // The turn was cut off before it finished: the work is picked up again, as after
     // a restart that cut it off.
     if (reason === undefined || reason.kind === 'interrupted') {
-      await resumeTurn(sessionId, record)
-      return
+      if (!primarySettled) return await resumeTurn(sessionId, record)
+      return true
     }
-    if (reason.kind === 'error') {
-      const failure = turnFailure(reason.error)
-      answerSender(rt, sessionId, asker, `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`)
-      return
+    const failure = reason.kind === 'error' ? turnFailure(reason.error) : undefined
+    const dedupKey = failure !== undefined
+      ? `reconcile:${sessionId}:${turn.turn ?? ''}:error:${failure.requestId ?? failure.code}`
+      : reason.kind === 'aborted'
+        ? `reconcile:${sessionId}:${turn.turn ?? ''}:aborted`
+        : undefined
+    const settleFailureOrAbort = (asker) => {
+      if (failure !== undefined) {
+        answerSender(rt, sessionId, asker, `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`, undefined, { failure, dedupKey })
+      } else {
+        // The turn was stopped before it could answer: the sender is told, as it is told
+        // when DS Bot watches the turn end.
+        answerSender(rt, sessionId, asker, `${name} was stopped before it could answer your message.`, undefined, { dedupKey })
+      }
     }
-    if (reason.kind === 'aborted') {
-      // The turn was stopped before it could answer: the sender is told, as it is told
-      // when DS Bot watches the turn end.
-      answerSender(rt, sessionId, asker, `${name} was stopped before it could answer your message.`)
-      return
+    if (reason.kind === 'error' || reason.kind === 'aborted') {
+      if (!primarySettled) settleFailureOrAbort(primaryAsker)
+      const seen = new Set([workId, exchangeId])
+      for (const took of turn.took) {
+        if (took?.kind !== SOURCE_KIND || (took.role !== 'request' && took.role !== 'stopped') || took.audience === 'user') continue
+        const joinedId = took.exchangeId
+        if (typeof joinedId !== 'string' || joinedId === '' || seen.has(joinedId)) continue
+        seen.add(joinedId)
+        if (!rt.ownsWork(record.botId, joinedId)) continue
+        const joinedAsker = rt.workAsker(joinedId)
+        const { sender, back, where } = whereFor(joinedAsker)
+        if (sender === undefined || rt.botOf(sender) === undefined) continue
+        const answered = await alreadyAnswered(record.botId, sender, where, back, joinedAsker.senderRoomId, joinedId)
+        if (answered.answered) {
+          rt.closeWork?.(joinedId, name, answered.text || rt.answerText(joinedId, '', name))
+          continue
+        }
+        settleFailureOrAbort(joinedAsker)
+      }
+      return true
     }
-    // A turn cut off at the output limit is not a finish: the answer says so, and the
-    // diagnostics record it, with the route the Session's log holds for it.
-    const cutOff = reason?.kind === 'max-tokens'
-    const withoutText = cutOff && turn.texts.length === 0
-    if (cutOff) {
-      rt.noteCutOffTurn?.(sessionId, { withoutText })
-      const context = events.findLast(event => event?.type === 'request/context')?.data
-      const ref = context?.provider && context?.model ? `${context.provider}/${context.model}` : undefined
-      const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId)
-      rt.noteFailure?.({
-        level: 'warn',
-        source: 'turn',
-        code: 'MAX_TOKENS',
-        text: `${withoutText
-          ? 'the turn was cut off at the output limit before it wrote anything'
-          : 'the turn was cut off at the output limit, so its answer is not complete'}${ref ? ` (${ref})` : ''}`,
-        bot: name,
-        where: room === undefined ? 'own chat' : `group "${room.name}"`,
-        sessionId,
-      })
+    if (!primarySettled) {
+      const cutOff = reason?.kind === 'max-tokens'
+      const withoutText = cutOff && turn.texts.length === 0
+      if (cutOff) {
+        rt.noteCutOffTurn?.(sessionId, { withoutText })
+        const context = events.findLast(event => event?.type === 'request/context')?.data
+        const ref = context?.provider && context?.model ? `${context.provider}/${context.model}` : undefined
+        const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId)
+        rt.noteFailure?.({
+          level: 'warn',
+          source: 'turn',
+          code: 'MAX_TOKENS',
+          text: `${withoutText
+            ? 'the turn was cut off at the output limit before it wrote anything'
+            : 'the turn was cut off at the output limit, so its answer is not complete'}${ref ? ` (${ref})` : ''}`,
+          bot: name,
+          where: room === undefined ? 'own chat' : `group "${room.name}"`,
+          sessionId,
+        })
+      }
+      const answer = cutOff ? cutOffText(said) : said
+      if (reason.kind === 'completed' && privateWorkReceiptStillPending(rt, sessionId, workId, events)) return true
+      if (rt.waitsWork(workId)) rt.holdWork(workId, answer)
+      else {
+        const text = rt.answerText(workId, answer, name)
+        const long = text.length > MESSAGE_INLINE_MAX ? await rt.attachLong(text, `Answer from ${name}.txt`) : undefined
+        await answerSender(rt, sessionId, primaryAsker, text, long,
+          reason.kind === 'completed' && substantivePeerReply(said) ? turn.terminalSeq : undefined)
+      }
     }
-    const answer = cutOff ? cutOffText(said) : said
-    // The turn ended with what it said: the answer goes up the way a finished turn's
-    // does, with the results that came back for it and the text it held. A work that
-    // still waits for what it handed on keeps its part until that comes back.
-    if (rt.waitsWork(workId)) {
-      rt.holdWork(workId, answer)
-      return
-    }
-    const text = rt.answerText(workId, answer, name)
-    const long = text.length > MESSAGE_INLINE_MAX ? await rt.attachLong(text, `Answer from ${name}.txt`) : undefined
-    answerSender(rt, sessionId, asker, text, long)
+    // A request that steered into this turn is answered in a turn of its own; a crash
+    // after the completed turn/end but before that delivery left it open.
+    await recoverJoinedRequests(sessionId, record, turn, events, name)
+    return true
   }
 
+  // Requests the turn read as steering are handed back to the Bot in a turn of their
+  // own when the turn ends. A crash between a successful turn/end reaching disk and
+  // that delivery leaves them open, and the caller or parent waits forever. The durable
+  // log still holds them, so each is delivered again in the same conversation — with
+  // the attachments and the work it came with — unless it was already handed back, taken
+  // up, or answered before the crash.
+  async function recoverJoinedRequests(sessionId, record, turn, events, name) {
+    const bot = rt.botOf(record.botId)
+    if (bot === undefined) return
+    const seen = new Set([rt.workOf?.(record.trigger), record.trigger?.exchangeId])
+    for (const source of turn.took) {
+      if (source?.kind !== SOURCE_KIND) continue
+      if (source.role !== 'request' && source.role !== 'stopped') continue
+      if (source.audience === 'user') continue
+      const exchangeId = source.exchangeId
+      if (typeof exchangeId !== 'string' || exchangeId === '' || seen.has(exchangeId)) continue
+      seen.add(exchangeId)
+      // A request whose work is gone was closed, or answered, in another run.
+      if (source.role === 'request' && !rt.ownsWork(record.botId, exchangeId)) continue
+      const sender = source.senderSessionId
+      if (sender === undefined || rt.botOf(sender) === undefined) continue
+      // Handed back after this turn ended: it is already in the Session's log, and the
+      // restart resend or its own inbox moves it; an earlier or later turn took it up.
+      if (turn.end !== undefined && events.some(event => event.seq !== undefined && event.seq > turn.end
+        && event.type === 'user/message'
+        && (event.data?.source?.exchangeId === exchangeId
+          || event.data?.source?.joined?.some(item => item?.info?.exchangeId === exchangeId)))) continue
+      if (rt.unreadOf?.(sessionId)?.some(args => args.exchangeId === exchangeId)) continue
+      // The reply went out in another run: the work closes with what it said, and the
+      // Bot is not asked again.
+      if (source.role === 'request') {
+        const asker = rt.workAsker(exchangeId)
+        if (asker !== undefined) {
+          const { back, where } = whereFor(asker)
+          const answered = await alreadyAnswered(record.botId, sender, where, back, asker.senderRoomId, exchangeId)
+          if (answered.answered) {
+            rt.closeWork?.(exchangeId, name, answered.text || rt.answerText(exchangeId, '', name))
+            continue
+          }
+        }
+      }
+      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+      const saved = turn.messages?.[exchangeId]
+      const content = Array.isArray(saved?.content) ? saved.content : []
+      const text = typeof saved?.text === 'string'
+        ? saved.text
+        : textOf(content).replace(/^\[(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')
+      const images = content.filter(block => block?.type === 'image' && block.attachment !== undefined).map(block => block.attachment)
+      const files = content.filter(block => block?.type === 'file' && block.attachment !== undefined).map(block => block.attachment)
+      // The checks above awaited, so the normal path may have committed this exchange,
+      // started a live turn for it, or closed its work in the meantime. Check once more
+      // with nothing awaited between here and the delivery: a queued note, an inbox
+      // entry, or a live turn holding the same exchange means it was already handed back,
+      // and a closed work has nothing left to answer.
+      const liveEntry = rt.live?.get(sessionId)
+      const liveHeld = [
+        liveEntry?.info,
+        liveEntry?.pending,
+        liveEntry?.carry?.info,
+        ...(liveEntry?.joined ?? []).map(joined => joined?.info),
+        ...(liveEntry?.pending?.joined ?? []).map(joined => joined?.info),
+        ...(liveEntry?.carry?.joined ?? []).map(joined => joined?.info),
+      ]
+      const alreadyHandedBack = rt.unreadOf?.(sessionId)?.some(args => args.exchangeId === exchangeId) === true
+        || [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
+          .some(message => message?.source?.exchangeId === exchangeId
+            || message?.source?.joined?.some(item => item?.info?.exchangeId === exchangeId))
+        || liveHeld.some(item => item?.exchangeId === exchangeId)
+      const workOpen = source.role !== 'request'
+        || (rt.ownsWork(record.botId, exchangeId) && rt.workAsker(exchangeId) !== undefined)
+      if (alreadyHandedBack || !workOpen) continue
+      try {
+        await rt.deliver({
+          fromId: sender,
+          toId: record.botId,
+          sessionId,
+          text,
+          role: source.role,
+          exchangeId,
+          deferred: true,
+          ...(source.senderPart ? { fromPart: source.senderPart } : {}),
+          ...(source.senderRoomId ? { fromRoomId: source.senderRoomId } : {}),
+          ...(source.roomId ? { roomId: source.roomId } : {}),
+          ...(source.askedBy ? { askedBy: source.askedBy } : {}),
+          ...(images.length > 0 ? { images } : {}),
+          ...(files.length > 0 ? { files } : {}),
+        })
+      } catch (error) {
+        rt.warn('ds-bot: handing a steered request back to %s failed: %s', name, error)
+      }
+    }
+  }
+
+  // Checks whether the work or reply-expecting trigger a stale inflight turn names has
+  // already been answered in the pair ledger or the asker's session log. For a
+  // continuation turn (`role: 'reply' | 'report' | 'resume'`), the owed answer is the
+  // upstream work and its asker, never the child reply that triggered the turn.
+  async function settleDeliveredTrigger(record, trigger) {
+    const workId = rt.workOf(trigger)
+    if (workId !== undefined) {
+      const owns = rt.ownsWork(record.botId, workId)
+      const asker = owns ? rt.workAsker(workId) : undefined
+      const sender = asker?.senderSessionId
+        ?? (trigger.role === 'request' && trigger.audience !== 'user' ? trigger.senderSessionId : undefined)
+      const name = rt.botOf(record.botId)?.name ?? 'The other Bot'
+      if (owns && asker !== undefined && sender !== undefined && rt.botOf(sender) !== undefined) {
+        const { back, where } = whereFor(asker)
+        const answered = await alreadyAnswered(record.botId, sender, where, back, asker.senderRoomId, workId)
+        if (answered.answered) {
+          rt.closeWork?.(workId, name, answered.text || rt.answerText(workId, '', name))
+          return true
+        }
+        return false
+      }
+      const delivered = await deliveredAnswer(record.botId, sender, workId)
+      if (delivered.answered) {
+        if (owns) rt.closeWork?.(workId, name, delivered.text || rt.answerText(workId, '', name))
+        return true
+      }
+      return false
+    }
+    if (trigger.role === 'stopped' && trigger.exchangeId !== undefined && trigger.senderSessionId !== undefined) {
+      return rt.wasReplyDelivered?.(record.botId, trigger.senderSessionId, trigger.exchangeId) === true
+    }
+    return false
+  }
+
+  async function settleEnded(sessionId, record, ended, events) {
+    const task = rt.taskOwners?.has(sessionId)
+    let reconciled = false
+    if (!task || isTerminalReason(ended.reason)) {
+      reconciled = await reconcileEnded(sessionId, record, ended, events).catch((error) => {
+        rt.warn('ds-bot: settling the work of %s failed: %s', sessionId, error)
+        return false
+      }) === true
+    }
+    if (task) {
+      await rt.reconcileEndedTask?.(sessionId, ended).catch(error => rt.warn('ds-bot: settling task %s failed: %s', sessionId, error))
+      if (isTerminalReason(ended.reason) && ended.reason?.kind !== 'yielded') return true
+    }
+    return reconciled
+  }
+
+  function cutoverItems(events, entries) {
+    if (!entries?.length) return []
+    const outstanding = new Map(entries.map(row => [row.id, row]))
+    const originals = new Map()
+    const queues = { 'next-turn': [], 'next-step': [] }
+    for (const ev of events) {
+      if (ev.type === 'user/message') outstanding.delete(ev.data.id)
+      if (ev.type !== 'agent/inbox/spliced') continue
+      const queue = queues[ev.data.target]
+      const removed = queue?.splice(ev.data.start, ev.data.removedCount ?? 0, ...ev.data.inserted) ?? []
+      for (const item of removed) {
+        const row = outstanding.get(item.id)
+        if (row && ev.seq > row.cutSeq) outstanding.delete(item.id)
+      }
+      for (const item of ev.data.inserted) {
+        const row = outstanding.get(item.id)
+        if (!row) continue
+        if (ev.seq < row.cutSeq) originals.set(item.id, item)
+        else if (ev.seq > row.cutSeq) outstanding.delete(item.id)
+      }
+    }
+    return [...outstanding.values()].filter(row => originals.has(row.id)).map(row => ({ ...row, message: originals.get(row.id) }))
+  }
+
+  const recoveryFlushedIds = new Set()
+  let cachedSessionListAt = 0
+  let cachedSessionRecords
+  async function coldInboxKnownEmpty(id) {
+    try {
+      if (ctx.get('sessions')?.get?.(id) !== undefined || ctx.get('agents')?.get?.(id) !== undefined) return false
+      const cache = ctx.get('sessionProjectionCache')
+      const query = ctx.get('sessionQuery')
+      if (cache?.cachedSnapshot === undefined || typeof query?.listSessions !== 'function') return false
+      if (cachedSessionRecords === undefined || Date.now() - cachedSessionListAt > 10_000) {
+        const map = new Map()
+        for (const rec of await query.listSessions()) map.set(rec.header.id, rec)
+        cachedSessionRecords = map
+        cachedSessionListAt = Date.now()
+      }
+      const record = cachedSessionRecords.get(id)
+      if (record === undefined || !record.persisted || record.live) return false
+      const snap = cache.cachedSnapshot(record.header, ['inbox'])
+      if (snap?.values === undefined || !Object.hasOwn(snap.values, 'inbox')) return false
+      const pending = snap.values.inbox
+      return !(pending?.['next-turn']?.length > 0) && !(pending?.['next-step']?.length > 0)
+    } catch {
+      return false
+    }
+  }
+  const coldEmptyVerified = new Set()
+  async function recoverMemberInbox(id, upgrade, prepareOnly = false) {
+    if (stopped || rt.readOnly() !== undefined || !rt.isBotSession(id)) return
+    const recIds = recoveryIds(id)
+    if (prepareOnly && recIds.size === 0) return true
+    try {
+      let agent = ctx.get('agents').get(id)
+      if (!agent && !upgrade[id]?.length) {
+        if (recIds.size === 0 && (coldEmptyVerified.has(id) || await coldInboxKnownEmpty(id))) {
+          coldEmptyVerified.add(id)
+          return true
+        }
+        const snapshot = await ctx.get('sessionQuery').observeSession(id, { signal: AbortSignal.timeout(RESUME_LOG_TIMEOUT_MS) })
+        try {
+          const pending = snapshot.projections?.values?.inbox
+          if (!pending?.['next-turn']?.length && !pending?.['next-step']?.length) {
+            const index = scheduleDirectRecoveryIndex(snapshot.events, id)
+            const lineage = inspectScheduleHistory(snapshot.events, id, index)
+            clearSettledSchedules(id, lineage.settled)
+            if (interruptedSchedule(snapshot.events, id, recoveryIds(id), undefined, { index, lineage }).state !== 'recoverable') {
+              coldEmptyVerified.add(id)
+              return
+            }
+          }
+        } finally { snapshot[Symbol.dispose]() }
+      }
+      agent ??= await rt.resolveAgent(id)
+      if (stopped || !rt.isBotSession(id)) return
+      if (!rt.state.questions?.[id] && !rt.state.views?.[id] && !recoveryApprovalSessions.has(id)) {
+        const journal = agent.session.snapshotEvents()
+        const index = scheduleDirectRecoveryIndex(journal, id)
+        const lineage = inspectScheduleHistory(journal, id, index)
+        clearSettledSchedules(id, lineage.settled)
+        let appended = 0
+        const planned = new Set()
+        const activeTurn = agent.status === 'running' ? journal.findLast(e => e.type === 'turn/start')?.data.turn : undefined
+        const autoRecoveredTurns = new Set(
+          [...(agent.inbox.nextTurn ?? []), ...(agent.inbox.nextStep ?? [])]
+            .filter(m => m.source?.autoRecoveredDirect?.version === 1)
+            .flatMap(m => [m.source.originTurn, m.source.previousTurn, m.source.autoRecoveredDirect.originTurn].filter(Number.isSafeInteger)),
+        )
+        for (const inputId of recoveryIds(id)) {
+          const recovery = interruptedSchedule(journal, id, new Set([inputId]), activeTurn, { index, lineage })
+          if (recovery.state === 'recoverable' && !planned.has(recovery.message.id)) {
+            planned.add(recovery.message.id)
+            if (!agent.inbox.locate(recovery.message.id)) { agent.inbox.append('next-turn', recovery.message); appended++ }
+          } else if (recovery.state === 'unknown' && !autoRecoveredTurns.has(recovery.turn)) {
+            rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'SCHEDULE_RECOVERY_UNKNOWN', sessionId: id, text: 'Interrupted schedule retained for review: ' + inputId + ' ' + recovery.reason })
+          }
+        }
+        const pendingRecoveries = [...(agent.inbox.nextTurn ?? []), ...(agent.inbox.nextStep ?? [])].filter(m => m.source?.scheduleRecovery?.version === 1)
+        if (appended || pendingRecoveries.some(m => !recoveryFlushedIds.has(m.id))) {
+          if (!await ctx.get('sessions').flush(agent.session)) throw new Error('interrupted schedule continuation persistence unacknowledged')
+          for (const message of pendingRecoveries) recoveryFlushedIds.add(message.id)
+        }
+      }
+      if (prepareOnly) return true
+      if (!upgrade[id]?.length && !agent.inbox.hasPending) return
+      for (const { target, message } of (upgrade[id]?.length ? cutoverItems(agent.session.snapshotEvents(), upgrade[id]) : [])) {
+        if (!agent.inbox.locate(message.id)) agent.inbox.append(target, message)
+      }
+      if (upgrade[id]?.length && !await ctx.get('sessions').flush(agent.session)) throw new Error('upgrade queue persistence unacknowledged')
+      if (!agent.inbox.hasPending || agent.status !== 'idle' || rt.state.questions?.[id] || rt.state.views?.[id] || recoveryApprovalSessions.has(id)) return
+      const journal = agent.session.snapshotEvents()
+      const end = journal.findLast(ev => ev.type === 'turn/end')
+      const reason = end?.data.reason
+      if (reason?.kind === 'blocked' || (reason?.kind === 'aborted' && ['user', 'parent'].includes(reason.reason?.kind))) {
+        const newInput = journal.findLast(ev => ev.type === 'agent/inbox/spliced' && ev.data.inserted.some(msg => msg.source?.kind === 'user'))
+        if ((newInput?.seq ?? -1) <= end.seq) return
+      }
+      if (!stopped && !recoveredQueueWakes.has(id) && agent.inbox.hasPending && agent.phase.kind === 'idle') {
+        recoveredQueueWakes.add(id)
+        agent.wakeDriver()
+      }
+    } catch (error) {
+      rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'QUEUE_RECOVERY_CHECK_FAILED',
+        text: 'Could not reconcile this session inbox at startup: ' + String(error?.message ?? error), sessionId: id })
+      return false
+    }
+    return true
+  }
+
+  let startupRecoveryStarted = false
   async function resumeAll() {
+    if (startupRecoveryStarted) return true
+    if (stopped || rt.readOnly() !== undefined) return false
+    if (!ctx.get('agents') || !ctx.get('sessions') || !ctx.get('sessionQuery')) return false
     await rt.load()
-    if (rt.readOnly() !== undefined) return
-    const { turns: noted, queued: dropped } = interrupted
-    interrupted = { turns: {}, queued: {} }
-    // What the last run still had on the way is noted again first, under the
-    // Session it would go to now: nothing is cleared before it is handed over.
-    // A Bot that is gone takes its notes with it; what a turn already read here
-    // is done with.
+    if (!ctx.get('agents') || !ctx.get('sessions') || !ctx.get('sessionQuery')) return false
+    if (stopped || rt.readOnly() !== undefined) return false
+    if (startupRecoveryStarted) return true
+    startupRecoveryStarted = true
+    const { queued: dropped } = interrupted
+    interrupted = { turns: {}, queued: {}, scheduleRecoveries: {}, recoveryTurns: [] }
     const pending = queued
     queued = {}
+    const seenPendingExchanges = new Set()
     for (const [oldId, list] of Object.entries(pending)) {
       if (!Array.isArray(list)) continue
       for (const item of list) {
-        if (item?.args?.exchangeId === undefined || taken?.has(item.args.exchangeId) === true || rt.botOf(item.args.toId) === undefined) continue
+        const exId = item?.args?.exchangeId
+        if (exId === undefined || seenPendingExchanges.has(exId) || taken?.has(exId) === true || rt.botOf(item.args.toId) === undefined) continue
+        seenPendingExchanges.add(exId)
         const key = sessionFor(oldId, item.args) ?? oldId
         queued = { ...queued, [key]: [...(queued[key] ?? []), item] }
       }
     }
     persist()
-    // Agents and inboxes are read before anything wakes their Sessions.
-    const cut = []
-    for (const [sessionId, record] of Object.entries(noted)) {
-      const first = firstTurn.get(sessionId)
-      if (first?.type === 'turn/end') {
-        // The turn ended while DS Bot was not watching it: what it did is settled from
-        // the Session's durable log.
-        await reconcileEnded(sessionId, record, first).catch(error => rt.warn('ds-bot: settling the work of %s failed: %s', sessionId, error))
-        continue
+    let upgrade = {}
+    try { upgrade = JSON.parse(readFileSync(join(home, 'queue-cutover-v1.json'), 'utf8')).sessions ?? {} }
+    catch (error) { if (error.code !== 'ENOENT') rt.warn('ds-bot: invalid queue upgrade record: %s', error.message) }
+    const deliveries = new Map()
+    const seenDroppedExchanges = new Set()
+    for (const [oldId, list] of Object.entries(dropped)) for (const item of Array.isArray(list) ? list : []) {
+      const exId = item?.args?.exchangeId
+      if (exId !== undefined) {
+        if (seenDroppedExchanges.has(exId)) continue
+        seenDroppedExchanges.add(exId)
       }
-      // Still running: noted again, as if it had started here.
-      if (first === undefined && (await rt.resolveAgent(sessionId).catch(() => undefined))?.status === 'running') update(sessionId, () => record)
-      else cut.push([sessionId, record])
+      const target = sessionFor(oldId, item.args) ?? oldId
+      const group = deliveries.get(target) ?? []
+      group.push(item); deliveries.set(target, group)
     }
+    const ids = [...new Set([
+      ...[...pendingRecoveryTurns.values()].map(row => row.sessionId),
+      ...deliveries.keys(),
+      ...Object.keys(upgrade),
+      ...rt.chatOwners.keys(),
+      ...rt.groupOwners.keys(),
+      ...(rt.taskOwners ? rt.taskOwners.keys() : []),
+    ])]
+    // 第一梯队（4 路并发）：所有主 Bot、21 席当前会话、现役群聊席位及有未结恢复项的热会话，秒级率先唤醒；
+    // 第二梯队（2 路并发）：历史归档对话与旧任务线程后台扫尾，绝不阻塞现役席位恢复。
+    const hotSessionIds = new Set()
+    for (const row of pendingRecoveryTurns.values()) if (row?.sessionId) hotSessionIds.add(row.sessionId)
+    for (const key of deliveries.keys()) hotSessionIds.add(key)
+    for (const key of Object.keys(upgrade)) if (upgrade[key]?.length) hotSessionIds.add(key)
+    for (const botId of Object.keys(state.bots ?? {})) {
+      const currentChat = rt.chatOf?.(botId)
+      if (currentChat) hotSessionIds.add(currentChat)
+    }
+    for (const room of Object.values(state.rooms ?? {})) {
+      for (const sid of Object.values(room?.sessions ?? {})) {
+        if (typeof sid === 'string' && sid) hotSessionIds.add(sid)
+      }
+    }
+    const isHot = id => !rt.isLegacyGroupContext(id) && (
+      Boolean(ctx.get('agents').get(id)) || hotSessionIds.has(id) || recoveryIds(id).size > 0
+    )
+    const tier1 = ids.filter(isHot)
+    tier1.sort((a, b) => {
+      const aLive = Number(Boolean(ctx.get('agents').get(a)))
+      const bLive = Number(Boolean(ctx.get('agents').get(b)))
+      if (bLive !== aLive) return bLive - aLive
+      const aMain = Number(rt.isMainBot?.(rt.selfOf?.(a)) === true)
+      const bMain = Number(rt.isMainBot?.(rt.selfOf?.(b)) === true)
+      if (bMain !== aMain) return bMain - aMain
+      const aRec = recordsOf(a).length + (deliveries.get(a)?.length ?? 0)
+      const bRec = recordsOf(b).length + (deliveries.get(b)?.length ?? 0)
+      return bRec - aRec
+    })
+    const tier2 = ids.filter(id => !isHot(id))
+    tier2.sort((a, b) => Number(rt.isLegacyGroupContext(a)) - Number(rt.isLegacyGroupContext(b)))
+    const firstObserved = firstTurn
+    const keepTaskSessions = new Set()
+    const processOne = async (sessionId) => {
+      try {
+        if (rt.isLegacyGroupContext(sessionId)) {
+          if (recordsOf(sessionId).some(([, { record }]) => Number.isSafeInteger(record.startSeq) &&
+              record.trigger === undefined && record.approval === undefined &&
+              record.scheduleOrigin === undefined && record.scheduleInputId === undefined)) {
+            const snapshot = await ctx.get('sessionQuery').observeSession(sessionId, { signal: AbortSignal.timeout(RESUME_LOG_TIMEOUT_MS) })
+            try { retireSettledDirectRecovery(sessionId, snapshot.events) }
+            finally { snapshot[Symbol.dispose]() }
+          }
+          if (stopped || rt.readOnly() !== undefined) return
+          if (rt.pendingGroupContextReview(sessionId)) rt.noteFailure?.({ level: 'warn', source: 'turn',
+            code: 'GROUP_CONTEXT_REVIEW', sessionId, text: 'An earlier group turn was retained for context review.' })
+          return
+        }
+        const records = recordsOf(sessionId)
+        const resume = []
+        for (const [key, { record }] of records) {
+          const first = firstObserved?.get(sessionId)
+          if (first?.type === 'turn/end' && (record.turn === undefined || first.turn === record.turn)) {
+            if (await settleEnded(sessionId, record, first) === true) { pendingRecoveryTurns.delete(key); persist() }
+          } else if (first === undefined && (await rt.resolveAgent(sessionId).catch(() => undefined))?.status === 'running') {
+            keepTaskSessions.add(sessionId)
+            continue
+          } else if (first === undefined && record.roomId === undefined && record.trigger !== undefined) {
+            const restored = await restorePeerTrigger(sessionId, record)
+            const trigger = restored.trigger
+            const events = trigger.exchangeId !== undefined ? await logOf(sessionId, { exchangeId: trigger.exchangeId }) : undefined
+            const turn = events === undefined ? undefined : turnOf(events, trigger.exchangeId)
+            if (isTerminalReason(turn?.reason) && turn.reason?.kind !== 'yielded') {
+              if (await settleEnded(sessionId, restored, { reason: turn.reason }, events) === true) {
+                pendingRecoveryTurns.delete(key)
+                persist()
+              }
+              continue
+            }
+            if (await settleDeliveredTrigger(restored, trigger)) {
+              pendingRecoveryTurns.delete(key)
+              persist()
+              continue
+            }
+            resume.push([key, restored])
+          } else {
+            resume.push([key, record])
+          }
+        }
+        if (stopped) return
+        const prepared = await recoverMemberInbox(sessionId, upgrade, true)
+        if (stopped || prepared === false) return
+        const list = deliveries.get(sessionId)
+        if (list?.length) {
+          const active = await resendQueued(sessionId, list)
+          for (const dest of active ?? []) keepTaskSessions.add(dest)
+        }
+        if (stopped) return
+        for (const [key, record] of resume) {
+          if (await resumeTurn(sessionId, record) === true) {
+            keepTaskSessions.add(sessionId)
+            pendingRecoveryTurns.delete(key)
+            persist()
+          }
+        }
+        if (stopped) return
+        await recoverMemberInbox(sessionId, upgrade)
+      } catch (error) {
+        rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'QUEUE_RECOVERY_CHECK_FAILED', sessionId,
+          text: 'Could not reconcile this session at startup: ' + String(error?.message ?? error) })
+      }
+    }
+    const runTier = async (bucket, concurrency) => {
+      if (bucket.length === 0) return
+      let idx = 0
+      const poolWorker = async () => {
+        while (idx < bucket.length && !stopped && rt.readOnly() === undefined) {
+          await new Promise(resolve => setImmediate(resolve))
+          if (stopped || rt.readOnly() !== undefined) break
+          const sid = bucket[idx++]
+          await processOne(sid)
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(concurrency, bucket.length) }, poolWorker))
+    }
+    await runTier(tier1, 4)
+    await runTier(tier2, 2)
     firstTurn = undefined
-    for (const [sessionId, list] of Object.entries(dropped)) {
-      if (!Array.isArray(list)) continue
-      await resendQueued(sessionId, list).catch(error => rt.warn('ds-bot: sending again what %s was sent failed: %s', sessionId, error))
-    }
     taken = undefined
-    for (const [sessionId, record] of cut) {
-      await resumeTurn(sessionId, record).catch(error => rt.warn('ds-bot: picking up the turn of %s failed: %s', sessionId, error))
+    if (!stopped && rt.readOnly() === undefined) {
+      await rt.reconcileTasksAfterRestart?.(keepTaskSessions).catch(error => rt.warn('ds-bot: reconciling background tasks failed: %s', error))
+      await rt.settleRoomBatches?.()
+      void Promise.resolve(rt.reconcileCanceledDirectWorks?.(logOf)).catch(error => rt.warn('ds-bot: canceled request recovery failed: %s', error))
+        .then(() => rt.recoverStagedPrivateReplies?.()).catch(error => rt.warn('ds-bot: staged image reply recovery failed: %s', error))
     }
+    return true
   }
 
   ctx.effect(() => {
-    const pending = Object.keys(interrupted.turns).length > 0 || Object.keys(interrupted.queued).length > 0
-    const timer = pending ? setTimeout(() => void resumeAll().catch(error => rt.warn('ds-bot: picking up interrupted work failed: %s', error)), RESUME_DELAY_MS) : undefined
+    let timer
+    const attempt = async () => {
+      if (stopped) return
+      try {
+        if (await resumeAll() === false && !stopped) { timer = setTimeout(attempt, 1000); timer?.unref?.() }
+      } catch (error) { rt.warn('ds-bot: picking up interrupted work failed: %s', error) }
+    }
+    const pending = pendingRecoveryTurns.size > 0 || Object.keys(interrupted.queued).length > 0
+    timer = setTimeout(attempt, pending ? RESUME_DELAY_MS : 0)
     timer?.unref?.()
-    // What the turns stopped by this shutdown left stays as last noted.
     return () => {
       stopped = true
       clearTimeout(timer)

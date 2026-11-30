@@ -20,15 +20,40 @@ export function useLocalAgents(wanted) {
     return call(endpoint).then(setView).catch(() => setView({ detected: [], custom: [] })).finally(() => setScanning(false))
   }
   useEffect(() => { if (wanted && view === null) void load('local-agents') }, [wanted])
-  const agents = view === null ? [] : [...view.detected, ...view.custom.map(agent => ({ route: agent.route, name: agent.name, signedIn: null }))]
+  const agents = view === null ? [] : [...view.detected, ...view.custom.filter(agent => agent.available !== false).map(agent => ({ route: agent.route, name: agent.name, command: agent.command, args: agent.args, signedIn: null }))]
   return { agents, known: view !== null, scanning, refresh: () => load('local-agent-refresh') }
+}
+
+// Strips a repeated CLI name ("codex-cli 0.166.0") and trailing build hash ("(91c3aec)")
+// from a `--version` line so it sits cleanly beside the agent's name.
+export const shortVersion = (version) => {
+  if (!version) return ''
+  return String(version)
+    .replace(/\s*\([^)]*\)\s*$/u, '')
+    .replace(/^[a-z][\w-]*\s+(?=v?\d)/iu, '')
+    .trim()
+}
+
+export function AgentLogo({ route, name = '', size = 28, className = 'bt-cli-logo' }) {
+  const logo = agentAvatar(route)?.image
+  if (logo) return h('img', { className, src: logo, width: size, height: size, alt: '' })
+  return h('span', { className: `${className} bt-cli-mono`, style: { width: size, height: size }, 'aria-hidden': true },
+    (name.trim() || '?').slice(0, 2).toUpperCase())
 }
 
 const SIGNED_IN = { true: 'Signed in', false: 'Not signed in', null: 'Sign-in unknown' }
 
+function cliMeta(agent) {
+  if (agent.signedIn === true || agent.signedIn === false || agent.signIn) {
+    return h('span', { className: 'bt-cli-meta', 'data-state': String(agent.signedIn) },
+      h('i', { className: 'bt-cli-dot', 'aria-hidden': true }), t(SIGNED_IN[agent.signedIn]))
+  }
+  const detail = shortVersion(agent.version) || [agent.command, ...(agent.args ?? [])].filter(Boolean).join(' ')
+  return detail ? h('span', { className: 'bt-cli-meta' }, detail) : null
+}
+
 function CliCard({ agent, selected, onPick }) {
   const [copied, setCopied] = useState(false)
-  const logo = agentAvatar(agent.route)?.image
   const copySignIn = () => {
     void navigator.clipboard?.writeText(agent.signIn)?.catch(() => {})
     setCopied(true)
@@ -36,11 +61,10 @@ function CliCard({ agent, selected, onPick }) {
   }
   return h('div', { className: 'bt-cli', 'data-selected': selected ? '' : undefined },
     h('button', { type: 'button', className: 'bt-cli-pick', 'aria-pressed': selected, onClick: onPick },
-      logo ? h('img', { className: 'bt-cli-logo', src: logo, alt: '' }) : h(AgentBadge, { engine: agent.route, size: 28 }),
+      h(AgentLogo, { route: agent.route, name: agent.name, size: 28 }),
       h('span', { className: 'bt-cli-copy' },
         h('span', { className: 'bt-cli-name' }, agent.name),
-        h('span', { className: 'bt-cli-meta', 'data-state': String(agent.signedIn) },
-          h('i', { className: 'bt-cli-dot', 'aria-hidden': true }), t(SIGNED_IN[agent.signedIn]))),
+        cliMeta(agent)),
       selected ? h('span', { className: 'bt-cli-check', 'aria-hidden': true }, h(CheckIcon)) : null),
     agent.signedIn === false && agent.signIn
       ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-cli-login', title: t('Copies the sign-in command'), onClick: copySignIn }, copied ? t('Copied') : t('Sign in'))
@@ -74,37 +98,60 @@ export function RunModeCard({ bot, roster, actions, run, Card }) {
   const [open, setOpen] = useState(false)
   const [mode, setMode] = useState('model')
   const [target, setTarget] = useState('')
+  const [saving, setSaving] = useState(false)
   const { agents, known, scanning, refresh } = useLocalAgents(open && mode === 'local')
   const others = agents.filter(agent => agent.route !== bot.engine)
   const engineName = (roster.models ?? []).find(model => model.provider === bot.engine)?.providerName ?? bot.engine
+  const currentRef = bot.model ?? bot.appliedModel ?? ''
   const start = () => {
     const toLocal = bot.engine === undefined
     setMode(toLocal ? 'local' : 'model')
-    setTarget(toLocal ? '' : startModel(roster))
+    setTarget(toLocal ? '' : (currentRef && !isLocalRoute(currentRef) ? currentRef : startModel(roster)))
     setOpen(true)
   }
   const switchMode = (next) => {
     setMode(next)
-    setTarget(next === 'model' ? startModel(roster) : '')
+    setTarget(next === 'model' ? (currentRef && !isLocalRoute(currentRef) ? currentRef : startModel(roster)) : '')
+  }
+  const pickDsBotModel = (nextRef) => {
+    setTarget(nextRef)
+    // When the Bot already runs on a DS Bot model, picking a different DS Bot model here
+    // does not change its engine, so save immediately instead of leaving a dead selection.
+    if (bot.engine === undefined && nextRef && !isLocalRoute(nextRef)) {
+      if (nextRef === currentRef && bot.model) {
+        setOpen(false)
+        return
+      }
+      setSaving(true)
+      void Promise.resolve(run(actions.updateBot(bot.id, { model: nextRef })))
+        .then((done) => { if (done !== false) setOpen(false) })
+        .finally(() => setSaving(false))
+    }
   }
   const agent = agents.find(entry => entry.route === routeOf(target))
   const changing = target !== '' && (isLocalRoute(target) ? routeOf(target) !== bot.engine : bot.engine !== undefined)
-  const confirm = () => run(actions.updateBot(bot.id, { model: target, changeEngine: true, ...avatarAfter(bot, target) })).then((done) => { if (done !== false) setOpen(false) })
+  const confirm = () => {
+    if (saving) return
+    setSaving(true)
+    void Promise.resolve(run(actions.updateBot(bot.id, { model: target, changeEngine: true, ...avatarAfter(bot, target) })))
+      .then((done) => { if (done !== false) setOpen(false) })
+      .finally(() => setSaving(false))
+  }
   return h(Card, { title: t('Runs on') },
     h('div', { className: 'bt-set-row bt-bs-row' },
       h('span', { className: 'bt-set-copy' },
         h('span', { className: 'bt-bs-label' }, bot.engine === undefined ? t('DS Bot model') : engineName, bot.engine === undefined ? null : h(AgentBadge, { engine: bot.engine })),
         h('span', { className: 'bt-set-hint' }, bot.engine === undefined ? t('Answers with a model served by DS Bot, with DS Bot\'s tools.') : t('Answers through this CLI on your computer, with its own tools and sign-in.'))),
-      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', 'aria-expanded': open, onClick: () => (open ? setOpen(false) : start()) }, open ? t('Cancel') : t('Change'))),
+      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: saving, 'aria-expanded': open, onClick: () => (open ? setOpen(false) : start()) }, open ? t('Cancel') : t('Change'))),
     open ? h('div', { className: 'bt-runmode' },
       h(RunModeSwitch, { mode, setMode: switchMode }),
       mode === 'local'
         ? h(CliList, { agents: others, known, scanning, refresh, selected: routeOf(target), onPick: entry => setTarget(`${entry.route}/default`), actions })
-        : h(ModelMenu, { bot: { id: bot.id, name: bot.name, model: target || undefined }, roster, actions, wide: true, withEfforts: false, onPick: setTarget }),
+        : h(ModelMenu, { bot: { id: bot.id, name: bot.name, model: target || undefined }, roster, actions, run, wide: true, withEfforts: false, onPick: pickDsBotModel }),
       changing ? h('div', { className: 'bt-runmode-confirm', role: 'group', 'aria-label': t('Change what {name} runs on?', { name: bot.name }) },
         h('div', { className: 'bt-runmode-title' }, t('Change what {name} runs on?', { name: bot.name })),
         h('ul', { className: 'bt-runmode-notes' }, runModeNotes({ bot, roster, target, agent }).map(note => h('li', { key: note }, note))),
-        h('button', { type: 'button', className: 'bt-send', onClick: () => void confirm() }, t('Change and start a new part'))) : null) : null)
+        h('button', { type: 'button', className: 'bt-send', disabled: saving, 'aria-busy': saving || undefined, onClick: confirm }, saving ? t('Saving…') : t('Change and start a new part'))) : null) : null)
 }
 
 export const AGENT_CARDS_CSS = `
@@ -114,7 +161,8 @@ export const AGENT_CARDS_CSS = `
 .bt-cli[data-selected]{box-shadow:inset 0 0 0 1.5px var(--bt-accent)}
 .bt-cli-pick{display:flex;align-items:center;gap:10px;flex:1;min-width:0;min-height:42px;padding:2px 4px;border:0;border-radius:8px;background:none;color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer}
 .bt-cli-pick:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
-.bt-cli-logo{flex:none;width:28px;height:28px;border-radius:8px}
+.bt-cli-logo{flex:none;width:28px;height:28px;border-radius:8px;box-shadow:0 0 0 .5px var(--bt-line-2);object-fit:cover}
+.bt-cli-mono{display:inline-flex;align-items:center;justify-content:center;background:var(--bt-hover);color:var(--bt-ink-2);font-size:11px;font-weight:600}
 .bt-cli-copy{display:flex;flex:1;flex-direction:column;min-width:0}
 .bt-cli-name{font-size:13px;line-height:18px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-cli-meta{display:inline-flex;align-items:center;gap:5px;font-size:12px;line-height:16px;color:var(--bt-ink-2)}

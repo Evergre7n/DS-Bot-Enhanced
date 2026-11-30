@@ -18,24 +18,52 @@ import { t } from './i18n.js'
 const capitalize = word => word[0].toUpperCase() + word.slice(1)
 
 // Settings save on blur or Enter, with no Save button; Escape puts the
-// saved value back. A required field never saves empty.
-export function InlineText({ label, value, placeholder, required = false, maxLength, multiline = false, onSave }) {
+// saved value back. A required field never saves empty. Where the field sits in a page
+// other than Settings, `className` styles it, `autoFocus` puts the caret at the end of
+// the text on mount, and `onDone` runs when the edit ends, saved or not.
+export function InlineText({ label, value, placeholder, required = false, maxLength, multiline = false, className, autoFocus = false, onSave, onDone }) {
   const [draft, setDraft] = useState(null)
   const reverting = useRef(false)
+  const field = useRef(null)
+  useEffect(() => {
+    const node = field.current
+    if (!autoFocus || !node) return
+    node.focus()
+    node.setSelectionRange(node.value.length, node.value.length)
+  }, [])
   const commit = () => {
     const next = draft?.trim()
-    setDraft(null)
-    if (reverting.current) { reverting.current = false; return }
-    if (next === undefined || next === (value ?? '') || (required && next === '')) return
-    void onSave(next)
+    if (reverting.current) { reverting.current = false; setDraft(null); onDone?.(); return }
+    if (next === undefined || next === (value ?? '') || (required && next === '')) {
+      setDraft(null)
+      onDone?.()
+      return
+    }
+    const finish = (ok) => {
+      if (ok === false) return
+      setDraft(null)
+      onDone?.()
+    }
+    const outcome = onSave(next)
+    if (outcome && typeof outcome.then === 'function') {
+      void outcome.then(finish, () => {})
+    } else {
+      finish(outcome)
+    }
   }
   return h(multiline ? 'textarea' : 'input', {
-    className: multiline ? 'bt-bs-input bt-bs-area' : 'bt-bs-input', value: draft ?? value ?? '', placeholder, maxLength, required, 'aria-label': label, spellCheck: false,
+    ref: field, className: className ?? (multiline ? 'bt-bs-input bt-bs-area' : 'bt-bs-input'), value: draft ?? value ?? '', placeholder, maxLength, required, 'aria-label': label, spellCheck: false,
     onChange: event => setDraft(event.target.value),
     onBlur: commit,
     onKeyDown: (event) => {
-      if (event.key === 'Escape') { event.stopPropagation(); reverting.current = true; event.currentTarget.blur() }
-      if (event.key === 'Enter' && !multiline && !event.nativeEvent.isComposing) event.currentTarget.blur()
+      if (event.key === 'Escape' && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
+        event.preventDefault?.()
+        event.stopPropagation?.()
+        event.nativeEvent?.stopPropagation?.()
+        reverting.current = true
+        event.currentTarget.blur()
+      }
+      if (event.key === 'Enter' && !multiline && !event.nativeEvent?.isComposing && event.keyCode !== 229) event.currentTarget.blur()
     },
   })
 }
@@ -174,6 +202,40 @@ function MemoryCard({ bot, actions }) {
       h('span', { className: 'bt-mem-row-go' }, t('Manage'), h(ChevronRightIcon))))
 }
 
+function MiniMaxPrivateReadbackSetting({ botId, route, readback, run }) {
+  const [state, setState] = useState(null)
+  const activeRef = useRef(false)
+  const [busy, setBusy] = useState(true)
+  useEffect(() => {
+    activeRef.current = true
+    let current = true
+    readback(botId, route, 'status').then((value) => {
+      if (current) setState(value)
+    }, () => {}).finally(() => {
+      if (current) setBusy(false)
+    })
+    return () => { current = false; activeRef.current = false }
+  }, [botId, route, readback])
+  if (!state?.supported) return null
+  const toggle = (enable) => {
+    setBusy(true)
+    void run(readback(botId, route, enable ? 'enable' : 'disable').then((value) => {
+      if (activeRef.current) setState(value)
+    }).finally(() => {
+      if (activeRef.current) setBusy(false)
+    }))
+  }
+  return h(SwitchRow, {
+    label: t('Verify MiniMax question replies'),
+    hint: state.available
+      ? t('Reads only this Bot’s authorized native question and reply. Off after restart.')
+      : t('This Bot does not have an authorized dedicated MiniMax profile.'),
+    on: state.enabled === true,
+    disabled: busy || !state.available,
+    onChange: toggle,
+  })
+}
+
 // A Bot's settings as grouped cards: who it is (avatar, name, label), what it runs on
 // (model), what it does (instructions), its memory and tasks, its Main Bot role, its
 // sidebar place, and copies.
@@ -191,6 +253,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
   const onlyMain = isMainBot && (roster.mainBotIds ?? []).length === 1
   const isTile = roster.mainBotId === bot.id
   const inGroup = (roster.rooms ?? []).some(room => room.members?.includes(bot.id))
+  const miniMaxRoute = typeof bot.model === 'string' ? bot.model.split('/')[0] : ''
   const privateHint = t('Other Bots cannot read its folder, memory or chats, and you approve what it shares with them.')
   const privacyHint = bot.private === true ? privateHint : isMainBot ? t('A Main Bot cannot be private.') : inGroup ? t('Leave its group chats before making it private.') : !bot.workDir ? t('Choose a working folder of its own first.') : privateHint
   const save = patch => run(actions.updateBot(bot.id, patch))
@@ -215,7 +278,12 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
     h(Card, { title: t('Model') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Model')), h('span', { className: 'bt-set-hint' }, modelHint(bot, roster))),
-        h(ModelMenu, { bot, roster, actions, run }))),
+        h(ModelMenu, { bot, roster, actions, run })),
+      miniMaxRoute.startsWith('local-acp-agent-') && actions.miniMaxQuestionReadback
+        ? h(MiniMaxPrivateReadbackSetting, {
+            key: `${bot.id}/${miniMaxRoute}`, botId: bot.id, route: miniMaxRoute, readback: actions.miniMaxQuestionReadback, run,
+          })
+        : null),
     h(Card, { title: t('Working folder') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
@@ -231,7 +299,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
     h(Card, { title: t('Instructions') },
       h(Row, { label: t('What this Bot does'), hint: t('Its job on the team. Part of the Bot\'s system prompt.'), stack: true },
         h(InlineText, { label: t('Instructions'), value: bot.instructions, multiline: true, placeholder: t('What this Bot is responsible for…'), onSave: instructions => save({ instructions }) }))),
-    h(BotCapabilitiesCard, { bot, roster, actions, run, Card, SwitchRow }),
+    h(BotCapabilitiesCard, { bot, roster, actions, run, Card }),
     h(BotComputerCard, { bot, roster, actions, run, Card, Row }),
     roster.memory === false ? null : h(MemoryCard, { bot, actions }),
     h(BotSchedules, { bot, roster, actions }),
@@ -265,7 +333,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
 }
 
 export const BOT_SETTINGS_CSS = `
-.bt-bs{display:flex;flex-direction:column;gap:18px}
+.bt-bs{display:flex;flex-direction:column;gap:22px}
 .bt-bs-hero{display:flex;align-items:center;gap:14px;padding:2px 4px}
 .bt-bs-who{display:flex;flex-direction:column;min-width:0;gap:2px}
 .bt-bs-name{font-size:17px;line-height:24px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -276,9 +344,9 @@ label.bt-bs-row{cursor:text}
 .bt-bs-row>.bt-set-copy{flex:1 1 auto}
 .bt-bs-label{font-size:13px;line-height:18px;font-weight:500}
 .bt-bs-row .bt-model-trigger{flex:none;max-width:58%}
-.bt-bs-input{flex:0 1 220px;width:0;min-width:96px;height:30px;box-sizing:border-box;margin:-4px -6px -4px 0;padding:0 8px;border:1px solid transparent;border-radius:8px;background:none;color:var(--bt-ink);font:inherit;font-size:13px;text-align:right;outline:none;transition:background-color .12s ease,border-color .12s ease}
+.bt-bs-input{flex:0 1 220px;width:0;min-width:96px;height:30px;box-sizing:border-box;margin:-4px -6px -4px 0;padding:0 8px;border:.5px solid transparent;border-radius:8px;background:none;color:var(--bt-ink);font:inherit;font-size:13px;text-align:right;outline:none;transition:background-color .14s ease,border-color .14s ease,box-shadow .14s ease}
 .bt-bs-input:hover{background:var(--bt-hover)}
-.bt-bs-input:focus{background:var(--bt-main);border-color:var(--bt-line-2);text-align:left}
+.bt-bs-input:focus{background:var(--bt-main);border-color:var(--bt-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--bt-accent) 22%,transparent);text-align:left}
 .bt-bs-input::placeholder{color:var(--bt-ink-3)}
 .bt-bs-stack{flex-direction:column;align-items:stretch;gap:8px}
 .bt-bs-area{flex:none;width:auto;min-height:112px;height:auto;margin:0 -6px -4px;padding:8px;line-height:19px;text-align:left;resize:vertical;background:var(--bt-hover)}
@@ -290,7 +358,7 @@ label.bt-bs-row{cursor:text}
 .bt-switch[aria-checked=true]{background:var(--bt-accent)}
 .bt-switch:disabled{opacity:.45;cursor:default}
 .bt-switch:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
-.bt-switch-knob{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:999px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2);transition:${spring(SPRING_SHAPE, 'transform')},${spring(SPRING_TAP, 'width')}}
+.bt-switch-knob{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:999px;background:var(--bt-knob);box-shadow:0 1px 2px rgba(0,0,0,.2);transition:${spring(SPRING_SHAPE, 'transform')},${spring(SPRING_TAP, 'width')}}
 .bt-switch[aria-checked=true] .bt-switch-knob{transform:translateX(16px)}
 .bt-switch:active:not(:disabled) .bt-switch-knob{width:21px}
 .bt-switch[aria-checked=true]:active:not(:disabled) .bt-switch-knob{transform:translateX(11px)}

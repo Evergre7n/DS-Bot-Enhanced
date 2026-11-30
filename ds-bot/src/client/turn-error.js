@@ -1,5 +1,6 @@
-import { createElement as h, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import { currentPart, isHiddenTurn } from './text.js'
+import { createElement as h, Fragment, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { currentPart, isBotOwnChat, isHiddenTurn, patrolInputs, contentSourceAudience, toolName } from './text.js'
+import { Bubbles, LocalAgentFailureNotice, callTree } from './cells.js'
 import { CheckIcon, CopyIcon } from './icons.js'
 import { ModelKeyCard, manageModels } from './model-menu.js'
 import { knownFailure } from './diagnostics.js'
@@ -32,6 +33,9 @@ export function failureText(code, { name, provider, status }) {
     case 'AUTH': return status === undefined
       ? t('{provider} did not accept the current API key.', { provider })
       : t('{provider} did not accept the current API key ({status}).', { provider, status })
+    case 'CONTENT_POLICY': return status === undefined
+      ? t('{provider} blocked this request with its content filter. The API key is not the problem; edit the input or start a new chat.', { provider })
+      : t('{provider} blocked this request with its content filter ({status}). The API key is not the problem; edit the input or start a new chat.', { provider, status })
     case 'QUOTA': return status === undefined
       ? t('{provider} is out of balance or quota.', { provider })
       : t('{provider} is out of balance or quota ({status}).', { provider, status })
@@ -39,11 +43,12 @@ export function failureText(code, { name, provider, status }) {
     case 'ACCOUNT_SIGN_IN_REQUIRED':
     case 'ACCOUNT_SIGNED_OUT':
     case 'ACCOUNT_TOKEN_INVALID': return t('The DeepSeek account sign-in has expired.')
-    case 'TRANSPORT':
-    case 'TIMEOUT': return t('Could not reach the model service.')
+    case 'TRANSPORT': return t('Could not reach the model service.')
+    case 'TIMEOUT': return t('The model took too long to answer.')
     case 'RATE_LIMIT': return t('Too many requests. Wait a moment, then try again.')
     case 'SERVER': return t('The model service failed.')
     case 'INTERRUPTED': return t('DeepSeek Harness stopped before this turn finished.')
+    case 'MODEL_SWITCH_COMPACTION_FAILED': return t('The conversation could not be compacted for this model. Try again or choose another model.')
     default: return knownFailure(code) ?? t('This turn failed.')
   }
 }
@@ -58,16 +63,20 @@ export function fixesFor(code, { canSignIn, official, topUp, onAccount = false }
     case 'MISSING_CREDENTIAL': return ['key', canSignIn ? 'sign-in' : null, 'model'].filter(Boolean)
     case 'INVALID_CREDENTIAL': return ['rekey', 'model']
     case 'AUTH': return ['rekey', canSignIn ? 'use-account' : null, 'model'].filter(Boolean)
+    // A content audit is about the input, not the credentials; no key action helps.
+    case 'CONTENT_POLICY': return []
     case 'QUOTA': return official ? ['top-up'] : []
     case 'ACCOUNT_QUOTA': return topUp ? ['top-up'] : []
+    case 'MODEL_SWITCH_COMPACTION_FAILED': return ['model', 'model-settings']
     default: return []
   }
 }
 
-export const retryShown = (code, blocked) => !CREDENTIAL_CODES.has(code) || blocked === undefined
+export const retryShown = (code, blocked) => code !== 'DIRECT_RECOVERY_REVIEW_REQUIRED' && (!CREDENTIAL_CODES.has(code) || blocked === undefined)
 
 const FIX_LABELS = {
   key: () => t('Enter API key'),
+  'model-settings': () => t('Open model settings'),
   rekey: () => t('Enter the key again'),
   'sign-in': signedIn => (signedIn ? t('Use the DeepSeek account') : t('Sign in with a DeepSeek account')),
   'use-account': () => t('Use a DeepSeek account instead'),
@@ -119,8 +128,10 @@ const providerName = (roster, provider) => (provider === undefined
 export function failureFacts(data, blocked) {
   const facts = []
   if (data.code) facts.push(['Code', t('Code'), data.code])
-  if (blocked?.status !== undefined) facts.push(['HTTP status', t('HTTP status'), String(blocked.status)])
-  if (blocked?.requestId) facts.push(['Request ID', t('Request ID'), blocked.requestId])
+  const status = data.status ?? blocked?.status
+  if (status !== undefined) facts.push(['HTTP status', t('HTTP status'), String(status)])
+  const requestId = data.requestId ?? blocked?.requestId
+  if (requestId) facts.push(['Request ID', t('Request ID'), requestId])
   // DSH already blanks an AUTH message; it never shows here either way.
   if (data.code !== 'AUTH' && data.message) facts.push(['Message', t('Provider message'), data.message])
   return facts
@@ -139,12 +150,69 @@ function TechnicalDetails({ facts }) {
     h('button', { type: 'button', className: 'bt-mini bt-fail-copy', onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon), copied ? t('Copied') : t('Copy')))
 }
 
-export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
+function fileReadReceipt(call) {
+  const meta = call.meta
+  return toolName(call) === 'read' && call.kind === 'tool-result' && call.call != null && !call.isError
+    && typeof meta?.path === 'string' && Number.isSafeInteger(meta.offset)
+    && Array.isArray(meta.lines) && Number.isSafeInteger(meta.totalLines)
+}
+
+export function failureToolReceipts(rows) {
+  const calls = new Map()
+  for (const row of rows ?? []) {
+    if (!row?.root) continue
+    for (const call of callTree(row.root)) {
+      if (!call.callId || call.phase === 'preparing') continue
+      const previous = calls.get(call.callId)
+      if (!previous || previous.kind !== 'tool-result' || call.kind === 'tool-result') calls.set(call.callId, call)
+    }
+  }
+  return [...calls.values()].map((call) => {
+    const result = call.kind === 'tool-result'
+    const beforeDispatch = result && call.isError && call.error?.code === 'ABORTED_BEFORE_DISPATCH'
+    const readOnly = fileReadReceipt(call)
+    let label
+    if (beforeDispatch) label = t('Cancelled before the tool ran')
+    else if (readOnly) label = t('Read result recorded')
+    else if (!result) label = t('No tool result recorded; effect unverified')
+    else if (call.isError) label = t('Tool error recorded; effect unverified')
+    else label = t('Tool result recorded')
+    return { id: call.callId, name: toolName(call), seq: Number.isSafeInteger(call.seq) ? call.seq : undefined, label, needsReview: !beforeDispatch && !readOnly }
+  })
+}
+
+function RecordedToolResults({ receipts }) {
+  if (receipts.length === 0) return null
+  return h('details', { className: 'bt-fail-tech', 'data-tool-receipts': '' },
+    h('summary', null, t('Recorded tool results')),
+    h('dl', null, receipts.map(receipt => [
+      h('dt', { key: `${receipt.id}:tool` }, receipt.name ?? ''),
+      h('dd', { key: `${receipt.id}:result`, 'data-tool-call-id': receipt.id }, receipt.label, ' · ', receipt.id, receipt.seq === undefined ? null : ` · #${receipt.seq}`),
+    ])))
+}
+
+export function FailureCell({ node, sessionId, useRoster, useTurnClock, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, actions }) {
   const roster = useRoster(value => value)
-  const data = node?.data ?? {}
+  const failRow = node?.data ?? {}
   const bot = roster.byId?.[sessionId]
+  // The host corrects a failure DSH classified from the status alone (a 403 content
+  // audit arrives as AUTH) and keeps the upstream message and request id. Its record
+  // for this part and turn wins over the row's for the copy and Technical details.
+  const host = bot?.failures?.[sessionId]
+  const data = host !== undefined && host.turn === failRow.turn ? { ...failRow, ...host } : failRow
+  const turn = data.turn
+  const tools = useTurnTools?.(String(turn))
+  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering)
+  const hasAudienceSources = typeof useTurnTrigger === 'function'
+  const own = !isHiddenTurn(roster, sessionId, turn) && (!hasAudienceSources || contentSourceAudience(sessionId, inputs, turn, Infinity, actions) === 'public')
+  const showReceipts = isBotOwnChat(roster, sessionId) || own
+  const continued = inputs.some(input => input.source?.kind === 'dsbot-continuation')
+  const earlier = own && continued ? actions.failedTurnHistory?.(sessionId, turn, inputs) : []
+  const toolRows = [...(earlier ?? []), ...(tools ?? [])]
+  const receipts = showReceipts ? failureToolReceipts(toolRows) : []
+  const needsReview = showReceipts && (receipts.some(receipt => receipt.needsReview) || (own && continued && earlier == null) || tools === undefined)
   // A later turn, or a later part of the Bot's chat, has moved past this failure.
-  const later = useTurnClock(state => Object.keys(state[sessionId] ?? {}).some(turn => Number(turn) > data.turn))
+  const later = useTurnClock(state => Object.keys(state[sessionId] ?? {}).some(key => Number(key) > data.turn))
   const account = useAccountView(actions)
   const signedIn = account?.status === 'credential-stored'
   const topUp = topUpOf(account)
@@ -153,9 +221,50 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
   const [error, setError] = useState('')
   // A sign-in started here to leave a failing key route, with the model the Bot was on.
   const [joining, setJoining] = useState(null)
+  const [review, setReview] = useState('checking')
+  const [reviewRevision, setReviewRevision] = useState(0)
+  const [loadedDirectNotice, setDirectNotice] = useState(null)
+  const directEligible = own && data.code === 'DIRECT_VISIBLE_REPLY_MISSING' && Number.isSafeInteger(turn)
+  const localFailureEligible = Number.isSafeInteger(turn) && [
+    'LOCAL_AGENT_PERMISSION', 'MINIMAX_PLAN_REVIEW_RESTRICTED', 'MINIMAX_QUESTION_UNAVAILABLE',
+    'MINIMAX_QUESTION_INTERRUPTED', 'MINIMAX_QUESTION_CANCELLED', 'MINIMAX_QUESTION_CONTINUATION_UNCONFIRMED',
+  ].includes(data.code)
+  useEffect(() => {
+    setDirectNotice(null)
+    if ((!directEligible && !localFailureEligible) || typeof actions.directReplyNotice !== 'function') return undefined
+    let active = true
+    void actions.directReplyNotice(sessionId, turn).then((notice) => {
+      if (active) setDirectNotice(notice)
+    }, () => {})
+    return () => { active = false }
+  }, [actions, directEligible, localFailureEligible, sessionId, turn, data.seq])
+  const reviewEvent = `ds-bot:recovery-review-changed:${sessionId}`
+  const recoveryCard = data.code === 'DIRECT_RECOVERY_REVIEW_REQUIRED' && bot !== undefined && currentPart(bot) === sessionId
+  useEffect(() => {
+    if (!recoveryCard || typeof actions.cancelRecovery !== 'function') return undefined
+    let active = true
+    const refresh = () => setReviewRevision(previous => previous + 1)
+    window.addEventListener(reviewEvent, refresh)
+    void actions.cancelRecovery(bot.id, sessionId, data.turn, true).then(
+      (result) => { if (active) setReview(result?.state ?? 'unavailable') },
+      () => { if (active) setReview('unavailable') },
+    )
+    return () => { active = false; window.removeEventListener(reviewEvent, refresh) }
+  }, [recoveryCard, bot?.id, sessionId, data.turn, reviewRevision])
+  const cancelReview = () => {
+    setReview('busy'); setError('')
+    void actions.cancelRecovery(bot.id, sessionId, data.turn).then((result) => {
+      setReview(result?.state === 'busy' ? 'held' : result?.state ?? 'unavailable')
+      if (result?.state === 'cancelled') window.dispatchEvent(new Event(reviewEvent))
+      else setError(t('Could not cancel this old task. It may be busy or already changed.'))
+    }, (failure) => {
+      setReview('held')
+      setError(hostText(failure?.message ?? String(failure)))
+    })
+  }
   const blocked = bot?.blocked?.code === data.code ? bot.blocked : undefined
-  const provider = blocked?.provider ?? providerOf(bot, roster)
-  const text = failureText(data.code, { name: bot?.name ?? t('This Bot'), provider: providerName(roster, provider), status: blocked?.status })
+  const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster)
+  const text = failureText(data.code, { name: bot?.name ?? t('This Bot'), provider: providerName(roster, provider), status: data.status ?? blocked?.status })
   const facts = failureFacts(data, blocked)
   const current = bot !== undefined && currentPart(bot) === sessionId && !later
   // The key route never takes the account's credential, so a sign-in alone leaves the Bot
@@ -180,9 +289,50 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
     const timer = setTimeout(() => { setJoining(null); actions.showDetails?.(sessionId) }, ACCOUNT_MODELS_WAIT_MS)
     return () => clearTimeout(timer)
   }, [joining, signedIn, listed])
+  const toolResults = h(RecordedToolResults, { receipts })
   const settled = () => h('div', { className: 'bt-fail', 'data-settled': '', role: 'status' },
     h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)),
+    toolResults,
     h(TechnicalDetails, { facts }))
+  if (localFailureEligible && loadedDirectNotice?.sessionId === sessionId && loadedDirectNotice.turn === turn
+    && (loadedDirectNotice.kind === 'minimax-native-failure' || (data.code === 'LOCAL_AGENT_PERMISSION' && loadedDirectNotice.kind === 'local-agent-permission-failure'))
+    && loadedDirectNotice.failureCode === data.code
+    && loadedDirectNotice.terminalSeq === data.seq && typeof loadedDirectNotice.originalInputId === 'string'
+    && typeof loadedDirectNotice.text === 'string') {
+    const notice = h(LocalAgentFailureNotice, { row: loadedDirectNotice })
+    const texts = loadedDirectNotice.ordinaryAttemptTexts
+    if (loadedDirectNotice.kind === 'minimax-native-failure'
+      && data.code === 'MINIMAX_QUESTION_CONTINUATION_UNCONFIRMED'
+      && Array.isArray(texts) && texts.length > 0
+      && texts.every(line => typeof line === 'string' && line.trim() !== '')) {
+      return h(Fragment, null, h(Bubbles, { texts, roster, selfId: bot?.id, actions }), notice)
+    }
+    return notice
+  }
+  if (directEligible && loadedDirectNotice?.sessionId === sessionId && loadedDirectNotice.turn === turn
+    && typeof loadedDirectNotice.originalInputId === 'string' && typeof loadedDirectNotice.text === 'string') {
+    return h('div', {
+      className: 'bt-fail', role: 'status', 'data-settled': '',
+      'data-direct-empty-reply-notice': '', 'data-original-input-id': loadedDirectNotice.originalInputId,
+      'data-terminal-seq': loadedDirectNotice.terminalSeq,
+    }, h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-text' }, loadedDirectNotice.text)))
+  }
+  if (recoveryCard) {
+    return h('div', { className: 'bt-fail', role: 'status', 'data-recovery-review': review, 'data-recovery-review-turn': data.turn },
+      h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-text' }, text)),
+      review === 'cancelled' ? h('div', { className: 'bt-fail-text' }, t('Old task cancelled. Recorded results are kept.')) : null,
+      review === 'held' || review === 'busy' ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: review === 'busy', onClick: cancelReview }, t('Cancel old task')) : null,
+      error ? h('div', { className: 'bt-fail-error', role: 'alert' }, error) : null,
+      toolResults,
+      h(TechnicalDetails, { facts }))
+  }
+  if (needsReview) {
+    return h('div', { className: 'bt-fail', role: 'status', 'data-effect-review': '' },
+      h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)),
+      h('div', { className: 'bt-fail-text' }, t('Final reply unavailable. Review the recorded tool results and verify any changes before continuing.')),
+      toolResults,
+      h(TechnicalDetails, { facts }))
+  }
   if (!current) return settled()
   const official = provider === OFFICIAL
   const canSignIn = typeof actions.signIn === 'function' && actions.canSignIn?.() === true
@@ -200,6 +350,7 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
     'use-account': viaAccount,
     'sign-in-again': () => actions.signIn(),
     model: actions.showDetails ? () => actions.showDetails(sessionId) : undefined,
+    'model-settings': manageModels(actions),
   }
   const fixes = fixesFor(data.code, { canSignIn, official, topUp: topUp !== undefined, onAccount: provider === ACCOUNT }).filter(fix => fix === 'top-up' || runs[fix] !== undefined)
   // A turn another Bot asked for answers that Bot, which was already told it failed.
@@ -233,6 +384,7 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
     h('div', { className: 'bt-fail-actions' }, row),
     keying && keyHere ? h(ModelKeyCard, { model: { provider, providerName: providerName(roster, provider) }, actions, onSaved: () => setKeying(false) }) : null,
     error ? h('div', { className: 'bt-fail-error', role: 'alert' }, error) : null,
+    toolResults,
     h(TechnicalDetails, { facts }))
 }
 

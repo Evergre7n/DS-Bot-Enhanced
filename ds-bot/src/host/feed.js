@@ -4,6 +4,10 @@
 //   live      work changed without a new revision: ask for `state` again
 //   message   a new entry of a Bot's own chat, as the `chat` endpoint returns it
 //   stream    the reply a Bot is writing: a start, its text as it comes, an end
+//   notice    something a client that is not looking should hear about (mobile.js)
+//   room      a group chat changed: ask for `room-chat` again
+// `hello` carries the team's revision and, for the mobile API, its version and the
+// latest notice, so a client that reconnects knows what it missed.
 import { ROUTE } from './constants.js'
 
 export const FEED_ROUTE = `${ROUTE}/feed`
@@ -28,31 +32,51 @@ export function install(rt) {
     try { controller.enqueue(chunk) } catch { clients.delete(controller) }
   }
   const publish = (event, data) => {
+    for (const tap of taps) {
+      try { tap(event, data) } catch { /* taps are isolated from the feed */ }
+    }
+    if (clients.size === 0) return
     const chunk = encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
     for (const controller of clients) send(controller, chunk)
   }
 
+  const feedHello = () => ({ revision: state.revision, ...(rt.noticeCursor ? { api: rt.apiVersion, ...rt.noticeCursor() } : {}) })
+
+  // Non-SSE listeners (the phone link) get every event through a tap; a tap is
+  // isolated so a slow or throwing listener never hurts SSE clients.
+  const taps = new Set()
+  rt.feedTap = (listener) => { taps.add(listener); return () => taps.delete(listener) }
+  // Remote subscribers (such as `dsBot/feed`) open at `hello` and then track every live event.
+  rt.subscribeFeed = (listener) => {
+    const untap = rt.feedTap(listener)
+    try { listener('hello', feedHello()) } catch { /* isolate subscriber errors */ }
+    return untap
+  }
+  const listening = () => clients.size > 0 || taps.size > 0
   const offSaved = rt.onSaved(() => {
-    if (clients.size > 0) publish('revision', { revision: state.revision })
+    if (listening()) publish('revision', { revision: state.revision })
   })
+  rt.publishFeed = (event, data) => {
+    if (listening()) publish(event, data)
+  }
 
   let liveTimer
   const live = () => {
-    if (clients.size === 0 || liveTimer !== undefined) return
+    if (!listening() || liveTimer !== undefined) return
     liveTimer = setTimeout(() => {
       liveTimer = undefined
       publish('live', {})
     }, LIVE_DELAY_MS)
   }
   ctx.on('agent/status', ({ agent }) => {
-    if (rt.selfOf(agent.id) !== undefined) live()
+    if (rt.selfOf(agent.id) !== undefined || rt.agentOf?.(agent.id) !== undefined) live()
   })
 
   ctx.on('session/event', (session, event) => {
-    if (clients.size === 0) return
+    if (!listening()) return
     const botId = rt.chatOwners.get(session.id)
-    if (botId === undefined) return
-    for (const item of rt.displayItems(session.id, [event])) publish('message', { botId, sessionId: session.id, item })
+    if (botId === undefined || rt.taskOwners?.has(session.id)) return
+    for (const item of rt.displayItems(session.id, [event], session)) if (item.kind !== 'patrol') publish('message', { botId, sessionId: session.id, item })
     if (event.type === 'tool/call') live()
   })
 
@@ -62,13 +86,22 @@ export function install(rt) {
   ctx.on('agent/assistant-stream', ({ agent, frame }) => {
     if (frame.type === 'start') {
       const botId = rt.chatOwners.get(agent.id)
-      if (clients.size === 0 || botId === undefined || (state.exchangeTurns[agent.id] ?? []).includes(frame.turn)) return
-      writing.set(frame.attemptId, { botId, sessionId: agent.id })
+      if (!listening() || botId === undefined || rt.taskOwners?.has(agent.id) || rt.publicStreamTurn(agent.id, agent.session, frame.turn) !== true) return
+      writing.set(frame.attemptId, { turn: frame.turn, seq: agent.session?.seq, target: { botId, sessionId: agent.id } })
       publish('stream', { botId, sessionId: agent.id, attemptId: frame.attemptId, phase: 'start' })
       return
     }
-    const target = writing.get(frame.attemptId)
-    if (target === undefined) return
+    const entry = writing.get(frame.attemptId)
+    if (entry === undefined) return
+    const { target } = entry
+    if (frame.type !== 'end' && (entry.seq === undefined || entry.seq !== agent.session?.seq)) {
+      if (!rt.publicStreamTurn(agent.id, agent.session, entry.turn)) {
+        writing.delete(frame.attemptId)
+        publish('stream', { ...target, attemptId: frame.attemptId, phase: 'end' })
+        return
+      }
+      entry.seq = agent.session?.seq
+    }
     if (frame.type === 'chunk' && frame.chunk?.type === 'text-delta') publish('stream', { ...target, attemptId: frame.attemptId, text: frame.chunk.text })
     else if (frame.type === 'end') {
       writing.delete(frame.attemptId)
@@ -83,7 +116,7 @@ export function install(rt) {
   const leave = (controller) => {
     clients.delete(controller)
     requests.delete(controller)
-    if (clients.size === 0) writing.clear()
+    if (!listening()) writing.clear()
     try { controller.close() } catch { /* already closed or errored */ }
   }
 
@@ -97,7 +130,7 @@ export function install(rt) {
         start(own) {
           controller = own
           clients.add(own)
-          send(own, encoder.encode(`event: hello\ndata: ${JSON.stringify({ revision: state.revision })}\n\n`))
+          send(own, encoder.encode(`event: hello\ndata: ${JSON.stringify(feedHello())}\n\n`))
         },
         cancel() { leave(controller) },
       })

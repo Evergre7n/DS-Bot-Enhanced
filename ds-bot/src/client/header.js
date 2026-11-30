@@ -1,14 +1,18 @@
-import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { currentPart, latestMemoryChange } from './text.js'
-import { ArrowUpIcon, CloseIcon, ArrowDownIcon, GoalIcon, MemoryIcon } from './icons.js'
+import { ArrowUpIcon, CloseIcon, ArrowDownIcon, GoalIcon, LayersIcon, MemoryIcon, SearchIcon } from './icons.js'
+import { stepsExpanded } from './themes.js'
 import { botState, BotAvatar, RoomAvatar } from './mark.js'
 import { AgentBadge } from './agent-badge.js'
 import { ActivityIndicator } from './activity-row.js'
-import { clockLabel, openingTurn, unseenSince } from './cells.js'
+import { clockLabel, newDividerIn, openingTurn, unseenSince } from './cells.js'
 import { GoalIsland, goalView } from './goal.js'
+import { ApprovalIslandPod, roomApprovals } from './member-status.js'
+import { TaskIslandPod, isActiveTask, tasksForChat } from './bot-tasks.js'
 import { viewBottom } from './motion.js'
 import { t } from './i18n.js'
+import { queryActiveDeck } from './ram-deck.js'
 
 // -------------------------------------------------------------------------
 // Conversation header
@@ -45,12 +49,26 @@ function MemoryNotice({ shown }) {
     h('span', { className: 'bt-pill-mem-in', ref: inner }, h('span', { className: 'bt-pill-mem-ico' }, h(MemoryIcon)), label))
 }
 
-export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useStore, useConversationViews, selectView, actions }) {
+const subscribeActiveMainSource = (listener) => {
+  const src = globalThis.__DS_BOT_ACTIVE_MAIN_SOURCE__
+  return src && typeof src.subscribe === 'function' ? src.subscribe(listener) : () => {}
+}
+const readActiveMainSourceKey = () => globalThis.__DS_BOT_ACTIVE_MAIN_SOURCE__?.getSnapshot?.()?.key
+
+export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useComputer, useStore, useConversationViews, selectView, actions, PendingLearning }) {
+  const headRef = useRef(null)
   const roster = useRoster(value => value)
   const selectedView = useStore?.(state => state.view)
   const away = useConversationViews?.(views => views.some(view => view.id === selectedView && view.id !== 'chat')) === true
     && typeof selectView === 'function'
   const title = useSessions(list => list.byId[sessionId]?.displayTitle ?? list.byId[sessionId]?.title ?? '')
+  const directMainId = useSyncExternalStore(subscribeActiveMainSource, readActiveMainSourceKey, readActiveMainSourceKey)
+  const listMainId = useSessions ? useSessions((list) => {
+    const byId = list?.byId ?? {}
+    return Object.values(byId).find(s => (s?.retainedBy?.mainView ?? 0) > 0)?.id
+  }) : undefined
+  const resolvedMainId = directMainId ?? listMainId
+  const isActiveMain = resolvedMainId === undefined ? true : resolvedMainId === sessionId
   const firstTurns = useSessions((list) => {
     const outline = list.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list.byId[sessionId]?.projectionValues?.turnOutline
     return Array.isArray(outline) ? outline.slice(0, 8).map(entry => entry.turn).join(',') : ''
@@ -64,11 +82,18 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     return first && !unseenSince(visit, first.start) ? clockLabel(first.start) : ''
   })
   useEffect(() => {
+    const slotRoot = headRef.current?.closest?.('[data-dsbot-deck-slot],[class*="_root"]')
+    if (slotRoot?.style) {
+      if (opening) slotRoot.style.setProperty('--bt-first-sep', JSON.stringify(opening))
+      else slotRoot.style.removeProperty('--bt-first-sep')
+    }
+    if (!isActiveMain) return undefined
     if (opening) document.body.style.setProperty('--bt-first-sep', JSON.stringify(opening))
     else document.body.style.removeProperty('--bt-first-sep')
     return () => document.body.style.removeProperty('--bt-first-sep')
-  }, [opening])
+  }, [opening, isActiveMain])
   const running = useSessionStatus(map => map.get(sessionId)?.running === true)
+  useEffect(() => { if (!running) actions.clearLive?.(sessionId) }, [running, sessionId])
   const owner = roster.byId[sessionId]?.id ?? sessionId
   const doing = useActivity(map => map[owner])
   const bot = roster.byId[sessionId]
@@ -79,10 +104,27 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   // folder changes, so the two differ for every group whose folder was changed.
   const goalCompose = useUi(state => room !== undefined && state.goalCompose === room.id)
   const goalOpen = useUi(state => room !== undefined && state.goalOpen === room.id)
-  // The island's live faces: who is at work in this group right now. Non-group
-  // chats subscribe to a constant so their header does not redraw on work.
-  const roomWorkKey = useWork?.(work => (room ? JSON.stringify(work.rooms?.[sessionId] ?? []) : '')) ?? '[]'
+  const approvalTargetId = room?.id ?? bot?.id
+  const approvalOpen = useUi(state => approvalTargetId !== undefined && state.approvalOpen === approvalTargetId)
+  const taskDeckState = useUi(state => (approvalTargetId !== undefined && state.taskDeck?.targetId === approvalTargetId ? state.taskDeck : null))
+  const taskDeckOpen = taskDeckState !== null
+  const chatTasks = !away ? tasksForChat({ bot, room, roster }) : []
+  const activeTasks = chatTasks.filter(isActiveTask)
+  // The island's live faces and pending approvals: non-group chats subscribe only
+  // to their own Bot's background-task approvals so unrelated group work does not redraw them.
+  const roomWorkKey = useWork?.(work => (room ? JSON.stringify(work.rooms?.[room.id] ?? []) : '')) ?? '[]'
   const roomWork = room ? JSON.parse(roomWorkKey || '[]') : []
+  const workApprovalsKey = useWork?.(work => (room
+    ? JSON.stringify((work.approvals ?? []).filter(entry => entry.roomId === room.id))
+    : bot
+      ? JSON.stringify((work.approvals ?? []).filter(entry => entry.botId === bot.id && entry.taskId !== undefined && entry.answerable !== false))
+      : '')) ?? '[]'
+  const computerAsksKey = useComputer?.(comp => (room ? JSON.stringify(Object.values(comp?.asks ?? {}).filter(ask => ask.roomId === room.id)) : '')) ?? '[]'
+  const approvals = room
+    ? roomApprovals(room, { approvals: JSON.parse(workApprovalsKey || '[]') }, { asks: JSON.parse(computerAsksKey || '[]') }, roster)
+    : bot
+      ? JSON.parse(workApprovalsKey || '[]').map(entry => ({ kind: 'tool', id: entry.id, bot, approval: entry, at: entry.at ?? 0 }))
+      : []
   const view = goal ? goalView(goal, { roster, roomWork }) : null
   const goalShown = room !== undefined && !away && goal !== undefined
   const detailsOpen = useUi(state => state.details === sessionId)
@@ -93,31 +135,75 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   // While the notice shows, the pill opens the memory that changed: a Bot's, or the group's.
   const changed = useNews(map => latestMemoryChange(map, memoryIds))
   // The composer placeholder is not localizable per Session, so CSS reads it from here.
+  // Write both to this slot's own container (100% immune to cross-slot bleed) AND to document.body when active.
   useEffect(() => {
-    document.body.style.setProperty('--bt-placeholder', JSON.stringify(name ? t('Message {name}', { name }) : t('Message')))
-  }, [name, t('Message')])
+    const phVal = JSON.stringify(name ? t('Message {name}', { name }) : t('Message'))
+    const slotRoot = headRef.current?.closest?.('[data-dsbot-deck-slot],[class*="_root"]')
+    if (slotRoot?.style) slotRoot.style.setProperty('--bt-placeholder', phVal)
+    if (!isActiveMain) return undefined
+    document.body.style.setProperty('--bt-placeholder', phVal)
+    return undefined
+  }, [name, t('Message'), isActiveMain])
   // The unread label under a pending steering bubble reads its text from here.
   useEffect(() => {
-    document.body.style.setProperty('--bt-steer-unread', JSON.stringify(t('Not read yet')))
-  }, [t('Not read yet')])
+    const unreadVal = JSON.stringify(t('Not read yet'))
+    const slotRoot = headRef.current?.closest?.('[data-dsbot-deck-slot],[class*="_root"]')
+    if (slotRoot?.style) slotRoot.style.setProperty('--bt-steer-unread', unreadVal)
+    if (!isActiveMain) return undefined
+    document.body.style.setProperty('--bt-steer-unread', unreadVal)
+    return undefined
+  }, [t('Not read yet'), isActiveMain])
   useEffect(() => {
+    if (!isActiveMain) return undefined
     actions.beginVisit(sessionId)
     return () => actions.endVisit(sessionId)
-  }, [sessionId])
+  }, [sessionId, isActiveMain])
+  // Stands in for DSH's header: a terminal this Session's Agent starts gets its tab.
+  useEffect(() => {
+    if (!isActiveMain) return undefined
+    return actions.watchAgentTerminals?.(sessionId)
+  }, [sessionId, isActiveMain])
   // Group chats have no voice mode, so the composer CSS needs to know the Session kind.
   useEffect(() => {
+    const slotRoot = headRef.current?.closest?.('[data-dsbot-deck-slot],[class*="_root"]')
+    if (slotRoot?.dataset) {
+      if (room) slotRoot.dataset.btRoom = ''
+      else delete slotRoot.dataset.btRoom
+    }
+    if (!isActiveMain) return undefined
     if (room) document.body.dataset.btRoom = ''
     else delete document.body.dataset.btRoom
     return () => { delete document.body.dataset.btRoom }
-  }, [Boolean(room)])
+  }, [Boolean(room), isActiveMain])
   const memoryNotice = !away && notice && changed !== null && roster.memory !== false
   const showGoal = room !== undefined && !away && (goal !== undefined || goalCompose)
-  // The goal island pads the transcript so its pod does not cover the first message.
+  const showTasks = approvalTargetId !== undefined && !away && activeTasks.length > 0
+  // When active background tasks are shown, TaskIslandPod + TaskFocusOverlay already
+  // surface every pending approval for this chat in one unified deck (no double bars).
+  const showApprovals = approvalTargetId !== undefined && !away && approvals.length > 0 && !showTasks
+  const showIsland = showGoal || showApprovals || showTasks
+  // Once the last approval is answered, reset approvalOpen so future approvals
+  // appear as a compact bar rather than popping straight into a 560px panel.
   useEffect(() => {
-    if (showGoal) document.body.dataset.btGoal = ''
+    if (approvalOpen && !showApprovals) actions.closeApproval?.()
+  }, [approvalOpen, showApprovals])
+  useEffect(() => {
+    if (taskDeckOpen && !showTasks) actions.closeTaskDeck?.()
+  }, [taskDeckOpen, showTasks])
+  const taskHoverReveal = showTasks && !showGoal && !showApprovals
+  const podRows = (showGoal ? 1 : 0) + (showApprovals ? 1 : 0) + (showTasks && !taskHoverReveal ? 1 : 0)
+  // The island pads the transcript so its pod does not cover the first message.
+  useEffect(() => {
+    const slotRoot = headRef.current?.closest?.('[data-dsbot-deck-slot],[class*="_root"]')
+    if (slotRoot?.dataset) {
+      if (podRows > 0) slotRoot.dataset.btGoal = podRows > 1 ? '2' : ''
+      else delete slotRoot.dataset.btGoal
+    }
+    if (!isActiveMain) return undefined
+    if (podRows > 0) document.body.dataset.btGoal = podRows > 1 ? '2' : ''
     else delete document.body.dataset.btGoal
     return () => { delete document.body.dataset.btGoal }
-  }, [showGoal])
+  }, [podRows, isActiveMain])
   const pill = h('button', {
     type: 'button', className: 'bt-pill', 'aria-expanded': away ? undefined : detailsOpen, 'data-memory': memoryNotice ? 'updated' : undefined,
     'aria-label': away ? t('Back to chat') : memoryNotice ? t('Memory updated. Open {name}\'s memory', { name: roster.byId[changed]?.name ?? name }) : t('View conversation details'),
@@ -134,11 +220,61 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     goalShown && view?.number !== undefined ? h('span', { className: 'bt-pill-count' }, `${view.number}/${view.count}`) : null,
     h(MemoryNotice, { shown: memoryNotice }),
     h('span', { className: 'bt-pill-go', 'aria-hidden': true }, h(GoArrow)))
-  return h('div', { className: 'bt-head' },
-    showGoal ? h(GoalIsland, { room, goal, view, open: goalOpen, composing: goalCompose, roomWork, roster, actions, pill }) : pill,
+  const approvalPod = showApprovals ? h(ApprovalIslandPod, { approvals, open: approvalOpen, room, targetId: approvalTargetId, actions }) : null
+  const taskPod = showTasks ? h(TaskIslandPod, { bot, room, roster, tasks: chatTasks, approvals, open: taskDeckOpen, focusTaskId: taskDeckState?.taskId ?? null, targetId: approvalTargetId, actions }) : null
+  const taskWaiting = Math.max(activeTasks.filter(item => item.status === 'waiting_approval').length, approvals.length)
+  const taskBadge = taskHoverReveal
+    ? h('button', {
+        type: 'button',
+        className: 'bt-island-chip',
+        'data-approval': taskWaiting > 0 || undefined,
+        'aria-label': taskWaiting > 0
+          ? t('{count} background tasks · {waiting} needs approval', { count: activeTasks.length, waiting: taskWaiting })
+          : t('{count} background tasks running', { count: activeTasks.length }),
+        onClick: () => (actions.toggleTaskDeck ? actions.toggleTaskDeck(approvalTargetId) : actions.openTaskDeck?.(approvalTargetId)),
+      },
+      h('span', { className: 'bt-island-chip-dot', 'aria-hidden': true }),
+      h('span', null, activeTasks.length))
+    : null
+  return h('div', { className: 'bt-head', ref: headRef },
+    showIsland ? h(GoalIsland, { room, goal, view, open: goalOpen, composing: goalCompose, approvalPod, approvalOpen, approvalsCount: approvals.length, taskPod, taskOpen: taskDeckOpen, taskCount: activeTasks.length, taskHoverReveal, taskBadge, roomWork, roster, actions, pill }) : pill,
+    !away && PendingLearning ? h(PendingLearning, { key: sessionId, sessionId, useRoster, actions }) : null,
     h('span', { className: 'bt-sr', role: 'status' }, memoryNotice ? t('Memory updated') : ''),
-    h(NewMessagePills, { key: sessionId, sessionId, useSessions, useUi, useTurnClock }),
-    h(ActivityIndicator, { key: `activity:${sessionId}`, sessionId, useRoster, useSessionStatus, useSession, useLive, useWork, actions }))
+    room !== undefined && !away
+      ? h('button', {
+        type: 'button', className: 'bt-icon-btn bt-head-search', 'aria-label': t('Search this group'), title: t('Search this group'),
+        onClick: () => actions.openGroupSearch(room.id),
+      }, h(SearchIcon))
+      : bot !== undefined && !away && typeof actions?.setPrefs === 'function'
+        ? h('button', {
+          type: 'button',
+          className: 'bt-icon-btn bt-head-search bt-head-steps',
+          'data-steps-toggle': '',
+          'aria-pressed': stepsExpanded(roster.prefs),
+          'aria-label': stepsExpanded(roster.prefs) ? t('Collapse work steps') : t('Expand work steps'),
+          title: stepsExpanded(roster.prefs) ? t('Collapse work steps') : t('Expand work steps'),
+          onClick: () => { void actions.setPrefs({ expandSteps: !stepsExpanded(roster.prefs) }) },
+        }, h(LayersIcon))
+        : null,
+    isActiveMain ? h(NewMessagePills, { key: sessionId, sessionId, hiddenTurns, useSessions, useUi, useTurnClock }) : null,
+    isActiveMain ? h(ActivityIndicator, { key: `activity:${sessionId}`, sessionId, useRoster, useSessionStatus, useSession, useLive, useWork, actions }) : null)
+}
+
+// The shell's Back to bottom slot comes after the transcript, so a query for it walks
+// the whole transcript, every frame, while it is absent (the user is pinned). DSH marks
+// the chat root with data-chat-following-tail exactly when it leaves the slot out, and
+// that root comes before the transcript; keeping both elements answers without a walk.
+export function pinWatch() {
+  let slot = null
+  let tail = null
+  return (scroller) => {
+    if (slot?.isConnected && scroller.contains(slot)) return [...slot.children].some(child => child.tagName === 'BUTTON')
+    if (tail?.isConnected && scroller.contains(tail) && tail.hasAttribute('data-chat-following-tail')) return false
+    tail = scroller.querySelector('[data-chat-following-tail]')
+    if (tail) return false
+    slot = scroller.querySelector('[class*="_toBottomSlot"]')
+    return slot?.querySelector(':scope>button') != null
+  }
 }
 
 // New-message pills. "N new messages ↓" takes Back to bottom's place when
@@ -150,10 +286,27 @@ function useTranscriptView() {
   useEffect(() => {
     let frame = 0
     let watched = null
+    const unpinned = pinWatch()
     const observer = new MutationObserver(() => schedule())
+    let queueWatched = null
+    const queueResize = typeof ResizeObserver === 'function' ? new ResizeObserver(() => schedule()) : null
+    const touchesLayout = (node) => node instanceof Element && (
+      node.matches('[data-queue-dock],[data-conversation-scroll],header[class*="_header"]')
+      || node.querySelector('[data-queue-dock],[data-conversation-scroll],header[class*="_header"]') !== null
+    )
+    const queueObserver = new MutationObserver((records) => {
+      for (const rec of records) {
+        if (rec.target instanceof Element && rec.target.closest('[data-chat-flow]')) continue
+        if ([...rec.addedNodes].some(touchesLayout) || [...rec.removedNodes].some(touchesLayout)) {
+          schedule()
+          break
+        }
+      }
+    })
+    queueObserver.observe(document.body, { childList: true, subtree: true })
     const measure = () => {
       frame = 0
-      const scroller = document.querySelector('[data-conversation-scroll]')
+      const scroller = queryActiveDeck('[data-conversation-scroll]')
       if (scroller !== watched) {
         observer.disconnect()
         watched = scroller
@@ -161,20 +314,30 @@ function useTranscriptView() {
       }
       if (!scroller) { setView(null); return }
       const box = scroller.getBoundingClientRect()
-      const headerBottom = document.querySelector('header[class*="_header"]')?.getBoundingClientRect().bottom ?? box.top + 50
-      const sep = scroller.querySelector('.bt-new-sep')
+      const headerBottom = queryActiveDeck('header[class*="_header"]')?.getBoundingClientRect().bottom ?? box.top + 50
+      const sep = newDividerIn(scroller)
       let divider = null
       if (sep) {
         const at = sep.getBoundingClientRect()
         divider = at.bottom <= headerBottom ? 'above' : at.top >= box.bottom ? 'below' : 'in-view'
       }
       const composer = parseFloat(getComputedStyle(scroller).getPropertyValue('--dsh-composer-height')) || 152
+      // 新消息浮标同时避让输入框与其上方的排队编辑栏。
+      const dock = queryActiveDeck('[data-queue-dock]')
+      if (dock !== queueWatched) {
+        queueResize?.disconnect()
+        queueWatched = dock
+        if (dock) queueResize?.observe(dock)
+      }
+      const queueBox = dock?.getBoundingClientRect()
+      const queueBottom = queueBox && queueBox.width > 0 && queueBox.height > 0 && queueBox.left < box.right && queueBox.right > box.left
+        ? viewBottom() - queueBox.top + 8 : 0
       const next = {
-        unpinned: scroller.querySelector('[class*="_toBottomSlot"]>button') !== null,
+        unpinned: unpinned(scroller),
         divider,
         center: Math.round(box.left + box.width / 2),
         top: Math.round(headerBottom + 8),
-        bottom: Math.round(viewBottom() - box.bottom + composer + 8),
+        bottom: Math.round(Math.max(viewBottom() - box.bottom + composer + 8, queueBottom)),
       }
       setView(prev => (prev && Object.keys(next).every(key => prev[key] === next[key]) ? prev : next))
     }
@@ -187,6 +350,8 @@ function useTranscriptView() {
     return () => {
       cancelAnimationFrame(frame)
       observer.disconnect()
+      queueObserver.disconnect()
+      queueResize?.disconnect()
       document.removeEventListener('scroll', schedule, true)
       window.removeEventListener('resize', schedule)
       window.visualViewport?.removeEventListener('resize', schedule)
@@ -196,17 +361,19 @@ function useTranscriptView() {
   return view
 }
 
-function NewMessagePills({ sessionId, useSessions, useUi, useTurnClock }) {
+function NewMessagePills({ sessionId, hiddenTurns, useSessions, useUi, useTurnClock }) {
   const replies = useSessions((list) => {
     const outline = list.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list.byId[sessionId]?.projectionValues?.turnOutline
-    return Array.isArray(outline) ? outline.reduce((count, entry) => count + (entry.response ? 1 : 0), 0) : 0
+    const hidden = new Set(hiddenTurns)
+    return Array.isArray(outline) ? outline.reduce((count, entry) => count + (entry.response && !hidden.has(entry.turn) ? 1 : 0), 0) : 0
   })
   const visit = useUi(state => state.visits?.[sessionId])
   const unread = useTurnClock((state) => {
     if (typeof visit?.seen !== 'number') return 0
     let count = 0
-    for (const entry of Object.values(state[sessionId] ?? {})) {
-      if (entry.first !== undefined && entry.first > visit.seen && entry.first <= visit.entered) count += 1
+    const hidden = new Set(hiddenTurns)
+    for (const [turn, entry] of Object.entries(state[sessionId] ?? {})) {
+      if (!hidden.has(Number(turn)) && entry.first !== undefined && entry.first > visit.seen && entry.first <= visit.entered) count += 1
     }
     return count
   })
@@ -220,7 +387,7 @@ function NewMessagePills({ sessionId, useSessions, useUi, useTurnClock }) {
   const showDown = unpinned && fresh > 0 && !release.dismissed
   const showUp = view?.divider === 'above' && !above.seen && !above.dismissed
   useEffect(() => {
-    const scroller = document.querySelector('[data-conversation-scroll]')
+    const scroller = queryActiveDeck('[data-conversation-scroll]')
     if (!scroller) return undefined
     scroller.toggleAttribute('data-bt-news', showDown)
     return () => scroller.removeAttribute('data-bt-news')
@@ -235,12 +402,15 @@ function NewMessagePills({ sessionId, useSessions, useUi, useTurnClock }) {
       onClick: (event) => { event.stopPropagation(); onDismiss() },
     }, h(CloseIcon)))
   const toLatest = () => {
-    const scroller = document.querySelector('[data-conversation-scroll]')
+    const scroller = queryActiveDeck('[data-conversation-scroll]')
     const back = scroller?.querySelector('[class*="_toBottomSlot"]>button')
     if (back) back.click()
     else scroller?.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' })
   }
-  const toDivider = () => document.querySelector('[data-conversation-scroll] .bt-new-sep')?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  const toDivider = () => {
+    const scroller = queryActiveDeck('[data-conversation-scroll]')
+    if (scroller) newDividerIn(scroller)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }
   return createPortal(h(Fragment, null,
     showUp ? pill('up', unread, { left: view.center, top: view.top }, toDivider, () => setAbove(state => ({ ...state, dismissed: true }))) : null,
     showDown ? pill('down', fresh, { left: view.center, bottom: view.bottom }, toLatest, () => setRelease(state => ({ ...state, dismissed: true }))) : null),

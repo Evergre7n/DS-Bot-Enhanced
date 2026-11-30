@@ -1,23 +1,53 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg"><img src="docs/images/logo.svg" alt="DS Bot" width="260"></picture></p>
 
-# DS Bot
+# DS Bot Enhanced
 
-English | [中文](README.zh.md)
+**7×24 Reliability Fork for 20+ Persistent Agents Across Heterogeneous API & CLI Backends**
 
-![version](https://img.shields.io/badge/version-v0.3_preview-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.1-4D6BFE) ![license](https://img.shields.io/badge/license-Apache_2.0-green)
+English | [中文](README.zh.md) · [Modifications Ledger](MODIFICATIONS.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md)
 
-DS Bot is an open-source project built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH), available as a standalone desktop app or as a DSH plugin. It turns DSH into bots that you create, talk to and work with.
+![license](https://img.shields.io/badge/license-Apache_2.0-green) ![upstream](https://img.shields.io/badge/upstream-Fei--Craft%2FDS--Bot-blue)
 
-## Sponsors
+An independently maintained Apache-2.0 fork of [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot), engineered for running **20+ persistent agents concurrently across mixed model APIs and native CLI harnesses**. It resolves cross-backend protocol edge cases, mid-stream disconnects, quota retry storms, and across-restart turn recovery, while adding multi-Main-Bot priority preemption, 30-slot instant switching, 20,000-char bidirectional private/group soul sync, and local-only diagnostics. Not affiliated with or endorsed by Fei-Craft or DeepSeek.
 
-<table>
-<tr>
-<td width="180" align="center"><a href="https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=readme&campaign_id=dsbot&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/modelgo-dark.svg"><img src="docs/images/sponsors/modelgo.svg" alt="ModelGo" width="150"></picture></a></td>
-<td>ModelGo is a reliable, high-performance, enterprise-grade AI API aggregation platform. Access leading AI models—including Claude, OpenAI, Gemini, and DeepSeek—with a single API key. Sign up now and get 40% off DeepSeek V4.1 Flash.<br>Exclusive perks for DS-Bot users: get $0.50 in credits when you sign up, earn another $2 after your first API call, and receive up to $10 in bonus credits when you top up! Try it now: <a href="https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=readme&campaign_id=dsbot&ad_group_id=readme">ModelGo Official Website</a></td>
-</tr>
-</table>
+---
 
-<h2></h2>
+## Comprehensive Enhancements & Fixes
+
+### 1. Multi-Backend Compatibility & Failover Suite
+
+- **Custom OpenAI / Anthropic Compatible Reasoning Routes**:
+  - Fixes `8,192`-token truncation in handoff notes (`parts.js`) and context-steward decisions (`steward.js`) for reasoning models without static `reasoning.efforts` metadata; raises `NOTE_MAX_TOKENS` to `16,384` (with `480k`-char input safety cap) and defaults to `reasoningEffort: 'low'`, automatically stripping unsupported parameters on fallback and salvaging completed sections on final `max-tokens`.
+  - Rescues long multi-step tool turns from transient gateway errors (`PI_AI_ERROR` upstream timeouts, `502/503/504`, `ECONNRESET`) via up to `3` exponential-backoff step retries (`5s → 12s → 25s`), plus route-level `15s → 30s → 60s` cooldowns for transient `429` rate limits.
+- **Antigravity CLI Native ACP Backend (`local-antigravity`)**:
+  - Dual-account slots (Slot A / Slot B) backed by Windows DPAPI encryption, 1-click hot-swap, and serialized `429 RESOURCE_EXHAUSTED` auto-failover (closing idle workers immediately while retiring busy workers gracefully after turn settlement, preserving stable account IDs across OAuth refreshes).
+  - Reuses verified MCP tool catalogues across deterministic session idle re-opens (preventing `LOCAL_AGENT_TOOL_CATALOGUE_UNAVAILABLE` timeouts) and maps `danger-full-access` cleanly to `accept-edits`.
+- **Cursor CLI Native ACP Backend (`local-cursor-cli`)**:
+  - Recovers mid-turn stream disconnects (`RetriableError` / `ECONNRESET`) after checking settled tool states without emitting truncated partial replies, while preserving `authInfo` and model caches in isolated preference directories.
+- **ZCode CLI Native ACP Backend (`nativeZcode`)**:
+  - Extends Windows model/thought-level negotiation timeout to `90 s` with transient retry, skips redundant `setOption` calls idempotently, and provides an optional headless bridge that masks heavy desktop LSP plugins in memory without touching `config.json` on disk.
+- **MiniMax Code CLI Native ACP Backend (`nativeMiniMax`)**:
+  - Unwraps generic `ACP_UPSTREAM_ERROR` envelopes to classify token-plan quota exhaustion (`2056`) as `LOCAL_AGENT_QUOTA`, halting tight retry loops immediately.
+- **Loopback MCP, Connectors & Across-Restart Turn Recovery**:
+  - Widens cold-start Loopback MCP catalogue windows, hardens `replaceFile` against Windows `EPERM`/`EBUSY` lock contention, resumes all interrupted Direct API & CLI turns across restarts (`resumeAll`), and applies `15–60 min` exponential backoff to unreachable external MCP connectors while mounting local stdio connectors first.
+
+### 2. Multi-Main-Bot Scheduling & Peer Routing Integrity
+
+- **Multi-Main-Bot Opt-In Queue Preemption**: Any Main Bot can pass `priority: true` per `message_bot` or `post_to_group` call to jump ahead of routine colleague messages and scheduled patrols (behind direct human input), yielding at safe step boundaries with a 3-turn anti-starvation cap.
+- **Human Turn Protection & Live Steer Fixes**: Prevents colleague `message_bot` deliveries from steering into active human public turns (protecting open `ask_user` cards and preventing colleague replies from leaking into user chat), fixes missing `REPLY_KIND` bindings on colleague/patrol steer checks, and persists `openWork` summaries across restarts.
+- **Truthful "Replied to" Banner Gating (`cells.js`)**: Eliminates duplicate/premature `Replied to <Bot>` banners on intermediate tool steps while a turn is still running or when a turn ends in error, rendering the banner once and only on the final completed reply step.
+
+### 3. 30-Slot Instant UI & Bidirectional Continuity of Soul
+
+- **Unified 30-Slot Warm RAM Deck & 8-Slot Active DOM Cap**: Keeps up to `30` team sessions warm in RAM while capping live DOM subtrees at `8`, paired with re-entrant `retain` guards, `React.memo` sidebar rows, `3 s` timestamp bucketing, GPU `::after` hover layers, `90 ms` dwell debounce, and single-RPC `earlierPage` fast-skipping over internal colleague step pages.
+- **20,000-Char Bidirectional Private ↔ Group Soul Sync (`soul-sync.js`)**: Automatically injects incremental cross-surface updates as invisible `snapshot` messages at `step === 1` (`<= 20,000` chars total, `<= 6,500` chars unclipped per message, head+tail with exact anchors above that), preserving Prefix KV Cache without cluttering chat bubbles.
+
+### 4. Local-First Privacy Gate & 7×24 Storage Hygiene
+
+- **Local-Only Diagnostic Privacy Gate**: Disables public GitHub issue submission and unsolicited bug-report skills, saving redacted diagnostic reports strictly to `<home>/logs/local-issues/`; makes update polling opt-in.
+- **Automated `state.json` & SQLite FTS5 Maintenance**: Externalizes `>512 B` segment notes to `part-notes/`, prunes orphan `works` from deleted Bots and stale receipts, slims event projections during history/usage scans, runs passive SQLite WAL checkpoints, and trims `>14`-day sealed colleague chatter above `450 MB` while preserving 100% of user `own_messages` and `.zstd` logs.
+
+---
 
 ![Say one sentence to Chief, and it sets up the bots and the group chat](docs/images/team.png)
 

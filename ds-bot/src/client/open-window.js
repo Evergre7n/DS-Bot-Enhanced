@@ -4,7 +4,7 @@
 // address to the system browser, has no blocker, and returns null even then, so it
 // gets the address itself. `close()` drops a reserved window nothing needed.
 export function reserveWindow() {
-  if (window.dshDesktop !== undefined) return { go: (url) => { window.open(url, '_blank'); return true }, close: () => {} }
+  if (window.dshDesktop !== undefined || window.dsBotApp !== undefined) return { go: (url) => { window.open(url, '_blank'); return true }, close: () => {} }
   const reserved = window.open('', '_blank')
   if (reserved !== null) reserved.opener = null
   return {

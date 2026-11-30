@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
+import { restoreReleasedV4Artifact } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { classify, levelAllows, isComputerTool } from '../src/host/computer/catalog.js'
 import { createLeases } from '../src/host/computer/leases.js'
 import { isProtectedApp } from '../src/host/computer/index.js'
@@ -36,17 +37,19 @@ function setup({ team = TEAM, services = {} } = {}) {
 
 test('the catalog classifies every provider call into observe, background, foreground', () => {
   // cua observe
-  for (const method of ['getCapabilities', 'listApps', 'findApps', 'getApp', 'listWindows', 'getState', 'screenshot', 'permissionStatus', 'applicationIcons']) {
+  for (const method of ['getCapabilities', 'listApps', 'findApps', 'getApp', 'listWindows', 'getState', 'listActions', 'screenshot', 'permissionStatus', 'applicationIcons']) {
     assert.deepEqual(classify('cua', { method }), { provider: 'cua', kind: 'observe', method })
   }
-  // cua foreground: activate, hover and the permission UI
+  // cua foreground: activate, hover, mouseMove with useSystemPointer, and the permission UI
   for (const method of ['activate', 'hover', 'requestPermission', 'openPermissionSettings']) {
     assert.equal(classify('cua', { method }).kind, 'foreground')
   }
-  // cua background input
-  for (const method of ['click', 'scroll', 'drag', 'setValue', 'selectText', 'performSecondaryAction', 'typeText', 'paste', 'pressKey', 'show', 'launchApp']) {
+  assert.equal(classify('cua', { method: 'mouseMove', params: { useSystemPointer: true } }).kind, 'foreground')
+  // cua background input (including AX-only mouseMove)
+  for (const method of ['click', 'scroll', 'drag', 'setValue', 'selectText', 'invoke', 'performAction', 'performSecondaryAction', 'typeText', 'paste', 'pressKey', 'sendKeyEvent', 'show', 'launchApp', 'mouseMove']) {
     assert.equal(classify('cua', { method }).kind, 'background')
   }
+  assert.equal(classify('cua', { method: 'mouseMove', params: { useSystemPointer: false } }).kind, 'background')
   // unknown methods fail closed to foreground
   assert.equal(classify('cua', { method: 'reboot' }).kind, 'foreground')
   assert.equal(classify('cua', {}).kind, 'foreground')
@@ -106,10 +109,12 @@ test('leases: one Bot per app, release on turn end, idle and release', async () 
 test('protected apps match by id, name and executable', () => {
   for (const app of [
     { id: 'io.github.fei2411.dsbot' },
+    { id: 'com.deepseek.harness.computer-use.dev' },
     { id: 'com.apple.systempreferences' },
     { id: 'com.apple.keychainaccess' },
     { name: 'DS Bot' },
     { name: 'DSH Computer Use' },
+    { name: 'DSH Computer Use Dev' },
     { name: 'DeepSeek Harness' },
     { name: 'Keychain Access' },
     { name: 'Credential Manager' },
@@ -242,6 +247,15 @@ test('macOS consent answerer: grants allow, the card answers, Always records, DS
   // a later ask for the same app is auto-allowed by the grant
   assert.deepEqual(await ask('w1', 'Mail'), { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] })
   assert.equal(rt.botOf('w1').computer.apps['mail']?.name, 'Mail')
+  // 0.2.2-rc.2 mouse-control consent follows the Bot's foreground level without hanging on DSH's card
+  const askMouse = sessionId => answerer({
+    agent: { id: sessionId },
+    questions: [{ id: 'cua-mouse-control', intent: { kind: 'approval', approve: 'Allow for this session', reject: 'Deny' }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+  }, async () => 'next')
+  assert.equal(await askMouse('plain'), 'next')
+  assert.deepEqual(await askMouse('w1'), { answers: [{ id: 'cua-mouse-control', selected: ['Deny'] }] })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'foreground' })
+  assert.deepEqual(await askMouse('w1'), { answers: [{ id: 'cua-mouse-control', selected: ['Allow for this session'] }] })
 })
 
 // A fake Cordis plugin mount + the registry the provider registers on.
@@ -427,6 +441,7 @@ test('Windows Bots that can operate apps are told how input really lands', async
   withProvider(ctx, services)
   await rt.load()
   await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
   await rt.computerEndpoint('provider-retry', {})
   const text = () => ctx.sections.get('computer-use:ds-bot').text({ agent: { id: 'w1' } })
   assert.match(text(), /If the text field supports set_value/)
@@ -450,6 +465,7 @@ test('the ds-bot section is empty for a non-Bot, off, or provider-not-ready agen
   const text = agent => section.text({ agent: { id: agent } })
   assert.equal(text('w1'), '')
   await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
   await rt.computerEndpoint('provider-retry', {})
   assert.match(text('w1'), /## Using the computer/)
   assert.equal(text('plain'), '')
@@ -503,7 +519,7 @@ test("one Bot's revoke leaves another Bot's handle working", async (t) => {
   const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
   const allow = async () => 'allowed'
   for (const botId of ['w1', 'm1']) {
-    rt.botOf(botId).computer = { apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
+    rt.botOf(botId).computer = { level: 'background', apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
   }
   await track({ name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'g1' },
     async () => ({ isError: false, value: { appHandle: 'hA', pid: 1, authorization: { id: 'com.apple.Notes', name: 'Notes' } } }))
@@ -618,6 +634,50 @@ test('takeover refuses the Bot and handback delivers a message with nothing the 
   const text = last.content?.[0]?.text ?? JSON.stringify(last)
   assert.match(text, /handed|back/i)
   assert.doesNotMatch(text, /typed|clicked|password/i)
+})
+
+test('handback writes a non-relay source that v4 restore accepts and earlier parts ignore', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'foreground' })
+  const followups = []
+  ctx.sessions = { flush: async () => {} }
+  rt.resolveAgent = async () => ({ followup: message => followups.push(message), session: { id: 'w1' } })
+  rt.chatOf = () => 'w1'
+  await rt.computerEndpoint('handback', { botId: 'w1' })
+  const message = followups.at(-1)
+  // Every stored message needs a producer-owned source kind, or the whole session
+  // fails to load with a SessionFormatError. Use a dedicated non-relay role so
+  // neither the chat nor earlier-part history renders a Bot-to-Bot relay line.
+  assert.deepEqual(message?.source, { kind: 'bot', role: 'handback' })
+  const at = Date.now()
+  const knownEventTypes = new Set(['turn/start', 'user/message'])
+  const artifact = (data) => ({
+    header: { version: 4, id: 'w1', createdAt: at, isSeeded: false, delegationDepth: 0 },
+    inheritedEventCount: 0,
+    events: [
+      { type: 'turn/start', seq: 0, time: at, data: { turn: 1 } },
+      { type: 'user/message', seq: 1, time: at, surfaceOp: 'append', data },
+    ],
+  })
+  assert.doesNotThrow(() => restoreReleasedV4Artifact(artifact(message), knownEventTypes))
+  const { source, ...withoutSource } = message
+  assert.throws(() => restoreReleasedV4Artifact(artifact(withoutSource), knownEventTypes), /producer-owned source kind/)
+  // Earlier-part history (partHistory) ignores the handback notice and keeps the continuation reply.
+  const items = rt.displayItems('w1', [
+    { type: 'turn/start', seq: 0, time: at, data: { turn: 1 } },
+    { type: 'user/message', seq: 1, time: at, data: message },
+    { type: 'assistant/message', seq: 2, time: at + 1, data: { turn: 1, message: { content: [{ type: 'text', text: 'Continuing now.' }] } } },
+  ])
+  assert.deepEqual(items.map(item => [item.kind, item.text ?? item.role]), [['bot', 'Continuing now.']])
+  // A handback turn is not marked as a hidden Bot-to-Bot exchange turn.
+  for (const listener of ctx.listeners.get('session/event') ?? []) {
+    await listener({ id: 'w1' }, { type: 'turn/start', time: at, data: { turn: 1 } })
+    await listener({ id: 'w1' }, { type: 'user/message', time: at, data: message })
+  }
+  assert.equal((rt.state.exchangeTurns?.w1 ?? []).includes(1), false)
 })
 
 test('Stop all stops only Bots that hold a lease, are in-flight, or are bot/waiting', async (t) => {
@@ -866,6 +926,62 @@ test('cua-driver resolves a window_id or an element token to the app, and refuse
   assert.equal(unknown.kind, 'deny')
 })
 
+test('cua-driver sessions that ended while idle are started again before the next call (#1821)', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const started = []
+  const defs = {
+    cua_driver_native__start_session: { parameters: { properties: { session: {} } }, execute: async (args) => { started.push(args); return { active: true } } },
+    cua_driver_native__list_apps: { parameters: { properties: {} } },
+    cua_driver_native__get_screen_size: { parameters: { properties: { session: {} } } },
+  }
+  ctx.tools.get = name => defs[name]
+  let now = 1_000_000
+  t.mock.method(Date, 'now', () => now)
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const allow = async () => 'allowed'
+  const call = (name, args = {}) => gate({ name, arguments: args, agent: { id: 'w1' }, callId: `c-${name}` }, allow)
+  // the first call starts the implicit session; a call right after does not
+  assert.equal(await call('cua_driver_native__list_apps'), 'allowed')
+  assert.deepEqual(started, [{}])
+  now += 60_000
+  assert.equal(await call('cua_driver_native__list_apps'), 'allowed')
+  assert.deepEqual(started, [{}])
+  // after the driver's five idle minutes the next call starts it again
+  now += 5 * 60_000
+  assert.equal(await call('cua_driver_native__list_apps'), 'allowed')
+  assert.deepEqual(started, [{}, {}])
+  // a tool that takes a session gets the Bot's label, started the same way
+  const exec = { name: 'cua_driver_native__get_screen_size', arguments: {}, agent: { id: 'w1' }, callId: 'c-size' }
+  assert.equal(await gate(exec, allow), 'allowed')
+  const label = exec.arguments.session
+  assert.match(label, /^dsbot-/)
+  assert.deepEqual(started.at(-1), { session: label })
+  // a call refused as ended starts its session again and says to call again
+  started.length = 0
+  const ended = await track({ name: 'cua_driver_native__list_apps', arguments: {}, agent: { id: 'w1' }, callId: 'c-ended' },
+    async () => ({ isError: true, content: [{ type: 'text', text: 'Error: this session has ended; call start_session explicitly to reuse its label' }], error: { message: 'this session has ended; call start_session explicitly to reuse its label' } }))
+  assert.equal(ended.isError, true)
+  assert.match(ended.content[0].text, /started it again; call the tool again/)
+  assert.deepEqual(started, [{}])
+  // a window listing for a pid not seen yet needs no consent; reading that app's
+  // elements does, and so does the whole-desktop capture. Refused calls start nothing.
+  started.length = 0
+  now += 5 * 60_000
+  assert.equal((await call('cua_driver_native__get_accessibility_tree', { pid: 99 })).kind, 'deny')
+  assert.equal((await call('cua_driver_native__get_accessibility_tree', {})).kind, 'deny')
+  const desktop = await call('cua_driver_native__get_desktop_state', {})
+  assert.equal(desktop.kind, 'deny')
+  assert.match(desktop.reason, /get_window_state/)
+  assert.deepEqual(started, [])
+  assert.equal(await call('cua_driver_native__list_windows', { pid: 99 }), 'allowed')
+  assert.deepEqual(started, [{}])
+})
+
 test('revoke clears a This time under every key, so the next call asks again', async (t) => {
   const { ctx, home, rt } = setup()
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
@@ -1019,7 +1135,7 @@ test('the Bot cursor: relative, pixel and index calls publish a point', async (t
   const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
   const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
   const allow = async () => 'allowed'
-  rt.botOf('w1').computer = { apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
+  rt.botOf('w1').computer = { level: 'background', apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
   const cua = (method, params, callId = 'c') => ({ name: 'cua', arguments: { method, params }, agent: { id: 'w1' }, callId })
   // getState records window bounds; a screenshot records that window's pixels
   await track(cua('getState', { appHandle: 'h1' }, 'g1'), async () => ({ isError: false, value: { appHandle: 'h1', focusedWindowId: 7, windows: [{ windowId: 7, pid: 42, bounds: { x: 100, y: 200, width: 300, height: 400 } }] } }))
@@ -1068,7 +1184,7 @@ test('driver cursors: session injection, refused cursor tools, one disable per s
       return { inputSchema: { properties: { session: {}, pid: {} } } }
     },
   }
-  rt.botOf('w1').computer = { apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
+  rt.botOf('w1').computer = { level: 'background', apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
   await track({ name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'list-1' }, async () => ({ windows: [{ pid: 42, name: 'Notes', path: '/Applications/Notes.app', bundleId: 'com.apple.Notes' }] }))
   // a call whose schema carries session gets a stable per-Bot session injected
   const exec = { name: 'cua_driver_native__click', arguments: { pid: 42 }, agent: { id: 'w1' }, callId: 'c1' }
@@ -1097,7 +1213,7 @@ test('cursor-wait returns fresh events, wakes on publish, and times out empty', 
   await rt.load()
   await rt.computerEndpoint('set-enabled', { enabled: true })
   await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
-  rt.botOf('w1').computer = { apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
+  rt.botOf('w1').computer = { level: 'background', apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
   const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
   const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
   const allow = async () => 'allowed'
@@ -1135,7 +1251,7 @@ test('computer-shot serves a real screenshot attachment by its mediaType', async
   await rt.load()
   await rt.computerEndpoint('set-enabled', { enabled: true })
   await rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
-  rt.botOf('w1').computer = { apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
+  rt.botOf('w1').computer = { level: 'background', apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', grantedAt: 0 } } }
   const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
   // the real provider's attachment carries mediaType, not mimeType
   await track(
@@ -1289,6 +1405,37 @@ test('cua-driver keeps the title-only window record', async (t) => {
   assert.equal(await pending, 'allowed')
 })
 
+test('a group-session computer app ask tags roomId, yields the room turn, and settles in place (#1623)', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const yielded = []
+  rt.groupOwners = new Map([['g1-w1', { roomId: 'r1', botId: 'w1' }]])
+  rt.selfOf = id => (id === 'g1-w1' ? 'w1' : id)
+  rt.isBotSession = id => id === 'w1' || id === 'g1-w1'
+  rt.yieldRoomTurn = id => yielded.push(id)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const pending = consent({
+    agent: { id: 'g1-w1', session: { id: 'g1-w1' } },
+    questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Notes' } } }],
+  }, async () => ({ answers: [] }))
+  await new Promise(resolve => setImmediate(resolve))
+  const asks = Object.values(rt.computerLive().asks)
+  assert.equal(asks.length, 1)
+  assert.equal(asks[0].roomId, 'r1')
+  assert.equal(asks[0].botId, 'w1')
+  assert.equal(asks[0].appName, 'Notes')
+  assert.equal(typeof asks[0].at, 'number')
+  assert.deepEqual(yielded, ['g1-w1'])
+  assert.equal(rt.waitsForApproval('g1-w1'), true)
+  await rt.computerEndpoint('app-answer', { id: asks[0].id, answer: 'once' })
+  const result = await pending
+  assert.deepEqual(result, { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] })
+  assert.equal(Object.keys(rt.computerLive().asks).length, 0)
+})
+
 test('cua-driver keeps a numeric element token', async (t) => {
   const { ctx, home, rt } = setup()
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
@@ -1308,4 +1455,54 @@ test('cua-driver keeps a numeric element token', async (t) => {
   assert.equal(ask.appName, 'Notes')
   await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'once' })
   assert.equal(await pending, 'allowed')
+})
+
+test('cancelApprovals denies pending group app asks, pre-aborted signals do not leak, and concurrent asks keep waitingFor until all settle (#1623)', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const yielded = []
+  rt.groupOwners = new Map([
+    ['g1-w1', { roomId: 'r1', botId: 'w1' }],
+    ['g2-w1', { roomId: 'r2', botId: 'w1' }],
+  ])
+  rt.selfOf = id => (['g1-w1', 'g2-w1'].includes(id) ? 'w1' : id)
+  rt.isBotSession = id => ['w1', 'g1-w1', 'g2-w1'].includes(id)
+  rt.yieldRoomTurn = id => yielded.push(id)
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+
+  // Pre-aborted signal denies immediately without creating a pending ask or yielding.
+  const aborted = new AbortController()
+  aborted.abort()
+  const preAborted = await consent({
+    agent: { id: 'g1-w1', session: { id: 'g1-w1' } },
+    signal: aborted.signal,
+    questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Notes' } } }],
+  }, async () => ({ answers: [] }))
+  assert.deepEqual(preAborted, { answers: [{ id: 'cua-app-access', selected: ['Deny'] }] })
+  assert.equal(Object.keys(rt.computerLive().asks).length, 0)
+  assert.deepEqual(yielded, [])
+
+  // Two concurrent asks on the same Bot across two groups: cancelling one leaves the other waiting.
+  const p1 = consent({
+    agent: { id: 'g1-w1', session: { id: 'g1-w1' } },
+    questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Notes' } } }],
+  }, async () => ({ answers: [] }))
+  const p2 = consent({
+    agent: { id: 'g2-w1', session: { id: 'g2-w1' } },
+    questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Safari' } } }],
+  }, async () => ({ answers: [] }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(Object.keys(rt.computerLive().asks).length, 2)
+  rt.cancelApprovals('g1-w1')
+  assert.deepEqual(await p1, { answers: [{ id: 'cua-app-access', selected: ['Deny'] }] })
+  assert.equal(rt.waitsForApproval('g1-w1'), false)
+  assert.equal(rt.waitsForApproval('g2-w1'), true)
+  assert.equal(rt.computerLive().bots.w1?.waitingFor, 'app-access')
+  const remaining = Object.values(rt.computerLive().asks)[0]
+  await rt.computerEndpoint('app-answer', { id: remaining.id, answer: 'once' })
+  assert.deepEqual(await p2, { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] })
+  assert.equal(rt.computerLive().bots.w1?.waitingFor, undefined)
 })

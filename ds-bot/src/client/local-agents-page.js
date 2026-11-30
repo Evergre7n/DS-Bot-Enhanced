@@ -2,35 +2,137 @@
 // ACP agents the user added. A Bot runs on one of these when the user chooses it:
 // on the Create Bot form, or later under Runs on in the Bot's settings.
 import { createElement as h, useEffect, useState } from 'react'
-import { CheckIcon, ChevronRightIcon, PlusIcon, TrashIcon } from './icons.js'
+import { AgentLogo, shortVersion } from './agent-cards.js'
+import { PlusIcon, TrashIcon } from './icons.js'
 import { call } from './api.js'
 import { t } from './i18n.js'
 
 
+export function formatAgentArgs(list) {
+  return (list ?? []).map(arg => {
+    const s = String(arg ?? '')
+    return /[\s"]/.test(s) ? `"${s.replace(/["\\]/g, '\\$&')}"` : s
+  }).join(' ')
+}
+
+export function tokenizeAgentArgs(raw) {
+  const input = String(raw ?? '')
+  const tokens = []
+  let current = ''
+  let quote = null
+  let tokenStarted = false
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]
+    if (quote !== null) {
+      if (ch === '\\' && i + 1 < input.length && (input[i + 1] === quote || input[i + 1] === '\\')) {
+        current += input[i + 1]
+        i += 1
+      } else if (ch === quote) {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      tokenStarted = true
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (tokenStarted) {
+        tokens.push(current)
+        current = ''
+        tokenStarted = false
+      }
+      continue
+    }
+    current += ch
+    tokenStarted = true
+  }
+  if (tokenStarted) tokens.push(current)
+  return tokens.filter(Boolean)
+}
+
 function AgentForm({ initial, submit, close }) {
   const [name, setName] = useState(initial?.name ?? '')
   const [command, setCommand] = useState(initial?.command ?? '')
-  const [args, setArgs] = useState((initial?.args ?? []).join(' '))
+  const [args, setArgs] = useState(formatAgentArgs(initial?.args))
   const [error, setError] = useState('')
   const save = () => {
-    const payload = { name, command, args: args.split(/\s+/).filter(Boolean) }
+    const payload = { name, command, args: tokenizeAgentArgs(args) }
     submit(payload).then(() => close()).catch(failure => setError(failure?.message ?? String(failure)))
   }
   return h('div', { className: 'bt-set-form' },
-    h('label', { className: 'bt-set-field' }, h('span', null, t('Name')), h('input', { className: 'bt-input', value: name, onChange: event => setName(event.target.value) })),
-    h('label', { className: 'bt-set-field' }, h('span', null, t('Command')), h('input', { className: 'bt-input', value: command, placeholder: 'my-agent', onChange: event => setCommand(event.target.value) })),
-    h('label', { className: 'bt-set-field' }, h('span', null, t('Arguments')), h('input', { className: 'bt-input', value: args, placeholder: 'acp', onChange: event => setArgs(event.target.value) })),
+    h('label', { className: 'bt-set-field' }, h('span', null, t('Name')), h('input', { className: 'bt-input', value: name, autoFocus: true, onChange: event => setName(event.target.value) })),
+    h('div', { className: 'bt-set-form-row' },
+      h('label', { className: 'bt-set-field' }, h('span', null, t('Command')), h('input', { className: 'bt-input bt-la-code-input', value: command, placeholder: 'my-agent', spellCheck: false, onChange: event => setCommand(event.target.value) })),
+      h('label', { className: 'bt-set-field' }, h('span', null, t('Arguments')), h('input', { className: 'bt-input bt-la-code-input', value: args, placeholder: 'acp', spellCheck: false, onChange: event => setArgs(event.target.value) }))),
     error ? h('div', { className: 'bt-error', role: 'alert' }, error) : null,
-    h('div', { className: 'bt-set-actions' },
-      h('button', { type: 'button', className: 'bt-primary', onClick: save }, t('Save')),
-      h('button', { type: 'button', className: 'bt-soft', onClick: close }, t('Cancel'))))
+    h('div', { className: 'bt-set-actions bt-set-form-foot' },
+      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: close }, t('Cancel')),
+      h('button', { type: 'button', className: 'bt-send bt-soft-sm', onClick: save }, t('Save'))))
 }
 
-// A detected agent's sign-in: the CLI owns its own login, so the button copies the
-// command it needs and says where to run it. The copy can fail (no clipboard, a
-// refused permission, an insecure page), and that has to be visible instead of
-// leaving the click unanswered (#1083).
-export function AgentSignInRow({ agent, Row }) {
+function AgyAccountSlots({ agyAccounts, onAction }) {
+  const [busySlot, setBusySlot] = useState(null)
+  if (!agyAccounts?.supported || !Array.isArray(agyAccounts.slots)) return null
+  const savedCount = agyAccounts.slots.filter(item => item.saved).length
+  const act = (endpoint, slot) => {
+    if (busySlot !== null || typeof onAction !== 'function') return
+    setBusySlot(`${endpoint}:${slot}`)
+    Promise.resolve(onAction(endpoint, { slot })).finally(() => setBusySlot(null))
+  }
+  return h('div', {
+    className: 'bt-la-agy-slots',
+    style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '8px', paddingTop: '8px', borderTop: '1px solid var(--bt-border, rgba(128,128,128,0.18))' },
+  },
+  h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' } },
+    agyAccounts.slots.map(item => h('div', {
+      key: item.slot,
+      style: {
+        display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '3px 8px', borderRadius: '6px',
+        background: item.active ? 'rgba(46, 160, 67, 0.14)' : 'rgba(128, 128, 128, 0.10)',
+        border: item.active ? '1px solid rgba(46, 160, 67, 0.4)' : '1px solid rgba(128, 128, 128, 0.18)',
+        fontSize: '12px',
+      },
+    },
+    h('strong', null, `${t('Account slot')} ${item.slot}`),
+    item.saved
+      ? h('span', { style: { opacity: 0.9 } }, item.mask || `#${item.slot}`)
+      : h('span', { style: { opacity: 0.6 } }, t('Empty slot')),
+    item.active
+      ? h('span', { style: { color: '#2ea043', fontWeight: 600 } }, t('Active slot'))
+      : null,
+    item.inCooldown
+      ? h('span', { style: { color: '#d29922' } }, t('429 cooldown'))
+      : null,
+    item.saved && !item.active && typeof onAction === 'function'
+      ? h('button', {
+        type: 'button',
+        className: 'bt-soft bt-soft-sm',
+        disabled: busySlot !== null,
+        onClick: () => act('local-agent-agy-switch-slot', item.slot),
+      }, t('Switch'))
+      : null,
+    (!item.saved || (!item.active && agyAccounts.activeSlot === null)) && agyAccounts.signedIn === true && typeof onAction === 'function'
+      ? h('button', {
+        type: 'button',
+        className: 'bt-soft bt-soft-sm',
+        disabled: busySlot !== null,
+        onClick: () => act('local-agent-agy-save-slot', item.slot),
+      }, t('Save current'))
+      : null))),
+  h('span', { className: 'bt-set-hint', style: { fontSize: '11.5px' } },
+    savedCount >= 2
+      ? t('Dual-account zero-injury hot-swap & 429 auto-failover ready.')
+      : t('Sign in to your second AGY account via "agy acp --login" and save it to Slot B to enable 1-click hot-swap & 429 auto-failover.')))
+}
+
+// A detected agent's row: logo, name + version, path, and sign-in state. An agent
+// that is already signed in or has no sign-in command of its own shows no Sign in
+// button; when clicked, the copy result is always visible (#1083).
+export function AgentSignInRow({ agent, onAction }) {
   const [note, setNote] = useState(null)
   const copy = () => {
     const done = copied => setNote({ copied, command: agent.signIn })
@@ -42,52 +144,79 @@ export function AgentSignInRow({ agent, Row }) {
       done(false)
     }
   }
+  const version = shortVersion(agent.version)
+  const canSignIn = Boolean(agent.signIn) && agent.signedIn !== true
+  const status = agent.signedIn === true ? t('Signed in') : agent.signedIn === false ? t('Not signed in') : null
   const message = note === null ? null : h('span', {
-    className: note.copied ? 'bt-note' : 'bt-note bt-danger',
+    className: note.copied ? 'bt-note bt-la-note' : 'bt-note bt-la-note bt-danger',
     role: note.copied ? 'status' : 'alert',
   }, note.copied
     ? t('Sign-in command copied. Run it in a terminal: {command}', { command: note.command })
     : t('Could not copy the sign-in command. Run this in a terminal: {command}', { command: note.command }))
-  return h(Row, {
-    label: agent.name,
-    hint: [
-      [agent.path, agent.version].filter(Boolean).join(' · '),
-      message === null ? null : h('br'),
+  return h('div', { className: 'bt-set-row bt-la-row' },
+    h(AgentLogo, { route: agent.route, name: agent.name, size: 32, className: 'bt-cli-logo bt-la-logo' }),
+    h('div', { className: 'bt-set-copy bt-la-copy' },
+      h('span', { className: 'bt-la-head' },
+        h('span', { className: 'bt-la-name' }, agent.name),
+        version ? h('span', { className: 'bt-la-ver' }, version) : null),
+      agent.path ? h('span', { className: 'bt-la-path' }, agent.path) : null,
       message,
-    ],
-  },
-  h('div', { className: 'bt-set-actions' },
-    agent.signIn ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', title: t('Copies the sign-in command'), onClick: copy }, t('Sign in')) : null,
-    h('span', { className: 'bt-tag' }, agent.signedIn === true ? t('Signed in') : agent.signedIn === false ? t('Not signed in') : agent.path ? t('Found') : t('Not found'))))
+      agent.agyAccounts?.supported ? h(AgyAccountSlots, { agyAccounts: agent.agyAccounts, onAction }) : null),
+    status !== null || canSignIn ? h('div', { className: 'bt-set-control bt-la-actions' },
+      status !== null ? h('span', { className: 'bt-la-state', 'data-state': String(agent.signedIn) },
+        h('i', { className: 'bt-cli-dot', 'aria-hidden': true }), status) : null,
+      canSignIn ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', title: t('Copies the sign-in command'), onClick: copy }, t('Sign in')) : null) : null)
 }
 
-export function LocalAgentsPage({ run, Section, Row }) {
+export function LocalAgentsPage({ run, Row }) {
   const [view, setView] = useState(null)
-  const [editing, setEditing] = useState(null) // 'new' | agent object
+  const [editing, setEditing] = useState(null) // 'new' | agent.id
+  const [armedRemove, setArmedRemove] = useState(null)
   // run() reports a failure and resolves to whether it worked, so the page's
   // data is taken from the call itself.
-  const load = endpoint => run(call(endpoint).then(setView))
+  const load = (endpoint, payload) => run(call(endpoint, payload).then(setView))
   const refresh = () => load('local-agent-refresh')
   useEffect(() => { void load('local-agents') }, [])
   if (view === null) return null
   if (view.available === false) return h('p', { className: 'bt-set-hint' }, t('This DSH cannot register local agent routes.'))
   return [
-    h(Section, { key: 'found', title: t('Detected agents') },
-      view.detected.length === 0 ? h(Row, { label: t('No agent CLIs found') }) : null,
-      view.detected.map(agent => h(AgentSignInRow, { key: agent.route, agent, Row })),
-      h(Row, { key: 'refresh', label: t('Refresh'), hint: t('Scan again for agent CLIs.') },
-        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: refresh }, h(CheckIcon)))),
-    h(Section, { key: 'custom', title: t('Custom agents') },
-      h('p', { className: 'bt-set-hint' }, t('ACP-compatible agents, added by command.')),
-      view.custom.map(agent => (editing === agent
-        ? h(AgentForm, { key: agent.id, initial: agent, close: () => setEditing(null), submit: payload => call('local-agent-update', { id: agent.id, ...payload }).then(() => load('local-agents')) })
-        : h(Row, { key: agent.id, label: agent.name, hint: [agent.command, ...(agent.args ?? [])].join(' ') },
-          h('div', { className: 'bt-set-actions' },
-            h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => setEditing(agent) }, h(ChevronRightIcon)),
-            h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-danger', 'aria-label': t('Remove'), onClick: () => run(call('local-agent-remove', { id: agent.id })).then(() => load('local-agents')) }, h(TrashIcon)))))),
-      editing === 'new'
-        ? h(AgentForm, { key: 'new', close: () => setEditing(null), submit: payload => call('local-agent-add', payload).then(() => load('local-agents')) })
-        : h(Row, { key: 'add', label: t('Add agent') },
-          h('button', { type: 'button', className: 'bt-soft bt-soft-sm', 'aria-label': t('Add agent'), onClick: () => setEditing('new') }, h(PlusIcon)))),
+    h('section', { key: 'found', className: 'bt-set-section', 'data-tour': 'la-detected' },
+      h('div', { className: 'bt-la-sec-head' },
+        h('h3', null, t('Detected agents')),
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: refresh }, t('Refresh'))),
+      h('div', { className: 'bt-set-card' },
+        view.detected.length === 0 ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No agent CLIs found'))) : null,
+        view.detected.map(agent => h(AgentSignInRow, { key: agent.route, agent, Row, onAction: (ep, body) => load(ep, body) })))),
+    h('section', { key: 'custom', className: 'bt-set-section' },
+      h('div', { className: 'bt-la-sec-head' },
+        h('h3', null, t('Custom agents')),
+        editing === 'new' ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'aria-label': t('Add agent'), 'data-tour': 'la-add', onClick: () => { setArmedRemove(null); setEditing('new') } }, h(PlusIcon), t('Add agent'))),
+      h('div', { className: 'bt-set-card' },
+        view.custom.length === 0 && editing !== 'new'
+          ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('ACP-compatible agents, added by command.')))
+          : null,
+        view.custom.map(agent => (editing === agent.id
+          ? h(AgentForm, { key: agent.id, initial: agent, close: () => setEditing(null), submit: payload => call('local-agent-update', { id: agent.id, ...payload }).then(() => load('local-agents')) })
+          : h('div', { key: agent.id, className: 'bt-set-row bt-la-row' },
+            h(AgentLogo, { route: agent.route, name: agent.name, size: 32, className: 'bt-cli-logo bt-la-logo' }),
+            h('div', { className: 'bt-set-copy bt-la-copy' },
+              h('span', { className: 'bt-la-head' }, h('span', { className: 'bt-la-name' }, agent.name)),
+              h('span', { className: 'bt-la-path' }, [agent.command, ...(agent.args ?? [])].join(' '))),
+            h('div', { className: 'bt-set-control bt-la-actions' },
+              h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { setArmedRemove(null); setEditing(agent.id) } }, t('Edit')),
+              h('button', {
+                type: 'button',
+                className: armedRemove === agent.id ? 'bt-soft bt-soft-sm bt-danger bt-la-armed' : 'bt-soft bt-soft-sm bt-danger',
+                'aria-label': armedRemove === agent.id ? t('Click again to remove') : t('Remove'),
+                onClick: () => {
+                  if (armedRemove !== agent.id) { setArmedRemove(agent.id); return }
+                  setArmedRemove(null)
+                  void run(call('local-agent-remove', { id: agent.id })).then(() => load('local-agents'))
+                },
+                onBlur: () => { if (armedRemove === agent.id) setArmedRemove(null) },
+              }, armedRemove === agent.id ? t('Remove?') : h(TrashIcon)))))),
+        editing === 'new'
+          ? h(AgentForm, { key: 'new', close: () => setEditing(null), submit: payload => call('local-agent-add', payload).then(() => load('local-agents')) })
+          : null)),
   ]
 }

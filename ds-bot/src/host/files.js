@@ -1,3 +1,4 @@
+import { renameSync } from 'node:fs'
 import { rename } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -5,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 // reading the team's state, the search indexer, a virus scanner, a sync client. Those
 // readers let go within moments.
 const BUSY = new Set(['EPERM', 'EACCES', 'EBUSY'])
-const TRIES = 6
+const TRIES = 30
 const WAIT_MS = 40
 
 /**
@@ -20,8 +21,20 @@ export async function replaceFile(temp, path, check = () => {}) {
     } catch (error) {
       if (process.platform !== 'win32' || attempt >= TRIES || !BUSY.has(error?.code)) throw error
       // Real filesystem contention must clear even while tests freeze application timers.
-      await delay(WAIT_MS * attempt)
+      await delay(Math.min(250, WAIT_MS * attempt))
       check()
+    }
+  }
+}
+
+export function replaceFileSync(temp, path) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return renameSync(temp, path)
+    } catch (error) {
+      if (process.platform !== 'win32' || attempt >= TRIES || !BUSY.has(error?.code)) throw error
+      const waitUntil = Date.now() + Math.min(120, 15 * attempt)
+      while (Date.now() < waitUntil) { /* brief spin for transient Windows AV/indexer handle */ }
     }
   }
 }

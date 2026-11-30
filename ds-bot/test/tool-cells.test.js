@@ -9,12 +9,12 @@ import { build } from 'esbuild'
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { ToolCell, TriggerCell, callTree, CellEmpty, Bubbles } from './src/client/cells.js'",
+      "export { AssistantCell, ToolCell, TriggerCell, PatrolContextCell, callTree, CellEmpty, Bubbles } from './src/client/cells.js'",
       "export { stackReplies } from './src/shared/group-replies.js'",
       "export { QuestionDock, SettledQuestion } from './src/client/questions.js'",
       "export { SecretDock } from './src/client/secret-card.js'",
       "export { countCards } from './src/client/sources.js'",
-      "export { ViewMenuList, WidgetView, WidgetDock } from './src/client/widget-cell.js'",
+      "export { ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } from './src/client/widget-cell.js'",
     ].join('\n'),
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
   },
@@ -70,7 +70,7 @@ runInNewContext(outputFiles[0].text, {
     throw new Error(`Unexpected platform module ${name}`)
   },
 })
-const { ToolCell, TriggerCell, callTree, stackReplies, CellEmpty, Bubbles, QuestionDock, SettledQuestion, SecretDock, countCards, ViewMenuList, WidgetView, WidgetDock } = module.exports
+const { AssistantCell, ToolCell, TriggerCell, PatrolContextCell, callTree, stackReplies, CellEmpty, Bubbles, QuestionDock, SettledQuestion, SecretDock, countCards, ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } = module.exports
 
 // Runs the effects collected since the last render; returns the cleanups.
 const mount = () => {
@@ -237,7 +237,7 @@ const shown = (root, options) => text(show(root, options))
 
 // One finished call of every kind ToolCell draws, and what it shows.
 const BRANCHES = [
-  ['message_bot', { args: { to: 'Writer' } }, /Messaged.*Writer/],
+  ['message_bot', { args: { to: 'Writer' }, content: 'Delivered to Writer.' }, /Messaged.*Writer/],
   ['stop_bot', { args: { bot: 'Writer' } }, /Stopped.*Writer/],
   ['create_bot', { args: { name: 'Writer' } }, /Created.*Writer/],
   ['update_bot', { args: { name: 'Writer' } }, /Updated.*Writer/],
@@ -252,11 +252,13 @@ const BRANCHES = [
   ['read_group_chat', { args: { group: 'Ops' } }, /Read.*Ops/],
   ['remember', { args: { scope: 'Chief' }, content: 'Saved to Chief memory.' }, /Memory updated/],
   ['forget', { args: { scope: 'Chief' }, content: 'Removed from Chief memory.' }, /Memory updated/],
+  ['bot_remember', { args: { scope: 'Chief' }, content: 'Saved to Chief memory.' }, /Memory updated/],
+  ['bot_forget', { args: { scope: 'Chief' }, content: 'Removed from Chief memory.' }, /Memory updated/],
 ]
 const rosterFor = callId => team({ questions: { chief: question(callId) }, secretRequests: { chief: [request(callId)] } })
 
 test('every call ToolCell draws shows the same nested in a PTC program as on its own', () => {
-  assert.equal(BRANCHES.length, 15)
+  assert.equal(BRANCHES.length, 17)
   for (const [name, options, expected] of BRANCHES) {
     const native = shown(call(name, 'direct', options), { roster: rosterFor('direct') })
     assert.match(native, expected, `${name} on its own`)
@@ -269,7 +271,7 @@ test('every call ToolCell draws shows the same nested in a PTC program as on its
 
 test('a program draws every known sub-call in dispatch order and each call once', () => {
   const relay = call('group_relay', 'program:ptc:2', { content: { replies: [{ botId: 'writer', text: 'Group reply.' }] } })
-  const message = call('message_bot', 'program:ptc:1', { args: { to: 'Writer' } })
+  const message = call('message_bot', 'program:ptc:1', { args: { to: 'Writer' }, content: 'Delivered to Writer.' })
   const secret = call('request_secret', 'program:ptc:3', { args: { name: 'DEMO_TOKEN' } })
   const root = program([message, call('run_code', 'program:ptc:4', { subCalls: [relay, secret, message] }), relay, call('bash', 'program:ptc:5')])
   assert.deepEqual(JSON.parse(JSON.stringify(callTree(root).map(entry => entry.callId))), ['program', 'program:ptc:1', 'program:ptc:4', 'program:ptc:2', 'program:ptc:3', 'program:ptc:5'])
@@ -301,7 +303,7 @@ test('each sub-call shows its own state, not its program\'s', () => {
   assert.equal(shown(program([{ ...call('create_bot', 'program:ptc:1', { args: { name: 'Writer' }, running: true }) }])), '')
   const failed = call('message_bot', 'program:ptc:1', { args: { to: 'Writer' }, isError: true })
   assert.match(shown(program([failed])), /Couldn't message Writer/)
-  assert.match(shown(program([call('message_bot', 'program:ptc:1', { args: { to: 'Writer' } })], { isError: true })), /^Messaged/)
+  assert.match(shown(program([call('message_bot', 'program:ptc:1', { args: { to: 'Writer' }, content: 'Delivered to Writer.' })], { isError: true })), /^Messaged/)
   const refused = call('post_to_group', 'program:ptc:1', { content: 'No group is called "Nope".', isError: true })
   const posted = call('post_to_group', 'program:ptc:2', { content: 'Posted in "Ops".' })
   assert.match(shown(program([refused, posted])), /Couldn't post in the group.*Posted in.*Ops/)
@@ -425,10 +427,11 @@ test('a slot keeps its emptied state in step with what it holds', () => {
   effects = []
 })
 
-test('a hidden Bot-to-Bot turn draws none of its sub-calls', () => {
-  const roster = team({ exchangeTurns: { chief: [1] }, secretRequests: { chief: [request('program:ptc:1')] } })
-  const root = program([call('request_secret', 'program:ptc:1', { args: { name: 'DEMO_TOKEN' } }), call('message_bot', 'program:ptc:2', { args: { to: 'Writer' } })])
-  assert.equal(shown(root, { roster }), '')
+test('a Bot own-chat renders Bot-to-Bot exchange sub-calls by default, while non-own-chat hidden turns hide them', () => {
+  const roster = team({ exchangeTurns: { chief: [1], ghost: [1] }, secretRequests: { chief: [request('program:ptc:1')], ghost: [request('program:ptc:1', { sessionId: 'ghost' })] } })
+  const root = program([call('request_secret', 'program:ptc:1', { args: { name: 'DEMO_TOKEN' } }), call('message_bot', 'program:ptc:2', { args: { to: 'Writer' }, content: 'Delivered to Writer.' })])
+  assert.match(shown(root, { roster }), /Chief needs a key.*Messaged/)
+  assert.equal(shown(root, { roster, sessionId: 'ghost' }), '')
   assert.match(shown(root, { roster, turn: 2 }), /Chief needs a key.*Messaged/)
 })
 
@@ -457,11 +460,13 @@ test('a memory write that failed says so, and opens the memory it meant to chang
 })
 
 test('a removal that failed says it could not remove the entry, and why', () => {
-  const line = memoryLine(failedWrite('forget', {}, 'memory/no-match', 'No entry in your memory matches "tea".'), {})
-  assert.match(text(line), /Couldn't remove from memory/)
-  assert.match(text(line), /No saved entry matched/)
-  // The entry the call named is not repeated in the notice.
-  assert.doesNotMatch(text(line), /tea/)
+  for (const name of ['bot_forget', 'forget']) {
+    const line = memoryLine(failedWrite(name, {}, 'memory/no-match', 'No entry in your memory matches "tea".'), {})
+    assert.match(text(line), /Couldn't remove from memory/)
+    assert.match(text(line), /No saved entry matched/)
+    // The entry the call named is not repeated in the notice.
+    assert.doesNotMatch(text(line), /tea/)
+  }
 })
 
 test('the reason follows the kind of failure, not the words of the host', () => {
@@ -560,8 +565,9 @@ test('the live note follows the running sub-call of a program', () => {
   const between = notes(program([call('message_bot', 'program:ptc:1', { args: { to: 'Writer' } })], { running: true }))
   assert.equal(between[0].entry.label, null)
   assert.deepEqual(notes(program([call('message_bot', 'program:ptc:1', { args: { to: 'Writer' }, running: true })])), [])
-  const roster = team({ exchangeTurns: { chief: [1] } })
-  assert.deepEqual(notes(program([call('message_bot', 'program:ptc:1', { args: { to: 'Writer' }, running: true })], { running: true }), { roster }), [])
+  const roster = team({ exchangeTurns: { chief: [1], ghost: [1] } })
+  assert.equal(notes(program([call('message_bot', 'program:ptc:1', { args: { to: 'Writer' }, running: true })], { running: true }), { roster })[0].entry.label, 'Asking Writer')
+  assert.deepEqual(notes(program([call('message_bot', 'program:ptc:1', { args: { to: 'Writer' }, running: true })], { running: true }), { roster, sessionId: 'ghost' }), [])
   assert.equal(notes(call('message_bot', 'direct', { args: { to: 'Writer' }, running: true }))[0].entry.label, 'Asking Writer')
 })
 
@@ -590,7 +596,7 @@ test('a cell tells the docks which card calls it draws, until it unmounts', () =
   second()
   unmount()
   assert.deepEqual(JSON.parse(JSON.stringify(store.state)), { chief: {} })
-  ToolCell(props(root, { actions: { noteCards: store.noteCards }, roster: team({ exchangeTurns: { chief: [1] } }) }))
+  ToolCell(props(root, { actions: { noteCards: store.noteCards }, roster: team({ exchangeTurns: { ghost: [1] } }), sessionId: 'ghost' }))
   mount()
   assert.deepEqual(JSON.parse(JSON.stringify(store.state)), { chief: {} })
 })
@@ -748,13 +754,16 @@ test('a card from an earlier part waits in the dock even when a call here has th
   unmount()
 })
 
-test('a secret in a hidden turn shows in the dock instead of nowhere', () => {
+test('a secret in an exchange turn renders inline in own-chat without duplicating in the dock', () => {
   const store = cardStore()
-  const roster = team({ exchangeTurns: { chief: [1] }, secretRequests: { chief: [request('program:ptc:1')] } })
-  const { out, unmount } = draw(program([call('request_secret', 'program:ptc:1', { args: { name: 'DEMO_TOKEN' } })]), store, { roster })
+  const roster = team({ exchangeTurns: { chief: [1], room: [1] }, secretRequests: { chief: [request('program:ptc:1')], room: [request('program:ptc:1', { sessionId: 'room' })] } })
+  const { out, unmount } = draw(program([call('request_secret', 'program:ptc:1', { args: { name: 'DEMO_TOKEN' } })]), store, { roster, sessionId: 'room' })
   assert.equal(text(out), '')
-  assert.match(docks(store, roster), /Chief needs a key/)
   unmount()
+  const own = draw(program([call('request_secret', 'program:ptc:1', { args: { name: 'DEMO_TOKEN' } })]), store, { roster })
+  assert.match(text(own.out), /Chief needs a key/)
+  assert.equal(docks(store, roster), '')
+  own.unmount()
 })
 
 // 公开#557: compaction prunes the middle of a long relay result, leaving invalid
@@ -769,13 +778,16 @@ test('a pruned group relay still draws the replies that survived', () => {
 
 // The prune marker's "]" must not end the scan, and a cut inside a string must
 // not hide the replies after it either.
-test('a group relay recovers replies after the prune marker', () => {
+test('a group relay recovers replies after the prune marker with and without a roundId', () => {
   const between = '{"replies":[{"botId":"writer","text":"First."}[... tool result middle pruned ...],{"botId":"chief","text":"Last."}]}'
-  const out = show(call('group_relay', 'direct', { content: between }), { sessionId: 'room' })
-  assert.match(text(out), /Writer.*First\..*Chief.*Last\./)
   const inside = '{"replies":[{"botId":"writer","text":"First."},{"botId":"chief","text":"cut[... tool result middle pruned ...]{"botId":"writer","text":"Last."}]}'
-  const out2 = show(call('group_relay', 'direct', { content: inside }), { sessionId: 'room' })
-  assert.match(text(out2), /Writer.*First\..*Last\./)
+  for (const args of [{}, { roundId: 'round-2' }]) {
+    const out = show(call('group_relay', 'direct', { args, content: between }), { sessionId: 'room' })
+    assert.match(text(out), /Writer.*First\..*Chief.*Last\./)
+    const out2 = show(call('group_relay', 'direct', { args, content: inside }), { sessionId: 'room' })
+    assert.match(text(out2), /Writer.*First\..*Last\./)
+    assert.doesNotMatch(text(out2), /round-2/)
+  }
 })
 
 // Only the compactor's own marker splits the text: a reply that quotes a
@@ -851,6 +863,19 @@ test('a goal round draws nothing, while another unknown trigger keeps its event 
   assert.match(text(trigger({ kind: 'webhook' })), /<goal_round>Keep going/)
 })
 
+test('a computer handback trigger draws nothing instead of a Bot relay event', () => {
+  const out = expand(TriggerCell({
+    node: { key: 'node', data: { source: { kind: 'bot', role: 'handback' }, turn: 3, content: text$('The user handed the computer back. Look at the app again before you go on.') }, location: { turn: { turn: 3 } } },
+    sessionId: chief.id,
+    useRoster: select => select(team()),
+    useSessions: select => select({ byId: {} }),
+    useTurnClock: select => select({}),
+    useUi: select => select({ visits: {} }),
+    actions: { openExchange: () => { throw new Error('must not open an exchange') } },
+  }))
+  assert.ok(emptied(out))
+})
+
 // #212: the chat hands a trigger its event (seq, content, source) but no turn, so every post
 // in a group chat shared one reaction entry: a reaction on one showed on all of them.
 test('a reaction on a group post stays on that post, also after it draws again', () => {
@@ -896,16 +921,23 @@ test('a reaction on a group post stays on that post, also after it draws again',
   assert.deepEqual([chips(draw(first)), chips(draw(sameTurn)), chips(draw(later))], [0, 0, 1])
 })
 
-test('a question or view card closed without an answer on it stays at its call, read-only, with how it closed', () => {
+test('a question or view card closed without an answer on it stays at its call, read-only, with how it closed and a fold toggle when detailed', () => {
   const asked = { question: 'Which draft?', detail: 'Pick one', options: [{ label: 'Short', description: 'One page' }, 'Long'] }
+  const bareAsked = { question: 'Ready?', options: [] }
   const pick = { title: 'Pick a lane', view: { type: 'options', id: 'lane', options: [{ label: 'Ship now' }, { label: 'One more pass' }] } }
-  const roster = team({ questions: {}, views: {}, closedCards: { [chief.id]: { 'q-dismissed': 'dismissed', 'q-replied': 'replied', 'v-dismissed': 'dismissed' } } })
+  const roster = team({ questions: {}, views: {}, closedCards: { [chief.id]: { 'q-dismissed': 'dismissed', 'q-bare': 'dismissed', 'q-replied': 'replied', 'v-dismissed': 'dismissed' } } })
   const dismissed = show(call('ask_user', 'q-dismissed', { args: asked }), { roster })
   assert.equal(find(dismissed, node => node.props?.className === 'bt-q-gone'), undefined)
   assert.equal(text(find(dismissed, node => node.props?.className === 'bt-q-badge')), 'Dismissed')
-  // Compact: the question and the badge, no options and nothing to press.
+  // Compact while folded: the question and badge only, plus the fold button (no dismiss/option buttons).
   assert.equal(text(dismissed), 'Which draft?Dismissed')
-  assert.equal(find(dismissed, node => node.type === 'button'), undefined)
+  const qButtons = findAll(dismissed, node => node.type === 'button')
+  assert.equal(qButtons.length, 1)
+  assert.equal(qButtons[0].props?.className, 'bt-q-head bt-q-fold')
+  assert.equal(qButtons[0].props?.['aria-expanded'], false)
+  // Without detail or options, no fold toggle is rendered.
+  const bare = show(call('ask_user', 'q-bare', { args: bareAsked }), { roster })
+  assert.equal(find(bare, node => node.type === 'button'), undefined)
   const replied = show(call('ask_user', 'q-replied', { args: asked }), { roster })
   assert.equal(text(find(replied, node => node.props?.className === 'bt-q-badge')), 'Answered by message')
   // Answered on the card: the reply message carries the card, the call leaves no gap.
@@ -913,30 +945,116 @@ test('a question or view card closed without an answer on it stays at its call, 
   assert.ok(find(answered, node => node.props?.className === 'bt-q-gone') !== undefined)
   const view = show(call('show_view', 'v-dismissed', { args: pick }), { roster })
   assert.equal(text(view), 'Pick a laneDismissed')
-  assert.equal(find(view, node => node.type === 'button'), undefined)
+  const vButtons = findAll(view, node => node.type === 'button')
+  assert.equal(vButtons.length, 1)
+  assert.equal(vButtons[0].props?.className, 'bt-q-head bt-q-fold')
+  assert.equal(vButtons[0].props?.['aria-expanded'], false)
   assert.ok(find(show(call('show_view', 'v-answered', { args: pick }), { roster }), node => node.props?.className === 'bt-q-gone') !== undefined)
 })
 
-test('a dock card answered by a message stays above the composer, read-only, until a new card replaces it', () => {
-  const closedViews = { [chief.id]: { id: 'view-1', title: 'Pick a lane', closed: 'replied' } }
-  const dock = over => expand(WidgetDock({
-    sessionId: chief.id, useRoster: select => select(team(over)),
-    useCards: select => select({}), useHeldCards: select => select({}), actions: {},
+test('a group hidden-turn card floats in the dock while pending, while own-chat renders inline', () => {
+  const store = cardStore()
+  const asked = { question: 'Which draft?', options: [{ label: 'Short' }] }
+  const pick = { title: 'Pick a lane', view: { type: 'options', id: 'lane', options: [{ label: 'Ship now' }] } }
+  const meter = { title: 'Hidden meter', view: { type: 'metric', label: 'Done', value: '3' } }
+  const root = program([
+    call('message_bot', 'm-hidden', { args: { to: 'Writer' }, content: 'Delivered to Writer.' }),
+    call('show_view', 'm-view', { args: meter }),
+    call('ask_user', 'q-hidden', { args: asked }),
+    call('show_view', 'v-hidden', { args: pick }),
+  ])
+  const pendingRoster = team({
+    exchangeTurns: { room: [1] },
+    questions: { room: { id: 'q-1', callId: 'q-hidden', ...asked } },
+    views: { room: { id: 'v-1', callId: 'v-hidden', ...pick } },
+  })
+  // In a group session (not a Bot's own private chat), a hidden turn draws nothing and the docks show both.
+  const pendingCell = draw(root, store, { roster: pendingRoster, sessionId: 'room' })
+  assert.equal(text(pendingCell.out), '')
+  assert.deepEqual(store.state, {})
+  const pendingViewDock = expand(WidgetDock(dockProps(store, pendingRoster, { sessionId: 'room' })))
+  const pendingQuestionDock = expand(QuestionDock(dockProps(store, pendingRoster, { sessionId: 'room' })))
+  assert.match(text(pendingViewDock), /Pick a lane/)
+  assert.match(text(pendingQuestionDock), /Which draft\?/)
+  pendingCell.unmount()
+
+  // Once closed by message or dismiss, both docks empty and the hidden turn draws only the settled cards.
+  const closedRoster = team({
+    exchangeTurns: { room: [1] },
+    questions: {},
+    views: {},
+    closedCards: { room: { 'q-hidden': 'dismissed', 'v-hidden': 'replied' } },
+  })
+  assert.equal(expand(WidgetDock(dockProps(store, closedRoster, { sessionId: 'room' }))), null)
+  assert.equal(expand(QuestionDock(dockProps(store, closedRoster, { sessionId: 'room' }))), null)
+  const settledCell = show(root, { roster: closedRoster, sessionId: 'room' })
+  assert.equal(text(settledCell), 'Which draft?DismissedPick a laneAnswered by message')
+  assert.deepEqual(findAll(settledCell, each => each.type === 'button').map(each => each.props?.className), ['bt-q-head bt-q-fold', 'bt-q-head bt-q-fold'])
+
+  // A card carried from an earlier part stays in the dock even if the current part drew the same call id.
+  store.noteCards(chief.id, ['same-call'], 1)
+  const carriedRoster = team({
+    views: { [chief.id]: { id: 'v-2', callId: 'same-call', callSessionId: 'chief-old', ...pick } },
+  })
+  assert.match(text(expand(WidgetDock(dockProps(store, carriedRoster)))), /Pick a lane/)
+  assert.ok(find(show(call('show_view', 'same-call', { args: pick }), { roster: carriedRoster }), each => each.props?.className === 'bt-q-gone') !== undefined)
+})
+
+test('every system-woken, peer-woken, and scheduled Bot own-chat step renders activity, thinking, tools, and replies by default', () => {
+  const roster = team({ exchangeTurns: { [chief.id]: [98] }, prefs: { thinking: true } })
+  const stepData = {
+    turn: 98, step: 1, seq: 100, status: 'settled', time: 1700000000000,
+    finalNode: { seq: 100, messageId: 'm100' },
+    blocks: [
+      { kind: 'reasoning', text: '▸ Read C:\\dsbot-app\\workspace\\relay-ops\\OpsBot2\\2026-11-27.md\n▸ Run mcp_dsbot_list_bots\nVerifying system-resumed peer state.' },
+      { kind: 'text', text: '重启恢复收口完成，所有指标正常。' },
+    ],
+  }
+  const peerTrigger = [{ data: { seq: 99, source: { kind: 'bot', role: 'request', senderSessionId: 'writer', resumed: true } } }]
+  const acOut = expand(AssistantCell({
+    node: { key: 'a98', location: { kind: 'step', turn: { turn: 98, status: 'closed' } }, data: stepData },
+    sessionId: chief.id,
+    useRoster: sel => sel(roster),
+    useUi: () => ({ reactions: {} }),
+    useTurnSteps: () => [stepData],
+    useTurnContext: () => [],
+    useTurnTrigger: () => peerTrigger,
+    useTurnUser: () => [],
+    useTurnSteering: () => [],
+    actions: { noteLive() {} },
   }))
-  const node = dock({ views: {}, closedViews })
-  assert.match(node.props.className, /bt-q-dock/)
-  assert.match(text(node), /Pick a lane/)
-  // "Answered by message", with nothing to submit and no close control.
-  assert.match(text(node), /Answered by message/)
-  assert.equal(find(node, each => each.type === 'button'), undefined)
-  // Dismissed keeps its own label.
-  const dismissed = dock({ views: {}, closedViews: { [chief.id]: { id: 'view-1', title: 'Pick a lane', closed: 'dismissed' } } })
-  assert.match(text(dismissed), /Dismissed/)
-  // An open card takes the dock back.
-  const pending = dock({ views: { [chief.id]: { id: 'view-2', callId: 'v-call', title: 'Next', view: { type: 'options', id: 'lane', options: [{ label: 'A' }] } } }, closedViews })
-  assert.doesNotMatch(text(pending), /Pick a lane/)
-  // A question closed without a call row leaves no dock card at all.
-  assert.equal(dock({ views: {}, closedViews: {} }), null)
+  const rendered = text(acOut)
+  assert.match(rendered, /Read C:\\dsbot-app\\workspace\\relay-ops\\OpsBot2\\2026-11-27\.md/)
+  assert.match(rendered, /Run mcp_dsbot_list_bots/)
+  assert.match(rendered, /Thought it through/)
+  assert.match(rendered, /重启恢复收口完成，所有指标正常。/)
+
+  // Direct API / non-CLI tool calls (read, bash, edit, list_bots) also render .bt-agent-act rows in own-chat!
+  const directTools = program([
+    call('read', 't1', { args: { file_path: 'C:/workspace/project-repo/AGENTS.md' } }),
+    call('bash', 't2', { args: { command: 'python check.py' } }),
+    call('list_bots', 't3', { args: {} }),
+  ])
+  const toolOut = shown(directTools, { roster, turn: 98 })
+  assert.match(toolOut, /Read C:\/workspace\/project-repo\/AGENTS\.md/)
+  assert.match(toolOut, /Run python check\.py/)
+  assert.match(toolOut, /Run list_bots/)
+
+  // Scheduled patrol turns also render plain event trigger + full AssistantCell steps instead of hiding behind PatrolDetails.
+  const schedTrigger = [{ data: { seq: 110, source: { kind: 'schedule' }, content: text$('reminder_prompt_json: "每小时巡检"') } }]
+  const trigOut = expand(TriggerCell({
+    node: { key: 'trig110', data: schedTrigger[0].data, location: { turn: { turn: 99 } } },
+    sessionId: chief.id,
+    useRoster: sel => sel(roster),
+    useSessions: sel => sel({ byId: {} }),
+    useTurnClock: sel => sel({}),
+    useUi: sel => sel({ visits: {} }),
+    useTurnTrigger: () => schedTrigger,
+    useTurnContext: () => [],
+    actions: {},
+  }))
+  assert.match(text(trigOut), /Scheduled task: 每小时巡检/)
+  assert.equal(find(trigOut, n => n.props?.['data-patrol-details'] === true), undefined)
 })
 
 test('an answered question card keeps only the chosen rows, each under its card letter, and the own answer after them', () => {
@@ -1157,4 +1275,180 @@ test('an attachment starts the clipboard write inside its click before loading t
   release({ text: full, whole: true })
   await copying
   assert.deepEqual(copiedTexts, [inner])
+})
+
+test('settled and answered views summarize every outcome cleanly and derive fallback prompts when untitled', () => {
+  const expandCard = (Component, props) => expand(h(Component, props))
+
+  // Options (multi-select with letter keys).
+  const optsView = {
+    type: 'options', id: 'pick', multi: true,
+    options: [{ label: 'Alpha', description: 'First' }, { label: 'Beta' }, { label: 'Gamma' }],
+  }
+  const optsCard = expandCard(AnsweredView, {
+    node: { data: { views: [{ id: 'v1', title: 'Choose items', view: optsView }], answers: [{ id: 'v1', action: 'pick', values: { selected: ['Beta', 'Alpha'] } }] } },
+  })
+  assert.equal(text(find(optsCard, node => node.props?.className === 'bt-q-title')), 'Choose items')
+  const pickedSummary = find(optsCard, node => node.props?.className?.includes('bt-q-summary'))
+  assert.ok(pickedSummary)
+  assert.deepEqual(findAll(pickedSummary, node => node.props?.className === 'bt-key').map(text), ['B', 'A'])
+  assert.deepEqual(findAll(pickedSummary, node => node.props?.className === 'bt-q-label').map(text), ['Beta', 'Alpha'])
+
+  // Confirm (confirmed -> accented badge; canceled -> neutral badge).
+  const confirmView = { type: 'confirm', id: 'c1', confirmLabel: 'Deploy', cancelLabel: 'Hold' }
+  const confirmed = expandCard(SettledView, { title: 'Ship build?', view: confirmView, answer: { action: 'c1', values: { confirmed: true } } })
+  const confirmBadge = find(confirmed, node => node.props?.className === 'bt-q-badge')
+  assert.equal(text(confirmBadge), 'Deploy')
+  assert.equal(confirmBadge.props['data-accent'], '')
+  const canceledConfirm = expandCard(SettledView, { title: 'Ship build?', view: confirmView, answer: { action: 'c1', values: { confirmed: false } } })
+  const cancelBadge = find(canceledConfirm, node => node.props?.className === 'bt-q-badge')
+  assert.equal(text(cancelBadge), 'Hold')
+  assert.equal(cancelBadge.props['data-accent'], undefined)
+
+  // Form (non-empty fields -> kv rows; empty submit -> accented badge; canceled -> neutral badge).
+  const formView = {
+    type: 'form', id: 'f1', submitLabel: 'Save', cancelLabel: 'Abort',
+    fields: [{ id: 'host', label: 'Host' }, { id: 'note', placeholder: 'Notes', multiline: true }],
+  }
+  const formDone = expandCard(SettledView, { title: 'Server', view: formView, answer: { action: 'f1', values: { fields: { host: 'api.local', note: 'line 1\nline 2' } } } })
+  const kvRows = findAll(formDone, node => node.props?.className === 'bt-q-kv-row')
+  assert.deepEqual(kvRows.map(row => [text(row.props.children[0]), text(row.props.children[1])]), [['Host', 'api.local'], ['Notes', 'line 1 line 2']])
+  assert.equal(find(formDone, node => node.props?.className === 'bt-q-badge'), undefined)
+  const formEmpty = expandCard(SettledView, { title: 'Server', view: formView, answer: { action: 'f1', values: { fields: {} } } })
+  assert.equal(text(find(formEmpty, node => node.props?.className === 'bt-q-badge')), 'Save')
+  assert.equal(find(formEmpty, node => node.props?.className === 'bt-q-badge').props['data-accent'], '')
+  const formCanceled = expandCard(SettledView, { title: 'Server', view: formView, answer: { action: 'f1', values: { canceled: true } } })
+  assert.equal(text(find(formCanceled, node => node.props?.className === 'bt-q-badge')), 'Abort')
+  assert.equal(find(formCanceled, node => node.props?.className === 'bt-q-badge').props['data-accent'], undefined)
+
+  // Submit + slider / choice / toggle inputs.
+  const inputsView = {
+    type: 'stack',
+    children: [
+      { type: 'slider', id: 'pct', label: 'Budget', min: 0, max: 100, unit: '%', value: 25 },
+      { type: 'choice', id: 'tier', label: 'Tier', options: [{ label: 'Fast', value: 'fast' }, { label: 'Safe', value: 'safe' }], value: 'fast' },
+      { type: 'toggle', id: 'dry', label: 'Dry run', value: true },
+      { type: 'submit', id: 'go', label: 'Run check' },
+    ],
+  }
+  const inputsCard = expandCard(SettledView, {
+    title: 'Run pipeline', view: inputsView,
+    answer: { action: 'go', values: { inputs: { pct: 80, tier: 'safe', dry: false } } },
+  })
+  const inputKv = findAll(inputsCard, node => node.props?.className === 'bt-q-kv-row')
+  assert.deepEqual(inputKv.map(row => [text(row.props.children[0]), text(row.props.children[1])]), [
+    ['Budget', '80 %'],
+    ['Tier', 'Safe'],
+    ['Dry run', '—'],
+  ])
+  const submitOnlyCard = expandCard(SettledView, {
+    title: 'Ping', view: { type: 'submit', id: 'go', label: 'Notify' }, answer: { action: 'go', values: {} },
+  })
+  assert.equal(text(find(submitOnlyCard, node => node.props?.className === 'bt-q-badge')), 'Notify')
+  assert.equal(find(submitOnlyCard, node => node.props?.className === 'bt-q-badge').props['data-accent'], '')
+
+  // Untitled fallback prompt & closed outcomes.
+  const mdPrompt = expandCard(ClosedView, { title: '', view: { type: 'stack', children: [{ type: 'text', text: '# **Review plan**\nMore lines' }, confirmView] }, closed: 'replied' })
+  assert.equal(text(find(mdPrompt, node => node.props?.className === 'bt-q-title')), 'Review plan')
+  assert.equal(text(find(mdPrompt, node => node.props?.className === 'bt-q-badge')), 'Answered by message')
+  const calloutPrompt = expandCard(SettledView, { title: '', view: { type: 'callout', text: '`heads up` details' }, closed: 'dismissed' })
+  assert.equal(text(find(calloutPrompt, node => node.props?.className === 'bt-q-title')), 'heads up details')
+  const formPrompt = expandCard(SettledView, { title: '', view: formView, closed: 'dismissed' })
+  assert.equal(text(find(formPrompt, node => node.props?.className === 'bt-q-title')), 'Host')
+  const metricPrompt = expandCard(SettledView, { title: '', view: { type: 'metric', label: 'Queue depth', value: 4 }, closed: 'dismissed' })
+  assert.equal(text(find(metricPrompt, node => node.props?.className === 'bt-q-title')), 'Queue depth')
+  const formulaView = {
+    type: 'stack',
+    children: [
+      { type: 'text', text: { '=': '"Budget: " + pct + "%"' } },
+      { type: 'slider', id: 'pct', label: 'Budget', min: 0, max: 100, unit: '%', value: 25 },
+      { type: 'submit', id: 'go', label: 'Run check' },
+    ],
+  }
+  const formulaAnswered = expandCard(SettledView, { title: '', view: formulaView, answer: { action: 'go', values: { inputs: { pct: 80 } } } })
+  assert.equal(text(find(formulaAnswered, node => node.props?.className === 'bt-q-title')), 'Budget: 80%')
+  const formulaDismissed = expandCard(SettledView, { title: '', view: formulaView, closed: 'dismissed' })
+  assert.equal(text(find(formulaDismissed, node => node.props?.className === 'bt-q-title')), 'Budget: 25%')
+  const fallbackPrompt = expandCard(SettledView, { title: '', view: { type: 'stack', children: [] }, closed: 'dismissed' })
+  assert.equal(text(find(fallbackPrompt, node => node.props?.className === 'bt-q-title')), 'View')
+})
+
+test('ToolCell keeps identical hook count across ownBotChat false->true transition and renders report_to_user bubble + default-collapsed steps + filters HANDOFF_ACK', () => {
+  let hookLog = []
+  const origUseSync = react.useSyncExternalStore
+  react.useSyncExternalStore = (sub, snap) => {
+    hookLog.push('useSyncExternalStore')
+    return origUseSync(sub, snap)
+  }
+  try {
+    const emptyRoster = { bots: [], byId: {}, rooms: [], roomsById: {}, exchangeTurns: {}, questions: {}, secretRequests: {}, secrets: [] }
+    const reportRoot = {
+      ...call('report_to_user', 'rep-1', {
+        args: { message: '**Urgent P0 Report**' },
+        content: 'Reported to the user.',
+      }),
+      meta: { dsbotUserReport: { version: 1, audience: 'user', message: '**Urgent P0 Report**' } },
+    }
+    const stepFn = () => [{ blocks: [{ kind: 'reasoning', text: '▸ Run list_bots\nThinking...' }] }]
+    hookLog = []
+    const outBeforeRoster = expand(ToolCell({
+      ...props(reportRoot, { sessionId: chief.id, roster: emptyRoster }),
+      useTurnSteps: stepFn,
+    }))
+    const countBefore = hookLog.length
+    effects = []
+
+    hookLog = []
+    const outAfterRoster = expand(ToolCell({
+      ...props(reportRoot, { sessionId: chief.id, roster: team() }),
+      useTurnSteps: stepFn,
+    }))
+    const countAfter = hookLog.length
+    effects = []
+
+    assert.equal(countBefore, countAfter, 'Hook count must remain invariant when roster loads!')
+    assert.match(text(outBeforeRoster), /Urgent P0 Report/, 'report_to_user renders report bubble even before roster loads')
+    assert.match(text(outAfterRoster), /Urgent P0 Report/, 'report_to_user renders report bubble after roster loads')
+
+    // Generic tool step in ToolCell is wrapped in closed <details class="bt-steps-fold"> by default, and open when expandSteps=true
+    const genericRoot = call('list_bots', 'lb-1', { args: {}, content: '[]' })
+    const collapsedOut = expand(ToolCell({
+      ...props(genericRoot, { sessionId: chief.id, roster: team() }),
+      useTurnSteps: () => [],
+    }))
+    effects = []
+    const foldClosed = find(collapsedOut, n => n.type === 'details' && n.props?.className === 'bt-steps-fold')
+    assert.ok(foldClosed, 'Expected <details class="bt-steps-fold"> wrapper')
+    assert.equal(Boolean(foldClosed.props.open), false, 'Work steps must be collapsed by default')
+
+    const expandedOut = expand(ToolCell({
+      ...props(genericRoot, { sessionId: chief.id, roster: team({ prefs: { expandSteps: true } }) }),
+      useTurnSteps: () => [],
+    }))
+    effects = []
+    const foldOpen = find(expandedOut, n => n.type === 'details' && n.props?.className === 'bt-steps-fold')
+    assert.equal(Boolean(foldOpen.props.open), true, 'Work steps open when expandSteps=true')
+
+    // AssistantCell filters upstream HANDOFF_ACK boilerplates cleanly
+    const ackNode = {
+      key: 'asst-ack',
+      location: { turn: { turn: 2 } },
+      data: { turn: 2, status: 'settled', blocks: [{ kind: 'text', text: 'Noted. I have my handoff note and carry on from here.' }] },
+    }
+    const ackOut = expand(AssistantCell({
+      node: ackNode,
+      sessionId: chief.id,
+      actions: {},
+      useRoster: select => select(team()),
+      useSessions: select => select({ byId: {} }),
+      useTurnClock: select => select({}),
+      useTurnSteps: () => [],
+      useTurnContext: () => [],
+      useUi: select => select({ reactions: {}, visits: {} }),
+    }))
+    effects = []
+    assert.ok(emptied(ackOut), 'HANDOFF_ACK boilerplate must render CellEmpty rather than a chat bubble')
+  } finally {
+    react.useSyncExternalStore = origUseSync
+  }
 })

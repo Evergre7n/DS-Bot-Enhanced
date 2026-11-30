@@ -1,12 +1,55 @@
+import { restrictPipeToCurrentUser } from './mcp-pipe-acl.js'
 // The loopback MCP server: one per CLI session, Streamable HTTP on 127.0.0.1
 // with a random port and a per-session bearer token. It serves only the DS
 // Bot team tools; every call is handed to the adapter, which emits it as a
 // DSH tool call and answers here once the result arrives.
 import { createServer } from 'node:http'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID, createHash, createHmac } from 'node:crypto'
+import { userInfo } from 'node:os'
+import { setTimeout as wait } from 'node:timers/promises'
 
 const PROTOCOL_VERSION = '2025-03-26'
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26'])
 const KEEPALIVE_MS = 20_000
+const MAX_ANTIGRAVITY_TOOLS_JSON_BYTES = 34_000
+
+const COMPACT_TOP_DESCRIPTIONS = Object.freeze({
+  message_bot: 'Send a message to another Bot (idle starts now; busy reads at next step with when="now" or after current task with when="queue"). Default reply_to="me" returns privately to you; use reply_to="user" only when expressly required (check get_peer_reply_intent first). Main Bots may pass priority=true to jump the queue when enabled in Settings. Pass request_id to deduplicate retries.',
+  show_view: 'Render an interactive view card in your own chat or IM group (metric, table, chart, progress, callout, sources, html, or inputs/options/confirm/form/submit). Put summary text first; never invent data or collect secrets; keep view JSON under 8 KB. A view with options, confirm, form or submit ends the turn and delivers the user reply next turn.',
+})
+
+function trimText(value, limit) {
+  if (typeof value !== 'string' || value.length <= limit) return value
+  return `${value.slice(0, limit - 1).trimEnd()}…`
+}
+
+function compactSchemaNode(node, propLimit = 180) {
+  if (node === null || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map(item => compactSchemaNode(item, propLimit))
+  const out = {}
+  for (const [key, value] of Object.entries(node)) {
+    if (key === 'description' && typeof value === 'string') out[key] = trimText(value, propLimit)
+    else out[key] = compactSchemaNode(value, propLimit)
+  }
+  return out
+}
+
+export function compactToolsForAntigravity(entries) {
+  const compacted = entries.map(entry => ({
+    ...entry,
+    description: COMPACT_TOP_DESCRIPTIONS[entry.name] ?? trimText(entry.description ?? '', 220),
+    inputSchema: compactSchemaNode(entry.inputSchema, 120),
+  }))
+  const kept = []
+  let usedBytes = 2
+  for (const entry of compacted) {
+    const encoded = Buffer.byteLength(JSON.stringify(entry), 'utf8') + (kept.length > 0 ? 1 : 0)
+    if (kept.length >= 20 && usedBytes + encoded > MAX_ANTIGRAVITY_TOOLS_JSON_BYTES) break
+    kept.push(entry)
+    usedBytes += encoded
+  }
+  return kept
+}
 
 // Several CLIs refuse schemas with unions, refs or const, so every schema is
 // flattened to plain JSON Schema before tools/list.
@@ -30,16 +73,53 @@ export function flattenSchema(node) {
 export class LoopbackMcp {
   // onCall(name, args) -> Promise<{text, isError}> runs while the adapter waits
   // for the DSH result; it resolves when the tool call settles.
-  constructor(tools, onCall) {
-    this.token = randomBytes(32).toString('hex')
+  constructor(tools, onCall, onDisconnect, { compactSchemas = false, deterministicSecret, deterministicKey } = {}) {
+    const canDerive = typeof deterministicSecret === 'string' && deterministicSecret.length >= 32
+      && typeof deterministicKey === 'string' && deterministicKey !== ''
+    this.token = canDerive
+      ? createHmac('sha256', deterministicSecret).update(`dsbot-mcp-token:v1:${deterministicKey}`).digest('hex')
+      : randomBytes(32).toString('hex')
+    this.deterministicPipeSuffix = canDerive
+      ? createHmac('sha256', deterministicSecret).update(`dsbot-mcp-pipe:v1:${deterministicKey}`).digest('hex').slice(0, 48)
+      : undefined
     this.tools = tools
     this.onCall = onCall
+    this.onDisconnect = onDisconnect
+    this.compactSchemas = compactSchemas === true
     this.calls = new Map()
     this.server = createServer((request, response) => void this.serve(request, response).catch(() => {
       if (!response.headersSent) response.writeHead(500)
       response.end()
     }))
     this.url = undefined
+    this.pipeName = undefined
+    this.pipeServer = undefined
+    this.pipeOpening = undefined
+    this.closed = false
+  }
+
+  // Bound the check to this server and this particular session/new or session/load.
+  // A delayed response from a previous binding cannot confirm the next binding.
+  observeCatalogue() {
+    this.catalogueObserver?.finish(false)
+    let finish
+    const listed = new Promise((resolve) => { finish = resolve })
+    const observer = { finish }
+    this.catalogueObserver = observer
+    return async () => {
+      let timer
+      const waitMs = Number.isFinite(Number(process.env.DSBOT_MCP_CATALOGUE_TIMEOUT_MS))
+        ? Math.max(50, Number(process.env.DSBOT_MCP_CATALOGUE_TIMEOUT_MS))
+        : 15_000
+      try {
+        return await Promise.race([listed, new Promise((resolve) => {
+          timer = setTimeout(() => resolve(false), waitMs)
+        })])
+      } finally {
+        clearTimeout(timer)
+        if (this.catalogueObserver === observer) this.catalogueObserver = undefined
+      }
+    }
   }
 
   async listen() {
@@ -47,6 +127,66 @@ export class LoopbackMcp {
     const { port } = this.server.address()
     this.url = `http://127.0.0.1:${port}/mcp`
     return this.url
+  }
+
+  // The native Windows stdio bridge uses a per-session, current-user IPC name.
+  // Default token DACLs are retained; never grant readableAll/writableAll access.
+  // Both listeners enter serve(): bearer, catalogue and owner checks stay shared.
+  async listenPipe({ currentUserOnly = false } = {}) {
+    if (process.platform !== 'win32') return undefined
+    if (currentUserOnly) {
+      if (this.closed) throw Object.assign(new Error('The MCP session is closed.'), { code: 'MCP_SESSION_CLOSED' })
+      if (this.pipeRestricted === true) return this.pipeName
+      if (this.restrictedPipeOpening !== undefined) return this.restrictedPipeOpening
+      const restricted = (async () => {
+        const name = await this.listenPipe()
+        await restrictPipeToCurrentUser(name)
+        if (this.closed) throw Object.assign(new Error('The MCP session closed while securing IPC.'), { code: 'MCP_SESSION_CLOSED' })
+        this.pipeRestricted = true
+        return name
+      })().catch((error) => { this.close(); throw error })
+      this.restrictedPipeOpening = restricted
+      try { return await restricted }
+      finally { if (this.restrictedPipeOpening === restricted) this.restrictedPipeOpening = undefined }
+    }
+    if (this.closed) throw Object.assign(new Error('The MCP session is closed.'), { code: 'MCP_SESSION_CLOSED' })
+    if (this.pipeName !== undefined) return this.pipeName
+    if (this.pipeOpening !== undefined) return this.pipeOpening
+    const opening = (async () => {
+      const user = createHash('sha256').update(userInfo().username.toLowerCase()).digest('hex').slice(0, 16)
+      const suffix = this.deterministicPipeSuffix ?? randomBytes(24).toString('hex')
+      const pipeName = String.raw`\\.\pipe\dsbot-mcp-${user}-${suffix}`
+      const maxAttempts = this.deterministicPipeSuffix !== undefined ? 4 : 1
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const server = createServer((request, response) => void this.serve(request, response).catch(() => {
+          if (!response.headersSent) response.writeHead(500)
+          response.end()
+        }))
+        try {
+          await new Promise((resolve, reject) => {
+            const failed = (error) => { server.removeListener('listening', ready); reject(error) }
+            const ready = () => { server.removeListener('error', failed); resolve() }
+            server.once('error', failed).once('listening', ready)
+            server.listen({ path: pipeName, readableAll: false, writableAll: false })
+          })
+          if (this.closed) { server.close(); throw Object.assign(new Error('The MCP session closed while binding IPC.'), { code: 'MCP_SESSION_CLOSED' }) }
+          this.pipeServer = server
+          this.pipeName = pipeName
+          return pipeName
+        } catch (error) {
+          try { server.close() } catch {}
+          if (error?.code === 'EADDRINUSE' && attempt + 1 < maxAttempts && !this.closed) {
+            await wait(40 * (attempt + 1))
+            continue
+          }
+          if (error?.code === 'EACCES' || error?.code === 'EPERM') throw Object.assign(new Error('Windows denied the current-user MCP named pipe; policy was not changed.'), { code: 'LOCAL_AGENT_MCP_IPC_DENIED', cause: error })
+          throw error
+        }
+      }
+    })()
+    this.pipeOpening = opening
+    try { return await opening }
+    finally { if (this.pipeOpening === opening) this.pipeOpening = undefined }
   }
 
   // A queued or in-flight tool call that the CLI cancelled, or that an abort
@@ -57,11 +197,21 @@ export class LoopbackMcp {
   }
 
   close() {
+    this.closed = true
+    this.catalogueObserver?.finish(false)
+    this.catalogueObserver = undefined
     this.failAll(new Error('the session closed'))
     this.server.close()
+    this.pipeServer?.close()
+    this.server.closeIdleConnections?.()
+    this.pipeServer?.closeIdleConnections?.()
+    this.server.closeAllConnections?.()
+    this.pipeServer?.closeAllConnections?.()
   }
 
   async serve(request, response) {
+    // 会话 loopback 每次使用新 TCP，避免闲置 keep-alive 连接复用竞态；不重放工具调用。
+    response.setHeader('connection', 'close')
     const auth = request.headers.authorization
     if (auth !== `Bearer ${this.token}`) {
       response.writeHead(401, { 'content-type': 'application/json' })
@@ -69,31 +219,53 @@ export class LoopbackMcp {
       return
     }
     if (request.method !== 'POST') { response.writeHead(405); response.end(); return }
-    const body = await readBody(request)
+    let body
+    try { body = await readBody(request) } catch (err) {
+      response.writeHead(err?.status === 413 ? 413 : 400)
+      response.end()
+      return
+    }
     let message
     try { message = JSON.parse(body) } catch { response.writeHead(400); response.end(); return }
     const messages = Array.isArray(message) ? message : [message]
     // Notifications and responses get 202 with no body, per the spec.
-    const calls = messages.filter(item => item?.method !== undefined)
+    const calls = messages.filter(item => item?.method !== undefined && item?.id !== undefined)
     if (calls.length === 0) { response.writeHead(202); response.end(); return }
     const toolsCall = calls.find(item => item.method === 'tools/call')
     if (toolsCall !== undefined) {
+      if (calls.length > 1) {
+        const batchErrors = calls.map(item => (item.method === 'tools/call'
+          ? { jsonrpc: '2.0', id: item.id, error: { code: -32600, message: 'tools/call must be sent as a single request over SSE' } }
+          : this.answer(item))).filter(Boolean)
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(batchErrors))
+        return
+      }
       this.serveCall(toolsCall, response)
       return
     }
     const replies = calls.map(item => this.answer(item)).filter(Boolean)
     response.writeHead(200, { 'content-type': 'application/json' })
+    const observer = this.catalogueObserver
+    if (observer && replies.some(reply => Array.isArray(reply?.result?.tools))) {
+      response.once('finish', () => observer.finish(true))
+    }
     response.end(JSON.stringify(Array.isArray(message) ? replies : replies[0]))
   }
 
   answer({ id, method, params }) {
     switch (method) {
-      case 'initialize':
-        return { jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion ?? PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'ds-bot', version: '1' } } }
+      case 'initialize': {
+        const requested = typeof params?.protocolVersion === 'string' ? params.protocolVersion : undefined
+        const protocolVersion = requested !== undefined && SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : PROTOCOL_VERSION
+        return { jsonrpc: '2.0', id, result: { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'ds-bot', version: '1' } } }
+      }
       case 'ping':
         return { jsonrpc: '2.0', id, result: {} }
-      case 'tools/list':
-        return { jsonrpc: '2.0', id, result: { tools: this.tools().map(tool => ({ name: tool.name, description: tool.description ?? '', inputSchema: flattenSchema(tool.parameters ?? { type: 'object', properties: {} }) })) } }
+      case 'tools/list': {
+        const mapped = this.tools().map(tool => ({ name: tool.name, description: tool.description ?? '', inputSchema: flattenSchema(tool.parameters ?? { type: 'object', properties: {} }) }))
+        return { jsonrpc: '2.0', id, result: { tools: this.compactSchemas ? compactToolsForAntigravity(mapped) : mapped } }
+      }
       default:
         return { jsonrpc: '2.0', id, error: { code: -32601, message: `method not found: ${method}` } }
     }
@@ -109,9 +281,10 @@ export class LoopbackMcp {
     const entry = {
       progress: 0,
       settle: (result) => {
+        if (!this.calls.has(callId)) return
         clearInterval(timer)
         this.calls.delete(callId)
-        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: result.text }], isError: result.isError === true } })
+        send({ jsonrpc: '2.0', id, result: { content: result.content ?? [{ type: 'text', text: result.text }], isError: result.isError === true } })
         response.end()
       },
       cancel: () => {
@@ -127,15 +300,32 @@ export class LoopbackMcp {
     }, KEEPALIVE_MS)
     timer.unref?.()
     this.calls.set(callId, entry)
+    if (this.onDisconnect) {
+      response.once('close', () => {
+        if (!this.calls.delete(callId)) return
+        clearInterval(timer)
+        this.onDisconnect(callId)
+      })
+    }
     this.onCall({ name: params?.name, arguments: params?.arguments ?? {}, callId })
       .then(entry.settle, error => entry.settle({ isError: true, text: error?.message ?? String(error) }))
   }
 }
 
+const MAX_MCP_BODY_BYTES = 16 * 1024 * 1024
 const readBody = (request) => new Promise((resolve, reject) => {
-  let body = ''
-  request.setEncoding('utf8')
-  request.on('data', chunk => { body += chunk })
-  request.on('end', () => resolve(body))
+  const chunks = []
+  let bytes = 0
+  request.on('data', (chunk) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    bytes += buf.length
+    if (bytes > MAX_MCP_BODY_BYTES) {
+      reject(Object.assign(new Error('MCP request body too large'), { status: 413 }))
+      request.destroy()
+      return
+    }
+    chunks.push(buf)
+  })
+  request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
   request.on('error', reject)
 })

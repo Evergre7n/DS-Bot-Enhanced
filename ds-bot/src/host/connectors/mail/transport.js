@@ -1,7 +1,6 @@
 // Mail transports. `connectAccount(account, deps)` returns one account session
 // behind a small interface the tools and tests share; tests inject fakes
 // through rt.config.mail.connect.
-import { simpleParser } from 'mailparser'
 import { Socket } from 'node:net'
 import { IMAP_ID } from './presets.js'
 
@@ -102,6 +101,8 @@ export async function connectImap(account, deps = {}) {
     try {
       const message = await imap.fetchOne(uid, { source: true, envelope: true, bodyStructure: true }, { uid: true })
       if (message === false) throw new Error('No such message')
+      // Keep optional mail decoding out of plugin activation.
+      const { simpleParser } = await import('mailparser')
       const parsed = await simpleParser(message.source)
       return {
         uid, folder,
@@ -149,7 +150,9 @@ export async function connectImap(account, deps = {}) {
       try {
         const related = []
         const ids = new Set([main.messageId, ...(main.references ?? [])])
-        for await (const msg of imap.fetch('1:*', { envelope: true }, { uid: true })) {
+        const allUids = await imap.search({ all: true }, { uid: true }).catch(() => [])
+        const recentUids = Array.isArray(allUids) ? allUids.slice(-500) : []
+        if (recentUids.length > 0) for await (const msg of imap.fetch(recentUids, { envelope: true }, { uid: true })) {
           const mid = msg.envelope?.messageId
           const inReply = msg.envelope?.inReplyTo
           if (msg.uid === uid || ids.has(inReply)) related.push(await parseMessage(msg.uid, folder))

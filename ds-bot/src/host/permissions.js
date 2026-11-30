@@ -2,6 +2,9 @@
 // Session it speaks from, so a fresh part or a new group Session keeps it. A group may
 // set one preset for all its members there, in place of each member's own, as it may
 // set one working folder.
+import { publishCursorPermission } from './local-agents/cursor-policy.js'
+import { activeTasksOf } from './threads.js'
+
 // DSH offers Auto review for the current Session only, so neither a Bot nor a group keeps it.
 const SESSION_ONLY = 'auto'
 
@@ -18,14 +21,21 @@ export function install(rt) {
     return { options: options.filter(option => option.value !== SESSION_ONLY), defaultPreset }
   }
 
-  const roomOfSession = sessionId => rt.roomOf(rt.groupOwners.get(sessionId)?.roomId)
+  const roomOfSession = sessionId => rt.roomOf(rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId)
 
   // `name` may be a function: it is read once the agent resolves, so a change asked
   // for while the resolve ran wins over the one still being applied.
-  async function setPreset(sessionId, name) {
+  async function setPreset(sessionId, name, requireDurability = false) {
     const agent = await rt.resolveAgent(sessionId)
     const wanted = typeof name === 'function' ? name() : name
-    if (wanted) presets().set(agent.session, wanted)
+    if (wanted) {
+      const service = presets()
+      service.set(agent.session, wanted)
+      publishCursorPermission(sessionId, () => service.current(agent.session))
+      if (requireDurability && await ctx.get('sessions')?.flush(agent.session) !== true) {
+        throw new Error('The Session permission could not be confirmed on disk.')
+      }
+    }
     return wanted
   }
 
@@ -47,48 +57,91 @@ export function install(rt) {
     return wanted
   }
 
-  // Per Bot, requests are numbered and the last preset an apply actually set is
-  // tracked: only the newest request may roll the field back, and then to that
-  // applied value, never to a value a request had only asked for.
-  const requests = new Map()
+  const changingPermission = new WeakSet()
+  const cleanBotPermission = name => checkPreset(name, 'a Bot\'s')
 
-  async function setPermission(bot, name) {
-    const wanted = checkPreset(name, 'a Bot\'s')
-    const request = requests.get(bot.id) ?? { seq: 0, applied: bot.permission }
-    const mine = ++request.seq
-    requests.set(bot.id, request)
-    // The preset is written before its first await: a request still being applied
-    // then reads the one asked for last.
-    bot.permission = wanted
-    // The preset for one Session is read once its agent resolves: undefined once a
-    // newer request exists, so a superseded request writes no more Sessions — every
-    // Session the Bot has ends at the value the newest request actually applied.
-    const applyTo = (sessionId, room = roomOfSession(sessionId)) =>
-      setPreset(sessionId, () => (request.seq === mine ? room?.permission ?? bot.permission : undefined))
-    const groups = async (warnFail) => {
-      for (const sessionId of rt.groupSessionsOf(bot.id)) {
-        if (request.seq !== mine) break
-        if (roomOfSession(sessionId)?.permission) continue
-        await applyTo(sessionId).catch(warnFail)
-      }
+  // A team save records the request before a Session may change. A leftover
+  // request after a crash never becomes the Bot's confirmed permission.
+  // Also synchronize any offline-updated Bot/Room permission onto existing DSH Sessions on load.
+  ctx.on?.('agent/created', async ({ agent }) => {
+    await rt.load()
+    const id = agent.session.id
+    const bot = rt.botOf(rt.selfOf(id))
+    if (!bot || changingPermission.has(bot)) return
+    const explicit = roomOfSession(id)?.permission ?? bot.permission
+    if (bot.pendingPermission === undefined && explicit === undefined) return
+    const service = presets()
+    if (service === undefined) {
+      if (bot.pendingPermission !== undefined) throw new Error('The Bot permission is unconfirmed and the permission service is unavailable.')
+      return
     }
-    try {
-      const applied = await applyTo(rt.chatOf(bot.id))
-      if (applied !== undefined) request.applied = applied
-    } catch (error) {
-      if (request.seq === mine) {
-        if (request.applied === undefined) delete bot.permission
-        else {
-          bot.permission = request.applied
-          // The restored preset goes back on every Session the change left behind.
-          const warnFail = error => rt.warn('ds-bot: permission for %s not restored: %s', bot.name, error)
-          await applyTo(rt.chatOf(bot.id)).catch(warnFail)
-          await groups(warnFail)
+    const confirmed = explicit ?? service.catalog().defaultPreset
+    if (bot.pendingPermission !== undefined || service.current?.(agent.session) !== confirmed) {
+      service.set(agent.session, confirmed)
+    }
+    publishCursorPermission(id, () => service.current(agent.session))
+  })
+
+  async function setPermission(bot, name, fields) {
+    const wanted = cleanBotPermission(name)
+    const previous = bot.permission
+    const saveProfile = next => rt.save({ required: true, profile: { bot, fields: next } })
+    const stillOwner = () => rt.botOf(bot.id) === bot && bot.pendingPermission === wanted
+    const ownSessions = () => [
+      rt.chatOf(bot.id),
+      ...activeTasksOf(bot).filter(task => task.roomId === undefined).map(task => task.sessionId),
+    ].filter((sessionId, index, list) => sessionId !== undefined && list.indexOf(sessionId) === index)
+    const groupSessions = () => [
+      ...rt.groupSessionsOf(bot.id),
+      ...activeTasksOf(bot).filter(task => task.roomId !== undefined).map(task => task.sessionId),
+    ].filter((sessionId, index, list) => sessionId !== undefined && list.indexOf(sessionId) === index)
+    const apply = async value => {
+      const failures = []
+      const own = ownSessions()
+      const sessions = [
+        ...own,
+        ...groupSessions().filter(id => !own.includes(id) && !roomOfSession(id)?.permission),
+      ]
+      const requireDurability = ctx.get?.('sessions')?.flush !== undefined
+      for (const id of sessions) {
+        try {
+          await setPreset(id, () => {
+            if (!stillOwner()) throw new Error('The Bot permission request lost its original owner.')
+            const service = presets()
+            return roomOfSession(id)?.permission ?? value ?? service.catalog().defaultPreset
+          }, requireDurability)
+        } catch (error) {
+          failures.push(error)
         }
       }
-      throw error
+      if (failures.length) throw failures[0]
     }
-    await groups(error => rt.warn('ds-bot: permission for %s in a group not applied: %s', bot.name, error))
+    changingPermission.add(bot)
+    try {
+      await saveProfile({ pendingPermission: wanted })
+      try {
+        await apply(wanted)
+        if (!stillOwner()) throw new Error('The Bot permission request lost its original owner.')
+        await saveProfile({ ...fields, permission: wanted, pendingPermission: undefined })
+      } catch (cause) {
+        let restored = false
+        if (stillOwner()) {
+          try {
+            await apply(previous)
+            await saveProfile({ pendingPermission: undefined })
+            restored = true
+          } catch (error) {
+            rt.warn('ds-bot: confirmed permission for %s could not be restored durably: %s', bot.name, error)
+          }
+        }
+        throw Object.assign(new Error(restored
+          ? 'The permission was not changed. The previous permission was restored.'
+          : 'The permission change did not complete. The previous setting remains the confirmed value.', { cause }),
+          { code: 'bot/permission-application-unconfirmed' })
+      }
+    } finally {
+      changingPermission.delete(bot)
+    }
   }
 
   // A group's preset, or null when each member uses its own.
@@ -110,8 +163,17 @@ export function install(rt) {
       await setPreset(sessionId, () => room.permission ?? bot.permission ?? service.catalog().defaultPreset)
         .catch(error => rt.warn('ds-bot: permission for %s in %s not applied: %s', bot.name, room.name, error))
     }
+    for (const botId of room.members ?? []) {
+      const bot = rt.botOf(botId)
+      if (bot === undefined) continue
+      for (const task of activeTasksOf(bot)) {
+        if (task.roomId !== room.id) continue
+        await setPreset(task.sessionId, () => room.permission ?? bot.permission ?? service.catalog().defaultPreset)
+          .catch(error => rt.warn('ds-bot: permission for task %s of %s in %s not applied: %s', task.id, bot.name, room.name, error))
+      }
+    }
     return true
   }
 
-  Object.assign(rt, { permissionCatalog, applyPermission, setPermission, cleanRoomPermission, setRoomPermission })
+  Object.assign(rt, { permissionCatalog, applyPermission, cleanBotPermission, setPermission, cleanRoomPermission, setRoomPermission })
 }

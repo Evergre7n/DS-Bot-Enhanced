@@ -3,8 +3,9 @@ import { createPortal } from 'react-dom'
 import { BotMark, RoomAvatar } from './mark.js'
 import { Elapsed, Shimmer, PHRASES } from './cells.js'
 import { noteClientError } from './diagnostics.js'
-import { reducedMotion } from './motion.js'
+import { reducedEffects, reducedMotion } from './motion.js'
 import { t } from './i18n.js'
+import { queryActiveDeck } from './ram-deck.js'
 
 // -------------------------------------------------------------------------
 // The activity row: the Bot's mark and a shimmering phrase at the transcript
@@ -25,14 +26,18 @@ export const rowVisible = ({ running, streaming, tools, relaying, bot, room }) =
 export const freshInputAt = (submissions, steeredAt) => Math.max(0, steeredAt ?? 0,
   ...(submissions ?? []).filter(sub => sub.placement !== 'queued').map(sub => sub.time))
 
-// The shell's running slot can sit under wrappers it adds around the flow, so the
-// search is a descendant one; without the slot the row mounts at the flow's tail.
-// No flow at all is a mount failure, noted once per page — the observer keeps
-// retrying in case the transcript is only mid-mount.
+// The shell's running status renders inside the flow, before its pending steering
+// rows, so hosting the row there puts it above an interjection's echo and it jumps
+// below the message once the echo commits. The flow is the column around the shell's
+// slot: the row mounts at its end, after every row the shell draws, and stays there.
+// The slot can sit under wrappers the shell adds around the flow, so the search is a
+// descendant one; a flow without a slot falls back to the first flow. No flow at all
+// is a mount failure, noted once per page — the observer keeps retrying in case the
+// transcript is only mid-mount.
 let mountMissed = false
 export function findHost() {
-  const node = document.querySelector('[data-chat-flow] [data-chat-running]')
-    ?? document.querySelector('[data-chat-flow]')
+  const node = queryActiveDeck('[data-chat-flow] [data-chat-running]')?.closest('[data-chat-flow]')
+    ?? queryActiveDeck('[data-chat-flow]')
   if (node === null && !mountMissed) {
     mountMissed = true
     noteClientError('activity row', new Error('[data-chat-flow] not found'))
@@ -53,7 +58,7 @@ function useRunningHost(active) {
       })
     }
     const observer = new MutationObserver(() => { if (!frame) frame = requestAnimationFrame(find) })
-    observer.observe(document.querySelector('[data-conversation-scroll]') ?? document.body, { childList: true, subtree: true })
+    observer.observe(queryActiveDeck('[data-conversation-scroll]') ?? document.body, { childList: true, subtree: true })
     find()
     return () => { cancelAnimationFrame(frame); observer.disconnect() }
   }, [active])
@@ -70,23 +75,34 @@ function useRowEntrances(replacing) {
     const started = Date.now()
     let column = null
     let frame = 0
+    let waiting = false
     const settle = (event) => {
-      if (event.target !== event.currentTarget || !/^bt-row/.test(event.animationName)) return
+      if (event.target !== event.currentTarget || !event.animationName.startsWith('bt-row')) return
       delete event.currentTarget.dataset.btEnter
       event.currentTarget.removeEventListener('animationend', settle)
     }
     const scan = () => {
       frame = 0
-      const next = document.querySelector('[data-chat-flow]')
+      const next = queryActiveDeck('[data-chat-flow]')
       if (next !== column) {
         observer.disconnect()
         column = next
-        if (column) observer.observe(column, { childList: true, subtree: true })
+        if (column) {
+          waiting = false
+          observer.observe(column, { childList: true })
+        }
       }
-      if (!column) return
+      if (!column) {
+        if (!waiting) {
+          waiting = true
+          observer.observe(queryActiveDeck('[data-conversation-scroll]') ?? document.body, { childList: true, subtree: true })
+        }
+        return
+      }
       const items = [...column.querySelectorAll(':scope > [data-chat-flow-key]')]
       let last = -1
       items.forEach((item, index) => { if (seen.has(item)) last = index })
+      if (reducedEffects()) return
       const fresh = items.filter(item => !seen.has(item) && item.offsetHeight > 0)
       for (const item of fresh) seen.add(item)
       if (last < 0 || Date.now() - started < 800 || fresh.length > 3) return
@@ -132,9 +148,15 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
   const visible = moveAt !== 0 || rowVisible({ running, streaming, tools, relaying, bot, room })
   const tool = tools.at(-1)
   const inputRef = useRef(0)
+  const inputTurnRef = useRef(0)
+  if ((!running && turnAt === undefined) || (turnAt !== undefined && inputTurnRef.current !== 0 && inputTurnRef.current !== turnAt)) {
+    inputRef.current = 0
+  }
+  if (turnAt !== undefined) inputTurnRef.current = turnAt
+  else if (!running) inputTurnRef.current = 0
   // A steer keeps the run going, so nothing else resets the row: fresh input is
   // the newest activity, and the phrase and the clock restart from the send.
-  const inputAt = Math.max(inputRef.current, pendingInput)
+  const inputAt = (running || turnAt !== undefined) ? Math.max(inputRef.current, pendingInput) : 0
   inputRef.current = inputAt
   const want = !visible ? null
     : moveAt !== 0 ? { key: 'move', label: t('Switching working folder'), state: 'thinking' }
@@ -163,9 +185,9 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
     if (visible) { setPhase('in'); return undefined }
     setPhase(current => (current === 'in' ? 'out' : current))
     const timer = setTimeout(() => {
-      shift.current = document.querySelector('[data-conversation-scroll]')?.scrollTop ?? null
+      shift.current = queryActiveDeck('[data-conversation-scroll]')?.scrollTop ?? null
       setPhase(current => (current === 'out' ? null : current))
-    }, 140)
+    }, reducedMotion() ? 0 : 140)
     return () => clearTimeout(timer)
   }, [visible])
   // Removing the row at a pinned tail moves the transcript down; a tail
@@ -176,7 +198,7 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
     setShown(null)
     const before = shift.current
     shift.current = null
-    const scroller = document.querySelector('[data-conversation-scroll]')
+    const scroller = queryActiveDeck('[data-conversation-scroll]')
     if (before === null || !scroller || reducedMotion()) return
     const delta = before - scroller.scrollTop
     if (delta > 0) scroller.querySelector('[data-chat-flow]')?.animate([{ transform: `translateY(${-delta}px)` }, { transform: 'none' }], { duration: 140, easing: 'cubic-bezier(.23,1,.32,1)' })

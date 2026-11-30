@@ -335,9 +335,14 @@ export function install(rt) {
     const text = JSON.stringify(data(), null, 1)
     writing = writing.then(async () => {
       await mkdir(dirname(path), { recursive: true })
-      const temp = `${path}.${process.pid}.tmp`
-      await writeFile(temp, text, 'utf8')
-      await replaceFile(temp, path)
+      const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
+      try {
+        await writeFile(temp, text, 'utf8')
+        await replaceFile(temp, path)
+      } catch (err) {
+        await unlink(temp).catch(() => {})
+        throw err
+      }
     }).catch(error => rt.warn('ds-bot: saving the learning state failed: %s', error?.message ?? error))
     return writing
   }

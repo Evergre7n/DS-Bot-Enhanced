@@ -1,0 +1,1179 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
+// The Agent Client Protocol engine dedicated to native Antigravity: one child
+// process per workspace folder (`cwdPerProcess`), ACP over stdio, with preflight
+// workspace verification, Hydrogen XHigh selection witness, and transcript status witness.
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir, userInfo } from 'node:os'
+import { dirname, join, resolve, relative, isAbsolute, sep } from 'node:path'
+import { spawn } from 'node:child_process'
+import { setTimeout as wait } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { JsonRpcPeer, wireProcess, EventQueue, writeJsonRpcMessage } from './jsonrpc.js'
+import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
+import { acpInputOf } from './acp.js'
+import { acpMode } from './engines.js'
+import { beginNativeCompactionWitness, beginNativeStatusWitness, createAntigravityPromptOutput, nativeReadPath } from './antigravity-status.js'
+
+const CLIENT = { name: 'ds-bot', version: '1' }
+const HYDROGEN = 'gemini-4-hydrogen'
+const HYDROGEN_XHIGH = 'gemini-4-hydrogen-xhigh'
+const hydrogenXhighSelected = session => configOptionsOf(session.configOptions ?? [], 'model')?.currentValue === HYDROGEN
+  && configOptionsOf(session.configOptions ?? [], 'thought_level')?.currentValue === 'xhigh'
+const hydrogenSelectionError = () => Object.assign(
+  new Error('Antigravity did not confirm the advertised Gemini 4 Hydrogen Extra variant. No model prompt was sent.'),
+  { code: 'LOCAL_AGENT_MODEL' },
+)
+// DS Bot's loopback MCP server, which carries the Bot's team tools.
+const MCP_SERVER = 'dsbot'
+const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|authentication/i
+const TIMEOUT_ERROR = /timed out|timeout/i
+const BUNDLED_MCP_STDIO = join(dirname(fileURLToPath(import.meta.url)), 'mcp-stdio.js')
+
+const resolveDefaultPython = () => {
+  for (const candidate of [process.env.PYTHON_EXE, 'C:/Python314/python.exe']) {
+    if (typeof candidate === 'string' && isAbsolute(candidate) && existsSync(candidate)) return candidate
+  }
+  return findEngineExecutable({ command: 'python' }) ?? 'C:/Python314/python.exe'
+}
+const TRUSTED_PREFLIGHT = Object.freeze({
+  configPath: process.env.DSBOT_POLICY_GATE_CONFIG || '',
+  python: resolveDefaultPython(),
+  script: process.env.DSBOT_AGY_GATE_SCRIPT || '',
+  knownRoots: (process.env.DSBOT_AGY_KNOWN_ROOTS || '').split(process.platform === 'win32' ? ';' : ':').filter(Boolean),
+})
+const insideRoot = (cwd, root) => { const suffix = relative(resolve(root), resolve(cwd)); return suffix === '' || (!isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith(`..${sep}`)) }
+const gateError = code => Object.assign(new Error('Antigravity workspace preparation was not confirmed; no native model session was started.'), { code })
+
+// Only trusted host construction may override deployment paths. Route specs,
+// environment variables and model input cannot choose a preflight program.
+export async function prepareAntigravityWorkspace(cwd, trusted = {}) {
+  const settings = { ...TRUSTED_PREFLIGHT, ...trusted }
+  if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.includes('\0')) throw gateError('AGY_PREFLIGHT_INVALID_CWD')
+  let roots
+  try {
+    const config = JSON.parse(readFileSync(settings.configPath, 'utf8').replace(/^\uFEFF/, ''))
+    roots = [config.repositoryRoot, ...config.boundWorkspaceRoots]
+    if (!roots.every(root => typeof root === 'string' && isAbsolute(root) && !root.includes('\0'))) throw new Error('invalid trusted roots')
+  } catch {
+    if (settings.knownRoots.some(root => insideRoot(cwd, root))) throw gateError('AGY_PREFLIGHT_BINDING_UNAVAILABLE')
+    return { skipped: true }
+  }
+  if (!roots.some(root => insideRoot(cwd, root))) return { skipped: true }
+  if (![settings.python, settings.script].every(value => typeof value === 'string' && isAbsolute(value) && !value.includes('\0'))) throw gateError('AGY_PREFLIGHT_INVALID_DEPLOYMENT')
+  const runOnce = () => new Promise((accept, reject) => {
+    let child, settled = false, text = '', timer
+    const finish = (error) => { if (settled) return; settled = true; clearTimeout(timer); if (error) { try { child?.kill('SIGTERM') } catch {} reject(error) } else accept() }
+    try { child = spawn(settings.python, ['-I', '-B', settings.script, 'PrepareWorkspace'], { windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'] }) }
+    catch { finish(gateError('AGY_PREFLIGHT_FAILED')); return }
+    timer = setTimeout(() => finish(gateError('AGY_PREFLIGHT_TIMEOUT')), settings.timeoutMs ?? 45_000)
+    child.on('error', () => finish(gateError('AGY_PREFLIGHT_FAILED')))
+    child.stdin.on('error', () => finish(gateError('AGY_PREFLIGHT_FAILED')))
+    child.stderr.resume() // Never copy private gate text to ACP, host output or logs.
+    child.stdout.on('data', (bytes) => { text += bytes.toString('utf8'); if (text.length > 16_384) finish(gateError('AGY_PREFLIGHT_INVALID_RESULT')) })
+    child.on('close', (code, signal) => finish(code === 0 && signal === null && text.trim() === '{}' ? undefined : gateError('AGY_PREFLIGHT_DENIED')))
+    const payload = { scope: 'dsbot', workspacePaths: [resolve(cwd)] }
+    if (typeof settings.ownerBotId === 'string' && settings.ownerBotId) payload.ownerBotId = settings.ownerBotId
+    child.stdin.end(JSON.stringify(payload))
+  })
+  try {
+    await runOnce()
+  } catch (error) {
+    if (error?.code !== 'AGY_PREFLIGHT_TIMEOUT' || settings.timeoutMs !== undefined) throw error
+    await runOnce()
+  }
+  return { prepared: true }
+}
+
+const extractedBridges = new Map()
+// Electron's ASAR reader does not span external CLI processes spawned by Node:
+// extract the bridge into a deterministic content-addressed path under a private
+// current-user directory so `mcpServers.args` stays byte-identical across restarts.
+export function stdioBridgePath(source = BUNDLED_MCP_STDIO) {
+  if (!/\.asar[\\/]/u.test(source)) return source
+  const cached = extractedBridges.get(source)
+  if (cached !== undefined && existsSync(cached)) return cached
+  const bytes = readFileSync(source)
+  const userHash = createHash('sha256').update(userInfo().username.toLowerCase()).digest('hex').slice(0, 16)
+  const contentHash = createHash('sha256').update(bytes).digest('hex').slice(0, 16)
+  const dir = join(tmpdir(), `dsb-mcp-${userHash}`)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try { chmodSync(dir, 0o700) } catch {}
+  const target = join(dir, `mcp-stdio-${contentHash}.mjs`)
+  let matches = false
+  if (existsSync(target)) {
+    try { matches = readFileSync(target).compare(bytes) === 0 } catch { matches = false }
+  }
+  if (!matches) {
+    const tmp = `${target}.${process.pid}.tmp`
+    writeFileSync(tmp, bytes, { mode: 0o600 })
+    try { renameSync(tmp, target) } catch {
+      try { rmSync(tmp, { force: true }) } catch {}
+      if (!existsSync(target)) writeFileSync(target, bytes, { mode: 0o600 })
+    }
+  }
+  extractedBridges.set(source, target)
+  return target
+}
+
+function resolveMcpNodeCommand() {
+  const explicit = process.env.DSBOT_MCP_NODE_EXE
+  for (const candidate of [explicit, process.env.DSBOT_RUNTIME_NODE]) {
+    if (typeof candidate === 'string' && isAbsolute(candidate) && existsSync(candidate)) {
+      return { command: resolve(candidate), electronAsNode: false }
+    }
+  }
+  return { command: process.execPath, electronAsNode: true }
+}
+
+const maxWorkerMcpOpens = () => {
+  const configured = Number(process.env.DSBOT_AGY_MAX_MCP_OPENS)
+  return Number.isFinite(configured) && configured >= 1 ? Math.floor(configured) : 6
+}
+
+const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const EFFORT_NAMES = { off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' }
+const CONVERSATION_OPEN_RACE = /Failed to start Antigravity conversation|initialized by another opener/i
+
+// 串行化同进程内 Antigravity worker 的启动与会话创建，避免多个 agy.exe 并发打开 SQLite 轨迹库触发 -32603。
+let antigravityOpenTail = Promise.resolve()
+function withAntigravityOpenLock(task) {
+  const run = antigravityOpenTail.then(task, task)
+  antigravityOpenTail = run.then(() => undefined, () => undefined)
+  return run
+}
+
+export class AntigravityEngine {
+  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts = new Map(), antigravityPreflight = {} }) {
+    this.route = route
+    this.engine = engine
+    this.findExecutable = findExecutable
+    this.antigravityPreflight = antigravityPreflight
+    this.defaultEfforts = defaultEfforts
+    this.sessionEfforts = sessionEfforts
+    this.hasModelConfig = false
+    this.child = undefined
+    this.peer = undefined
+    this.starting = undefined
+    this.sessions = new Map()
+    this.caps = {}
+    this.listed = { modes: [], configOptions: [], models: [] }
+    this.commands = new Map()
+    this.workers = new Map()
+    this.sessionWorkers = new Map()
+    this.retiredWorkers = new Set()
+    this.retireAfterPrompt = false
+    this.mcpOpens = 0
+    this.verifiedMcpServers = new Set()
+    this.accountEpoch = 0
+    this.ephemeral = false
+    this.cachedModels = undefined
+    this.modelsInFlight = undefined
+  }
+
+  async rotateAccount() {
+    this.accountEpoch += 1
+    this.cachedModels = undefined
+    this.modelsInFlight = undefined
+    this.defaultEfforts.clear()
+    if (this.engine.cwdPerProcess) {
+      const closing = []
+      for (const [key, worker] of [...this.workers.entries()]) {
+        this.workers.delete(key)
+        const busy = [...worker.sessions.values()].some(s => s?.promptPending === true)
+        if (busy) {
+          worker.retireAfterPrompt = true
+          worker.onRetiredIdle = () => {
+            this.retiredWorkers.delete(worker)
+            for (const [sid, mapped] of [...this.sessionWorkers.entries()]) {
+              if (mapped === worker) this.sessionWorkers.delete(sid)
+            }
+          }
+          this.retiredWorkers.add(worker)
+        } else {
+          for (const [sid, mapped] of [...this.sessionWorkers.entries()]) {
+            if (mapped === worker) this.sessionWorkers.delete(sid)
+          }
+          closing.push(worker.close().catch(() => {}))
+        }
+      }
+      await Promise.all(closing)
+      return
+    }
+    const busy = [...this.sessions.values()].some(s => s?.promptPending === true)
+    if (busy) {
+      this.retireAfterPrompt = true
+    } else {
+      await this.close().catch(() => {})
+    }
+  }
+
+  activeWorker() {
+    return [...this.workers.values()].find(worker => worker.peer !== undefined)
+  }
+
+  spawnWorker(cwd) {
+    const worker = new AntigravityEngine(
+      this.route,
+      { ...this.engine, cwdPerProcess: false, ...(cwd ? { spawnCwd: cwd } : {}) },
+      { findExecutable: this.findExecutable, defaultEfforts: new Map(this.defaultEfforts), sessionEfforts: this.sessionEfforts, antigravityPreflight: this.antigravityPreflight },
+    )
+    worker.ownedByPool = true
+    return worker
+  }
+
+  workerOf(session, dshSessionId = session?.dshSessionId) {
+    return session?._worker ?? (dshSessionId !== undefined ? this.sessionWorkers.get(dshSessionId) : undefined)
+  }
+
+  supportsImages(session) {
+    return (this.workerOf(session) ?? this).caps.image
+  }
+
+  canSteer(session) {
+    return session?.promptPending === true
+  }
+
+  async ensure() {
+    if (this.peer !== undefined) return this.peer
+    if (this.starting !== undefined) return this.starting
+    const starting = this.startPeer()
+    this.starting = starting
+    try {
+      return await starting
+    } finally {
+      if (this.starting === starting) this.starting = undefined
+    }
+  }
+
+  async startPeer() {
+    const bin = findEngineExecutable(this.engine, name => this.findExecutable(name))
+    if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
+    this.bin = bin
+    const spawnCwd = this.engine.spawnCwd && existsSync(this.engine.spawnCwd) ? this.engine.spawnCwd : undefined
+    await prepareAntigravityWorkspace(resolve(spawnCwd ?? process.cwd()), this.antigravityPreflight)
+    const peerTmpDir = mkdtempSync(join(tmpdir(), 'dsb-agy-tmp-'))
+    let tmpCleaned = false
+    const cleanupTmp = () => {
+      if (tmpCleaned) return
+      tmpCleaned = true
+      setTimeout(() => { try { rmSync(peerTmpDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 }) } catch {} }, 150).unref?.()
+    }
+    // 直接以 windowsHide 启动 agy.exe，不经 codex-headless 私有桌面包装，并为每个 worker 进程提供独立 TEMP/TMP 目录。
+    const child = spawnAgent(bin, this.engine.args ?? [], {
+      ...(spawnCwd !== undefined ? { cwd: spawnCwd } : {}),
+      env: antigravityEnv({ ...this.engine.env, TEMP: peerTmpDir, TMP: peerTmpDir }),
+      stdio: ['pipe', 'pipe', 'inherit'],
+      windowsHide: true,
+      directSpawn: true,
+    })
+    child.once('close', cleanupTmp)
+    this.child = child
+    this.peerTmpCleanup = cleanupTmp
+    const peer = this.peer = new JsonRpcPeer((line, completed) => writeJsonRpcMessage(child.stdin, line, completed))
+    wireProcess(child, peer)
+    const gone = (error) => {
+      peer.close(error)
+      cleanupTmp()
+      // A process close() let go of must not take the one that replaced it along.
+      if (this.child !== child) return
+      this.child = undefined
+      this.peer = undefined
+      this.verifiedMcpServers.clear()
+      if (this.peerTmpCleanup === cleanupTmp) this.peerTmpCleanup = undefined
+      for (const session of this.sessions.values()) {
+        session.dead = true
+        // peer.close settles the owned prompt exactly once; no duplicate error event.
+      }
+    }
+    child.on('exit', (code, signal) => gone(new Error(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`)))
+    // A CLI that cannot start at all (a broken install, a missing interpreter)
+    // raises 'error', never 'exit'; unheard it takes the host down.
+    child.on('error', error => gone(Object.assign(new Error(`${this.engine.name} could not start: ${error.message}`), { code: 'LOCAL_AGENT_EXIT' })))
+    peer.notificationHandler = (method, params) => this.onNotice(method, params)
+    peer.requestHandler = (method, params) => this.onRequest(method, params)
+    try {
+      const reply = await peer.request('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, session: { compaction: {} } },
+        clientInfo: CLIENT,
+      }, { timeout: 60_000 })
+      if (this.child !== child) {
+        throw Object.assign(new Error(`${this.engine.name} closed while starting`), { code: 'LOCAL_AGENT_EXIT' })
+      }
+      const agentCaps = reply?.agentCapabilities ?? {}
+      const mcpCaps = agentCaps.mcpCapabilities ?? agentCaps.mcp_capabilities
+      const sessionCaps = agentCaps.sessionCapabilities ?? agentCaps.session_capabilities
+      const promptCaps = agentCaps.promptCapabilities ?? agentCaps.prompt_capabilities
+      const mcpHttp = mcpCaps?.http
+      this.caps = {
+        image: promptCaps?.image === true,
+        mcpMode: mcpHttp === true ? 'http' : mcpHttp === false ? 'stdio' : undefined,
+        mcpSse: mcpCaps?.sse === true,
+        close: sessionCaps?.close != null,
+        load: agentCaps.loadSession === true,
+      }
+      return peer
+    } catch (error) {
+      peer.close(error)
+      if (this.child === child) {
+        this.child = undefined
+        this.peer = undefined
+        terminateChild(child)
+      }
+      cleanupTmp()
+      throw error
+    }
+  }
+
+  sessionFor(dshSessionId) {
+    let session = this.sessions.get(dshSessionId)
+    if (session === undefined || session.dead) {
+      const queue = new EventQueue()
+      session = {
+        dshSessionId,
+        acpSessionId: undefined,
+        dead: false,
+        modes: [],
+        toolCalls: new Map(),
+        reportedToolCalls: new Set(),
+        push: event => queue.push(event.turnId === undefined && session.activePrompt !== undefined ? { ...event, turnId: session.activePrompt } : event),
+        next: () => queue.next(),
+      }
+      this.sessions.set(dshSessionId, session)
+    }
+    return session
+  }
+
+  onNotice(method, params) {
+    if (params?.update?.sessionUpdate === 'available_commands_update') {
+      this.commands.set(params.sessionId, (params.update.availableCommands ?? []).map(command => command?.name).filter(Boolean))
+      return
+    }
+    const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
+    if (session === undefined) return
+    if (method === '_cognition.ai/compaction') {
+      session.nativeStatusOutput?.ordinary()
+      session.push({ type: 'compaction', status: compactionStatus(params?.status) })
+      return
+    }
+    if (method !== 'session/update') return
+    const update = params?.update ?? {}
+    if (['agent_thought_chunk', 'plan', 'compaction_update'].includes(update.sessionUpdate)) session.nativeStatusOutput?.ordinary()
+    switch (update.sessionUpdate) {
+      case 'agent_message_chunk': {
+        const text = textOf(update.content)
+        if (text) session.nativePromptProgress?.()
+        if (session.nativeStatusOutput) session.nativeStatusOutput.write(text)
+        else session.push({ type: 'text', text })
+        break
+      }
+      case 'agent_thought_chunk': {
+        const text = textOf(update.content)
+        if (text) session.nativePromptProgress?.()
+        session.push({ type: 'thought', text })
+        break
+      }
+      case 'tool_call':
+      case 'tool_call_update': {
+        session.nativeStatusOutput?.flush({ keepWitness: true })
+        const id = update.toolCallId
+        const known = id === undefined ? undefined : session.toolCalls.get(id)
+        const call = mergeCall(known, update)
+        if (id !== undefined) session.toolCalls.set(id, call)
+        // A loaded session can stream historical calls. Only count calls opened by this prompt.
+        const audit = session.activeToolAudit
+        if (audit && typeof id === 'string' && (audit.nativeCalls.has(id) || (!known && update.sessionUpdate === 'tool_call'))) {
+          audit.nativeCalls.set(id, call)
+          session.nativePromptProgress?.()
+        }
+        if (audit && typeof id === 'string' && ownToolCall(call)
+            && (audit.calls.has(id) || (!known && update.sessionUpdate === 'tool_call'))) {
+          const name = /^mcp_dsbot_(?:[0-9a-f]{8}_)?([A-Za-z0-9_-]{1,96})$/i.exec(call.name ?? '')?.[1] ?? 'dsbot'
+          audit.calls.set(id, { name, status: call.status })
+        }
+        const team = ownToolCall(call)
+        const described = describeCall(call)
+        const reported = id !== undefined && session.reportedToolCalls.has(id)
+        if (!reported) {
+          if (update.status === 'failed' && known?.status !== 'failed') {
+            if (id !== undefined) session.reportedToolCalls.add(id)
+            session.push({ type: 'activity', text: `▸ ${described} — failed`, failed: true, ...(team ? { team: true } : {}) })
+          } else {
+            if (id !== undefined) session.reportedToolCalls.add(id)
+            session.push({ type: 'activity', text: `▸ ${described}`, ...(team ? { team: true } : {}) })
+          }
+        } else if (update.status === 'failed' && known?.status !== 'failed') {
+          session.push({ type: 'activity', text: `▸ ${described} — failed`, failed: true, ...(team ? { team: true } : {}) })
+        } else if (update.status !== 'completed' && described !== describeCall(known)) {
+          session.push({ type: 'status', text: described, ...(team ? { team: true } : {}) })
+        }
+        break
+      }
+      case 'plan': session.push({ type: 'thought', text: planText(update.entries) }); break
+      case 'usage_update': {
+        if (update._meta?.['cognition.ai/subagent_context'] !== undefined) break
+        if (typeof update.used === 'number') session.push({ type: 'context', used: update.used, ...(typeof update.size === 'number' ? { size: update.size } : {}) })
+        break
+      }
+      case 'config_option_update': {
+        if (Array.isArray(update.configOptions)) {
+          session.configOptions = update.configOptions
+          session.configRevision = (session.configRevision ?? 0) + 1
+          session.modes = update.modes?.availableModes ?? configOptionsOf(update.configOptions, 'mode')?.options ?? session.modes
+        }
+        break
+      }
+      case 'compaction_update': session.push({ type: 'compaction', status: compactionStatus(update.status) }); break
+      default: break
+    }
+  }
+
+  onRequest(method, params) {
+    if (method === 'session/request_permission') {
+      const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
+      if (session === undefined) return Promise.reject({ code: -32603, message: 'unknown session' })
+      session.nativeStatusOutput?.flush({ keepWitness: true })
+      const options = (params?.options ?? []).map(option => ({ optionId: option.optionId, name: option.name, kind: option.kind }))
+      const call = callOf(session, params?.toolCall)
+      if (typeof params?.toolCall?.toolCallId === 'string' && session.activeToolAudit) session.nativePromptProgress?.()
+      const once = (ownToolCall(call) || session.preset === 'danger-full-access')
+        ? (options.find(option => option.kind === 'allow_once') ?? options.find(option => option.kind === 'allow_always'))
+        : undefined
+      if (once !== undefined) return Promise.resolve({ outcome: { outcome: 'selected', optionId: once.optionId } })
+      const action = describeCall(call)
+      return new Promise((resolve) => {
+        const id = `perm-${Math.random().toString(36).slice(2)}`
+        const reply = (optionId) => {
+          if (optionId === null) resolve({ outcome: { outcome: 'cancelled' } })
+          else resolve({ outcome: { outcome: 'selected', optionId } })
+        }
+        session.push({
+          type: 'permission', id, reply, nativeToolCallId: call.toolCallId,
+          action,
+          detail: detailText(call, action),
+          options,
+          changes: CHANGE_KINDS.has(call.kind),
+        })
+      })
+    }
+    return Promise.reject({ code: -32601, message: `method not found: ${method}` })
+  }
+
+  async openInWorker(dshSessionId, openArgs) {
+    const existing = openArgs.ephemeral === true ? this.activeWorker() : undefined
+    const baseCwd = openArgs.cwd ? resolve(openArgs.cwd) : ''
+    const ownerSeat = openArgs.ephemeral === true ? '' : String(openArgs.ownerBotId ?? '')
+    const key = ownerSeat ? `${baseCwd}\0${ownerSeat}` : baseCwd
+    const reused = existing !== undefined
+    let worker = existing ?? this.workers.get(key)
+    const created = worker === undefined
+    if (created) {
+      worker = this.spawnWorker(baseCwd)
+      worker.poolParent = this
+      if (openArgs.ephemeral === true) worker.ephemeral = true
+      this.workers.set(key, worker)
+    }
+    try {
+      const session = await worker.open(dshSessionId, openArgs)
+      session._worker = worker
+      this.sessionWorkers.set(dshSessionId, worker)
+      this.caps.image = worker.caps.image
+      return session
+    } catch (error) {
+      if (created && !reused && ![...this.sessionWorkers.values()].includes(worker)) {
+        this.workers.delete(key)
+        await worker.close().catch(() => {})
+      }
+      throw error
+    }
+  }
+
+  mcpModes(mcp) {
+    if (mcp === undefined || this.caps.mcpMode === 'none') return ['none']
+    if (process.platform === 'win32' && mcp.pipeName !== undefined) return ['stdio']
+    if (this.caps.mcpMode === 'stdio') return ['stdio']
+    return ['http', 'stdio']
+  }
+
+  recordDefaultEffort(reply, modelKey = '') {
+    const effort = configOptionsOf(reply?.configOptions ?? [], 'thought_level')?.currentValue
+    if (effort !== undefined && !this.defaultEfforts.has(modelKey)) this.defaultEfforts.set(modelKey, effort)
+  }
+
+  setSessionEffort(acpSessionId, effort) {
+    if (acpSessionId === undefined) return
+    if (effort === undefined) this.sessionEfforts.delete(acpSessionId)
+    else this.sessionEfforts.set(acpSessionId, effort)
+  }
+
+  async newSession(peer, { cwd, mcp }) {
+    const modes = this.mcpModes(mcp)
+    let lastError
+    for (let i = 0; i < modes.length; i++) {
+      const mode = modes[i]
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const reply = await peer.request('session/new', { cwd, mcpServers: serversFor(mcp, mode) }, { timeout: 60_000 })
+          if (mcp !== undefined) this.caps.mcpMode = mode
+          this.recordDefaultEffort(reply, '')
+          return reply
+        } catch (error) {
+          lastError = error
+          const text = String(error?.message ?? error)
+          const openRace = (error?.code === -32603 || CONVERSATION_OPEN_RACE.test(text))
+            && !AUTH_ERROR.test(text) && !TIMEOUT_ERROR.test(text)
+          if (openRace && attempt < 2) {
+            await wait(200 * (attempt + 1))
+            continue
+          }
+          if (mcp === undefined || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text) || i === modes.length - 1) throw error
+          break
+        }
+      }
+    }
+    throw lastError
+  }
+
+  async loadSession(peer, { cwd, mcp, resumeId, allowFreshFallback = false }) {
+    const modes = this.mcpModes(mcp)
+    for (let i = 0; i < modes.length; i++) {
+      const mode = modes[i]
+      try {
+        const reply = await peer.request('session/load', { cwd, mcpServers: serversFor(mcp, mode), sessionId: resumeId }, { timeout: 60_000 })
+        if (mcp !== undefined) this.caps.mcpMode = mode
+        return { reply, loaded: true }
+      } catch (error) {
+        const text = String(error?.message ?? error)
+        if (AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text)) throw error
+        if (i === modes.length - 1) {
+          if (allowFreshFallback) {
+            const reply = await this.newSession(peer, { cwd, mcp })
+            return { reply, loaded: false, replacedSessionOfOtherAccount: true }
+          }
+          throw Object.assign(new Error(`Antigravity could not verify original session ${resumeId}: ${text}; no new session or business replay was started.`), { code: 'LOCAL_AGENT_RESUME_UNVERIFIED' })
+        }
+      }
+    }
+  }
+
+  async open(dshSessionId, openArgs) {
+    if (this.engine.cwdPerProcess) return this.openInWorker(dshSessionId, openArgs)
+    const { cwd, mcp, resumeId, preset, model, accountSwitched = false, allowFreshFallback = false } = openArgs
+    const { session, reply } = await withAntigravityOpenLock(async () => {
+      await prepareAntigravityWorkspace(resolve(cwd), this.antigravityPreflight)
+      const peerExisted = this.peer !== undefined
+      const peer = await this.ensure()
+      const currentSession = this.sessionFor(dshSessionId)
+      if (currentSession.mcpReloadUnverified) throw Object.assign(new Error('Antigravity did not confirm release of the previous MCP binding. Restart the native driver before retrying; no model prompt was sent.'), { code: 'LOCAL_AGENT_RESUME_UNVERIFIED' })
+      if (process.platform === 'win32' && typeof mcp?.listenPipe === 'function') await mcp.listenPipe()
+      const plannedModes = this.mcpModes(mcp)
+      const hasTools = Boolean(mcp?.observeCatalogue && mcp.tools().length)
+      const plannedKey = hasTools && plannedModes.length === 1 && plannedModes[0] !== 'none'
+        ? JSON.stringify(serversFor(mcp, plannedModes[0]))
+        : undefined
+      // 同一个存活 agy.exe worker 对完全一致的 mcpServers 配置会在进程内缓存 MCP 连接与工具表，
+      // 闲置关闭后重开同一确定性命名管道时不会再次发起 tools/list；仅在新 worker 或工具集变更时强制等待目录拉取。
+      const alreadyVerifiedOnPeer = Boolean(peerExisted && plannedKey && this.verifiedMcpServers.has(plannedKey))
+      if (mcp !== undefined && !alreadyVerifiedOnPeer) this.mcpOpens += 1
+      const observe = hasTools && !alreadyVerifiedOnPeer ? () => mcp.observeCatalogue() : undefined
+      const catalogue = observe?.()
+      let { reply: openedReply, loaded, replacedSessionOfOtherAccount } = resumeId !== undefined
+        ? await this.loadSession(peer, { cwd, mcp, resumeId, allowFreshFallback: allowFreshFallback || accountSwitched })
+        : { reply: await this.newSession(peer, { cwd, mcp }), loaded: false, replacedSessionOfOtherAccount: false }
+      currentSession.acpSessionId = openedReply?.sessionId ?? resumeId
+      currentSession.replacedSessionOfOtherAccount = replacedSessionOfOtherAccount === true
+      currentSession.accountSwitched = accountSwitched === true
+      currentSession.nativeStatusFresh = !loaded
+      currentSession.nativeClosed = false
+      if (catalogue) {
+        if (await catalogue()) {
+          const activeMode = this.caps.mcpMode ?? plannedModes[0]
+          if (hasTools && activeMode && activeMode !== 'none') {
+            this.verifiedMcpServers.add(JSON.stringify(serversFor(mcp, activeMode)))
+          }
+        } else {
+          const unavailable = () => Object.assign(new Error('Antigravity did not retrieve this session’s DS Bot tool catalogue. No model prompt or tool call was sent.'), { code: 'LOCAL_AGENT_TOOL_CATALOGUE_UNAVAILABLE' })
+          const id = currentSession.acpSessionId
+          if (!id || (this.caps.mcpMode !== 'http' && this.caps.mcpMode !== 'stdio') || !this.caps.load || !this.caps.close) {
+            await this.unloadSession(currentSession)
+            throw unavailable()
+          }
+          if (!await this.unloadSession(currentSession)) throw unavailable()
+          const rebound = observe()
+          currentSession.nativeClosed = false
+          try {
+            openedReply = await peer.request('session/load', { cwd, sessionId: id, mcpServers: serversFor(mcp, 'stdio') }, { timeout: 60_000 })
+            if (openedReply?.sessionId !== id || !await rebound()) throw unavailable()
+            this.verifiedMcpServers.add(JSON.stringify(serversFor(mcp, 'stdio')))
+          } catch (error) {
+            await this.unloadSession(currentSession)
+            throw error
+          }
+        }
+      }
+      currentSession._loadedOpen = loaded
+      return { session: currentSession, reply: openedReply }
+    })
+    const loaded = session._loadedOpen === true
+    delete session._loadedOpen
+    const loadedEffort = configOptionsOf(reply?.configOptions ?? [], 'thought_level')?.currentValue
+    const listed = this.remember(reply)
+    session.configOptions = listed.configOptions
+    session.modes = listed.modes
+    session.models = listed.models
+    const mode = acpMode(preset, session.modes, this.engine.modes)
+    if (mode === undefined) throw Object.assign(new Error(`Antigravity has no advertised mode for ${preset}; permission was not expanded.`), { code: 'LOCAL_AGENT_PERMISSION' })
+    await this.setOption(session, 'mode', mode).catch((error) => { throw Object.assign(new Error(`Antigravity did not confirm permission mode ${mode}: ${error.message}`), { code: 'LOCAL_AGENT_PERMISSION' }) })
+    session.preset = preset
+    const modelKey = model !== undefined && model !== 'default' ? model : ''
+    session.modelKey = modelKey
+    session.fullHydrogenXhigh = false
+    let modelReply
+    if (modelKey !== '') {
+      modelReply = await this.setOption(session, 'model', modelKey).catch((error) => {
+        throw Object.assign(new Error(`${this.engine.name} did not switch to the model ${modelKey}: ${error?.message ?? error}. Pick another model in the Bot's settings.`), { code: 'LOCAL_AGENT_MODEL' })
+      })
+    }
+    const switchedEffort = configOptionsOf(modelReply?.configOptions ?? [], 'thought_level')?.currentValue
+    if (!loaded) {
+      const freshDefault = switchedEffort ?? configOptionsOf(session.configOptions ?? [], 'thought_level')?.currentValue
+      if (freshDefault !== undefined && modelKey !== '') this.defaultEfforts.set(modelKey, freshDefault)
+      session.defaultEffort = freshDefault ?? this.defaultEfforts.get(modelKey) ?? this.defaultEfforts.get('')
+      session.effort = undefined
+      this.setSessionEffort(session.acpSessionId, undefined)
+    } else {
+      const priorEffort = loadedEffort ?? openArgs.effort ?? this.sessionEfforts.get(session.acpSessionId)
+      const resetDefault = switchedEffort !== undefined && (priorEffort === undefined || switchedEffort !== priorEffort) ? switchedEffort : undefined
+      if (resetDefault !== undefined && modelKey !== '') this.defaultEfforts.set(modelKey, resetDefault)
+      session.defaultEffort = resetDefault ?? openArgs.defaultEffort ?? this.defaultEfforts.get(modelKey) ?? this.defaultEfforts.get('') ?? loadedEffort
+      const currentEffort = switchedEffort ?? priorEffort
+      session.effort = currentEffort !== undefined && currentEffort !== session.defaultEffort ? currentEffort : undefined
+      this.setSessionEffort(session.acpSessionId, session.effort)
+    }
+    return session
+  }
+
+  async setOption(session, category, value) {
+    const worker = this.workerOf(session)
+    if (worker !== undefined && worker !== this) return worker.setOption(session, category, value)
+    const peer = await this.ensure()
+    const option = configOptionsOf(session.configOptions ?? [], category)
+    if (category === 'model' && option === undefined && !this.hasModelConfig && (session.models?.length ?? 0) > 0) {
+      await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
+      return
+    }
+    try {
+      const configId = option?.id ?? category
+      const reply = await peer.request('session/set_config_option', { sessionId: session.acpSessionId, configId, value }, { timeout: 15_000 })
+      if (Array.isArray(reply?.configOptions)) {
+        session.configOptions = reply.configOptions
+        this.remember(reply)
+      }
+      return reply
+    } catch (error) {
+      if (category === 'model' && option === undefined && !this.hasModelConfig) {
+        await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
+        return
+      }
+      if (category !== 'mode') throw error
+      return await peer.request('session/set_mode', { sessionId: session.acpSessionId, modeId: value }, { timeout: 15_000 })
+    }
+  }
+
+  async selectHydrogenXhigh(peer, session, signal) {
+    if (!session.models?.some(entry => entry.modelId === HYDROGEN_XHIGH)) throw hydrogenSelectionError()
+    const revision = session.configRevision ?? 0
+    await peer.request('session/set_model', {
+      sessionId: session.acpSessionId, modelId: HYDROGEN_XHIGH,
+    }, { timeout: 15_000, signal }).catch((error) => {
+      if (signal?.aborted) throw error
+      throw hydrogenSelectionError()
+    })
+    const deadline = Date.now() + 5_000
+    while (this.peer === peer && !session.dead && Date.now() < deadline) {
+      signal?.throwIfAborted()
+      if ((session.configRevision ?? 0) > revision && hydrogenXhighSelected(session)) {
+        session.fullHydrogenXhigh = true
+        session.effort = session.defaultEffort === 'xhigh' ? undefined : 'xhigh'
+        this.setSessionEffort(session.acpSessionId, session.effort)
+        session.push({ type: 'effort', defaultEffort: session.defaultEffort, effort: session.effort })
+        return
+      }
+      await wait(25, undefined, { signal })
+    }
+    throw hydrogenSelectionError()
+  }
+
+  async prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress } = {}) {
+    const worker = this.workerOf(session)
+    if (worker !== undefined && worker !== this) {
+      return worker.prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress })
+    }
+    if (session.promptPending) throw Object.assign(new Error('Antigravity still owns the previous native prompt; wait for its terminal result before another input.'), { code: 'LOCAL_AGENT_BUSY' })
+    if (signal?.aborted) throw signal.reason ?? new Error('aborted')
+    const peer = await this.ensure()
+    if (effort !== undefined && configOptionsOf(session.configOptions ?? [], 'thought_level') === undefined) {
+      if (!session.accountSwitched) throw Object.assign(new Error('Antigravity did not advertise thought levels for this model.'), { code: 'LOCAL_AGENT_MODEL' })
+      effort = undefined
+    }
+    let resolvedEffort = effort
+    if (session.modelKey === HYDROGEN && resolvedEffort === 'xhigh') {
+      if (!session.fullHydrogenXhigh || !hydrogenXhighSelected(session)) {
+        try {
+          await this.selectHydrogenXhigh(peer, session, signal)
+        } catch (err) {
+          const fallbackOpt = configOptionsOf(session.configOptions ?? [], 'thought_level')
+          const avail = (fallbackOpt?.options ?? []).map(entry => String(entry.id ?? entry.value ?? '')).filter(Boolean)
+          if (!session.accountSwitched || avail.length === 0) throw err
+          const fallback = [...EFFORT_ORDER].reverse().find(level => level !== 'xhigh' && avail.includes(level)) ?? avail.at(-1)
+          resolvedEffort = fallback
+          await this.setOption(session, 'thought_level', fallback)
+          session.fullHydrogenXhigh = false
+          session.effort = fallback !== session.defaultEffort ? fallback : undefined
+          this.setSessionEffort(session.acpSessionId, session.effort)
+          session.push({ type: 'effort', defaultEffort: session.defaultEffort, effort: session.effort })
+          session.push({ type: 'activity', text: `▸ 思考档位已随当前 AGY 账号自动适配 (${fallback})` })
+        }
+      }
+    } else if (configOptionsOf(session.configOptions ?? [], 'thought_level') !== undefined || session.defaultEffort !== undefined || session.effort !== undefined) {
+      const current = session.effort ?? session.defaultEffort
+      let target = resolvedEffort ?? session.defaultEffort
+      if (target !== undefined && target !== current) {
+        const option = configOptionsOf(session.configOptions ?? [], 'thought_level')
+        const avail = (option?.options ?? []).map(entry => String(entry.id ?? entry.value ?? '')).filter(Boolean)
+        if (!avail.includes(String(target))) {
+          if (!session.accountSwitched || avail.length === 0) {
+            throw Object.assign(new Error(`Antigravity did not advertise thought level ${target} for this model.`), { code: 'LOCAL_AGENT_MODEL' })
+          }
+          target = [...EFFORT_ORDER].reverse().find(level => avail.includes(level)) ?? avail.at(-1)
+          resolvedEffort = target
+          session.push({ type: 'activity', text: `▸ 思考档位已随当前 AGY 账号自动适配 (${target})` })
+        }
+        const applied = await this.setOption(session, 'thought_level', target).then(() => true)
+        if (applied) {
+          session.fullHydrogenXhigh = false
+          session.effort = resolvedEffort !== undefined && resolvedEffort !== session.defaultEffort ? resolvedEffort : undefined
+          this.setSessionEffort(session.acpSessionId, session.effort)
+          session.push({ type: 'effort', defaultEffort: session.defaultEffort, effort: session.effort })
+        }
+      } else if (resolvedEffort === undefined && session.effort !== undefined) {
+        session.effort = undefined
+        this.setSessionEffort(session.acpSessionId, undefined)
+        session.push({ type: 'effort', defaultEffort: session.defaultEffort, effort: undefined })
+      }
+    }
+    const prompt = blocks.map(block => acpInputOf(block, this.caps.image))
+    if (signal?.aborted) throw signal.reason ?? new Error('aborted')
+    beforePrompt?.()
+    session.activePrompt = turnId
+    if (onPromptProgress) session.nativePromptProgress = () => {
+      if (session.activePrompt === turnId) onPromptProgress()
+    }
+    const nativeFiles = { nativeSessionId: session.acpSessionId, args: this.engine.args ?? [], env: antigravityEnv(this.engine.env ?? {}) }
+    const nativeStatusWitness = beginNativeStatusWitness({ ...nativeFiles, turnId, blocks: prompt, freshSession: session.nativeStatusFresh === true })
+    const command = prompt.length === 1 && prompt[0]?.type === 'text' && prompt[0]?.text === '/compact'
+    const confirmCompaction = command ? beginNativeCompactionWitness(nativeFiles) : undefined
+    session.nativeStatusWitness = nativeStatusWitness
+    let visibleText = false
+    const nativeStatusOutput = createAntigravityPromptOutput({ witness: nativeStatusWitness, turnId, effort: effort ?? session.effort ?? session.defaultEffort, push: (event) => {
+      if (event.type === 'text' && event.text?.trim()) visibleText = true
+      session.push(event)
+    } })
+    session.nativeStatusOutput = nativeStatusOutput
+    session.nativeStatusFresh = false
+    const audit = { calls: new Map(), nativeCalls: new Map(), hostCalls: 0 }
+    session.activeToolAudit = audit
+    session.promptPending = true
+    const cancel = () => this.cancel(session)
+    signal?.addEventListener('abort', cancel, { once: true })
+    return peer.request('session/prompt', { sessionId: session.acpSessionId, prompt }, {
+      timeout: 0, onWritten: onPromptWritten, onReply: onPromptReply,
+    }).then(
+      async (result) => {
+        const noHostTools = audit.hostCalls === 0 && audit.calls.size === 0
+        const nativeReads = noHostTools ? [...audit.nativeCalls.values()].map(call =>
+          (call.kind === 'read' && call.status === 'completed' ? nativeReadPath(call.rawInput) : undefined)) : []
+        const error = await nativeStatusOutput.finish({
+          stopReason: result?.stopReason,
+          signal,
+          noTools: noHostTools && audit.nativeCalls.size === 0,
+          completedReads: nativeReads.every(Boolean) ? nativeReads : [],
+        })
+        if (error) { session.push({ type: 'error', turnId, error }); return }
+        if (result?.stopReason === 'end_turn' && !visibleText && audit.hostCalls === 0 && !signal?.aborted
+          && await confirmCompaction?.() && !signal?.aborted) session.push({ type: 'text', text: 'Context compacted.', turnId })
+        session.push({ type: 'done', turnId, ...failedToolEvidence(audit), reason: result?.stopReason ?? 'end_turn', ...(usageOf(result?.usage) ? { usage: usageOf(result.usage) } : {}) })
+      },
+      async (error) => { await nativeStatusOutput.finish(); session.push({ type: 'error', turnId, error }) },
+    ).finally(() => {
+      signal?.removeEventListener('abort', cancel)
+      session.promptPending = false
+      if (session.nativeStatusOutput === nativeStatusOutput) session.nativeStatusOutput = undefined
+      if (session.nativeStatusWitness === nativeStatusWitness) session.nativeStatusWitness = undefined
+      if (session.activeToolAudit === audit) session.activeToolAudit = undefined
+      if (session.activePrompt === turnId) {
+        session.nativePromptProgress = undefined
+        session.activePrompt = undefined
+      }
+      if (this.retireAfterPrompt && ![...this.sessions.values()].some(s => s?.promptPending === true)) {
+        this.retireAfterPrompt = false
+        const retiredCb = this.onRetiredIdle
+        this.onRetiredIdle = undefined
+        retiredCb?.()
+        void this.close().catch(() => {})
+      } else if (this.ownedByPool && this.poolParent && this.isIdleForRecycle()) {
+        const parent = this.poolParent
+        for (const [k, entry] of parent.workers) if (entry === this) parent.workers.delete(k)
+        for (const [sid, entry] of parent.sessionWorkers) if (entry === this) parent.sessionWorkers.delete(sid)
+        void this.close().catch(() => {})
+      }
+    })
+  }
+
+  compact(session) {
+    const worker = this.workerOf(session)
+    if (worker !== undefined && worker !== this) return worker.compact(session)
+    const listed = this.commands.get(session.acpSessionId) ?? [...this.commands.values()].at(-1) ?? []
+    if (!listed.includes('compact')) return false
+    this.prompt(session, [{ type: 'text', text: '/compact' }], {}).catch(() => {})
+    return true
+  }
+
+  async unloadSession(session) {
+    if (session === undefined || session.acpSessionId === undefined || session.dead || session.nativeClosed || this.peer === undefined) return true
+    if (session.mcpReloadUnverified) return false
+    if (this.caps.close !== true) { session.mcpReloadUnverified = true; return false }
+    try {
+      await this.peer.request('session/close', { sessionId: session.acpSessionId }, { timeout: 15_000 })
+      session.nativeClosed = true
+      return true
+    } catch {
+      session.mcpReloadUnverified = true
+      return false
+    }
+  }
+
+  isIdleForRecycle() {
+    return this.mcpOpens >= maxWorkerMcpOpens() && ![...this.sessions.values()].some(s => s?.promptPending === true)
+  }
+
+  async closeSession(session) {
+    if (this.engine.cwdPerProcess) {
+      const worker = this.workerOf(session)
+      if (worker === undefined) return
+      await worker.closeSession(session)
+      await worker.forget(session.dshSessionId)
+      this.sessionWorkers.delete(session.dshSessionId)
+      if ((worker.ephemeral && worker.sessions.size === 0) || worker.isIdleForRecycle()) {
+        for (const [key, entry] of this.workers) if (entry === worker) this.workers.delete(key)
+        for (const [sid, entry] of this.sessionWorkers) if (entry === worker) this.sessionWorkers.delete(sid)
+        await worker.close()
+      }
+      return
+    }
+    if (session?.acpSessionId === undefined) return
+    this.commands.delete(session.acpSessionId)
+    this.sessionEfforts.delete(session.acpSessionId)
+    await this.unloadSession(session)
+  }
+
+  cancel(session) {
+    const worker = this.workerOf(session)
+    if (worker !== undefined && worker !== this) { worker.cancel(session); return }
+    this.peer?.notify('session/cancel', { sessionId: session.acpSessionId })
+  }
+
+  async forget(dshSessionId, { unload = true } = {}) {
+    if (this.engine.cwdPerProcess) {
+      const worker = this.sessionWorkers.get(dshSessionId)
+      if (worker === undefined) return
+      if (await worker.forget(dshSessionId, { unload }) === false) return false
+      this.sessionWorkers.delete(dshSessionId)
+      if (worker.sessions.size === 0 || worker.isIdleForRecycle()) {
+        for (const [key, entry] of this.workers) if (entry === worker) this.workers.delete(key)
+        for (const [sid, entry] of this.sessionWorkers) if (entry === worker) this.sessionWorkers.delete(sid)
+        void worker.close().catch(() => {})
+      }
+      return
+    }
+    const session = this.sessions.get(dshSessionId)
+    if (unload && !await this.unloadSession(session)) return false
+    this.sessions.delete(dshSessionId)
+    if (!this.ownedByPool && (this.sessions.size === 0 || this.isIdleForRecycle())) {
+      void this.close().catch(() => {})
+    }
+    return true
+  }
+
+  async close() {
+    for (const worker of this.workers.values()) await worker.close()
+    for (const worker of this.retiredWorkers.values()) await worker.close().catch(() => {})
+    this.workers.clear()
+    this.retiredWorkers.clear()
+    this.sessionWorkers.clear()
+    this.verifiedMcpServers.clear()
+    this.cachedModels = undefined
+    this.modelsInFlight = undefined
+    const child = this.child
+    const cleanupTmp = this.peerTmpCleanup
+    this.child = undefined
+    this.peer = undefined
+    this.peerTmpCleanup = undefined
+    this.starting = undefined
+    terminateChild(child)
+    cleanupTmp?.()
+  }
+
+  remember(reply) {
+    const configOptions = reply?.configOptions
+    if (configOptionsOf(configOptions ?? [], 'model') !== undefined) this.hasModelConfig = true
+    const modes = reply?.modes?.availableModes ?? configOptionsOf(configOptions ?? [], 'mode')?.options
+    const models = reply?.models?.availableModels
+    this.listed = {
+      configOptions: configOptions ?? this.listed.configOptions,
+      modes: modes ?? this.listed.modes,
+      models: models ?? this.listed.models,
+    }
+    return this.listed
+  }
+
+  async listModels({ cwd, mcp }) {
+    if (this.cachedModels !== undefined && Date.now() - this.cachedModels.at < 300_000) {
+      return this.cachedModels.models
+    }
+    if (this.modelsInFlight !== undefined) return this.modelsInFlight
+    const run = (async () => {
+      if (this.engine.cwdPerProcess) {
+        const live = this.activeWorker()
+        if (live !== undefined) {
+          const target = live.engine.spawnCwd && existsSync(live.engine.spawnCwd) ? live.engine.spawnCwd : cwd
+          const models = await live.listModels({ cwd: target, mcp })
+          this.caps.image = live.caps.image
+          if (models.length > 0) this.cachedModels = { at: Date.now(), models }
+          return models
+        }
+        const temp = this.spawnWorker(cwd)
+        try {
+          const models = await temp.listModels({ cwd, mcp })
+          this.caps.image = temp.caps.image
+          if (models.length > 0) this.cachedModels = { at: Date.now(), models }
+          return models
+        } finally {
+          await temp.close()
+        }
+      }
+      const perModelConfigs = new Map()
+      const probe = await withAntigravityOpenLock(async () => {
+        const peer = await this.ensure()
+        const created = await this.newSession(peer, { cwd, mcp })
+        const currentProbeModel = created?.models?.currentModelId ?? configOptionsOf(created?.configOptions ?? [], 'model')?.currentValue
+        if (currentProbeModel && Array.isArray(created?.configOptions)) {
+          perModelConfigs.set(String(currentProbeModel), created.configOptions)
+        }
+        const modelOption = configOptionsOf(created?.configOptions ?? [], 'model')
+        const rawAvailable = created?.models?.availableModels ?? []
+        if (created?.sessionId !== undefined && modelOption === undefined && rawAvailable.length > 1 && rawAvailable.length <= 12) {
+          for (const entry of rawAvailable) {
+            const mid = String(entry?.modelId ?? entry?.id ?? '')
+            if (!mid || perModelConfigs.has(mid)) continue
+            const switched = await peer.request('session/set_model', { sessionId: created.sessionId, modelId: mid }, { timeout: 10_000 }).catch(() => undefined)
+            if (!switched) break
+            if (Array.isArray(switched.configOptions)) perModelConfigs.set(mid, switched.configOptions)
+          }
+        }
+        if (created?.sessionId !== undefined) {
+          this.commands.delete(created.sessionId)
+          if (this.caps.close) await peer.request('session/close', { sessionId: created.sessionId }, { timeout: 15_000 }).catch(() => {})
+        }
+        return created
+      })
+      this.remember(probe)
+      const models = modelsFromProbe(probe, perModelConfigs)
+      if (models.length > 0) this.cachedModels = { at: Date.now(), models }
+      return models
+    })().finally(() => {
+      if (this.modelsInFlight === run) this.modelsInFlight = undefined
+    })
+    this.modelsInFlight = run
+    return run
+  }
+}
+
+function thoughtEffortsOf(configOptions) {
+  const thought = configOptionsOf(configOptions ?? [], 'thought_level')
+  return (thought?.options ?? []).map(entry => ({
+    id: String(entry.id ?? entry.value ?? entry.name ?? '').trim(),
+    name: String(entry.name ?? entry.id ?? entry.value ?? ''),
+    ...(entry.description ? { description: String(entry.description) } : {}),
+  })).filter(entry => entry.id !== '')
+}
+
+export function modelsFromProbe(probe, perModelConfigs) {
+  const option = configOptionsOf(probe?.configOptions ?? [], 'model')
+  const available = probe?.models?.availableModels ?? []
+  const baseModels = (option?.options ?? []).length > 0
+    ? option.options.map(entry => ({ id: String(entry.id ?? entry.value ?? entry.name), name: String(entry.name ?? entry.id ?? entry.value) }))
+    : available.map(entry => ({ id: String(entry.modelId ?? entry.id ?? entry.name), name: String(entry.name ?? entry.modelId ?? entry.id) }))
+  const thoughtOptions = thoughtEffortsOf(probe?.configOptions)
+  const thoughtById = new Map(thoughtOptions.map(entry => [entry.id, entry]))
+  const availableIds = new Set(available.map(entry => String(entry.modelId ?? entry.id ?? '')).filter(Boolean))
+  const knownEfforts = [...new Set([...EFFORT_ORDER, ...thoughtOptions.map(entry => entry.id)])]
+  const hasVariantMap = (option?.options ?? []).length > 0
+    && availableIds.size > 0
+    && baseModels.some(base => knownEfforts.some(effortId => availableIds.has(`${base.id}-${effortId}`)))
+  return baseModels.map((model) => {
+    if (perModelConfigs instanceof Map && perModelConfigs.has(model.id)) {
+      const ownEfforts = thoughtEffortsOf(perModelConfigs.get(model.id))
+      return ownEfforts.length > 0 ? { ...model, reasoning: { efforts: ownEfforts } } : model
+    }
+    if (hasVariantMap) {
+      const efforts = knownEfforts
+        .filter(effortId => availableIds.has(`${model.id}-${effortId}`))
+        .map(effortId => thoughtById.get(effortId) ?? { id: effortId, name: EFFORT_NAMES[effortId] ?? effortId })
+      return efforts.length > 0 ? { ...model, reasoning: { efforts } } : model
+    }
+    return thoughtOptions.length > 0 ? { ...model, reasoning: { efforts: thoughtOptions } } : model
+  })
+}
+
+export function serversFor(mcp, mode = 'http') {
+  if (mcp === undefined || mode === 'none') return []
+  const toolList = typeof mcp.tools === 'function' ? mcp.tools() : []
+  const toolsRev = Array.isArray(toolList) && toolList.length > 0
+    ? createHash('sha256').update(JSON.stringify(toolList.map(tool => tool?.name ?? ''))).digest('hex').slice(0, 12)
+    : ''
+  if (mode === 'stdio') {
+    const { command, electronAsNode } = resolveMcpNodeCommand()
+    const hasPipe = mcp.pipeName !== undefined
+    return [{
+      name: MCP_SERVER,
+      command,
+      args: [stdioBridgePath()],
+      env: [
+        ...(electronAsNode ? [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] : []),
+        ...(hasPipe ? [] : [{ name: 'DSBOT_MCP_URL', value: mcp.url }]),
+        { name: 'DSBOT_MCP_TOKEN', value: mcp.token },
+        ...(hasPipe ? [{ name: 'DSBOT_MCP_PIPE', value: mcp.pipeName }] : []),
+        ...(toolsRev ? [{ name: 'DSBOT_MCP_TOOLS_REV', value: toolsRev }] : []),
+      ],
+    }]
+  }
+  return [{
+    type: 'http',
+    name: MCP_SERVER,
+    url: mcp.url,
+    headers: [
+      { name: 'Authorization', value: `Bearer ${mcp.token}` },
+      ...(toolsRev ? [{ name: 'X-Dsbot-Tools-Rev', value: toolsRev }] : []),
+    ],
+  }]
+}
+
+const isDsbotServer = value => typeof value === 'string' && (value === MCP_SERVER || /^dsbot_[0-9a-f]{8}$/i.test(value))
+const DSBOT_QUALIFIED_PREFIX = /^(?:mcp__dsbot(?:_[0-9a-f]{8})?__|mcp_dsbot_(?:[0-9a-f]{8}_)?|dsbot(?:_[0-9a-f]{8})?(?:__|:|\/))/i
+
+const ownToolCall = (call) => {
+  const input = inputOf(call)
+  const args = call?.args !== null && typeof call?.args === 'object' ? call.args : {}
+  const name = String(call?.name ?? call?.toolName ?? '')
+  return isDsbotServer(input.providerIdentifier)
+    || isDsbotServer(input.serverName)
+    || isDsbotServer(input.mcpServer)
+    || isDsbotServer(call?._meta?.mcpServer)
+    || isDsbotServer(call?._meta?.serverName)
+    || DSBOT_QUALIFIED_PREFIX.test(String(call?._meta?.['cognition.ai/toolName'] ?? ''))
+    || DSBOT_QUALIFIED_PREFIX.test(String(call?._meta?.['cognition.ai/permissionRule'] ?? ''))
+    || DSBOT_QUALIFIED_PREFIX.test(name)
+    || (name === 'call_mcp_tool' && (isDsbotServer(input.ServerName) || isDsbotServer(args.ServerName)))
+}
+
+function failedToolEvidence(audit) {
+  const failed = []
+  let failedCount = 0
+  for (const [id, call] of audit.calls) {
+    if (call.status !== 'failed') continue
+    failedCount++
+    if (failed.length < 32) failed.push({ id: /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : undefined, name: call.name })
+  }
+  if (!failedCount) return {}
+  return { nativeToolOutcome: { attempted: audit.calls.size, failedCount, failed, hostCalls: audit.hostCalls } }
+}
+
+const configOptionsOf = (options, category) => options.find(option => (option.category ?? option.id) === category)
+const textOf = content => (Array.isArray(content) ? content : [content]).filter(block => block?.type === 'text').map(block => block.text).join('')
+const planText = entries => (entries ?? []).map(entry => `- ${entry.content ?? entry.title ?? ''}`).join('\n')
+const mergeCall = (known, update) => ({
+  ...known,
+  ...Object.fromEntries(Object.entries(update).filter(([key, value]) => key !== 'sessionUpdate' && value !== undefined && value !== null)),
+  ...(known?._meta !== null && typeof known?._meta === 'object' && update?._meta !== null && typeof update?._meta === 'object'
+    ? { _meta: { ...known._meta, ...update._meta } }
+    : {}),
+})
+const callOf = (session, toolCall) => mergeCall(toolCall?.toolCallId === undefined ? undefined : session.toolCalls.get(toolCall.toolCallId), toolCall ?? {})
+const CHANGE_KINDS = new Set(['edit', 'delete', 'move', 'execute'])
+const VERBS = { read: 'Read', edit: 'Edit', delete: 'Delete', move: 'Move', search: 'Search', execute: 'Run', think: 'Think', fetch: 'Fetch' }
+const inputOf = call => (call.rawInput !== null && typeof call.rawInput === 'object' ? call.rawInput : {})
+
+export const describeCall = (call) => {
+  const input = inputOf(call)
+  const command = input.command ?? input.cmd ?? input.CommandLine
+  const target = typeof command === 'string' ? `\`${command.length > 160 ? `${command.slice(0, 157)}…` : command}\``
+    : (call.locations ?? []).map(location => location?.path).filter(Boolean).join(', ')
+      || input.path || input.file_path || input.Path || input.TargetFile || input.url || input.query || input.pattern || ''
+  const verb = VERBS[call.kind]
+  const title = typeof call.title === 'string' && call.title.trim() !== '' ? call.title.trim() : undefined
+  const rawTarget = String(target).replaceAll('`', '')
+  if (title !== undefined && (target === '' || (title.includes(rawTarget) && (verb === undefined || title !== rawTarget)))) return title
+  if (verb !== undefined && target !== '') return `${verb} ${target}`
+  return [title ?? verb ?? 'Use a tool', target].filter(Boolean).join(': ')
+}
+
+const detailText = (call, action = '') => {
+  const lines = Object.entries(inputOf(call))
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)])
+    .filter(([, value]) => !action.includes(value))
+    .map(([key, value]) => `${key}: ${value}`)
+  const paths = (call.locations ?? []).map(location => location?.path).filter(path => path && !action.includes(path))
+  if (paths.length > 0) lines.push(paths.join(', '))
+  return lines.join('\n').slice(0, 4_000)
+}
+
+export const usageOf = (usage) => {
+  if (typeof usage?.inputTokens !== 'number' && typeof usage?.outputTokens !== 'number') return undefined
+  const read = usage.cachedReadTokens ?? 0
+  const write = usage.cachedWriteTokens ?? 0
+  const input = usage.inputTokens ?? 0
+  const output = usage.outputTokens ?? 0
+  const separate = typeof usage.totalTokens === 'number' && read + write > 0 && usage.totalTokens >= input + read + write + output
+  return {
+    inputTokens: !separate && read + write <= input ? input - read - write : input,
+    outputTokens: output,
+    ...(read > 0 ? { cacheReadTokens: read } : {}),
+    ...(write > 0 ? { cacheWriteTokens: write } : {}),
+    ...(usage.thoughtTokens ? { reasoningTokens: usage.thoughtTokens } : {}),
+  }
+}
+
+const compactionStatus = status => (status === 'completed' ? 'completed' : status === 'started' || status === 'in_progress' ? 'started' : 'failed')
+
+// 与作者一致隔离其他服务凭据；用户显式的 CLI 登录文件仍由 CLI 自己读取。
+// 同时在 Windows 下剔除不存在的 PATH 项与 Microsoft\WindowsApps（Store AppExecLink 重解析点会令 exebox CreateProcessSecurityEnvironment 报 WinError 1920）。
+export function antigravityEnv(extra = {}) {
+  const env = cleanEnv(extra)
+  const keepManagedVersion = env.AGY_CLI_DISABLE_AUTO_UPDATE === 'true'
+  for (const key of Object.keys(env)) if (/^(?:ANTIGRAVITY_|AGY_|DEEPSEEK_)/i.test(key)) delete env[key]
+  if (keepManagedVersion) env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true'
+  if (process.platform === 'win32') {
+    const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH')
+    if (pathKey && typeof env[pathKey] === 'string') {
+      env[pathKey] = env[pathKey]
+        .split(';')
+        .map(dir => dir.trim())
+        .filter(dir => dir !== '' && !/[\\/]Microsoft[\\/]WindowsApps(?:[\\/]|$)/i.test(dir) && existsSync(dir))
+        .join(';')
+    }
+  }
+  return env
+}

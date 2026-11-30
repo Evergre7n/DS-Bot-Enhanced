@@ -6,8 +6,12 @@
 // the group like a message from the user (see reminderText). DSH 0.2.0 mounts the service only with its Automation tasks bundle on, so
 // the service is optional and every endpoint reports whether it is there.
 
+import { threadCurrentOfPart, threadOfPart } from './threads.js'
+
 const MAX_TITLE = 120
-const TIME = /^([01]\d|2[0-3]):[0-5]\d$/
+// A time input reports HH:mm, or HH:mm:ss when the browser's picker shows seconds.
+const TIME = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/
+const withSeconds = time => (time.length === 5 ? `${time}:00` : time)
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 
@@ -49,8 +53,43 @@ const OWN_TASK_TOOLS = ['schedule_edit', 'schedule_view']
 // DSH 0.2.2's list page: 100 by default, at most 500.
 const LIST_PAGE = 100
 const LIST_READ_LIMIT = 500
+const HISTORY_PAGE = 10
+const HISTORY_READ_LIMIT = 100
 const OTHER_TASK_REFUSAL = 'This task belongs to another chat. A Bot reads and changes only the tasks of its own chat.'
 const sameOwner = (a, b) => a !== undefined && b !== undefined && a.botId === b.botId && a.roomId === b.roomId
+
+function turnEvidence(event) {
+  if (!event) return undefined
+  return { seq: event.seq, time: event.time, turn: event.turn, reason: event.reason?.kind }
+}
+
+// A Settings history read needs receipt evidence and IDs, not prompt or tool text.
+function historyReceipt(receipt) {
+  const { scheduledAt, deliveredAt, messageId, occurrenceId, targetSessionId, audit } = receipt
+  return {
+    scheduledAt, deliveredAt, messageId, occurrenceId, targetSessionId,
+    audit: audit && {
+      state: audit.state,
+      throughSeq: audit.throughSeq,
+      historyComplete: audit.historyComplete,
+      entered: turnEvidence(audit.entered),
+      claimed: turnEvidence(audit.claimed),
+      continuationId: audit.continuationId,
+      continuationEntered: turnEvidence(audit.continuationEntered),
+      turnEnd: turnEvidence(audit.turnEnd),
+      canceledSeq: audit.canceledSeq,
+      completionScope: audit.completionScope,
+      semanticCompletionVerified: audit.semanticCompletionVerified === true,
+      observationFailed: Boolean(audit.observationError),
+      hops: Array.isArray(audit.hops) ? audit.hops.map(hop => ({
+        messageId: hop.messageId,
+        entered: turnEvidence(hop.entered),
+        claimed: turnEvidence(hop.claimed),
+        turnEnd: turnEvidence(hop.turnEnd),
+      })) : undefined,
+    },
+  }
+}
 const timingOf = (selector) => {
   const [key] = Object.keys(selector)
   return { kind: TIMING_KINDS[key], [key]: selector[key] }
@@ -68,12 +107,12 @@ function selectorOf(when) {
     }
     case 'daily':
       if (!TIME.test(String(when.time))) throw invalid('Pick a time of day')
-      return { daily: { time: `${when.time}:00`, time_zone: zone } }
+      return { daily: { time: withSeconds(when.time), time_zone: zone } }
     case 'weekly': {
       if (!TIME.test(String(when.time))) throw invalid('Pick a time of day')
       const weekdays = [...new Set((Array.isArray(when.weekdays) ? when.weekdays : []).map(Number))].filter(day => Number.isInteger(day) && day >= 1 && day <= 7).sort()
       if (weekdays.length === 0) throw invalid('Pick at least one day')
-      return { weekly: { time: `${when.time}:00`, time_zone: zone, weekdays } }
+      return { weekly: { time: withSeconds(when.time), time_zone: zone, weekdays } }
     }
     case 'every': {
       const minutes = Number(when.minutes)
@@ -93,6 +132,7 @@ export function install(rt) {
     const own = sub.schedule
     service = own
     sub.effect(() => () => { if (service === own) service = null }, 'ds-bot: schedule service')
+    void rt.retireParts?.()
   }
   if (typeof ctx.inject === 'function') ctx.inject(['schedule'], attach)
   else if (ctx.get?.('schedule') !== undefined) attach({ schedule: ctx.get('schedule'), effect: (execute, label) => ctx.effect(execute, label) })
@@ -106,7 +146,31 @@ export function install(rt) {
     if (room !== undefined) return { roomId: room.id }
     return rt.groupOwners.get(sessionId) ?? rt.pastOwners.get(sessionId)
   }
+  // The part that now carries the thread a task's Session belongs to: a Bot's chat and an
+  // older chat still open beside it each go on in their own thread. A group member's own
+  // part has none here.
+  const currentSessionOf = (owner, sessionId) => {
+    if (owner === undefined || (owner.botId !== undefined && owner.roomId !== undefined)) return undefined
+    if (owner.botId !== undefined) {
+      const bot = rt.botOf(owner.botId)
+      if (bot === undefined) return undefined
+      // A background task's Session holds no schedules: the hand-off moves them to the
+      // foreground chat, and a task may not make one. One found there was left by a move
+      // that failed, so it goes back to the foreground chat.
+      if (threadOfPart(bot, sessionId)?.thread === 'task') return rt.chatOf(owner.botId)
+      return threadCurrentOfPart(bot, sessionId)
+    }
+    const room = rt.roomOf(owner.roomId)
+    return room === undefined ? undefined : rt.sessionOfRoom(room)
+  }
   const known = owner => owner !== undefined && (owner.botId === undefined ? rt.roomOf(owner.roomId) !== undefined : rt.botOf(owner.botId) !== undefined)
+
+  // A Host-wide task delivering to this team Session, or nothing.
+  const teamTask = async (id, sessionId) => {
+    if (ownerOf(sessionId) === undefined) return undefined
+    const entry = (await service.catalog()).find(task => task.id === id)
+    return entry === undefined || sessionOf(entry) !== sessionId ? undefined : entry
+  }
 
   async function schedulesView() {
     if (service === null) return { available: false, tasks: [] }
@@ -123,11 +187,44 @@ export function install(rt) {
         : entry.status === 'paused' ? 'paused' : 'finished'
       tasks.push({ ...entry, sessionId, ...owner, state })
     }
-    return { available: true, tasks }
+    // DSH 0.2.1 keeps tasks by Session and has no pause.
+    return { available: true, canPause: hostWide(service), tasks }
   }
 
   const endpoints = {
     schedules: () => schedulesView(),
+    async 'schedule-history'(body) {
+      const current = service
+      const { id, sessionId, before, limit = HISTORY_PAGE } = body
+      if (typeof id !== 'string' || typeof sessionId !== 'string' ||
+          before !== undefined && (typeof before !== 'string' || before.length === 0) ||
+          !Number.isSafeInteger(limit) || limit < 1 || limit > HISTORY_READ_LIMIT) {
+        throw invalid('Invalid task history request.')
+      }
+      if (current === null) return { available: false, records: [] }
+      const owner = ownerOf(sessionId)
+      if (!known(owner)) throw invalid('No such task')
+      const stillOwnsTask = async () => {
+        const entry = (await current.catalog()).find(task => task.id === id && sessionOf(task) === sessionId)
+        return entry !== undefined && service === current && known(ownerOf(sessionId)) && sameOwner(owner, ownerOf(sessionId))
+      }
+      if (!await stillOwnsTask()) throw invalid('No such task')
+      if (typeof current.history !== 'function') return { available: false, records: [] }
+      const page = await current.history({ id, limit, ...(before === undefined ? {} : { before }) })
+      if (!await stillOwnsTask() || page.code === 'schedule_not_found') throw invalid('No such task')
+      if (page.code === 'delivery_cursor_not_found') throw invalid('Task history changed. Refresh to start again.')
+      if (!Array.isArray(page.records)) throw new Error('Task history could not be loaded.')
+      const records = page.records.filter(record => sameOwner(owner, ownerOf(record.targetSessionId)))
+      return {
+        available: true,
+        id,
+        records: records.map(historyReceipt),
+        nextBefore: page.nextBefore,
+        earlierRecordsUnavailable: page.earlierRecordsUnavailable,
+        earlierRecordsPruned: page.earlierRecordsPruned,
+        someRecordsUnavailable: records.length !== page.records.length,
+      }
+    },
     async 'schedule-create'(body) {
       if (service === null) throw invalid('Automation tasks are off in DSH')
       const bot = rt.botOf(body.target)
@@ -149,13 +246,46 @@ export function install(rt) {
       if (ownerOf(body.sessionId) === undefined) throw invalid('No such task')
       if (hostWide(service)) {
         // Ids are Host-wide here, so the task must still deliver to the team Session named.
-        const entry = (await service.catalog()).find(task => task.id === body.id)
-        if (entry === undefined || sessionOf(entry) !== body.sessionId) throw invalid('No such task')
+        if (await teamTask(body.id, body.sessionId) === undefined) throw invalid('No such task')
         await service.edit({ id: body.id, action: 'delete' })
       } else {
         await service.delete({ sessionId: body.sessionId, id: body.id })
       }
       return schedulesView()
+    },
+    // Pause keeps the task and its timing; resume picks the next time it comes round.
+    // The edit names the version it read, so a delivery that ended a one-time task or a
+    // Bot's own change in between is not overwritten; a conflict reads the task again.
+    async 'schedule-pause'(body) {
+      if (service === null) throw invalid('Automation tasks are off in DSH')
+      if (!hostWide(service)) throw invalid('No such task')
+      const active = body.active === true
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const entry = await teamTask(body.id, body.sessionId)
+        if (entry === undefined || entry.status === 'ended') throw invalid('No such task')
+        if (entry.status === (active ? 'active' : 'paused')) return schedulesView()
+        // A one-time task whose time has come is about to be delivered: paused now, it
+        // would never run and could never resume.
+        if (!active && (entry.kind === 'at' || entry.kind === 'after') && Date.parse(entry.scheduledAt) <= Date.now()) throw invalid('This task is due now and can’t be paused.')
+        const patch = { active }
+        // A task left on an earlier part (a move that failed) resumes on the chat's
+        // current part: DSH refuses to resume onto an archived Session.
+        const current = active ? currentSessionOf(ownerOf(body.sessionId), body.sessionId) : undefined
+        if (current !== undefined && current !== body.sessionId) patch.target = { kind: 'session', sessionId: current }
+        let result
+        try {
+          result = await service.edit({ id: body.id, action: 'update', patch, expectedUpdatedAt: entry.updatedAt ?? null })
+        } catch (error) {
+          // A one-time task whose time has passed has nothing left to resume to.
+          if (error?.code === 'not_future' || error?.details?.code === 'not_future' || /no future occurrence/i.test(error?.message ?? '')) throw invalid('Pick a time in the future')
+          if (/is archived/i.test(error?.message ?? '')) throw invalid('This task’s chat has ended. Delete the task and make it again.')
+          throw error
+        }
+        if (result?.code === 'schedule_conflict') continue
+        if (result?.code === 'schedule_not_found') throw invalid('No such task')
+        return schedulesView()
+      }
+      throw invalid('The task just changed. Try again.')
     },
   }
 
@@ -244,5 +374,7 @@ export function install(rt) {
     return { ...result, value: { ...result.value, items, shown: items.length, total: positions.length, limit, offset } }
   })
 
-  Object.assign(rt, { scheduleEndpoint: (endpoint, body) => endpoints[endpoint](body ?? {}), moveSchedules })
+  // DSH injects its schedule service after the plugin starts; until then a task cannot move.
+  const schedulesPending = () => typeof ctx.inject === 'function' && service === null
+  Object.assign(rt, { scheduleEndpoint: (endpoint, body) => endpoints[endpoint](body ?? {}), moveSchedules, schedulesPending })
 }

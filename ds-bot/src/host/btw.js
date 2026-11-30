@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 // Aside cards (btw) are the earlier single-shot aside: the ask path is gone,
 // but existing cards stay readable until the user deletes them. This file keeps
 // their files, their turn placement, and the shared snapshot/model-call
@@ -7,8 +8,9 @@
 // team writes them.
 import { mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { replaceFile } from './files.js'
+import { assembleLlmStream } from './models.js'
+import { nativeAsideFor } from './native-aside.js'
 
 export const RESTART_ERROR = 'DS Bot restarted before this answer finished.'
 export const TOOL_ERROR = 'The model called a tool again after being told not to, so this aside was not answered.'
@@ -138,36 +140,52 @@ export function openTurnAt(projections, session, seq) {
   return turn
 }
 
-// Header, derived history, tool history, and the session id, taken together.
-export function snapshotOf(session, projections) {
-  const header = session.requestHeader()
-  const messages = trimToolBoundary(session.deriveMessages())
-  const toolHistory = session.toolHistory()
+// A human side chat has the same audience as the human main chat. The model's
+// own derived history and tool history also contain coworker turns.
+export function snapshotOf(rt, session, projections, answerText) {
+  const header = { config: session.requestHeader().config }
+  const rows = rt.displayItems(session.id, session.snapshotEvents(), session)
+  const model = { kind: 'model', provider: header.config?.provider, model: header.config?.model }
+  const messages = []
+  for (const row of rows) {
+    if (row.kind !== 'user' && row.kind !== 'bot' && row.kind !== 'answer') continue
+    const text = row.kind === 'answer' ? answerText(row) : row.text
+    const content = typeof text === 'string' && text.trim() !== '' ? [{ type: 'text', text }] : []
+    for (const attachment of row.imageAttachments ?? []) {
+      if (attachment) content.push({ type: 'image', attachment })
+    }
+    if (content.length === 0) continue
+    if (row.kind === 'bot') messages.push({ role: 'assistant', content, source: model })
+    else messages.push({ role: 'user', content })
+  }
   const sessionId = session.id
   const { anchorSeq, turn } = placementOf(session, projections)
-  return { header, messages, toolHistory, sessionId, atSeq: committedSeq(session), anchorSeq, turn }
+  return { header, messages, sessionId, atSeq: committedSeq(session), anchorSeq, turn }
 }
 
 // The same route as the conversation, including temperature, stop, and the output
 // budget: thinking shares it, so an aside must not set a small one of its own. The
 // messages array is tagged for usage. `extra` messages sit between the snapshot
 // and the prompt; a side chat's earlier finished pairs go there.
-export async function callAside(ctx, rt, snapshot, { extra = [], question, promptFor, kind, retry = false, signal }) {
+export async function callAside(ctx, rt, snapshot, { extra = [], question, promptFor, kind, retry = false, signal, nativeAside }) {
+  if (nativeAsideFor({ nativeAside })) {
+    if (typeof rt.localAgentsEndpoint !== 'function') throw Object.assign(new Error('Native side model capabilities are unavailable; no side prompt was sent.'), { code: 'NATIVE_SIDE_CAPABILITY_UNAVAILABLE' })
+    await rt.localAgentsEndpoint('local-agent-models', { route: snapshot.header?.config?.provider })
+  }
   const messages = rt.tagUsage([
     ...snapshot.messages,
     ...extra,
-    { role: 'user', content: [{ type: 'text', text: promptFor(question, retry) }] },
+    { role: 'user', ...(nativeAside ? { id: nativeAside.inputId, source: { kind: 'user', asideEntryId: nativeAside.identity.entryId } } : {}), content: [{ type: 'text', text: promptFor(question, retry) }] },
   ], { sessionId: snapshot.sessionId, kind })
-  const assembler = new BlockAssembler()
-  const tools = snapshot.header?.tools
-  for await (const chunk of ctx.llm.stream({
+  const callOptions = {
     ...snapshot.header?.config,
     messages,
-    toolHistory: snapshot.toolHistory,
-    ...(tools ? { tools: [...tools] } : {}),
+    tools: [],
     sessionId: snapshot.sessionId,
+    ...(nativeAsideFor({ nativeAside }) ? { nativeAside } : {}),
     signal,
-  })) assembler.push(chunk)
+  }
+  const assembler = await (rt?.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt?.config?.llmRetryBackoff }))
   const finish = assembler.finish
   if (finish.kind === 'error' || finish.kind === 'aborted') {
     return { failed: finish.failure?.message ?? finish.kind }
@@ -219,7 +237,7 @@ export function install(rt) {
       if (cardsDir === undefined || !writes() || dropped.has(botId) || rt.botOf(botId) === undefined) return
       const path = partFile(botId, partId)
       await mkdir(dirname(path), { recursive: true })
-      const temp = `${path}.${process.pid}.tmp`
+      const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
       try {
         await writeFile(temp, JSON.stringify(cards.get(botId)?.get(partId) ?? [], null, 2), 'utf8')
         await replaceFile(temp, path)
@@ -358,15 +376,8 @@ export function install(rt) {
     if (cardsDir !== undefined && writes()) await rm(join(cardsDir, botId), { recursive: true, force: true }).catch(error => rt.warn('ds-bot: btw cards of %s not removed: %s', botId, error))
   }
 
-  // Channel can be installed without the roster (the thinking route test). The
-  // full runtime always has deleteBot, and that is the path that must drop cards.
-  if (typeof rt.deleteBot === 'function') {
-    const originalDelete = rt.deleteBot.bind(rt)
-    rt.deleteBot = async (id) => {
-      if (rt.botOf(id) !== undefined && !rt.isMain(id)) await dropBot(id)
-      return originalDelete(id)
-    }
-  }
+  // Channel can be installed without the roster (the thinking route test).
+  rt.onBotDelete?.(dropBot)
 
   Object.assign(rt, { btwDelete, btwDispose, btwView, btwPartCards: readPart })
 }

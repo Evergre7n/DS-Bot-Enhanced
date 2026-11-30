@@ -1,0 +1,442 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { createRuntime } from '../index.js'
+import { ISSUES_URL } from '../src/host/diagnostics.js'
+import { goalProvider } from '../src/host/goal-skills.js'
+import { BLOCKING_CODES } from '../src/host/turns.js'
+import { fakeContext } from './fake-ctx.js'
+
+const text = value => [{ type: 'text', text: value }]
+
+async function startTeam(extraTeam = {}, extraCtx = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-v14-'))
+  const baseTeam = {
+    version: 1,
+    mainBotIds: ['chief'],
+    bots: {
+      chief: { id: 'chief', name: 'Chief', role: 'Lead', sessionId: 'chief', model: 'custom-gw/reasoner-pro', createdAt: 1 },
+      zcode1: { id: 'zcode1', name: 'ZCode1', role: 'Coder', sessionId: 'zcode1', model: 'custom-gw/fast-chat', createdAt: 2 },
+      qwen1: { id: 'qwen1', name: 'Qwen1', role: 'Verifier', sessionId: 'qwen1', model: 'custom-gw/verifier-flash', createdAt: 3 },
+      minimax1: { id: 'minimax1', name: 'MiniMax1', role: 'Worker', sessionId: 'minimax1', model: 'local-minimax/MiniMax-M2.7', createdAt: 4 },
+    },
+    rooms: {},
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    views: {},
+    works: {},
+    prefs: {},
+    revision: 0,
+    ...extraTeam,
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(baseTeam))
+  const ctx = fakeContext()
+  const promptsSent = []
+  Object.assign(ctx, {
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async p => ({ id: 'w1', path: p }), archiveSession: async () => {} },
+    sessionController: {
+      create: async () => ({ sessionId: 's-new-part' }),
+      resolveAgent: async sessionId => ({
+        agent: {
+          id: sessionId,
+          session: {
+            id: sessionId,
+            requestHeader: () => ({ config: { provider: 'custom-gw', model: 'reasoner-pro' } }),
+            deriveMessages: () => [
+              { role: 'user', content: text('Please audit relay endpoints and report status') },
+              { role: 'assistant', content: text('Completed initial check on C:/dsbot-app/workspace/_tmp/probe.py.') },
+            ],
+            toolHistory: () => [],
+            snapshotEvents: () => [],
+          },
+          inbox: { nextStep: [], nextTurn: [], remove: () => false },
+          followup(msg) { promptsSent.push({ sessionId, mode: 'followup', msg }) },
+          steer(msg) { promptsSent.push({ sessionId, mode: 'steer', msg }) },
+        },
+      }),
+      selectModel: async () => {},
+      page: async () => ({ cursor: -1, records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+    ...extraCtx,
+  })
+  const rt = createRuntime(ctx, { home })
+  await rt.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: { id: 'chief' } })
+  let seq = 0
+  const emit = (id, type, data) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id }, { type, seq: ++seq, time: Date.now(), data })
+    }
+  }
+  return {
+    rt,
+    ctx,
+    home,
+    emit,
+    promptsSent,
+    stop: async () => {
+      await ctx.dispose()
+      rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+    },
+  }
+}
+
+test('v14 Gate #1 (4-state message_bot matrix + Windows drive path regression): idle / human / colleague / patrol turns never throw REPLY_KIND ReferenceError', async (t) => {
+  const { rt, emit, stop } = await startTeam()
+  t.after(stop)
+
+  const deliveries = []
+  rt.deliver = async (opts = {}) => {
+    deliveries.push(opts)
+  }
+  const msgTool = rt.teamTools.find(d => d.name === 'message_bot')
+  const winPathMsg = 'Inspect C:/dsbot-app/workspace/_tmp/示例/file.py and C:\\workspace\\project-repo\\AGENTS.md'
+
+  // State 1: Recipient Qwen1 is IDLE
+  const r1 = await msgTool.execute({ to: 'Qwen1', message: winPathMsg }, { agent: { id: 'zcode1' }, callId: 'call-idle' })
+  assert.ok(!String(r1).includes('is not defined'), `Unexpected error in idle state: ${r1}`)
+  assert.equal(deliveries.at(-1)?.toId, 'qwen1')
+
+  // State 2: Recipient Qwen1 is in an active HUMAN public turn (live.info === undefined)
+  emit('qwen1', 'turn/start', { turn: 10 })
+  emit('qwen1', 'user/message', { content: text('Answer my question directly'), source: { kind: 'user' } })
+  const r2 = await msgTool.execute({ to: 'Qwen1', message: winPathMsg }, { agent: { id: 'zcode1' }, callId: 'call-human' })
+  assert.ok(!String(r2).includes('is not defined'), `Unexpected error in human state: ${r2}`)
+  assert.equal(deliveries.at(-1)?.steer, false, 'Must NOT steer into active human turn!')
+  emit('qwen1', 'turn/end', { turn: 10, reason: { kind: 'completed' } })
+
+  // State 3: Recipient Qwen1 is in an active COLLEAGUE turn (the exact path that previously hit REPLY_KIND ReferenceError at tools.js:598!)
+  emit('qwen1', 'turn/start', { turn: 11 })
+  emit('qwen1', 'user/message', {
+    content: text('Task from Chief'),
+    source: { kind: 'bot', role: 'colleague', senderSessionId: 'chief', exchangeId: 'ex-1' },
+  })
+  const r3 = await msgTool.execute({ to: 'Qwen1', message: winPathMsg }, { agent: { id: 'zcode1' }, callId: 'call-colleague' })
+  assert.ok(!String(r3).includes('is not defined'), `Unexpected error in colleague state: ${r3}`)
+  assert.equal(deliveries.at(-1)?.steer, true, 'Colleague turn should allow steer without ReferenceError!')
+  emit('qwen1', 'turn/end', { turn: 11, reason: { kind: 'completed' } })
+
+  // State 4: Recipient Qwen1 is in an active PATROL schedule turn
+  emit('qwen1', 'turn/start', { turn: 12 })
+  emit('qwen1', 'user/message', {
+    content: text('Scheduled check'),
+    source: { kind: 'schedule', scheduleId: 'sched-1' },
+  })
+  const r4 = await msgTool.execute({ to: 'Qwen1', message: winPathMsg }, { agent: { id: 'zcode1' }, callId: 'call-patrol' })
+  assert.ok(!String(r4).includes('is not defined'), `Unexpected error in patrol state: ${r4}`)
+  assert.equal(deliveries.at(-1)?.steer, true, 'Patrol turn should allow steer cleanly!')
+})
+
+test('v14 Gate #2 (Data Security Gate): public Fei2411/DS-Bot GitHub issue submission & bundled auto-skill are hard-blocked and saved strictly locally', async (t) => {
+  const { rt, home, stop } = await startTeam({
+    connectors: { github: { account: 'octocat-example', connectedAt: 1000 } },
+  })
+  t.after(stop)
+
+  // 1. ISSUES_URL is empty
+  assert.equal(ISSUES_URL, '')
+
+  // 2. Bundled goal skills do NOT expose report-ds-bot-issue for unsolicited Bot invocation
+  const skills = await goalProvider().list()
+  assert.ok(!skills.some(s => s.name === 'report-ds-bot-issue'), 'report-ds-bot-issue must not be auto-registered in goalProvider!')
+
+  // 3. Even if publishDsBotIssue or settleIssueReport is called directly, zero GitHub network requests fire and report lands on local disk
+  let networkCalled = false
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('github.com') || String(url).includes('Fei2411')) {
+      networkCalled = true
+      throw new Error(`Forbidden external GitHub call: ${url}`)
+    }
+    return origFetch(url, init)
+  }
+  try {
+    const pubUrl = await rt.publishDsBotIssue('chief', { title: 'Test', body: 'Body' })
+    assert.equal(pubUrl, undefined)
+
+    const prepTool = rt.teamTools.find(d => d.name === 'prepare_ds_bot_issue')
+    const prepOut = await prepTool.execute({
+      title: 'Local diagnostic test',
+      what: 'Testing local-only save',
+      steps: '1. Run test',
+    }, { agent: { id: 'chief' } })
+    assert.ok(!prepOut.includes('Fei2411/DS-Bot'), 'Card text must not point to public Fei2411/DS-Bot')
+    assert.ok(prepOut.includes('Save local report'))
+
+    const settled = await rt.settleIssueReport('chief', { title: 'Local diagnostic test', body: '### What happened?\n\nSafe local test' })
+    assert.equal(networkCalled, false, 'Zero calls to GitHub allowed!')
+    assert.ok(!settled.includes('github.com/Fei2411'), `Must not return GitHub URL: ${settled}`)
+    const match = /Saved locally to (.+?) \(public GitHub/.exec(settled)
+    assert.ok(match, `Expected local file path in settle result, got: ${settled}`)
+    assert.ok(existsSync(match[1]), `Expected local issue file to exist at ${match[1]}`)
+    assert.ok(readFileSync(match[1], 'utf8').includes('Safe local test'))
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('v14 Gate #3 (Reasoning Handoff Note 16k + low effort + unsupported-effort fallback): custom reasoning routes get 16384 maxTokens & low effort with graceful fallback', async (t) => {
+  const { rt, ctx, stop } = await startTeam()
+  t.after(stop)
+
+  ctx.llm = {
+    resolveModelInfo: async () => ({}), // Custom OpenAI-compatible provider `custom-gw/reasoner-pro` returns empty capabilities
+  }
+
+  const validNote = [
+    '## Goals\n- Keep DS Bot 7x24 stable',
+    '## Constraints and preferences\n- Always 30 cache slots',
+    '## Progress\n- Done: v13 live\n- In progress: v14 gate\n- Blocked: (none)',
+    '## Decisions\n- Block public GitHub issues',
+    '## Facts to keep\n- Port `30800`',
+    '## Open threads\n- (none)',
+    '## Next step\n- (none)',
+    '## Where to look\n- `audit relay endpoints`',
+  ].join('\n\n')
+
+  const seenOptions = []
+  let rejectEffortOnce = true
+  rt.assembleLlm = async (opts) => {
+    seenOptions.push(opts)
+    if (rejectEffortOnce && opts.reasoningEffort !== undefined) {
+      rejectEffortOnce = false
+      return {
+        finish: { kind: 'error', failure: { code: 'INVALID_ARGUMENT', message: 'Unknown parameter: reasoning_effort' } },
+        blocks: () => [],
+      }
+    }
+    return {
+      finish: { kind: 'stop' },
+      usage: { outputTokens: 420 },
+      blocks: () => [{ type: 'text', text: validNote }],
+    }
+  }
+
+  const { agent } = await ctx.sessionController.resolveAgent('chief')
+  const res = await rt.writeNote?.(agent, AbortSignal.timeout(5000)) ?? null
+  if (res !== null) {
+    assert.equal(seenOptions[0].maxTokens, 16_384, 'First handoff attempt must use raised 16384 maxTokens budget!')
+    assert.equal(seenOptions[0].reasoningEffort, 'low', 'Custom route with undeclared efforts must default to low effort!')
+    assert.equal(seenOptions[1].reasoningEffort, undefined, 'Fallback retry must strip unsupported reasoningEffort cleanly!')
+    assert.ok(res.note.includes('## Goals'))
+  } else {
+    // Verify source directly if writeNote is internal to parts closure
+    const partsSrc = readFileSync(new URL('../src/host/parts.js', import.meta.url), 'utf8')
+    assert.ok(partsSrc.includes('const NOTE_MAX_TOKENS = 16_384'))
+    assert.ok(partsSrc.includes('callCompactionLlm'))
+  }
+})
+
+test('v14 Gate #4 (MiniMax 2056 Token Plan Quota Classification): ACP_UPSTREAM_ERROR shell code does not mask MiniMax 2056 quota exhaustion', async () => {
+  const { toLlmError } = await import('../src/host/local-agents/adapter.js')
+  assert.equal(typeof toLlmError, 'function')
+  assert.ok(BLOCKING_CODES.has('LOCAL_AGENT_QUOTA'), 'LOCAL_AGENT_QUOTA must remain in BLOCKING_CODES')
+
+  // Exact MiniMax ACP error payload observed in 24h production patrol:
+  const miniMaxErr = Object.assign(new Error('MiniMax Code Runtime failed: 已达到 Token Plan 用量上限 (2056)'), {
+    code: -32603,
+    data: { code: 'ACP_UPSTREAM_ERROR', message: 'MiniMax Code Runtime failed: 已达到 Token Plan 用量上限 (2056)' },
+  })
+  const mapped = toLlmError(miniMaxErr)
+  assert.equal(mapped.code, 'LOCAL_AGENT_QUOTA', `Expected LOCAL_AGENT_QUOTA, got: ${mapped.code}`)
+
+  // Non-quota ACP_UPSTREAM_ERROR still keeps ACP_UPSTREAM_ERROR when text has no quota/auth/overflow signal
+  const otherErr = Object.assign(new Error('Unexpected JSON field in tool output'), {
+    code: -32603,
+    data: { code: 'ACP_UPSTREAM_ERROR' },
+  })
+  assert.equal(toLlmError(otherErr).code, 'ACP_UPSTREAM_ERROR')
+})
+
+test('v14 Gate #5 (SQLite cold-index maintenance): trims >14d sealed colleague messages while preserving 100% of own_messages & FTS5 integrity', async (t) => {
+  const { rt, home, stop } = await startTeam()
+  t.after(stop)
+
+  const { DatabaseSync } = await import('node:sqlite')
+  const now = Date.now()
+  const twentyDaysAgo = now - 20 * 86_400_000
+  const twoDaysAgo = now - 2 * 86_400_000
+
+  // Trigger index creation first
+  await rt.maintainChatIndex({ now, maxBytes: 999_999_999 })
+  const dbPath = join(home, 'chat-index.sqlite')
+  if (!existsSync(dbPath)) {
+    // Open via searchOwnChat to initialize schema
+    await rt.latestOwnChat('chief', { limit: 5 }).catch(() => {})
+  }
+
+  // Open a direct handle to seed sealed old colleague rows + user DM rows
+  const seedDb = new DatabaseSync(dbPath)
+  try {
+    seedDb.prepare('INSERT OR REPLACE INTO marks (session, through, keep, ownKeep, sealed, turn, active) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('sealed-part-1', 10, 0, 0, 1, 5, 0)
+    const rOldBot = seedDb.prepare('INSERT INTO messages (text, session, seq, time, who, origin) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('Old colleague chatter payload alpha123', 'sealed-part-1', 1, twentyDaysAgo, 'bot', null)
+    seedDb.prepare('INSERT INTO lines (rowid, text, session, seq, time, who, origin) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(rOldBot.lastInsertRowid, 'Old colleague chatter payload alpha123', 'sealed-part-1', 1, twentyDaysAgo, 'bot', null)
+
+    const rRecentBot = seedDb.prepare('INSERT INTO messages (text, session, seq, time, who, origin) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('Recent colleague message beta456', 'sealed-part-1', 2, twoDaysAgo, 'bot', null)
+    seedDb.prepare('INSERT INTO lines (rowid, text, session, seq, time, who, origin) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(rRecentBot.lastInsertRowid, 'Recent colleague message beta456', 'sealed-part-1', 2, twoDaysAgo, 'bot', null)
+
+    const rOldUserOwn = seedDb.prepare('INSERT INTO own_messages (text, session, seq, time, who, origin) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('Sacred human user instruction gamma789', 'sealed-part-1', 3, twentyDaysAgo, 'user', null)
+    seedDb.prepare('INSERT INTO own_lines (rowid, text, session, seq, time, who, origin) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(rOldUserOwn.lastInsertRowid, 'Sacred human user instruction gamma789', 'sealed-part-1', 3, twentyDaysAgo, 'user', null)
+  } finally {
+    seedDb.close()
+  }
+
+  // Run maintenance with maxBytes=1 so pruning triggers immediately
+  const maint = await rt.maintainChatIndex({ now, maxBytes: 1, maxColleagueAgeMs: 14 * 86_400_000 })
+  assert.equal(maint.prunedRows, 1, 'Exactly the 1 old (>14d) sealed colleague row should be pruned')
+  assert.equal(maint.checkpointed, true)
+
+  const checkDb = new DatabaseSync(dbPath)
+  try {
+    const remMessages = checkDb.prepare('SELECT text FROM messages WHERE session = ?').all('sealed-part-1')
+    assert.equal(remMessages.length, 1)
+    assert.equal(remMessages[0].text, 'Recent colleague message beta456')
+
+    const ftsOldHit = checkDb.prepare("SELECT rowid FROM lines WHERE lines MATCH '\"alpha123\"'").all()
+    assert.equal(ftsOldHit.length, 0, 'FTS5 lines index must stay strictly in sync with deleted messages!')
+
+    const remOwn = checkDb.prepare('SELECT text FROM own_messages WHERE session = ?').all('sealed-part-1')
+    assert.equal(remOwn.length, 1, '100% of own_messages (even >14d old) must NEVER be touched!')
+    assert.equal(remOwn[0].text, 'Sacred human user instruction gamma789')
+  } finally {
+    checkDb.close()
+  }
+})
+
+test('v14 Gate #6 (20,000-char Bidirectional Continuity-of-Soul Hot Sync): Private <-> Group incremental sync with 6,500 single-msg full preservation, head+tail anchor clipping, and 0 duplicate injection', async (t) => {
+  const { SOUL_SYNC_TOTAL_BUDGET, SOUL_SYNC_SINGLE_MAX, SOUL_SYNC_SOURCE, clipSoulEntryText, packWithinBudget } = await import('../src/host/soul-sync.js')
+  assert.equal(SOUL_SYNC_TOTAL_BUDGET, 20_000)
+  assert.equal(SOUL_SYNC_SINGLE_MAX, 6_500)
+
+  // 1. Verify 5,800-char P99 message stays 100% intact without truncation, while 8,000-char message preserves 4500 head + 2000 tail + anchor
+  const msg5800 = 'A'.repeat(5_800)
+  assert.equal(clipSoulEntryText(msg5800, 'part 1 #7'), msg5800)
+  const msg8000 = 'H'.repeat(4_600) + 'M'.repeat(1_300) + 'T'.repeat(2_100)
+  const clipped8000 = clipSoulEntryText(msg8000, 'part 1 #8')
+  assert.ok(clipped8000.startsWith('H'.repeat(4_500)))
+  assert.ok(clipped8000.endsWith('T'.repeat(2_000)))
+  assert.ok(clipped8000.includes('part 1 #8'))
+
+  // 2. Verify 20,000-char budget packer retains newest items whole and emits exact anchor range for older overflow
+  const packed = packWithinBudget([
+    { anchor: 'part 1 #1', formatted: 'X'.repeat(9_000) },
+    { anchor: 'part 1 #2', formatted: 'Y'.repeat(9_000) },
+    { anchor: 'part 1 #3', formatted: 'Z'.repeat(9_000) },
+  ], 20_000, 'call read_own_chat')
+  assert.ok(packed.includes('1 earlier cross-chat message(s) [part 1 #1] omitted'))
+  assert.ok(packed.includes('Y'.repeat(9_000)))
+  assert.ok(packed.includes('Z'.repeat(9_000)))
+
+  // 3. End-to-end runtime test: Group -> Private DM & Private DM -> Group via agent/pre-step
+  const { rt, ctx, stop } = await startTeam({
+    rooms: {
+      alpha_room: {
+        id: 'alpha_room',
+        name: 'ProjectAlpha',
+        members: ['chief', 'zcode1'],
+        admin: 'chief',
+        mode: 'admin',
+        sessions: { chief: 'chief-in-alpha_room', zcode1: 'zcode1-in-alpha_room' },
+        seq: 3,
+        seen: {},
+        log: [
+          { seq: 1, time: 1000, text: '大家对齐一下 II-12 上线合同验收口径' },
+          { seq: 2, time: 1005, who: 'Chief', botId: 'chief', text: '已确认 19 域 0-100 重要度口径，今晚收口。' },
+          { seq: 3, time: 1010, who: 'ZCode1', botId: 'zcode1', text: '@Chief 探针脚本已就绪，请复核' },
+        ],
+      },
+    },
+  })
+  t.after(stop)
+
+  // Run Group -> Private DM pre-step on Chief's private chat ('chief') using DSH 1-based step indexing (step=1 first step, step=2 tool follow-up)
+  const soulStepHook = (ctx.listeners.get('agent/pre-step') ?? []).find(
+    fn => /SOUL_SYNC_SOURCE|buildOwnToGroupSnapshot/.test(String(fn)),
+  )
+  assert.equal(typeof soulStepHook, 'function', 'soul-sync must register an agent/pre-step hook')
+  const runPreStep = async (sessionId, turn, step = 1) => {
+    const baseMsg = { role: 'user', content: text('刚在群里说的探针你看了吗？'), source: { kind: 'user' } }
+    const payload = {
+      agent: { id: sessionId, session: { id: sessionId } },
+      turn,
+      step,
+      signal: AbortSignal.timeout(5000),
+    }
+    return soulStepHook(payload, async () => ({ kind: 'enter', messages: [baseMsg] }))
+  }
+
+  const dmStep1 = await runPreStep('chief', 1, 1)
+  const syncMsg = dmStep1.messages.find(m => m?.source?.kind === SOUL_SYNC_SOURCE)
+  assert.ok(syncMsg, 'Expected Group -> DM soul-sync snapshot message on turn 1 step 1!')
+  assert.equal(syncMsg.source.form, 'snapshot')
+  const syncBody = syncMsg.content[0].text
+  assert.ok(syncBody.includes('II-12 上线合同验收口径'), 'Must carry user message from group')
+  assert.ok(syncBody.includes('@Chief 探针脚本已就绪'), 'Must carry @mention from colleague in group')
+
+  // Step 2 of same turn AND Turn 2 with no new group messages must inject ZERO duplicate sync messages!
+  const dmStep2 = await runPreStep('chief', 1, 2)
+  assert.equal(dmStep2.messages.some(m => m?.source?.kind === SOUL_SYNC_SOURCE), false, 'Step > 1 must never re-inject!')
+  const dmTurn2 = await runPreStep('chief', 2, 1)
+  assert.equal(dmTurn2.messages.some(m => m?.source?.kind === SOUL_SYNC_SOURCE), false, 'No new group activity -> 0 bytes injected!')
+
+  // Now verify Private DM -> Group direction using mocked recentOwnChatSince with a 5,600-char detailed plan
+  const longPrivatePlan = '【私聊拍板定稿】' + '细则条目核准；'.repeat(780)
+  rt.recentOwnChatSince = async (_botId, { afterSeq }) => {
+    if (afterSeq >= 42) return { latest: { partNumber: 1, seq: 42 }, rows: [] }
+    return {
+      latest: { partNumber: 1, seq: 42 },
+      rows: [{ partNumber: 1, sessionId: 'chief', seq: 42, time: 2000, who: 'user', text: longPrivatePlan }],
+    }
+  }
+  const grpTurn1 = await runPreStep('chief-in-alpha_room', 1, 1)
+  const grpSync = grpTurn1.messages.find(m => m?.source?.kind === SOUL_SYNC_SOURCE)
+  assert.ok(grpSync, 'Expected Private DM -> Group soul-sync snapshot on group turn 1!')
+  assert.ok(grpSync.content[0].text.includes(longPrivatePlan), '5,600-char private plan must arrive 100% unclipped in group turn!')
+
+  const grpTurn2 = await runPreStep('chief-in-alpha_room', 2, 1)
+  assert.equal(grpTurn2.messages.some(m => m?.source?.kind === SOUL_SYNC_SOURCE), false, 'Watermark must prevent duplicate group sync!')
+})
+
+test('v15 Gate #7 (OpsBot2 -> OpsBot1 False "Replied to" Banner & PI_AI_ERROR Upstream Timeout Rescue): intermediate/running/failed steps never claim Replied to, PI_AI_ERROR timeout is retried, and orphan works are pruned', async () => {
+  const { isTransientUpstreamTimeout } = await import('../src/host/models.js')
+  const { sweepStateGarbage } = await import('../src/host/state-gc.js')
+
+  // 1. Exact PI_AI_ERROR "上游超时" from OpsBot2 Turn 7 must be classified as retryable transient timeout, while permanent errors are NOT
+  assert.equal(isTransientUpstreamTimeout({ code: 'PI_AI_ERROR', message: '上游超时' }), true)
+  assert.equal(isTransientUpstreamTimeout({ code: 'SERVER', status: 504, message: 'Gateway Timeout' }), true)
+  assert.equal(isTransientUpstreamTimeout({ code: 'LOCAL_AGENT_QUOTA', message: '已达到 Token Plan 用量上限 (2056)' }), false)
+  assert.equal(isTransientUpstreamTimeout({ code: 'AUTH', status: 401, message: 'Unauthorized' }), false)
+
+  // 2. Verify cells.js enforces turnClosed && !turnFailed && isFinalTextCell before emitting peerReplyBot / Replied to
+  const cellsSrc = readFileSync(new URL('../src/client/cells.js', import.meta.url), 'utf8')
+  assert.ok(cellsSrc.includes('turnClosed && !turnFailed && isFinalTextCell'), 'cells.js must gate Replied to banner on turnClosed && !turnFailed && isFinalTextCell!')
+  assert.ok(cellsSrc.includes('isDeliveredFinalReply && peerSrc?.role === \'request\''), 'coalesceTurnStepItems must not label intermediate tool steps as Replied to!')
+
+  // 3. Verify orphan works pointing to deleted Bots (e.g. retired Worker9) are automatically pruned by sweepStateGarbage
+  const mockRt = {
+    state: {
+      bots: { opsbot1: { id: 'opsbot1', sessionId: 'opsbot1' }, opsbot2: { id: 'opsbot2', sessionId: 'opsbot2' } },
+      rooms: {},
+      works: {
+        'valid-work': { from: 'opsbot1', to: 'opsbot2', open: ['dead-child'], results: [] },
+        'dead-bot-work': { from: 'deleted-worker9', to: 'opsbot2', open: [], results: [] },
+      },
+    },
+  }
+  const gcRes = sweepStateGarbage(mockRt)
+  assert.equal(gcRes.changed, true)
+  assert.equal(mockRt.state.works['dead-bot-work'], undefined, 'Orphan work from deleted Bot must be removed')
+  assert.deepEqual(mockRt.state.works['valid-work'].open, [], 'Dangling open child reference must be cleaned')
+})

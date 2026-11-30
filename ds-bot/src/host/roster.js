@@ -1,9 +1,10 @@
 // Roster: creating, changing, and deleting Bots and group chats, the Main Bot role, and
 // the first Main Bot of a new team.
+import { openSessions } from './threads.js'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
-import { MAX_AVATAR_IMAGE, ROOM_MAX_MEMBERS, ROOM_MODES, ROOM_NAME_MAX, ROOM_NOTICE_MAX, SECTION_COLORS, SECTION_NAME_MAX } from './constants.js'
-import { currentColor, isColor, normalize, unquote } from './text.js'
+import { MAX_AVATAR_IMAGE, ROOM_MAX_MEMBERS, ROOM_MODES, ROOM_NAME_MAX, ROOM_NOTICE_MAX, ROOM_TODO_MAX, ROOM_TODO_TEXT_MAX, SECTION_COLORS, SECTION_NAME_MAX } from './constants.js'
+import { currentColor, isColor, normalize, unquote, splitRef } from './text.js'
 import { nameProblem } from '../shared/mentions.js'
 
 const BROWSER_GRANT_KINDS = new Set(['post', 'upload', 'download', 'delete', '*'])
@@ -83,7 +84,7 @@ export function install(rt) {
   // `dir` is a working folder outside the team workspace. Such a Session is made by cwd
   // alone, so it joins no DSH workspace and the user's own project lists stay as they are —
   // unless the folder is already registered as a workspace, which it then joins (#710).
-  async function createSession(title, { dir } = {}) {
+  async function createSession(title, { dir, model, effort, permission } = {}) {
     // A Bot's tools run here too; while another dsh holds the team, a new Session would
     // belong to no saved Bot.
     const readOnly = rt.readOnly()
@@ -94,7 +95,30 @@ export function install(rt) {
     const place = known !== undefined ? { workspaceId: known.id } : usable ? { cwd: dir } : { workspaceId: await ensureWorkspace() }
     const { sessionId } = await ctx.sessionController.create({ ...place, ...await botPreset() })
     const agent = await rt.resolveAgent(sessionId)
+    if (permission !== undefined) {
+      try {
+        ctx.get('permissionPresets').set(agent.session, permission)
+      } catch (error) {
+        await ctx.workspaceRegistry.archiveSession(sessionId)
+          .catch(archiveError => rt.warn('ds-bot: permission cleanup for %s failed: %s', title, archiveError))
+        throw error
+      }
+    }
     await ctx.sessionTitle.rename(agent.session, title)
+    if (model !== undefined) {
+      try {
+        const route = { ...splitRef(model), ...(effort === undefined ? {} : { reasoningEffort: effort }) }
+        if (typeof agent.model?.select === 'function') {
+          await agent.model.select(route)
+        } else {
+          await rt.selectSessionModel(sessionId, route)
+        }
+      } catch (error) {
+        await ctx.workspaceRegistry.archiveSession(sessionId)
+          .catch(archiveError => rt.warn('ds-bot: initial model cleanup for %s failed: %s', title, archiveError))
+        throw error
+      }
+    }
     return sessionId
   }
 
@@ -114,6 +138,12 @@ export function install(rt) {
   // its name was checked. The name is held from the check until the create ends, so a
   // create or rename that runs meanwhile cannot take it too.
   const held = { bot: new Set(), room: new Set() }
+  // deleteBot waits for the Bot's memory archive and running turns before removing it
+  // from state.bots; while it is on its way out, no group or Bot change treats it as
+  // alive, and a second deleteBot does not start.
+  const deleting = new Set()
+  const botDeleteHooks = []
+  const liveBot = id => (deleting.has(id) ? undefined : rt.botOf(id))
   const isHeld = (kind, name) => held[kind].has(normalize(name))
   async function holdName(kind, name, work) {
     const key = normalize(name)
@@ -175,7 +205,18 @@ export function install(rt) {
   // `pickModel` leaves the model to the user: the chat opens on a model card, and the
   // greeting waits until a model is chosen. So does a Bot made when no model it can
   // run on is served.
-  async function createBot(options) {
+  let privacyTopology = Promise.resolve()
+  function withPrivacyTopology(work) {
+    const pending = privacyTopology.then(work)
+    privacyTopology = pending.catch(() => {})
+    return pending
+  }
+
+  function createBot(options) {
+    return withPrivacyTopology(() => createBotInTopology(options))
+  }
+
+  async function createBotInTopology(options) {
     const cleanName = String(options.name ?? '').trim().slice(0, 40)
     const problem = nameProblem(cleanName)
     if (problem !== undefined) throw new Error(problem)
@@ -183,7 +224,23 @@ export function install(rt) {
     return holdName('bot', cleanName, () => buildBot(cleanName, options))
   }
 
-  async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, workDir, copyOf, pickModel = false, section, sectionId }) {
+  // Require the exact new session to be readable from its persistence backend before publishing its roster entry.
+  async function ensureCreationJournal(id, failureMessage) {
+    const persistence = ctx.get?.('sessionPersistence')
+    const session = ctx.sessions?.get?.(id)
+    if (persistence === undefined || session === undefined) return
+    const persistenceIdentity = persistence?.identity
+    if (!await ctx.sessions.flush(session)) {
+      throw new Error(failureMessage)
+    }
+    const stored = await persistence.stat(id)
+    if (ctx.sessions.get(id) !== session || ctx.get('sessionPersistence')?.identity !== persistenceIdentity
+      || stored?.header?.id !== id || !(stored.sizeBytes > 0)) {
+      throw new Error(failureMessage)
+    }
+  }
+
+  async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, workDir, copyOf, pickModel = false, section, sectionId, permission }) {
     const cleanAvatarValue = cleanAvatar(avatar)
     // The model is fixed at creation, so a later change of the DSH default leaves it alone.
     const modelRef = model ? await rt.resolveModel(model) : pickModel ? undefined : await rt.defaultBotModel()
@@ -199,8 +256,11 @@ export function install(rt) {
     const clash = dir === undefined ? undefined : await rt.privateClash(dir)
     if (clash) throw new Error(`${dir} is in or around the folder of ${clash.name}, a private Bot, so ${cleanName} cannot work there`)
     if (!main && (section !== undefined || sectionId !== undefined)) resolveSectionInput({ section, sectionId }, { allowCreate: false })
-    const id = await createSession(cleanName, { dir })
+    if (createdBy !== undefined && permission !== undefined) throw new Error("Only the user can select a new Bot's permissions")
+    const preset = permission === undefined ? undefined : rt.cleanBotPermission(permission)
+    const id = await createSession(cleanName, { dir, model: modelRef, effort: effortId, permission: preset })
     try {
+      await ensureCreationJournal(id, 'The new Bot could not be saved')
       const resolvedSecId = !main ? resolveSectionInput({ section, sectionId }) : undefined
       state.bots[id] = {
         id,
@@ -211,12 +271,14 @@ export function install(rt) {
         ...(cleanAvatarValue ? { avatar: cleanAvatarValue } : {}),
         ...(modelRef ? { model: modelRef } : {}),
         ...(effortId ? { effort: effortId } : {}),
+        ...(preset !== undefined ? { permission: preset } : {}),
         ...(dir ? { workDir: dir } : {}),
         ...(resolvedSecId ? { sectionId: resolvedSecId } : {}),
         instructions: String(instructions).trim(),
         createdAt: Date.now(),
         createdBy: createdBy ?? null,
         capabilities: [],
+        packs: [],
       }
       if (main) state.mainBotIds.push(id)
       const creator = rt.botOf(createdBy)
@@ -250,9 +312,16 @@ export function install(rt) {
       await rt.save()
       await scopeTools()
       // The greeting runs on the Bot's own model, once its provider is registered.
+      // Reading the model catalog can throw: the greeting then goes out on the model
+      // the Bot has, as a released greeting does. Nothing awaits this chain, so an
+      // uncaught rejection here would end the host.
       void rt.waitForModel(bot)
-        .then(() => rt.applyModel(bot).catch(error => rt.warn('ds-bot: model for %s not applied: %s', cleanName, error)))
+        .then(
+          () => rt.applyModel(bot).catch(error => rt.warn('ds-bot: model for %s not applied: %s', cleanName, error)),
+          error => rt.warn('ds-bot: model for %s not ready, greeting on its current model: %s', cleanName, error),
+        )
         .then(() => sendKickoff(bot, greeting))
+        .catch(error => rt.warn('ds-bot: greeting for %s not sent: %s', cleanName, error))
       return bot
     } catch (error) {
       // The Bot's Session was already made: archive it instead of leaving an orphan.
@@ -272,6 +341,8 @@ export function install(rt) {
   // again (turns.js), to go out once the user has fixed that.
   const sentKickoffs = new Map()
   function sendKickoff(bot, greeting) {
+    // A greeting waiting for its model may still be waiting when the host goes away.
+    if (rt.hostClosing?.() === true) return
     sentKickoffs.set(bot.id, greeting)
     const text = greeting.afterUser ? `${AFTER_USER} ${writeIn(rt.uiLanguage?.())}\n${OWN_RULES}` : greeting.text
     void rt.deliver({ fromId: greeting.from ?? undefined, toId: bot.id, text, role: 'kickoff' })
@@ -331,32 +402,48 @@ export function install(rt) {
     void rt.save().catch(() => {})
   }
 
-  async function duplicateBot(id) {
-    const bot = rt.botOf(id)
+  function duplicateBot(id) {
+    return withPrivacyTopology(() => duplicateBotInTopology(id))
+  }
+
+  async function duplicateBotInTopology(id) {
+    const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
     if (bot.private === true) throw new Error(`${bot.name} is private, so it cannot be copied`)
     const served = (await rt.catalog()).some(entry => entry.ref === bot.model)
-    // A folder that went away since leaves the copy in the team workspace.
     const workDir = bot.workDir !== undefined && await rt.isFolder(bot.workDir) ? bot.workDir : undefined
-    // No await from here to createBot's check, so two copies at once get different names.
-    return createBot({
+    return createBotInTopology({
       name: freshName(`${bot.name} copy`),
       role: bot.role,
       instructions: bot.instructions,
       color: bot.color,
       avatar: bot.avatar,
       model: served ? bot.model : undefined,
-      // A copy of a Bot on the model's own default stays on it (null marks the
-      // explicit Default pick); else the create would inherit the profile level.
       effort: served ? (bot.effort ?? null) : undefined,
       workDir,
       sectionId: bot.sectionId,
       copyOf: bot.id,
+      permission: bot.permission,
     })
   }
 
+  const botSettingsWrites = new Map()
   async function updateBot(id, patch, actorId, fromSessionId) {
-    const bot = rt.botOf(id)
+    const previous = botSettingsWrites.get(id)
+    const save = () => saveBotSettings(id, patch, actorId, fromSessionId)
+    const changesTopology = patch.workDir !== undefined || patch.private !== undefined || patch.name !== undefined
+    const current = (previous ?? Promise.resolve()).catch(() => {})
+      .then(() => (changesTopology ? withPrivacyTopology(save) : save()))
+    botSettingsWrites.set(id, current)
+    try {
+      return await current
+    } finally {
+      if (botSettingsWrites.get(id) === current) botSettingsWrites.delete(id)
+    }
+  }
+
+  async function saveBotSettings(id, patch, actorId, fromSessionId) {
+    const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
     if (patch.browserGrants !== undefined && actorId !== undefined) {
       throw new Error(`Only the user can set what ${bot.name} may do in the browser`)
@@ -371,8 +458,7 @@ export function install(rt) {
       resolveSectionInput({ section: patch.section, sectionId: patch.sectionId }, { allowCreate: false })
     }
     const browserGrants = patch.browserGrants === undefined ? undefined : cleanBrowserGrants(patch.browserGrants)
-    // Checked first, so a folder, model or level that does not pass leaves the rest
-    // unchanged too.
+    const permission = patch.permission === undefined ? undefined : rt.cleanBotPermission(patch.permission)
     const moving = patch.workDir !== undefined
     const workDir = moving ? await rt.cleanWorkDir(patch.workDir ?? '') : undefined
     const flag = patch.private === undefined ? undefined : patch.private === true
@@ -380,105 +466,110 @@ export function install(rt) {
     const modelRef = patch.model === undefined ? undefined
       : patch.model === null || patch.model === '' ? null
       : await rt.resolveModel(patch.model)
-    // What a Bot runs on changes only from its settings, after the user confirmed: every
-    // conversation of the Bot starts a new part for it. A Bot without a model runs on the
-    // one it last ran on, and one that never ran runs on DS Bot's models.
     const engineBefore = rt.engineOf === undefined ? undefined : rt.engineOfBot(bot) ?? 'model'
     if (modelRef === null && engineBefore !== undefined && engineBefore !== 'model') throw new Error(`${bot.name} runs on a local agent and keeps a model of it`)
     const engineChanged = !!modelRef && engineBefore !== undefined && rt.engineOf(modelRef) !== engineBefore
     if (engineChanged && actorId !== undefined) throw new Error(`Only the user can change what ${bot.name} runs on, in the Bot's settings`)
     if (engineChanged && patch.changeEngine !== true) throw new Error(`Changing what ${bot.name} runs on needs a confirmation in the Bot's settings`)
-    // A new level resolves against the model the Bot will run on: the new one, the
-    // model it keeps, or — the model cleared — the one it last ran on.
     const effortRef = modelRef === undefined ? bot.model ?? bot.appliedModel : modelRef ?? bot.appliedModel
     let effortId
+    let resetIncompatibleEffort = false
     if (patch.effort !== undefined) {
       if (patch.effort === null || patch.effort === '') effortId = null
       else {
         if (effortRef === undefined) throw new Error('Pick a model before choosing a thinking level')
         effortId = await rt.resolveEffort(effortRef, patch.effort)
       }
+    } else if (patch.model !== undefined && (modelRef ?? undefined) !== bot.model && bot.effort !== undefined) {
+      // When switching to a different model or engine without naming an effort, drop a
+      // previously saved thinking level that the target model does not advertise so
+      // managed ZCode / local routes never reject the switch or show a phantom level.
+      if (engineChanged || !modelRef || modelRef.endsWith('/default')) {
+        resetIncompatibleEffort = true
+      } else if (typeof rt.reasoningOf === 'function') {
+        const nextReasoning = await Promise.resolve(rt.reasoningOf(modelRef)).catch(() => undefined)
+        if (!(nextReasoning?.efforts ?? []).some(entry => entry.id === bot.effort)) {
+          resetIncompatibleEffort = true
+        }
+      }
     }
+    if (!liveBot(id)) throw new Error('Unknown Bot')
+    const fields = {}
     if (patch.name !== undefined) {
       const next = String(patch.name).trim().slice(0, 40)
       const clash = rt.findBot(next)
       const pending = isHeld('bot', next) && normalize(next) !== normalize(bot.name)
       if (next === '' || (clash && clash.id !== id) || pending) throw new Error(`Name ${next} is not available`)
-      // A name saved before the rule stays usable until it changes.
       const problem = next === bot.name ? undefined : nameProblem(next)
       if (problem !== undefined) throw new Error(problem)
-      bot.name = next
-      const agent = await rt.resolveAgent(rt.chatOf(id))
-      await ctx.sessionTitle.rename(agent.session, next)
-      await followMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))
+      if (next !== bot.name) fields.name = next
     }
     const roleBefore = bot.role
     const instructionsBefore = bot.instructions
-    if (patch.role !== undefined) bot.role = String(patch.role).trim().slice(0, 24)
-    if (patch.instructions !== undefined) bot.instructions = String(patch.instructions).trim()
+    if (patch.role !== undefined) fields.role = String(patch.role).trim().slice(0, 24)
+    if (patch.instructions !== undefined) fields.instructions = String(patch.instructions).trim()
     let modelChanged = false
     if (patch.color !== undefined) {
-      if (patch.color === null) delete bot.color
-      else if (isColor(currentColor(patch.color))) bot.color = currentColor(patch.color)
+      if (patch.color === null) fields.color = undefined
+      else if (isColor(currentColor(patch.color))) fields.color = currentColor(patch.color)
     }
-    if (patch.avatar !== undefined) {
-      const avatar = cleanAvatar(patch.avatar)
-      if (avatar) bot.avatar = avatar
-      else delete bot.avatar
-    }
+    if (patch.avatar !== undefined) fields.avatar = cleanAvatar(patch.avatar)
     if (patch.model !== undefined) {
-      // A failure that blocked the Bot was its old model's (turns.js).
-      if ((modelRef ?? undefined) !== bot.model) delete bot.blocked
-      if (modelRef === null) delete bot.model
-      else bot.model = modelRef
+      if ((modelRef ?? undefined) !== bot.model) fields.blocked = undefined
+      fields.model = modelRef ?? undefined
       modelChanged = true
     }
     if (patch.effort !== undefined) {
-      if (effortId === null) delete bot.effort
-      else bot.effort = effortId
+      fields.effort = effortId ?? undefined
+      modelChanged = true
+    } else if (resetIncompatibleEffort) {
+      fields.effort = undefined
       modelChanged = true
     }
-    if (patch.permission !== undefined) await rt.setPermission(bot, patch.permission)
-    if (browserGrants !== undefined) {
-      if (browserGrants === null) delete bot.browserGrants
-      else bot.browserGrants = browserGrants
-    }
-    if (flag === true) bot.private = true
-    else if (flag === false) delete bot.private
+    if (browserGrants !== undefined) fields.browserGrants = browserGrants ?? undefined
+    if (flag !== undefined) fields.private = flag || undefined
     if (patch.section !== undefined || patch.sectionId !== undefined) {
       const nextSecId = id === state.mainBotIds[0] ? null : resolveSectionInput({ section: patch.section, sectionId: patch.sectionId })
-      if (nextSecId === null || nextSecId === undefined) delete bot.sectionId
-      else bot.sectionId = nextSecId
+      fields.sectionId = nextSecId ?? undefined
     }
     const moved = moving && workDir !== bot.workDir
-    if (moving) {
-      if (workDir === undefined) delete bot.workDir
-      else bot.workDir = workDir
+    if (moving) fields.workDir = workDir
+    if (permission !== undefined) await rt.setPermission(bot, permission, fields)
+    else {
+      const hasProfileChange = Object.keys(fields).length > 0
+      await rt.save(hasProfileChange ? { required: true, profile: { bot, fields } } : undefined)
     }
-    await rt.save()
-    // The system prompt reads the live profile every turn, but a Session with
-    // several rounds behind it follows the old kickoff's pull until a message
-    // lands; notify the Bot's chat so the next turn honors the new profile.
+    let titleError
+    if (fields.name !== undefined) {
+      try {
+        const agent = await rt.resolveAgent(rt.chatOf(id))
+        await ctx.sessionTitle.rename(agent.session, bot.name)
+        const rooms = Object.values(state.rooms).filter(room => room.members.includes(id))
+        if (await followMemberNames(rooms)) await rt.save({ required: true })
+      } catch (cause) {
+        titleError = Object.assign(new Error('The Bot name was saved, but the chat titles could not be confirmed.', { cause }),
+          { code: 'bot/title-application-unconfirmed' })
+      }
+    }
     const notes = []
     if (bot.role !== roleBefore) notes.push(`Your role is now "${bot.role || '(none)'}"`)
     if (bot.instructions !== instructionsBefore) notes.push(`Your instructions now read:\n${bot.instructions || '(none)'}`)
-    // A held greeting means the model pick is still open: the kickoff it later sends
-    // already reads the new profile, and a notice would start a turn before that.
-    // A Bot editing itself in its own chat just got the tool result in the turn
-    // that made the edit; a notice there would only buy it a second, unsolicited
-    // reply. The same edit made from a group Session reaches no own-chat turn, so
-    // the notice still goes out.
     const selfEditInChat = actorId === bot.id && fromSessionId === rt.chatOf(bot.id)
     if (notes.length > 0 && bot.kickoff === undefined && !selfEditInChat) {
       void rt.deliver({ toId: bot.id, text: notes.join('\n'), role: 'update' })
         .catch(error => rt.warn('ds-bot: profile update for %s not delivered: %s', bot.name, error?.message ?? error))
     }
-    if (modelChanged) await rt.applyModel(bot, { force: true })
+    if (modelChanged) {
+      try {
+        await rt.applyModel(bot, { force: true, requireDurability: true, profileAlreadySaved: true })
+      } catch (cause) {
+        throw Object.assign(new Error('The model settings were saved, but the active model could not be confirmed.', { cause }), { code: 'bot/model-application-unconfirmed' })
+      }
+    }
     if (engineChanged) void rt.followEngine(bot.id)
     if (moved) void rt.followFolder({ botId: bot.id })
-    // A new model lifted what blocked the Bot; a new thinking level alone fixes nothing.
-    // releaseKickoff itself leaves when the Bot still lacks a model or holds no greeting.
     if (modelChanged && bot.blocked === undefined) await releaseKickoff(bot)
+    if (titleError !== undefined) throw titleError
     return bot
   }
 
@@ -605,13 +696,16 @@ export function install(rt) {
 
   // Groups without a chosen name are named after their members, so they follow renames.
   async function followMemberNames(rooms = Object.values(state.rooms)) {
+    let changed = false
     for (const room of rooms) {
       if (room.named) continue
       const next = autoRoomName(room.members)
       if (next === room.name) continue
+      changed = true
       room.name = next
       await retitleRoom(room)
     }
+    return changed
   }
 
   function checkMembers(members) {
@@ -624,26 +718,29 @@ export function install(rt) {
   // member when it has one.
   const defaultAdmin = (members, createdBy) => (members.includes(createdBy) ? createdBy : members.find(rt.isMain) ?? null)
 
-  async function createRoom({ members: memberIds = [], name: roomName, notice, mode, admin, createdBy, section, sectionId } = {}) {
-    const members = [...new Set(memberIds)].filter(id => rt.botOf(id))
+  function createRoom(options) {
+    return withPrivacyTopology(() => createRoomInTopology(options))
+  }
+
+  async function createRoomInTopology({ members: memberIds = [], name: roomName, notice, mode, admin, createdBy, section, sectionId, permission } = {}) {
+    const members = [...new Set(memberIds)].filter(id => liveBot(id))
     checkMembers(members)
     const custom = cleanRoomName(roomName ?? '')
     const adminId = admin !== undefined ? admin : defaultAdmin(members, createdBy)
     if (adminId !== null && !members.includes(adminId)) throw new Error('The admin must be a member of the group')
     if (mode !== undefined && !ROOM_MODES.includes(mode)) throw new Error(`Reply mode must be one of ${ROOM_MODES.join(', ')}`)
     if (section !== undefined || sectionId !== undefined) resolveSectionInput({ section, sectionId }, { allowCreate: false })
-    return holdName('room', custom, () => buildRoom({ members, custom, notice, mode, adminId, createdBy, section, sectionId }))
+    if (createdBy !== undefined && permission !== undefined) throw new Error("Only the user can select a new group's permissions")
+    const preset = permission === undefined ? undefined : rt.cleanRoomPermission(permission) ?? undefined
+    return holdName('room', custom, () => buildRoom({ members, custom, notice, mode, adminId, createdBy, section, sectionId, preset }))
   }
 
-  async function buildRoom({ members, custom, notice, mode, adminId, createdBy, section, sectionId }) {
+  async function buildRoom({ members, custom, notice, mode, adminId, createdBy, section, sectionId, preset }) {
     const title = custom || autoRoomName(members)
-    // The group's own Session only relays; like a member's it moves to a fresh part
-    // in the group's folder once the group has one (parts.js).
-    const id = await createSession(title)
+    const id = await createSession(title, { permission: preset })
     try {
-      // A member deleted while the Session was made stays out, and the group is checked
-      // again as it is written.
-      const live = members.filter(member => rt.botOf(member))
+      await ensureCreationJournal(id, 'The new group chat could not be saved')
+      const live = members.filter(member => liveBot(member))
       checkMembers(live)
       const lead = adminId === null || live.includes(adminId) ? adminId : defaultAdmin(live, createdBy)
       const name = custom || autoRoomName(live)
@@ -652,6 +749,7 @@ export function install(rt) {
         id,
         name,
         ...(custom ? { named: true } : {}),
+        ...(preset !== undefined ? { permission: preset } : {}),
         ...(resolvedSecId ? { sectionId: resolvedSecId } : {}),
         members: live,
         admin: lead,
@@ -662,6 +760,8 @@ export function install(rt) {
       }
       state.rooms[id] = room
       await rt.save()
+      // A new Session starts on DSH's default, which may be a model no longer served.
+      await rt.selectRoomSession(id)
       // The Session was resolved before the group owned it, so its relay tool lands now.
       await rt.resolveAgent(id)
       if (name !== title) await retitleRoom(room)
@@ -686,9 +786,9 @@ export function install(rt) {
     if (!byMain && !byAdmin) throw new Error(`Only the user, a Main Bot, or the admin of "${room.name}" can change it`)
     let members = Array.isArray(patch.members) ? [...new Set(patch.members)] : [...room.members]
     for (const member of patch.add ?? []) if (!members.includes(member)) members.push(member)
-    members = members.filter(member => !(patch.remove ?? []).includes(member) && rt.botOf(member))
+    members = members.filter(member => !(patch.remove ?? []).includes(member) && liveBot(member))
     // A group left with one Bot by a deletion can still change its other settings.
-    const current = room.members.filter(member => rt.botOf(member))
+    const current = room.members.filter(member => liveBot(member))
     if (members.length !== current.length || members.some(member => !current.includes(member))) checkMembers(members)
     let admin = room.admin ?? null
     if (patch.admin !== undefined) {
@@ -719,7 +819,11 @@ export function install(rt) {
   }
 
   // `actorId` is the Bot asking, or undefined for the user. Returns what changed, in words.
-  async function updateRoom(id, patch, actorId) {
+  function updateRoom(id, patch, actorId) {
+    return withPrivacyTopology(() => updateRoomInTopology(id, patch, actorId))
+  }
+
+  async function updateRoomInTopology(id, patch, actorId) {
     const asked = rt.roomOf(id)
     if (asked === undefined) throw new Error('Unknown group chat')
     planRoomChange(asked, patch, actorId)
@@ -733,7 +837,7 @@ export function install(rt) {
     const { members, admin, name, notice, permission } = planRoomChange(room, patch, actorId)
 
     const changes = []
-    const names = ids => ids.map(member => rt.botOf(member)?.name).filter(Boolean).join(', ')
+    const names = ids => ids.map(member => liveBot(member)?.name).filter(Boolean).join(', ')
     const added = members.filter(member => !room.members.includes(member))
     const removed = room.members.filter(member => !members.includes(member))
     if (added.length > 0) changes.push(`added ${names(added)}`)
@@ -799,6 +903,13 @@ export function install(rt) {
       }
     }
     await rt.save()
+    for (const member of removed) {
+      await rt.stopMemberRoomTasks?.(room.id, member, 'removed from group')
+        .catch(error => rt.warn('ds-bot: stopping group tasks for removed member %s in %s failed: %s', member, room.name, error))
+      await rt.reconcileStoppedRoomTask?.(room.id, member)
+        .catch(error => rt.warn('ds-bot: reconciling group batch for removed member %s in %s failed: %s', member, room.name, error))
+    }
+    if (added.length > 0 || removed.length > 0) await rt.selectRoomSession?.(rt.sessionOfRoom(room), room)
     return { room, changes }
   }
 
@@ -807,13 +918,14 @@ export function install(rt) {
     if (room === undefined) throw new Error('Unknown group chat')
     // Before the group's Sessions leave the state, which the archive reads.
     const archived = rt.archiveGroupMemory(room)
+    await rt.stopRoomTasks?.(room.id, 'group deleted')
+      .catch(error => rt.warn('ds-bot: stopping tasks of deleted group %s failed: %s', room.name, error))
     for (const botId of Object.keys(room.sessions ?? {})) rt.dropGroupSession(room, botId)
     for (const segment of room.parts ?? []) delete state.switching[segment.sessionId]
     delete state.switching[rt.sessionOfRoom(room)]
     delete state.rooms[id]
     rt.roomInbox.delete(id)
     rt.dropGroupLines(id)
-    rt.dropGroupLog?.(id)
     await archived
     const failed = await saveForDelete()
     // Armed scheduled tasks refuse a plain archive and would keep delivering into
@@ -823,11 +935,80 @@ export function install(rt) {
     if (failed !== undefined) throw failed
   }
 
+  // The shared to-do list of a group lives on the room, so every member reads the same
+  // list and deleting the group deletes it with the rest of the room.
+  async function addRoomTodo(id, text, by) {
+    const room = rt.roomOf(id)
+    if (room === undefined) throw new Error('Unknown group chat')
+    const clean = String(text ?? '').replace(/\s+/g, ' ').trim()
+    if (clean === '') throw new Error('Write the to-do first.')
+    if (clean.length > ROOM_TODO_TEXT_MAX) throw new Error(`Keep a to-do under ${ROOM_TODO_TEXT_MAX} characters.`)
+    const todos = room.todos ??= []
+    if (todos.length >= ROOM_TODO_MAX) throw new Error(`The shared to-do list is full (${ROOM_TODO_MAX}). Remove one or clear the completed items.`)
+    const item = { id: randomUUID(), text: clean, done: false, createdAt: Date.now(), ...(by ? { createdBy: by } : {}) }
+    todos.push(item)
+    await rt.save()
+    return item
+  }
+
+  // Without `done` the item flips; ticking twice is not an error, so two members can
+  // act on the same row without a race.
+  async function setRoomTodoDone(id, todoId, done, by) {
+    const room = rt.roomOf(id)
+    if (room === undefined) throw new Error('Unknown group chat')
+    const item = (room.todos ?? []).find(entry => entry.id === todoId)
+    if (item === undefined) throw new Error('That to-do is no longer on the list.')
+    const next = done === undefined ? item.done !== true : done === true
+    if (item.done !== next) {
+      item.done = next
+      if (next) {
+        item.doneAt = Date.now()
+        if (by) item.doneBy = by
+      } else {
+        delete item.doneAt
+        delete item.doneBy
+      }
+      await rt.save()
+    }
+    return item
+  }
+
+  async function removeRoomTodo(id, todoId) {
+    const room = rt.roomOf(id)
+    if (room === undefined) throw new Error('Unknown group chat')
+    const todos = room.todos ?? []
+    const index = todos.findIndex(entry => entry.id === todoId)
+    if (index === -1) throw new Error('That to-do is no longer on the list.')
+    const [item] = todos.splice(index, 1)
+    await rt.save()
+    return item
+  }
+
+  // Open rows stay. A full list is unblocked by dropping the completed ones, or by
+  // removing a single row, and nothing is discarded on its own.
+  async function clearDoneRoomTodos(id) {
+    const room = rt.roomOf(id)
+    if (room === undefined) throw new Error('Unknown group chat')
+    const todos = room.todos ?? []
+    const removed = []
+    let index = 0
+    while (index < todos.length) {
+      if (todos[index].done === true) removed.push(todos.splice(index, 1)[0])
+      else index += 1
+    }
+    if (removed.length > 0) await rt.save()
+    return removed
+  }
+
   // The first Main Bot is the sidebar tile. `replace` gives a Main Bot's place to
   // another Bot in one step, so the team never has none; `primary` moves a Bot to the
   // front and keeps the others.
-  async function setMain(id, main, { primary = false, replace } = {}) {
-    const bot = rt.botOf(id)
+  function setMain(id, main, options) {
+    return withPrivacyTopology(() => setMainInTopology(id, main, options))
+  }
+
+  async function setMainInTopology(id, main, { primary = false, replace } = {}) {
+    const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
     if (main && bot.private === true) throw new Error(`${bot.name} is private, so it cannot be a Main Bot`)
     const others = state.mainBotIds.filter(other => other !== id)
@@ -857,62 +1038,69 @@ export function install(rt) {
   }
 
   async function deleteBot(id) {
-    const bot = rt.botOf(id)
+    const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
     if (rt.isMain(id)) throw new Error('A Main Bot cannot be deleted; remove its Main Bot role first')
-    // Before the Bot and its group Sessions leave the state, which the archive reads.
-    const archived = rt.archiveBotMemory(id)
-    const current = rt.chatOf(id)
-    // Questions and exchange turns are kept per Session, so every part of the chat is cleared.
-    const parts = new Set([id, current, ...(bot.segments ?? []).map(segment => segment.sessionId)])
-    // `archiving` stands until the archive's path is known: the memory may already be
-    // there, and no region of its own closes it yet.
-    const closedArchive = bot.private === true ? {
-      id: bot.id,
-      name: bot.name,
-      ...(bot.workDir === undefined ? {} : { workDir: bot.workDir }),
-      sessionIds: [...parts, ...rt.groupSessionsOf(id)],
-      archiving: true,
-    } : undefined
-    await rt.releaseBot(id, [...parts, ...rt.groupSessionsOf(id)])
-    if (closedArchive !== undefined) state.privateArchives = [...(state.privateArchives ?? []).filter(entry => entry.id !== id), closedArchive]
-    delete state.bots[id]
-    // The shared capability list is the user's and keeps its items; only a
-    // still-unapproved local MCP this Bot alone asked for leaves with it.
-    rt.dropOrphanCapabilities?.(bot)
-    for (const part of parts) {
-      delete state.questions[part]
-      if (state.views !== undefined) delete state.views[part]
-      if (state.closedCards !== undefined) delete state.closedCards[part]
-      if (state.closedViews !== undefined) delete state.closedViews[part]
-      delete state.exchangeTurns[part]
-      delete state.switching[part]
+    deleting.add(id)
+    try {
+      for (const hook of botDeleteHooks) await hook(id)
+      rt.forgetBotTasks?.(bot)
+      // Before the Bot and its group Sessions leave the state, which the archive reads.
+      const archived = rt.archiveBotMemory(id)
+      const current = rt.chatOf(id)
+      // Questions and exchange turns are kept per Session, so every part of the chat is cleared.
+      const parts = new Set([id, current, ...(bot.segments ?? []).map(segment => segment.sessionId), ...openSessions(bot)])
+      // `archiving` stands until the archive's path is known: the memory may already be
+      // there, and no region of its own closes it yet.
+      const closedArchive = bot.private === true ? {
+        id: bot.id,
+        name: bot.name,
+        ...(bot.workDir === undefined ? {} : { workDir: bot.workDir }),
+        sessionIds: [...parts, ...rt.groupSessionsOf(id)],
+        archiving: true,
+      } : undefined
+      await rt.releaseBot(id, [...parts, ...rt.groupSessionsOf(id)])
+      if (closedArchive !== undefined) state.privateArchives = [...(state.privateArchives ?? []).filter(entry => entry.id !== id), closedArchive]
+      delete state.bots[id]
+      // The shared capability list is the user's and keeps its items; only a
+      // still-unapproved local MCP this Bot alone asked for leaves with it.
+      rt.dropOrphanCapabilities?.(bot)
+      for (const part of parts) {
+        delete state.questions[part]
+        if (state.views !== undefined) delete state.views[part]
+        if (state.closedCards !== undefined) delete state.closedCards[part]
+        delete state.exchangeTurns[part]
+        delete state.switching[part]
+      }
+      const touched = []
+      for (const room of Object.values(state.rooms)) {
+        if (!room.members.includes(id)) continue
+        room.members = room.members.filter(member => member !== id)
+        if (room.admin === id) room.admin = null
+        rt.dropGroupSession(room, id)
+        touched.push(room)
+      }
+      await followMemberNames(touched)
+      await rt.forgetBotSecrets(id)
+      const archivePath = await archived
+      if (closedArchive !== undefined) {
+        // No path means nothing was moved: a memory that stayed in place is a region already.
+        if (archivePath !== undefined) closedArchive.archivePath = archivePath
+        delete closedArchive.archiving
+      }
+      const failed = await saveForDelete()
+      for (const room of touched) await rt.selectRoomSession?.(rt.sessionOfRoom(room), room)
+      // Same as deleteRoom: stopActivity removes the Session's armed scheduled tasks.
+      // Past parts are archived too: a part move can leave tasks on the old Session,
+      // which otherwise stays armed and invisible. Already-archived ids are a no-op.
+      for (const part of parts) {
+        await ctx.workspaceRegistry.archiveSession(part, { stopActivity: true })
+          .catch(error => rt.warn('ds-bot: Bot %s not archived: %s', bot.name, error))
+      }
+      if (failed !== undefined) throw failed
+    } finally {
+      deleting.delete(id)
     }
-    const touched = []
-    for (const room of Object.values(state.rooms)) {
-      if (!room.members.includes(id)) continue
-      room.members = room.members.filter(member => member !== id)
-      if (room.admin === id) room.admin = null
-      rt.dropGroupSession(room, id)
-      touched.push(room)
-    }
-    await followMemberNames(touched)
-    await rt.forgetBotSecrets(id)
-    const archivePath = await archived
-    if (closedArchive !== undefined) {
-      // No path means nothing was moved: a memory that stayed in place is a region already.
-      if (archivePath !== undefined) closedArchive.archivePath = archivePath
-      delete closedArchive.archiving
-    }
-    const failed = await saveForDelete()
-    // Same as deleteRoom: stopActivity removes the Session's armed scheduled tasks.
-    // Past parts are archived too: a part move can leave tasks on the old Session,
-    // which otherwise stays armed and invisible. Already-archived ids are a no-op.
-    for (const part of parts) {
-      await ctx.workspaceRegistry.archiveSession(part, { stopActivity: true })
-        .catch(error => rt.warn('ds-bot: Bot %s not archived: %s', bot.name, error))
-    }
-    if (failed !== undefined) throw failed
   }
 
   // A deletion whose save fails stays in memory, and the next save writes it, so its
@@ -941,9 +1129,12 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
+    // Reverse install order (side before BTW) matches the old delete wrappers.
+    onBotDelete: hook => { botDeleteHooks.unshift(hook) },
     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
     saveSection, reorderSections, deleteSection,
-    roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom,
+    withPrivacyTopology, roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom,
+    addRoomTodo, setRoomTodoDone, removeRoomTodo, clearDoneRoomTodos,
     setMain, deleteBot, bootstrap, releaseKickoff, greetingOut, holdKickoffAgain, userWrote, userAnswered,
   })
 }

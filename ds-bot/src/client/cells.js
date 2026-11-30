@@ -1,45 +1,49 @@
-import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
+import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { MarkdownText, writeClipboard } from './dsh-primitives.js'
+import * as dshUi from '@deepseek-ai/dsh-client-ui-primitives'
+import { writeClipboard } from './dsh-primitives.js'
+import { BotMarkdown, IMAGE_FILE_EXT, buildLocalMediaUrl } from './bot-markdown.js'
 import { inkText } from './inks.js'
-import { linkMentions, mentionTarget, dayLabel, contentText, stripHeader, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock } from './text.js'
+import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, currentPart, isBotOwnChat, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock, patrolSeq, patrolInputs, privatePatrol, userReports, contentSourceAudience, privateSourceContent, quietPeerPass, HANDOFF_ACK_TEXT } from './text.js'
 import { SmileIcon, ReplyIcon, DotsIcon, CheckIcon, DownloadIcon, CopyIcon, GoalIcon, MemoryIcon } from './icons.js'
+import { ChangesCard } from './changes-card.js'
 import { goalEventText } from './goal.js'
 import { colorOf, toolState, BotMark, RoomAvatar } from './mark.js'
 import { CellEmpty } from './cell-empty.js'
-import { sendsOnEnter } from './enter-key.js'
-import { SettledQuestion, PendingQuestion } from './questions.js'
+import { AskUserCell, SettledQuestion } from './questions.js'
 import { AnsweredReply, ClosedView, WidgetCell } from './widget-cell.js'
 import { SecretToolCell } from './secret-card.js'
 import { ConnectorToolCell, MailToolCell } from './connectors.js'
 import { HandoffCall } from './handoff-card.js'
 import { AppAccessCall, ComputerCallRow, ComputerHandoffCall } from './computer.js'
-import { t } from './i18n.js'
+import { mdLabels, t } from './i18n.js'
 import { call } from './api.js'
-import { failureLabel } from './diagnostics.js'
+import { failureLabel, knownFailure } from './diagnostics.js'
 import { turnReasoning, thinkingStep, opensReply, stepActivity } from './turn-reasoning.js'
-import { parseReplies, stackReplies } from '../shared/group-replies.js'
+import { compressedRelayPreview, parseReplies, relayRange, stackReplies } from '../shared/group-replies.js'
 import { FOLD_AT, FOLD_HUGE, stripLongNote, useFold } from './fold.js'
+import { ReplyGuide } from './reading.js'
 import { noHover, useViewport, viewBottom } from './motion.js'
-import { heldCardKey } from './sources.js'
 import { BtwCardView } from './btw.js'
 import { partIndexOf, withBtwRows } from './btw-model.js'
 import { ViaTag } from './user-message.js'
-import { layoutOf, thinkingShown } from './themes.js'
+import { layoutOf, stepsExpanded, thinkingShown } from './themes.js'
 
 export { clockLabel }
 
 // -------------------------------------------------------------------------
 // Chat cells
 
-const mdLabels = () => ({ code: { copyLabel: t('Copy'), copiedLabel: t('Copied') }, footnotes: t('Footnotes') })
+
+const useNullUi = () => null
 
 // `lead` (a sender avatar in group chats) sits beside the last bubble, in the same
 // row, so it lines up with the bubble whether or not reactions hang below it.
 // `fold`: past what a bubble folds (fold.js); `whole`: the last text is only the start
 // of its message (see useFold). `time` marks the bubbles' message below them; a caller
 // whose own head already shows one (the flat speaker line, the group name row) leaves it unset.
-export function Bubbles({ texts, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, fold = FOLD_AT, whole, time }) {
+export function Bubbles({ texts, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, fold = FOLD_AT, whole, time, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event)
     if (target === null) return
@@ -47,12 +51,14 @@ export function Bubbles({ texts, roster, selfId, actions, streaming, sessionId, 
     event.stopPropagation()
     actions.openSession(target)
   }
-  const reactions = useUi ? useUi(state => (msgKey ? state.reactions?.[msgKey] ?? null : null)) : null
+  const cleaned = texts.map(stripToolCallTags).filter(text => text.trim() !== '')
+  const useReadUi = useUi ?? useNullUi
+  const reactions = useReadUi(state => (msgKey ? state.reactions?.[msgKey] ?? null : null))
   return h('div', { className: 'bt-astack', 'data-lead': lead ? '' : undefined, onClickCapture: onClick },
-    texts.map((text, index) => {
-      const last = index === texts.length - 1
+    cleaned.map((text, index) => {
+      const last = index === cleaned.length - 1
       return h(Bubble, {
-        key: index, text, index, roster, selfId, actions, sessionId, msgKey, mentions, fold,
+        key: index, text, index, roster, selfId, actions, sessionId, msgKey, mentions, fold, textInteractionSource,
         picked: msgKey ? reactions?.[index] ?? [] : [],
         live: streaming && last,
         lead: lead && last ? lead : null,
@@ -94,10 +100,10 @@ const foldArea = (body, code, codeHead, actions) => (code === undefined ? body
     h('pre', { className: 'bt-fold-pre' }, h('code', null, codeHead)),
     h(FoldCodeCopy, { code, actions })))
 
-function Bubble({ text, index, roster, selfId, actions, sessionId, msgKey, mentions, fold, picked, live, lead, whole }) {
+function Bubble({ text, index, roster, selfId, actions, sessionId, msgKey, mentions, fold, picked, live, lead, whole, textInteractionSource }) {
   const { shown, folded, control, code, codeHead } = useFold(text, { limit: fold, whole, live })
   const key = msgKey ? `${msgKey}:${index}` : undefined
-  const body = shown === '' ? null : h(MarkdownText, { text: linkMentions(shown, roster.bots, selfId), streaming: live, labels: mdLabels(), variant: 'compact', fileMentions: mentions })
+  const body = shown === '' ? null : h(BotMarkdown, { text: linkMentions(normalizeFileLinks(shown), roster.bots, selfId), streaming: live, labels: mdLabels(), variant: 'compact', fileMentions: mentions, actions, sessionId })
   const row = useRef(null)
   // Touch has no hover: a tap on the bubble opens its tools, a tap elsewhere
   // closes them. Interactive targets keep their own meaning.
@@ -107,13 +113,15 @@ function Bubble({ text, index, roster, selfId, actions, sessionId, msgKey, menti
     if (!noHover() || event.target instanceof Element && event.target.closest('a,button,input,textarea,select,pre,code,[role=button],[role=link]')) return
     setToolsOpen(value => !value)
   }
+  const bubble = useRef(null)
   const area = foldArea(body, code, codeHead, actions)
   return h('div', { ref: row, className: 'bt-msg', onClick: tapTools },
     h('div', { className: 'bt-msg-line' },
       lead,
-      h('div', { className: 'bt-bubble', 'data-folded': folded || undefined },
+      h('div', { ref: bubble, className: 'bt-bubble', 'data-folded': folded || undefined, 'data-text-interaction-source': textInteractionSource ? '' : undefined },
         control ? h('div', { className: 'bt-fold-body' }, area) : area,
         control),
+      h(ReplyGuide, { box: bubble, active: !live && !folded }),
       live ? null : h(MessageTools, { text: folded ? text : shown, name: roster.byId[selfId]?.name ?? t('Bot'), sessionId, react: key ? emoji => actions.toggleReaction(msgKey, index, emoji) : undefined, actions, open: toolsOpen })),
     picked.length ? h('div', { className: 'bt-reacts' }, picked.map(emoji => h('button', {
       key: emoji, type: 'button', className: 'bt-react', 'aria-label': t('Remove reaction {emoji}', { emoji }), onClick: () => actions.toggleReaction(msgKey, index, emoji),
@@ -150,7 +158,7 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
   const [copied, setCopied] = useState(false)
   const tools = useRef(null)
   const pop = useRef(null)
-  const tick = useViewport()
+  const tick = useViewport(panel !== null)
   const close = () => setPanel(null)
   useDismiss(panel !== null, close, [tools, pop])
   const open = (kind, event) => { if (panel?.kind === kind) { close(); return } setPanel({ kind, node: event.currentTarget }) }
@@ -186,6 +194,16 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
 
 // A Turn's settled thinking time, fetched per count of settled steps: while a turn
 // runs each new settled step refetches; scrolling back to a loaded turn reuses it.
+const CAPPED_CELL_MAP_MAX = 512
+function setCappedMap(map, key, val) {
+  if (map.has(key)) map.delete(key)
+  else if (map.size >= CAPPED_CELL_MAP_MAX) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, val)
+}
+
 const thinkingTimes = new Map()
 function useThinkingMs({ sessionId, turn, settledSteps, skip }) {
   const key = `${sessionId}:${turn}:${settledSteps}`
@@ -194,7 +212,7 @@ function useThinkingMs({ sessionId, turn, settledSteps, skip }) {
     if (skip || thinkingTimes.has(key)) { setMs(thinkingTimes.get(key)); return undefined }
     const control = new AbortController()
     call('thinking', { sessionId, turn }, control.signal)
-      .then(value => { thinkingTimes.set(key, value?.ms); setMs(value?.ms) })
+      .then(value => { setCappedMap(thinkingTimes, key, value?.ms); setMs(value?.ms) })
       .catch(() => {})
     return () => control.abort()
   }, [key, skip])
@@ -209,13 +227,13 @@ function useThinkingMs({ sessionId, turn, settledSteps, skip }) {
 // A live turn's row moves to the step that reasons now, so whether the reader opened it
 // and where they scrolled is kept per turn (`viewKey`), not per row.
 const rowViews = new Map()
-export function ThinkingRow({ text, live, at, ms, viewKey }) {
+export function ThinkingRow({ text, live, at, ms, viewKey, textInteractionSource }) {
   const box = useRef(null)
   const view = useRef(rowViews.get(viewKey))
   const atEnd = useRef(view.current?.atEnd ?? true)
   const [open, setOpen] = useState(view.current?.open ?? false)
   const [fade, setFade] = useState(undefined)
-  const remember = patch => { if (viewKey !== undefined) rowViews.set(viewKey, { ...rowViews.get(viewKey), ...patch }) }
+  const remember = patch => { if (viewKey !== undefined) setCappedMap(rowViews, viewKey, { ...rowViews.get(viewKey), ...patch }) }
   const measure = () => {
     const el = box.current
     atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 2
@@ -239,11 +257,11 @@ export function ThinkingRow({ text, live, at, ms, viewKey }) {
     measure()
   }, [text, open])
   const title = live ? t('Thinking') : t('Thought it through')
-  return h('details', { className: 'bt-think', open, onToggle: toggle },
+  return h('details', { className: 'bt-think', 'data-live-think': live ? '' : undefined, open, onToggle: toggle },
     h('summary', null, title,
       live && at !== undefined ? h(Elapsed, { at, className: 'bt-think-time' }) : null,
       !live && ms !== undefined ? h('span', { className: 'bt-think-time' }, `· ${elapsedLabel(Math.max(1000, ms))}`) : null),
-    h('div', { ref: box, className: 'bt-think-text', role: 'region', 'aria-label': title, tabIndex: 0, 'data-fade': fade, onScroll: measure }, text))
+    open ? h('div', { ref: box, className: 'bt-think-text', role: 'region', 'aria-label': title, tabIndex: 0, 'data-fade': fade, 'data-text-interaction-source': textInteractionSource && !live ? '' : undefined, onScroll: measure }, text) : null)
 }
 
 // The files a finished turn changed or delivered, linked from inline code in its
@@ -259,38 +277,512 @@ function useFileMentions({ node, openFile, fileMentions, useTurnData }) {
   }, [fileMentions, openFile, seq, tail, turn])
 }
 
-export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnContext, actions }) {
+// 图片正文只用 DSH 的同 Session 授权取图入口和官方原图预览，不解析 Markdown 或路径。
+function BotImage({ attachment, sessionId, actions }) {
+  const [src, setSrc] = useState(null)
+  const [failed, setFailed] = useState(false)
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    let stopped = false
+    let reference
+    setSrc(null); setFailed(false); setOpen(false)
+    if (!sessionId || typeof actions?.imageUrl !== 'function' || typeof actions?.retainImageSession !== 'function') {
+      setFailed(true)
+      return undefined
+    }
+    Promise.resolve().then(async () => {
+      if (stopped) return undefined
+      reference = actions.retainImageSession(sessionId)
+      await reference.ready
+      if (stopped) return undefined
+      return actions.imageUrl(sessionId, attachment)
+    }).then((url) => {
+      if (!stopped) {
+        if (typeof url === 'string' && url) setSrc(url)
+        else setFailed(true)
+      }
+    }, () => {
+      if (!stopped) setFailed(true)
+    })
+    return () => { stopped = true; reference?.release() }
+  }, [sessionId, attachment.attachmentId, actions])
+  const label = attachment.name || 'Image'
+  return h('div', { 'data-dsbot-image-id': attachment.attachmentId, 'data-dsbot-image-session': sessionId, className: 'bt-original-image', style: { maxWidth: '100%', margin: '8px 0' } },
+    src
+      ? h('button', { type: 'button', 'aria-label': `Open original image ${label}`, onClick: () => setOpen(true), style: { display: 'block', padding: 0, border: 0, background: 'transparent', cursor: 'zoom-in', maxWidth: '100%' } },
+          h('img', { src, alt: label, onError: () => setFailed(true), style: { display: 'block', maxWidth: '100%', maxHeight: 320, objectFit: 'contain', borderRadius: 12 } }))
+      : h('span', { role: 'status' }, failed ? 'Image unavailable' : 'Loading image…'),
+    src && open && dshUi.ImageLightbox
+      ? h(dshUi.ImageLightbox, { src, alt: label, labels: { close: 'Close', zoomIn: 'Zoom in', zoomOut: 'Zoom out', resetZoom: 'Reset zoom', download: 'Download' }, onClose: () => setOpen(false) })
+      : null)
+}
+
+export function BotImages({ images = [], occurrences, sessionId, actions }) {
+  const rows = occurrences ?? images.map(attachment => ({ attachment, sessionId }))
+  return rows.length
+    ? h('div', { className: 'bt-original-images' }, rows.map((row, index) => (row.attachment?.attachmentId
+        ? h(BotImage, { key: `${row.sessionId ?? sessionId}:${row.attachment.attachmentId}:${index}`, attachment: row.attachment, sessionId: row.sessionId ?? sessionId, actions })
+        : null)))
+    : null
+}
+
+function patrolToolStatus(call, settled) {
+  if (!settled) return call.phase === 'preparing' ? t('Preparing') : t('No result seen')
+  if (call.error?.code === 'interrupted') return t('Interrupted')
+  if (call.error?.code === 'ABORTED_BEFORE_DISPATCH') return t('Canceled before dispatch')
+  if (call.isError === true || call.error !== undefined) return t('Error recorded')
+  return t('Result recorded')
+}
+
+function patrolDetail(trigger, steps, tools, inputs, roster, sessionId, turn, actions) {
+  const textRows = []
+  if (trigger?.source?.kind === 'schedule') textRows.push(contentText(trigger.content))
+  for (const step of steps) {
+    if (privatePatrol(roster, sessionId, inputs, patrolSeq(step))) {
+      const text = (step.blocks ?? []).filter(block => (block.kind === 'text' || block.kind === 'reasoning') && typeof block.text === 'string').map(block => block.text).join('\n\n')
+      if (text) textRows.push(text)
+    }
+  }
+  const visibleAt = seq => privatePatrol(roster, sessionId, inputs, seq) && contentSourceAudience(sessionId, inputs, turn, seq, actions) === 'quiet'
+  const toolRows = []
+  for (const data of tools) {
+    for (const call of callTree(data.root ?? data)) {
+      if (!visibleAt(patrolSeq(call))) continue
+      const callSeq = Number.isSafeInteger(call.callSeq) ? call.callSeq : undefined
+      if (callSeq !== undefined && !visibleAt(callSeq)) continue
+      const settled = call.kind === 'tool-result'
+      const resultSeq = settled && Number.isSafeInteger(call.seq) ? call.seq : undefined
+      const callId = typeof call.callId === 'string' && call.callId !== '' ? call.callId : undefined
+      const args = call.argsRaw ?? call.call?.argsRaw
+      const result = settled
+        ? (call.content ?? []).filter(block => block?.type === 'text' && typeof block.text === 'string' && block.text !== '').map(block => block.text)
+        : []
+      toolRows.push({
+        name: toolName(call) || t('Tool'),
+        callSeq,
+        resultSeq,
+        callId,
+        args: typeof args === 'string' ? args : '',
+        result,
+        settled,
+        status: patrolToolStatus(call, settled),
+      })
+    }
+  }
+  return { text: textRows.filter(Boolean).join('\n\n'), toolRows }
+}
+
+export function PatrolDetails({ text, toolRows = [], sessionId, roster, actions, streaming = false }) {
+  const selfId = roster.byId[sessionId]?.id
+  const bubble = texts => h(Bubbles, { texts, roster, selfId, actions, fold: FOLD_HUGE })
+  const copyText = toolRows.length === 0 ? '' : [text, ...toolRows.map(tool => [`[${tool.name}]`, tool.args, tool.result.join('\n')].filter(Boolean).join('\n'))].filter(Boolean).join('\n\n')
+  return h('details', { className: 'bt-think bt-patrol-details', 'data-patrol-details': true },
+    h('summary', null, t('Patrol details'), streaming ? ` · ${t('In progress')}` : null),
+    h('div', { className: 'bt-think-text', role: 'region', 'aria-label': t('Patrol details'), tabIndex: 0 },
+      text ? bubble([text]) : toolRows.length === 0 ? t('No body text') : null,
+      copyText === '' ? null : h('div', { className: 'bt-patrol-record-actions' },
+        t('Patrol record actions'),
+        h(MessageTools, { text: copyText, name: roster.byId[selfId]?.name ?? t('Bot'), actions, open: true })),
+      toolRows.length === 0 ? null : h('ol', { 'aria-label': t('Patrol tool calls') }, toolRows.map((tool, index) => h('li', { key: `${tool.callId ?? ''}:${tool.callSeq ?? ''}:${tool.resultSeq ?? ''}:${index}`, style: { marginBottom: 12 } },
+        h('strong', null, tool.name, ' · ', tool.status),
+        tool.callSeq === undefined ? null : h('span', null, ' · ', t('Call #{seq}', { seq: tool.callSeq })),
+        tool.resultSeq === undefined ? null : h('span', null, ' · ', t('Result #{seq}', { seq: tool.resultSeq })),
+        tool.callId === undefined ? null : h('div', null, t('Call ID '), h('code', { style: { userSelect: 'text', overflowWrap: 'anywhere' } }, tool.callId)),
+        tool.args === '' ? null : h('div', null, t('Call arguments'), bubble([tool.args])),
+        tool.result.length > 0
+          ? h('div', null, t('Visible result text'), bubble(tool.result))
+          : tool.settled ? h('div', null, t('No visible result text')) : null)))))
+}
+
+export function PatrolContextCell(props) {
+  const kind = props.node.data.source?.kind
+  return h(kind === 'schedule' || kind === 'dsbot-continuation' ? TriggerCell : CellEmpty, props)
+}
+
+function reportBubbles(reports, sessionId, roster, actions, useUi) {
+  return reports.map(report => h(Fragment, { key: `report:${report.seq ?? report.callId}` },
+    h(Bubbles, { texts: [report.message], roster, selfId: roster.byId[sessionId]?.id, actions, sessionId, msgKey: `${sessionId}:report:${report.seq ?? report.callId}`, useUi, fold: FOLD_HUGE, time: report.time }),
+    h(BotImages, { images: report.images, sessionId: report.imageSessionId ?? sessionId, actions })))
+}
+
+// A terminal model step can repeat the plain-text answer already shown before
+// its last tool call. The journal remains intact, including the terminal step.
+export function repeatedToolAnswer(event, history, wasVisible) {
+  const { turn, seq } = { turn: event.data?.turn, seq: event.seq }
+  const finish = (row) => {
+    const stream = row.data?.stream
+    return Array.isArray(stream)
+      ? stream.findLast(frame => frame?.type === 'chunk' && frame.chunk?.type === 'finish')?.chunk.reason?.kind
+      : undefined
+  }
+  const plainText = (row, withTools) => {
+    const blocks = row.data?.message?.content
+    if (!Array.isArray(blocks)) return undefined
+    const text = blocks.filter(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim())
+    if (text.length !== 1) return undefined
+    if (withTools) {
+      if (!blocks.some(block => block?.type === 'tool-call') || blocks.some(block => block?.type !== 'text' && block?.type !== 'tool-call')) return undefined
+    } else if (blocks.some(block => block?.type !== 'text')) return undefined
+    return text[0].text.trim()
+  }
+  if (!Number.isInteger(turn) || !Number.isInteger(seq) || finish(event) !== 'stop') return false
+  const source = event.data?.message?.source
+  if (source?.kind !== 'model' || typeof source.provider !== 'string' || typeof source.model !== 'string') return false
+  const text = plainText(event, false)
+  if (text === undefined) return false
+  const prior = history.findLast(row => row.seq < seq && ['assistant/message', 'user/message', 'turn/start', 'turn/end'].includes(row.type))
+  if (prior?.type !== 'assistant/message' || prior.data?.turn !== turn || finish(prior) !== 'tool-calls') return false
+  const earlierSource = prior.data.message?.source
+  return earlierSource?.kind === 'model' && earlierSource.provider === source.provider && earlierSource.model === source.model
+    && plainText(prior, true) === text && wasVisible(prior)
+}
+
+function projectedAssistantMessage(step) {
+  const node = step?.finalNode
+  const evidence = node?.replyEvidence
+  if (!evidence?.end || !Number.isInteger(node.seq)) return undefined
+  return {
+    type: 'assistant/message',
+    seq: node.seq,
+    data: {
+      turn: step.turn,
+      stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: evidence.end } } }],
+      message: { source: evidence, content: step.blocks.map(block => ({ type: block.kind, text: block.text })) },
+    },
+  }
+}
+
+function stepNodeKey(step, fallbackIndex = 0) {
+  return `step:${step?.step ?? step?.seq ?? step?.finalNode?.seq ?? fallbackIndex}`
+}
+
+function toolRootKey(root, fallbackIndex = 0) {
+  return `tool:${root?.callId ?? root?.callSeq ?? root?.seq ?? fallbackIndex}`
+}
+
+const EMPTY_TURN_STEPS = []
+const coalesceObjIds = new WeakMap()
+let nextCoalesceObjId = 1
+function getCoalesceObjId(obj) {
+  if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return 0
+  let id = coalesceObjIds.get(obj)
+  if (id === undefined) {
+    id = nextCoalesceObjId++
+    coalesceObjIds.set(obj, id)
+  }
+  return id
+}
+const turnStepCoalesceCache = new WeakMap()
+
+function getCoalescedTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, actions, turnClosed = false, turnFailed = false }) {
+  if (!ownBotChat || !Array.isArray(tools)) return null
+  const safeSteps = Array.isArray(steps) ? steps : EMPTY_TURN_STEPS
+  const lastStep = safeSteps.at(-1)
+  const lastInput = Array.isArray(inputs) ? inputs.at(-1) : undefined
+  const subKey = `${getCoalesceObjId(safeSteps)}:${safeSteps.length}:${lastStep?.seq ?? ''}:${lastStep?.status ?? ''}:${lastStep?.blocks?.length ?? 0}:${isNonUserOwnTurn ? 1 : 0}:${turnClosed ? 1 : 0}:${turnFailed ? 1 : 0}:${sessionId ?? ''}:${getCoalesceObjId(roster?.byId)}:${Array.isArray(inputs) ? inputs.length : 0}:${lastInput?.seq ?? ''}`
+  let bucket = turnStepCoalesceCache.get(tools)
+  if (bucket !== undefined && bucket.has(subKey)) {
+    return bucket.get(subKey)
+  }
+  const computed = coalesceTurnStepItems({ steps: safeSteps, tools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, actions, turnClosed, turnFailed })
+  if (bucket === undefined) {
+    bucket = new Map()
+    turnStepCoalesceCache.set(tools, bucket)
+  } else if (bucket.size >= 8) {
+    bucket.delete(bucket.keys().next().value)
+  }
+  bucket.set(subKey, computed)
+  return computed
+}
+
+function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, actions, turnClosed = false, turnFailed = false }) {
+  if (!ownBotChat || !Array.isArray(tools)) return null
+  const safeSteps = Array.isArray(steps) ? steps : []
+  const hasCliStepActivity = safeSteps.some(step => stepActivity(step).length > 0)
+  const items = []
+
+  // Identify the single final text-bearing step so intermediate tool steps NEVER falsely claim "Replied to <Bot>"
+  let finalTextStepIdx = -1
+  for (let i = safeSteps.length - 1; i >= 0; i -= 1) {
+    const st = safeSteps[i]
+    if (quietPeerPass(inputs, st, roster, sessionId)) continue
+    const hasTxt = (st?.blocks ?? []).some(
+      b => b.kind === 'text' && stripToolCallTags(b.text).trim() !== '' && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT,
+    )
+    if (hasTxt) {
+      finalTextStepIdx = i
+      break
+    }
+  }
+
+  safeSteps.forEach((step, idx) => {
+    const key = stepNodeKey(step, idx)
+    const seq = Number.isSafeInteger(step?.seq)
+      ? step.seq
+      : Number.isSafeInteger(step?.finalNode?.seq)
+        ? step.finalNode.seq
+        : (Number.MAX_SAFE_INTEGER - 2000 + idx)
+    const peerPass = quietPeerPass(inputs, step, roster, sessionId)
+    const rawStepTexts = peerPass ? [] : (step?.blocks ?? [])
+      .filter(block => block.kind === 'text')
+      .map(block => stripToolCallTags(block.text))
+      .filter(text => text.trim() !== '' && text.trim() !== HANDOFF_ACK_TEXT)
+    const visibleTexts = isNonUserOwnTurn ? [] : rawStepTexts
+    const stepRunning = step?.status === 'running'
+    const stepHasToolCall = (step?.blocks ?? []).some(block => block.kind === 'tool_use' || block.kind === 'tool-call' || block.type === 'tool-call')
+    const isDeliveredFinalReply = turnClosed && !turnFailed && idx === finalTextStepIdx && !stepHasToolCall
+    let bgLines = []
+    if (isNonUserOwnTurn && rawStepTexts.length > 0 && !stepRunning) {
+      let peerSrc
+      for (let i = inputs.length - 1; i >= 0; i -= 1) {
+        const src = inputs[i]?.source
+        if (!src) continue
+        if (src.kind === 'bot' && typeof src.senderSessionId === 'string' && src.audience !== 'user' && src.roomId === undefined) { peerSrc = src; break }
+        if (src.kind === 'dsbot-continuation' && src.routing?.info?.kind === 'bot'
+          && typeof src.routing.info.senderSessionId === 'string' && src.routing.info.audience !== 'user'
+          && src.routing.info.roomId === undefined) { peerSrc = src.routing.info; break }
+      }
+      const replyBot = isDeliveredFinalReply && peerSrc?.role === 'request'
+        ? (roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t('a Bot'), color: 'gray' })
+        : undefined
+      const firstLine = rawStepTexts[0].trim().split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''
+      if (firstLine) {
+        const clipped = firstLine.length > 96 ? `${firstLine.slice(0, 93)}…` : firstLine
+        bgLines = [replyBot ? `${t('Replied to')} ${replyBot.name} · ${clipped}` : t('Background note · {text}', { text: clipped })]
+      }
+    }
+    const baseAct = stepActivity(step)
+    const lines = bgLines.length > 0 ? [...baseAct, ...bgLines] : baseAct
+    const hasRelayBefore = relayPart(step, undefined) && relaysBefore([], safeSteps, step).length > 0
+    items.push({
+      key,
+      seq,
+      order: idx * 2,
+      breaksBefore: hasRelayBefore,
+      lines,
+      breaksAfter: visibleTexts.length > 0,
+    })
+  })
+
+  tools.forEach((toolData, idx) => {
+    const root = toolData?.root ?? toolData?.data?.root ?? toolData
+    if (!root) return
+    const key = toolRootKey(root, idx)
+    const allCalls = callTree(root)
+    const firstSeq = root.callSeq ?? root.seq ?? allCalls[0]?.callSeq ?? allCalls[0]?.seq
+    const seq = Number.isSafeInteger(firstSeq) ? firstSeq : (Number.MAX_SAFE_INTEGER - 1000 + idx)
+    const reports = userReports(allCalls)
+    const drawn = allCalls.filter(call => DRAWN.has(toolName(call)) || isComputerCall(toolName(call)))
+    const lines = allCalls
+      .filter(call => !DRAWN.has(toolName(call)) && !isComputerCall(toolName(call)))
+      .filter(call => !(hasCliStepActivity && /^(?:dsbot-|mcp-)/.test(String(call.callId ?? ''))))
+      .map(call => toolStepActivityLine(call))
+      .filter(Boolean)
+    items.push({
+      key,
+      seq,
+      order: idx * 2 + 1,
+      breaksBefore: reports.length > 0,
+      lines,
+      breaksAfter: drawn.length > 0,
+    })
+  })
+
+  items.sort((a, b) => (a.seq !== b.seq ? a.seq - b.seq : a.order - b.order))
+  const byKey = new Map()
+  let runOwnerKey = null
+  let runLines = []
+  const flush = () => {
+    if (runOwnerKey !== null) {
+      byKey.set(runOwnerKey, { owner: true, lines: runLines })
+      runOwnerKey = null
+      runLines = []
+    }
+  }
+  for (const item of items) {
+    if (item.breaksBefore) flush()
+    if (item.lines.length > 0) {
+      if (runOwnerKey === null) {
+        runOwnerKey = item.key
+        runLines = [...item.lines]
+      } else {
+        runLines.push(...item.lines)
+        byKey.set(item.key, { owner: false, lines: [] })
+      }
+    }
+    if (item.breaksAfter) flush()
+  }
+  flush()
+  return byKey
+}
+
+export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnTools, useTurnContext, useTurnTrigger, useTurnUser, useTurnSteering, actions }) {
   const roster = useRoster(value => value)
   const data = node.data
   const steps = useTurnSteps(String(data.turn))
+  const rawTurnTools = typeof useTurnTools === 'function' ? useTurnTools(String(data.turn)) : undefined
   const contexts = useTurnContext(String(data.turn))
-  const mentions = useFileMentions({ node, openFile, fileMentions, useTurnData })
-  const hidden = Boolean(roster.roomsById[sessionId]) || isHiddenTurn(roster, sessionId, data.turn)
-  const texts = groupPart === 'reasoning' ? [] : data.blocks.filter(block => block.kind === 'text' && block.text.trim() !== '').map(block => block.text)
+  const inputs = patrolInputs(data.turn, useTurnTrigger, contexts, useTurnUser, useTurnSteering)
+  const hasAudienceSources = typeof useTurnTrigger === 'function'
+  const ownBotChat = isBotOwnChat(roster, sessionId)
+  const patrolQuiet = hasAudienceSources && privatePatrol(roster, sessionId, inputs, patrolSeq(data)) && contentSourceAudience(sessionId, inputs, data.turn, patrolSeq(data), actions) === 'quiet'
+  const patrol = !ownBotChat && patrolQuiet
+  const [mentionLightbox, setMentionLightbox] = useState(null)
+  const mentionOpenFile = useCallback((filePath, options) => {
+    const clean = String(filePath ?? '').split(/[?#]/u)[0]
+    if (IMAGE_FILE_EXT.test(clean)) {
+      const src = buildLocalMediaUrl(clean, sessionId, actions)
+      if (src) {
+        setMentionLightbox({ src, alt: clean.split(/[\\/]/u).pop() || 'Image' })
+        return Promise.resolve()
+      }
+    }
+    if (typeof actions?.openLocalFile === 'function') {
+      return Promise.resolve(actions.openLocalFile(filePath, options, sessionId))
+    }
+    return Promise.resolve(openFile?.(filePath, options))
+  }, [actions, openFile, sessionId])
+  const mentions = useFileMentions({ node, openFile: mentionOpenFile, fileMentions, useTurnData })
+  const peerPass = quietPeerPass(inputs, data, roster, sessionId)
+  const isNonUserOwnTurn = ownBotChat && (
+    patrolQuiet
+    || (hasAudienceSources && privateSourceContent(roster, sessionId, inputs, data.turn, patrolSeq(data), actions))
+    || isHiddenTurn(roster, sessionId, data.turn)
+  )
+  const hidden = ownBotChat
+    ? false
+    : (patrol || (hasAudienceSources && privateSourceContent(roster, sessionId, inputs, data.turn, patrolSeq(data), actions)) || peerPass || Boolean(roster.roomsById[sessionId]) || isHiddenTurn(roster, sessionId, data.turn))
+  const prior = data.status === 'settled' && Number.isInteger(data.finalNode?.seq)
+    ? steps.findLast(step => Number.isInteger(step.finalNode?.seq) && step.finalNode.seq < data.finalNode.seq)
+    : undefined
+  const currentMessage = projectedAssistantMessage(data)
+  const priorMessage = projectedAssistantMessage(prior)
+  const repeated = !hidden && currentMessage !== undefined && priorMessage !== undefined
+    && repeatedToolAnswer(currentMessage, [priorMessage], () => (
+      !isNonUserOwnTurn
+      && !privatePatrol(roster, sessionId, inputs, patrolSeq(prior))
+      && contentSourceAudience(sessionId, inputs, data.turn, patrolSeq(prior), actions) === 'public'
+      && !quietPeerPass(inputs, prior, roster, sessionId)
+      && !inputs.some(input => patrolSeq(input) > priorMessage.seq && patrolSeq(input) < currentMessage.seq)
+    ))
+  const rawTexts = groupPart === 'reasoning' || repeated || (ownBotChat && peerPass) ? [] : data.blocks
+    .filter(block => block.kind === 'text')
+    .map(block => stripToolCallTags(block.text))
+    .filter(text => text.trim() !== '' && text.trim() !== HANDOFF_ACK_TEXT)
+  const texts = isNonUserOwnTurn ? [] : rawTexts
   const running = data.status === 'running'
   const members = steps.length ? steps : [data]
   const shown = thinkingShown(roster.prefs)
   const reasoning = groupPart === 'response' || !shown ? '' : turnReasoning(steps, data)
-  // A live step of the same Turn keeps the row ticking even when it sits on an
-  // earlier step's cell.
+  // A live step or still-open Turn keeps the row ticking without disappearing across tool execution gaps.
   const thinking = groupPart === 'response' || !shown ? undefined : thinkingStep(members)
+  const turnStillOpen = node.location?.turn?.status !== undefined
+    ? node.location.turn.status !== 'closed'
+    : (thinking !== undefined || members.some(step => step.status === 'running'))
+  const turnEndReason = node.location?.turn?.endReason ?? node.location?.turn?.reason
+  const turnFailed = ['error', 'aborted', 'cancelled', 'canceled', 'blocked'].includes(turnEndReason?.kind)
+    || members.some(step => step?.error !== undefined || step?.status === 'error' || step?.status === 'failed')
+  const turnClosed = !turnStillOpen && !running
+  const dataHasToolCall = (data?.blocks ?? []).some(block => block.kind === 'tool_use' || block.kind === 'tool-call' || block.type === 'tool-call')
+  const isFinalTextCell = (() => {
+    if (rawTexts.length === 0 || dataHasToolCall) return false
+    const mySeq = data?.finalNode?.seq ?? data?.seq
+    for (const s of members) {
+      if (s === data) continue
+      const hasTxt = (s?.blocks ?? []).some(
+        b => b.kind === 'text' && stripToolCallTags(b.text).trim() !== '' && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT,
+      )
+      if (!hasTxt) continue
+      const sSeq = s?.finalNode?.seq ?? s?.seq
+      if (Number.isInteger(mySeq) && Number.isInteger(sSeq) && sSeq > mySeq) return false
+    }
+    if (!Number.isInteger(mySeq) && members.length > 1) {
+      const lastTxtStep = members.findLast(s => (s?.blocks ?? []).some(
+        b => b.kind === 'text' && stripToolCallTags(b.text).trim() !== '' && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT,
+      ))
+      if (lastTxtStep && lastTxtStep !== data) return false
+    }
+    return true
+  })()
+  const peerInputSource = isNonUserOwnTurn && rawTexts.length > 0 ? (() => {
+    for (let i = inputs.length - 1; i >= 0; i -= 1) {
+      const src = inputs[i]?.source
+      if (!src) continue
+      if (src.kind === 'bot' && typeof src.senderSessionId === 'string' && src.audience !== 'user' && src.roomId === undefined) return src
+      if (src.kind === 'dsbot-continuation' && src.routing?.info?.kind === 'bot'
+        && typeof src.routing.info.senderSessionId === 'string' && src.routing.info.audience !== 'user'
+        && src.routing.info.roomId === undefined) return src.routing.info
+    }
+    return undefined
+  })() : undefined
+  const peerReplyBot = turnClosed && !turnFailed && isFinalTextCell && groupPart !== 'reasoning' && peerInputSource?.role === 'request'
+    ? (roster.byId[peerInputSource.senderSessionId] ?? { id: peerInputSource.senderSessionId, name: peerInputSource.senderName ?? t('a Bot'), color: 'gray' })
+    : undefined
+  const bgSummaryLines = isNonUserOwnTurn && rawTexts.length > 0 && !running
+    ? (() => {
+        const firstLine = rawTexts[0].trim().split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''
+        if (!firstLine) return []
+        const clipped = firstLine.length > 96 ? `${firstLine.slice(0, 93)}…` : firstLine
+        return [peerReplyBot ? `${t('Replied to')} ${peerReplyBot.name} · ${clipped}` : t('Background note · {text}', { text: clipped })]
+      })()
+    : []
+  const textInteractionSource = data.status === 'settled' && data.finalNode?.messageId !== undefined && texts.length > 0
+  const liveThink = groupPart !== 'response' && shown && turnStillOpen && texts.length === 0
+  const liveAnchorTime = thinking?.time ?? members.findLast(step => typeof step.time === 'number')?.time
   const ms = useThinkingMs({ sessionId, turn: data.turn, settledSteps: members.filter(step => step.status !== 'running').length, skip: hidden || reasoning === '' })
   // A streaming reply stands in for the activity row.
   useLiveNote(actions, sessionId, `text:${node.key ?? data.seq}`, !hidden && running && texts.length > 0 ? { text: true } : null)
+  const coalescedMap = getCoalescedTurnStepItems({
+    steps: steps.length ? steps : members,
+    tools: rawTurnTools,
+    ownBotChat,
+    isNonUserOwnTurn,
+    inputs,
+    roster,
+    sessionId,
+    actions,
+    turnClosed,
+    turnFailed,
+  })
+  const flowProbeRef = useRef(null)
+  const hasReasoning = reasoning !== ''
+  useLayoutEffect(() => {
+    if (!ownBotChat) return undefined
+    const flow = resolveRootChatFlow(flowProbeRef.current)
+    if (!flow) return undefined
+    ensureOwnChatStepObserver(flow)
+    scheduleOwnChatStepFolds(flow)
+    return undefined
+  }, [ownBotChat, texts.length, hasReasoning, liveThink])
+  useLayoutEffect(() => {
+    if (!ownBotChat) return undefined
+    const el = flowProbeRef.current
+    const flow = resolveRootChatFlow(el)
+    return () => { if (flow) scheduleOwnChatStepFolds(flow) }
+  }, [ownBotChat])
   if (hidden) return h(CellEmpty)
   // A relay spliced mid-turn is a 'context' node, hidden from the chat flow on
   // DSH 0.2; the step that answers it shows the event line where it was read,
   // once, in the step's first cell.
   const relays = relayPart(data, groupPart) ? relaysBefore(contexts, steps, data) : []
-  const activity = groupPart === 'response' ? [] : stepActivity(data)
-  if (texts.length === 0 && !reasoning && relays.length === 0 && activity.length === 0) return h(CellEmpty)
+  const baseActivity = groupPart === 'response' ? [] : stepActivity(data)
+  const rawActivity = bgSummaryLines.length > 0 ? [...baseActivity, ...bgSummaryLines] : baseActivity
+  const stepFallbackIdx = data?.step != null || data?.seq != null || data?.finalNode?.seq != null
+    ? 0
+    : Math.max(0, members.indexOf(data))
+  const stepEntry = groupPart === 'response' || coalescedMap === null
+    ? null
+    : coalescedMap.get(stepNodeKey(data, stepFallbackIdx))
+  const activity = stepEntry ? stepEntry.lines : rawActivity
+  if (texts.length === 0 && !reasoning && relays.length === 0 && activity.length === 0 && !peerReplyBot) return h(CellEmpty)
   const selfId = roster.byId[sessionId]?.id ?? sessionId
   // The flat layout heads a reply with who speaks, once per Turn: in the step that opens
   // it, in that step's reasoning part when the reasoning shows there.
   const speaker = layoutOf(roster.prefs) === 'flat' ? roster.byId[sessionId] : undefined
-  const head = speaker !== undefined && opensReply(steps, data, shown)
+  const head = speaker !== undefined && texts.length > 0 && opensReply(steps, data, shown)
     && (reasoning !== '' || (texts.length > 0 && !(groupPart === 'response' && shown && turnReasoning(steps, data) !== '')))
   return h(Fragment, null,
+    ownBotChat ? h('span', { ref: flowProbeRef, 'data-own-chat-step-anchor': '', 'data-bt-empty': true, hidden: true }) : null,
     relays.map(relay => {
       const source = relay.source
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
@@ -303,18 +795,285 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
       })
     }),
     head ? h(SpeakerHead, { bot: speaker, time: data.time }) : null,
-    activity.length ? h('div', { className: 'bt-agent-activity' }, activity.map((line, index) => h('div', { key: index, className: 'bt-agent-act', title: line }, h('span', { className: 'bt-agent-act-mark', 'aria-hidden': true }), h('span', { className: 'bt-agent-act-text' }, activityParts(line))))) : null,
+    activity.length ? h(StepActivityFold, { lines: activity, defaultOpen: stepsExpanded(roster.prefs), viewKey: `${sessionId}:act:${data.turn}:${node.key ?? data.seq ?? ''}` }) : null,
+    peerReplyBot ? h(EventLine, {
+      prefix: t('Replied to'),
+      bots: [peerReplyBot],
+      onOpen: () => { if (peerReplyBot.id) actions.openExchange(selfId, peerReplyBot.id) },
+      whole: true,
+    }) : null,
     reasoning ? h(ThinkingRow, {
-      text: reasoning, live: thinking !== undefined, viewKey: `${sessionId}:${data.turn}`,
+      text: reasoning, live: liveThink, viewKey: `${sessionId}:${data.turn}`, textInteractionSource,
       // The live clock counts the settled steps too: backing `at` by the settled
       // time makes one Elapsed show settled + running.
-      ...(thinking !== undefined ? { at: typeof thinking.time === 'number' ? thinking.time - (ms ?? 0) : undefined } : { ms }),
+      ...(liveThink ? { at: typeof liveAnchorTime === 'number' ? liveAnchorTime - (thinking !== undefined ? (ms ?? 0) : 0) : undefined } : { ms }),
     }) : null,
-    texts.length ? h(Bubbles, { texts, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ''}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === undefined ? data.time : undefined }) : null)
+    texts.length ? h(Bubbles, { texts, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ''}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === undefined ? data.time : undefined, textInteractionSource }) : null,
+    mentionLightbox && dshUi.ImageLightbox ? h(dshUi.ImageLightbox, {
+      src: mentionLightbox.src,
+      alt: mentionLightbox.alt,
+      labels: { dialog: mentionLightbox.alt, close: 'Close', zoomIn: 'Zoom in', zoomOut: 'Zoom out', resetZoom: 'Reset zoom', download: 'Download' },
+      onClose: () => setMentionLightbox(null),
+    }) : null)
 }
 
 // `code` in an activity line is the command or path the agent works on.
 const activityParts = line => line.split('`').map((part, index) => (index % 2 === 1 ? h('code', { key: index }, part) : part))
+
+const STEP_FOLD_VIEWS_MAX = 512
+const stepFoldViews = new Map()
+function rememberStepFoldView(key, value) {
+  if (stepFoldViews.has(key)) stepFoldViews.delete(key)
+  else if (stepFoldViews.size >= STEP_FOLD_VIEWS_MAX) stepFoldViews.delete(stepFoldViews.keys().next().value)
+  stepFoldViews.set(key, value)
+}
+const STEP_ANCHOR_SEL = '.bt-astack, .bt-ububble, .bt-urow, [data-chat-flow-kind=user], [data-chat-flow-kind=command-input], .bt-q-inline, .bt-btw, .bt-fail, .bt-new-sep, .bt-part-line'
+const STEP_FLOW_SCAN_SEL = `${STEP_ANCHOR_SEL}, details[data-steps-fold], details.bt-think, .bt-event`
+const observedStepFlows = new WeakSet()
+const pendingStepFlows = new WeakSet()
+let syncingStepFlow = false
+
+export function resolveRootChatFlow(el) {
+  let cur = el?.closest?.('[data-chat-flow]') ?? null
+  while (cur) {
+    const upper = cur.parentElement?.closest?.('[data-chat-flow]') ?? null
+    if (!upper) break
+    cur = upper
+  }
+  return cur
+}
+
+function isSelfStepLabelMutation(record) {
+  const target = record?.target
+  if (!target || typeof target.hasAttribute !== 'function') return false
+  return target.hasAttribute('data-steps-count-label') || target.hasAttribute('data-steps-preview-label')
+}
+
+export function syncOwnChatStepFolds(rawFlow) {
+  const flow = resolveRootChatFlow(rawFlow) ?? rawFlow
+  if (!flow || syncingStepFlow || typeof flow.querySelectorAll !== 'function') return
+  const isOwnChat = typeof flow.querySelector === 'function' && Boolean(flow.querySelector('[data-own-chat-step-anchor]'))
+  if (!isOwnChat) return
+  syncingStepFlow = true
+  try {
+    const hasEarlier = Boolean(flow.querySelector?.('.bt-earlier'))
+    const hasPatrolDetails = Boolean(flow.querySelector?.('.bt-patrol-details'))
+    const rawNodes = [...flow.querySelectorAll(STEP_FLOW_SCAN_SEL)]
+    const nodes = (!hasEarlier && !hasPatrolDetails)
+      ? rawNodes
+      : rawNodes.filter((el) => {
+          if (hasEarlier && el.closest?.('.bt-earlier')) return false
+          if (hasPatrolDetails && el.closest?.('.bt-patrol-details')) return false
+          return true
+        })
+    const flushRun = (run) => {
+      if (run.length === 0) return
+      const folds = run.filter(el => el.hasAttribute?.('data-steps-fold'))
+      if (folds.length === 0) {
+        for (const el of run) {
+          if (el.hasAttribute?.('data-step-coalesced-hidden')) el.removeAttribute?.('data-step-coalesced-hidden')
+        }
+        return
+      }
+      const leader = folds[0]
+      if (run.length === 1) {
+        if (leader.hasAttribute?.('data-step-coalesced-hidden')) leader.removeAttribute?.('data-step-coalesced-hidden')
+        if (leader.hasAttribute?.('data-step-follower-open')) leader.removeAttribute?.('data-step-follower-open')
+        const ownCount = Number(leader.dataset?.ownSteps || 1)
+        const ownLatest = leader.dataset?.ownLatest ?? ''
+        const countEl = leader.querySelector?.('[data-steps-count-label]')
+        const prevEl = leader.querySelector?.('[data-steps-preview-label]')
+        const nextCountText = t('Work steps · {count}', { count: ownCount })
+        if (countEl && countEl.textContent !== nextCountText) countEl.textContent = nextCountText
+        if (prevEl) {
+          const nextPrev = ownLatest ? `· ${ownLatest}` : ''
+          if (prevEl.textContent !== nextPrev) prevEl.textContent = nextPrev
+          const shouldHide = Boolean(leader.open || !ownLatest)
+          if (prevEl.hidden !== shouldHide) prevEl.hidden = shouldHide
+        }
+        return
+      }
+      let totalSteps = 0
+      let latestPreview = ''
+      for (const el of run) {
+        if (el.hasAttribute?.('data-steps-fold')) {
+          totalSteps += Math.max(1, Number(el.dataset?.ownSteps || 1))
+          if (el.dataset?.ownLatest) latestPreview = el.dataset.ownLatest
+        } else if (el.classList?.contains('bt-event')) {
+          totalSteps += 1
+          const evText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim()
+          if (evText) latestPreview = evText
+        }
+      }
+      if (leader.hasAttribute?.('data-step-coalesced-hidden')) leader.removeAttribute?.('data-step-coalesced-hidden')
+      if (leader.hasAttribute?.('data-step-follower-open')) leader.removeAttribute?.('data-step-follower-open')
+      const countEl = leader.querySelector?.('[data-steps-count-label]')
+      const prevEl = leader.querySelector?.('[data-steps-preview-label]')
+      const nextCountText = t('Work steps · {count}', { count: totalSteps })
+      if (countEl && countEl.textContent !== nextCountText) countEl.textContent = nextCountText
+      if (prevEl) {
+        const nextPrev = latestPreview ? `· ${latestPreview}` : ''
+        if (prevEl.textContent !== nextPrev) prevEl.textContent = nextPrev
+        const shouldHide = Boolean(leader.open || !latestPreview)
+        if (prevEl.hidden !== shouldHide) prevEl.hidden = shouldHide
+      }
+      const expanded = Boolean(leader.open)
+      for (const el of run) {
+        if (el === leader) continue
+        if (expanded) {
+          if (el.hasAttribute?.('data-step-coalesced-hidden')) el.removeAttribute?.('data-step-coalesced-hidden')
+          if (el.hasAttribute?.('data-steps-fold')) {
+            el.setAttribute?.('data-step-follower-open', '')
+            if (!el.open) el.open = true
+          }
+        } else {
+          if (el.hasAttribute?.('data-step-follower-open')) el.removeAttribute?.('data-step-follower-open')
+          if (el.hasAttribute?.('data-steps-fold') && el.open) {
+            el.setAttribute?.('data-step-coalesced-hidden', '')
+            el.open = false
+          } else if (!el.hasAttribute?.('data-step-coalesced-hidden')) {
+            el.setAttribute?.('data-step-coalesced-hidden', '')
+          }
+        }
+      }
+    }
+    let currentRun = []
+    for (const el of nodes) {
+      const isFold = el.hasAttribute?.('data-steps-fold')
+      const isThink = el.classList?.contains('bt-think')
+      const isEvent = el.classList?.contains('bt-event')
+      if (isFold) {
+        currentRun.push(el)
+      } else if (isThink) {
+        if (el.hasAttribute?.('data-live-think')) {
+          // Keep live ticking thinking visible while running without breaking surrounding step fold
+          el.removeAttribute?.('data-step-coalesced-hidden')
+        } else {
+          currentRun.push(el)
+        }
+      } else if (isEvent) {
+        if (el.hasAttribute?.('data-private-user-stop')) {
+          flushRun(currentRun)
+          currentRun = []
+        } else {
+          currentRun.push(el)
+        }
+      } else {
+        flushRun(currentRun)
+        currentRun = []
+      }
+    }
+    flushRun(currentRun)
+  } finally {
+    syncingStepFlow = false
+  }
+}
+
+function isIrrelevantStreamMutation(record) {
+  if (isSelfStepLabelMutation(record)) return true
+  const t = record?.target
+  const el = t?.nodeType === 1 ? t : t?.parentElement
+  if (el && typeof el.closest === 'function') {
+    if (el.closest('.bt-astack, .bt-think-text, .bt-ububble')) return true
+  }
+  return false
+}
+
+const deferStepPass = typeof requestAnimationFrame === 'function'
+  ? requestAnimationFrame
+  : (typeof queueMicrotask === 'function' ? queueMicrotask : fn => Promise.resolve().then(fn))
+
+function scheduleOwnChatStepFolds(rawFlow) {
+  const flow = resolveRootChatFlow(rawFlow) ?? rawFlow
+  if (!flow || pendingStepFlows.has(flow)) return
+  pendingStepFlows.add(flow)
+  deferStepPass(() => {
+    pendingStepFlows.delete(flow)
+    if (flow.isConnected !== false) syncOwnChatStepFolds(flow)
+  })
+}
+
+function ensureOwnChatStepObserver(rawFlow) {
+  const flow = resolveRootChatFlow(rawFlow) ?? rawFlow
+  if (!flow || observedStepFlows.has(flow) || typeof MutationObserver !== 'function') return
+  observedStepFlows.add(flow)
+  const observer = new MutationObserver((records) => {
+    if (syncingStepFlow) return
+    if (Array.isArray(records) && records.length > 0 && records.every(isIrrelevantStreamMutation)) return
+    scheduleOwnChatStepFolds(flow)
+  })
+  try {
+    observer.observe(flow, { childList: true, subtree: true })
+  } catch {}
+}
+
+export function StepActivityFold({ lines, defaultOpen = false, viewKey }) {
+  const ref = useRef(null)
+  const saved = viewKey !== undefined && stepFoldViews.get(viewKey)?.defaultOpen === defaultOpen
+    ? stepFoldViews.get(viewKey).open
+    : undefined
+  const [open, setOpen] = useState(saved ?? defaultOpen)
+  const prevFoldDeps = useRef({ viewKey, defaultOpen })
+  useEffect(() => {
+    const prev = prevFoldDeps.current
+    if (prev.viewKey === viewKey && prev.defaultOpen === defaultOpen) return
+    prevFoldDeps.current = { viewKey, defaultOpen }
+    if (prev.defaultOpen !== defaultOpen) {
+      if (viewKey !== undefined) stepFoldViews.delete(viewKey)
+      setOpen(defaultOpen)
+    } else {
+      const remembered = viewKey !== undefined && stepFoldViews.get(viewKey)?.defaultOpen === defaultOpen
+        ? stepFoldViews.get(viewKey).open
+        : undefined
+      setOpen(remembered ?? defaultOpen)
+    }
+  }, [defaultOpen, viewKey])
+  const count = Array.isArray(lines) ? lines.length : 0
+  const latest = count > 0 ? String(lines.at(-1) ?? '').replace(/`/g, '').trim() : ''
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (el?.closest?.('.bt-earlier')) return undefined
+    const flow = resolveRootChatFlow(el)
+    if (!flow) return undefined
+    ensureOwnChatStepObserver(flow)
+    scheduleOwnChatStepFolds(flow)
+    return undefined
+  }, [count, latest, open])
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (el?.closest?.('.bt-earlier')) return undefined
+    const flow = resolveRootChatFlow(el)
+    return () => { if (flow) scheduleOwnChatStepFolds(flow) }
+  }, [])
+  if (count === 0) return null
+  const onToggle = (event) => {
+    const target = event.currentTarget
+    if (syncingStepFlow || target?.hasAttribute?.('data-step-follower-open') || target?.hasAttribute?.('data-step-coalesced-hidden')) {
+      return
+    }
+    const next = Boolean(target?.open)
+    if (viewKey !== undefined) rememberStepFoldView(viewKey, { defaultOpen, open: next })
+    setOpen(next)
+    const flow = resolveRootChatFlow(target)
+    if (flow) syncOwnChatStepFolds(flow)
+  }
+  return h('details', {
+    ref,
+    className: 'bt-steps-fold',
+    'data-steps-fold': '',
+    'data-own-steps': String(count),
+    'data-own-latest': latest,
+    open: open || undefined,
+    onToggle,
+  },
+    h('summary', { className: 'bt-steps-summary' },
+      h('span', { className: 'bt-steps-chevron', 'aria-hidden': true }),
+      h('span', { className: 'bt-steps-count', 'data-steps-count-label': '' }, t('Work steps · {count}', { count })),
+      h('span', { className: 'bt-steps-preview', 'data-steps-preview-label': '', hidden: open || !latest ? true : undefined }, latest ? `· ${latest}` : '')),
+    open ? h('div', { className: 'bt-agent-activity' }, lines.map((line, index) => h('div', { key: index, className: 'bt-agent-act', title: line },
+      h('span', { className: 'bt-agent-act-mark', 'aria-hidden': true }),
+      h('span', { className: 'bt-agent-act-text' }, activityParts(line))))) : null)
+}
 
 function EventLine({ prefix, bots, joiner = t('and'), onOpen, whole = false }) {
   if (whole && bots.length === 1) {
@@ -373,7 +1132,23 @@ function scheduleGroupChains(flow) {
 // One Bot message inside a group chat: avatar, name (with its group role), when it ran
 // and how long it took, bubble. The flat layout moves the avatar from beside the last
 // bubble to the head of the name row, so the text below runs the whole width.
-function GroupMessage({ bot, text, texts = [text], room, roster, actions, msgKey, useUi, whole, time, duration }) {
+// The host's checks on a final reply, as lines under it. A marker only tells the
+// reader; it never asks the Bot to do anything again.
+export function claimLines(claims) {
+  if (claims === undefined || claims === null) return []
+  const lines = []
+  if (claims.inProgress === true) {
+    lines.push({
+      kind: 'inProgress',
+      text: t('No background work detected'),
+      detail: t('DS Bot has no recorded tool call or active background task for this reply.'),
+    })
+  }
+  for (const path of claims.missingFiles ?? []) lines.push({ kind: 'file', text: t('File not found: {path}', { path }) })
+  return lines
+}
+
+export function GroupMessage({ bot, text, texts = [text], images, imageOccurrences, imageSessionId, room, sessionId, roster, actions, msgKey, useUi, whole, time, duration, claims, changes }) {
   const ref = useRef(null)
   useLayoutEffect(() => {
     const el = ref.current
@@ -387,12 +1162,18 @@ function GroupMessage({ bot, text, texts = [text], room, roster, actions, msgKey
     h(BotMark, { bot, size: 22 }))
   const flat = layoutOf(roster.prefs) === 'flat'
   const took = Number.isFinite(duration) && duration >= 1000 ? elapsedLabel(duration) : undefined
+  // The Reply tool quotes into the composer of the chat on screen: a group that has split
+  // its public chat keeps going in a new Session, while its room id stays the same.
+  const quoteSession = sessionId ?? room?.sessionId ?? room?.id
   return h('div', { ref, className: 'bt-group-msg', 'data-bot-id': bot.id },
     h('span', { className: 'bt-group-name', style: flat ? undefined : { color: inkText(colorOf(bot)) } }, flat ? lead : null, bot.name,
       room?.admin === bot.id ? h('span', { className: 'bt-group-role' }, t('Admin')) : null,
       Number.isFinite(time) ? h('span', { className: 'bt-group-time', title: clockLabel(time) }, messageClock(time)) : null,
       took ? h('span', { className: 'bt-group-took', title: t('Ran for {duration}', { duration: took }) }, took) : null),
-    h(Bubbles, { texts, roster, selfId: bot.id, actions, sessionId: room?.id, msgKey, useUi, lead: flat ? null : lead, whole }))
+    h(Bubbles, { texts, roster, selfId: bot.id, actions, sessionId: quoteSession, msgKey, useUi, lead: flat ? null : lead, whole, textInteractionSource: true }),
+    h(BotImages, { images, occurrences: imageOccurrences, sessionId: imageSessionId ?? room?.sessionId ?? room?.id, actions }),
+    changes === undefined ? null : h(ChangesCard, { changes, actions }),
+    claimLines(claims).map(line => h('div', { key: line.kind + line.text, className: `bt-claim bt-claim-${line.kind}`, role: 'status', title: line.detail ?? undefined }, line.text)))
 }
 
 // A centered event line that names a group chat and opens it.
@@ -460,7 +1241,7 @@ function MemoryEvent({ sessionId, scope, tool, result, failed, code, roster, act
   // said stays in the tool record.
   const reason = memoryFailure(code)
   const label = failed
-    ? (tool === 'forget' ? t("Couldn't remove from memory") : t("Couldn't save to memory"))
+    ? ((tool === 'forget' || tool === 'bot_forget') ? t("Couldn't remove from memory") : t("Couldn't save to memory"))
     : t('Memory not changed')
   return h('div', { className: 'bt-event bt-event-error', role: 'status', title: code },
     h('span', null, h(MemoryIcon), label),
@@ -481,12 +1262,13 @@ const scrollParent = (node) => {
 
 function EarlierUser({ row, actions }) {
   const { shown, folded, control, code, codeHead } = useFold(row.text ?? '')
-  const body = row.text && shown !== '' ? h(MarkdownText, { text: shown, labels: mdLabels(), variant: 'compact' }) : null
+  const body = row.text && shown !== '' ? h(BotMarkdown, { text: shown, labels: mdLabels(), variant: 'compact', actions }) : null
   const area = foldArea(body, code, codeHead, actions)
-  return h('div', { className: 'bt-urow' }, h('div', { className: 'bt-ububble', 'data-folded': folded || undefined },
+  return h('div', { className: 'bt-urow' }, h('div', { className: 'bt-ububble', 'data-folded': folded || undefined, 'data-text-interaction-source': body || code !== undefined ? '' : undefined },
     control ? h('div', { className: 'bt-fold-body' }, area) : area,
     control,
-    row.images ? h('span', { className: 'bt-uimages' }, row.images === 1 ? t('1 image') : t('{count} images', { count: row.images })) : null),
+    row.images && !row.imageAttachments?.length ? h('span', { className: 'bt-uimages', 'data-text-interaction-exclude': '' }, row.images === 1 ? t('1 image') : t("{count} images", { count: row.images })) : null),
+    h(BotImages, { images: row.imageAttachments, sessionId: row.imageSessionId, actions }),
     row.via ? h('div', { className: 'bt-utime' }, h(ViaTag, { via: row.via }), Number.isFinite(row.time) ? messageClock(row.time) : null) : null)
 }
 
@@ -533,13 +1315,14 @@ function EarlierParts({ sessionId, roster, actions }) {
       setView(current => ({ ...current, loading: false, failed: true }))
     })
   }
+  const closedEarlier = JSON.stringify((roster.byId[sessionId]?.parts ?? []).map(part => roster.closedCards?.[part] ?? null))
   useEffect(() => {
     generation.current += 1
     busy.current = false
     setView({ pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
     load(undefined)
     return () => { generation.current += 1 }
-  }, [sessionId])
+  }, [sessionId, closedEarlier])
   useLayoutEffect(() => {
     const pending = restore.current
     restore.current = null
@@ -569,23 +1352,244 @@ function EarlierParts({ sessionId, roster, actions }) {
     h(PartLine, { time: view.startedAt }))
 }
 
+function isDirectProviderFailure(row) {
+  return row.kind === 'direct-transport-failure' || row.kind === 'direct-provider-failure'
+}
+
+export function LocalAgentFailureNotice({ row }) {
+  const direct = isDirectProviderFailure(row)
+  const label = direct ? knownFailure(row.failureCode) : row.text
+  if (direct && label === undefined) return null
+  return h('div', {
+    className: 'bt-fail', role: 'status', 'data-settled': '',
+    'data-minimax-native-failure': row.kind === 'minimax-native-failure' ? row.failureCode : undefined,
+    'data-local-agent-permission-failure': row.kind === 'local-agent-permission-failure' ? row.failureCode : undefined,
+    'data-direct-transport-failure': row.kind === 'direct-transport-failure' ? row.failureCode : undefined,
+    'data-direct-provider-failure': direct ? row.failureCode : undefined,
+    'data-original-input-id': row.originalInputId,
+    'data-terminal-seq': row.terminalSeq ?? row.seq,
+  }, h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-text' }, label)))
+}
+
+export function InterruptedApprovalNotice({ row }) {
+  const anchor = row.originalAnchor
+  if (row.disposition === 'cancelled-on-shutdown') {
+    return h('div', {
+      className: 'bt-fail', role: 'status', 'data-settled': '', 'data-interrupted-approval': row.approvalId,
+      'data-original-input-id': row.originalInputId,
+    }, h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-text' },
+      t('The app closed while approval for request #{seq} was pending. The approval was cancelled.', { seq: anchor.seq }))))
+  }
+  return h('div', {
+    className: 'bt-event', role: 'status', 'data-interrupted-approval': row.approvalId, 'data-original-input-id': row.originalInputId,
+  },
+  h('div', null, t('Approval was interrupted; the requested action did not run.')),
+  h('details', { className: 'bt-fail-tech' },
+    h('summary', null, t('Review original request #{seq}', { seq: anchor.seq })),
+    h('div', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, row.inputText),
+    h('small', null, row.originalInputId)))
+}
+
+function handoffReviewRef(row) {
+  const ref = row?.handoffReview
+  return row?.platformNotice === 'part-handoff-review' && typeof ref?.partId === 'string' && ref.partId
+    && typeof ref.id === 'string' && ref.id ? { partId: ref.partId, id: ref.id } : null
+}
+
+function handoffReviewKey(ref) {
+  return JSON.stringify([ref.partId, ref.id])
+}
+
+export function HandoffReviewCard({ botId, row, actions }) {
+  const review = handoffReviewRef(row)
+  const scope = review && JSON.stringify([botId, review.partId, review.id])
+  const [loaded, setLoaded] = useState(null)
+  const pending = useRef(null)
+  useEffect(() => () => { pending.current = null }, [scope])
+  const status = loaded?.scope === scope ? loaded.status : 'idle'
+  const load = () => {
+    if (!scope || pending.current || status === 'ready') return
+    const ticket = {}
+    pending.current = ticket
+    setLoaded({ scope, status: 'loading' })
+    void actions.partHandoffReview(botId, review).then((detail) => {
+      if (pending.current !== ticket) return
+      pending.current = null
+      const valid = detail?.id === review.id && detail.status === 'held-for-review'
+        && Number.isSafeInteger(detail.sourceTurn) && Number.isSafeInteger(detail.sourceSeq)
+        && typeof detail.sourceSessionId === 'string' && typeof detail.originalInputId === 'string' && detail.originalInputId
+        && typeof detail.originalSchedule === 'string' && Array.isArray(detail.tools)
+      setLoaded(valid ? { scope, status: 'ready', detail } : { scope, status: 'failed' })
+    }, () => {
+      if (pending.current !== ticket) return
+      pending.current = null
+      setLoaded({ scope, status: 'failed' })
+    })
+  }
+  if (!botId || !review) return null
+  const detail = status === 'ready' ? loaded.detail : null
+  return h('details', {
+    className: 'bt-fail-tech', 'data-part-handoff-review': '', 'data-review-part': review.partId,
+    'data-review-id': review.id, onToggle: (event) => { if (event.currentTarget.open && status === 'idle') load() },
+  },
+  h('summary', null, Number.isSafeInteger(row.seq) ? t('Review scheduled follow-up #{seq}', { seq: row.seq }) : t('Review scheduled follow-up')),
+  status === 'loading' ? h('div', { role: 'status' }, t('Loading review…')) : null,
+  status === 'failed' ? h('button', { type: 'button', className: 'bt-soft', onClick: load }, t('Couldn’t load review · Retry')) : null,
+  detail ? h('div', { 'data-review-detail': '' },
+    h('div', null, t('Original request #{seq} · turn {turn}', { seq: detail.sourceSeq, turn: detail.sourceTurn })),
+    h('small', null, detail.sourceSessionId),
+    h('div', { style: { userSelect: 'text', overflowWrap: 'anywhere' } }, t('Original message ID: {id}', { id: detail.originalInputId })),
+    h('div', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, detail.originalSchedule),
+    h('div', null, t('Old turn status: {status}', { status: detail.oldTerminal?.kind ?? '—' })),
+    detail.tools.length
+      ? h('ul', null, detail.tools.map(tool => h('li', { key: tool.callId }, tool.name, ' · ',
+          t('Call #{seq}', { seq: tool.callSeq }), ' · ',
+          Number.isSafeInteger(tool.resultSeq) ? t(tool.isError ? 'Error result #{seq}' : 'Result #{seq}', { seq: tool.resultSeq }) : t('No result recorded'))))
+      : h('div', null, t('No tool calls recorded'))) : null)
+}
+
+export function HandoffReviewList({ botId, sessionId, actions }) {
+  const [view, setView] = useState({ items: [], next: null, status: 'idle' })
+  const pending = useRef(null)
+  useEffect(() => () => { pending.current = null }, [botId, sessionId])
+  const load = () => {
+    if (pending.current) return
+    const ticket = {}
+    pending.current = ticket
+    setView(current => ({ ...current, status: 'loading' }))
+    const fail = () => {
+      if (pending.current !== ticket) return
+      pending.current = null
+      setView(current => ({ ...current, status: 'failed' }))
+    }
+    void actions.partHandoffReviewPage(botId, view.next).then((page) => {
+      if (pending.current !== ticket) return
+      if (page?.sessionId !== sessionId || !Array.isArray(page.items)) { fail(); return }
+      pending.current = null
+      setView((current) => {
+        const rows = new Map(current.items.map(row => [handoffReviewKey(row.handoffReview), row]))
+        for (const row of page.items) {
+          const ref = handoffReviewRef(row)
+          if (ref && !rows.has(handoffReviewKey(ref))) rows.set(handoffReviewKey(ref), row)
+        }
+        return { items: [...rows.values()], next: page.cursor ?? null, status: 'ready' }
+      })
+    }, fail)
+  }
+  return h('details', {
+    className: 'bt-fail-tech', 'data-part-handoff-review-list': '',
+    onToggle: (event) => { if (event.currentTarget.open && view.status === 'idle') load() },
+  },
+  h('summary', null, t('Review scheduled follow-ups')),
+  ...view.items.map(row => h(HandoffReviewCard, { key: handoffReviewKey(row.handoffReview), botId, row, actions })),
+  view.status === 'loading' ? h('div', { role: 'status' }, t('Loading review…')) : null,
+  view.status === 'failed' ? h('button', { type: 'button', className: 'bt-soft', onClick: load }, t('Couldn’t load review · Retry')) : null,
+  view.status === 'ready' && view.next !== null ? h('button', { type: 'button', className: 'bt-soft', onClick: load }, t('Load earlier')) : null,
+  view.status === 'ready' && !view.items.length && view.next === null ? h('div', null, t('No scheduled follow-ups held for review')) : null)
+}
+
+export function PatrolHistoryList({ botId, sessionId, roster, actions }) {
+  const [view, setView] = useState({ status: 'idle', rows: [], cursor: null, incomplete: false })
+  const request = useRef({ generation: 0, busy: false })
+  useEffect(() => () => { request.current.generation += 1; request.current.busy = false }, [botId, sessionId])
+  const load = (cursor) => {
+    if (request.current.busy) return
+    const generation = ++request.current.generation
+    request.current.busy = true
+    setView(current => ({ ...current, status: 'loading' }))
+    const fail = () => {
+      if (request.current.generation !== generation) return
+      request.current.busy = false
+      setView(current => ({ ...current, status: 'failed' }))
+    }
+    void actions.patrolHistoryPage(botId, cursor).then((page) => {
+      if (request.current.generation !== generation) return
+      if (page?.sessionId !== sessionId || !Array.isArray(page.patrolHistory?.rows)) { fail(); return }
+      const incoming = page.patrolHistory.rows.filter(row => row.kind === 'patrol' && typeof row.patrolReview?.originalInputId === 'string'
+        && typeof row.patrolReview.partId === 'string' && Array.isArray(row.patrolReview.tools))
+      request.current.busy = false
+      setView((current) => {
+        const rows = new Map(current.rows.map(row => [JSON.stringify([row.patrolReview.partId, row.patrolReview.originalInputId]), row]))
+        for (const row of incoming) rows.set(JSON.stringify([row.patrolReview.partId, row.patrolReview.originalInputId]), row)
+        return { status: 'loaded', rows: [...rows.values()], cursor: page.cursor ?? null, incomplete: current.incomplete || page.patrolHistory.incomplete === true }
+      })
+    }, fail)
+  }
+  const labels = {
+    recorded: t('Result recorded'),
+    error: t('Error recorded'),
+    interrupted: t('Interrupted'),
+    'cancelled-before-dispatch': t('Canceled before dispatch'),
+  }
+  return h('details', {
+    'data-patrol-history': true, className: 'bt-fail-tech',
+    onToggle: (event) => { if (event.currentTarget.open && view.status === 'idle') load(null) },
+  },
+  h('summary', null, t('Completed patrols')),
+  view.status === 'loading' ? h('div', { role: 'status' }, t('Loading history…')) : null,
+  view.status === 'failed' ? h('button', { type: 'button', className: 'bt-soft', onClick: () => load(view.cursor) }, t('Retry')) : null,
+  ...view.rows.map((row) => {
+    const review = row.patrolReview
+    const tools = review.tools.flatMap(call => (call.results.length ? call.results : [null]).map(result => ({
+      name: call.name, callId: call.callId, callSeq: call.callSeq, resultSeq: result?.seq,
+      status: result ? labels[result.status] ?? t('Result recorded') : t('No result seen'), args: '', result: [], settled: Boolean(result),
+    })))
+    return h('div', { key: JSON.stringify([review.partId, review.originalInputId]), 'data-patrol-history-origin': review.originalInputId },
+      h('div', null, t('Original message ID '), h('code', { style: { userSelect: 'text', overflowWrap: 'anywhere' } }, review.originalInputId)),
+      h('div', null, t('Entered #{start} · Ended #{end}', { start: review.sourceSeq, end: review.endSeq })),
+      h(PatrolDetails, { text: row.text, toolRows: tools, sessionId, roster, actions }))
+  }),
+  view.incomplete ? h('div', { role: 'status' }, t('Some patrol history boundaries could not be fully verified')) : null,
+  view.status === 'loaded' && !view.incomplete && view.rows.length === 0 && !view.cursor ? h('div', null, t('No completed patrols to review')) : null,
+  view.cursor && view.status === 'loaded' ? h('button', { type: 'button', className: 'bt-soft', onClick: () => load(view.cursor) }, t('Load earlier records')) : null)
+}
+
 // A Bot chat's entries as the host lists them (the `earlier` and `chat` endpoints): the
 // Bot's messages in a row are one block, and a thin line marks where a part begins.
 // `clock` adds the time separators: one above the first entry, and one after each pause.
 export function ChatRows({ items, sessionId, roster, actions, useUi, clock = false, onBtwDelete }) {
   const selfId = roster.byId[sessionId]?.id
   const rows = []
+  const providerNotices = new Set()
   for (const item of items) {
     const last = rows.at(-1)
-    if (item.kind === 'bot' && last?.kind === 'bot') {
-      last.texts.push(item.text)
+    if (isDirectProviderFailure(item)) {
+      if (providerNotices.has(item.originalInputId)) continue
+      providerNotices.add(item.originalInputId)
+    }
+    if (handoffReviewRef(item)) {
+      rows.push({ ...item, kind: 'part-handoff-review' })
+    } else if (item.kind === 'bot' && typeof item.text === 'string' && item.text.trim() === HANDOFF_ACK_TEXT && !(item.images?.length || item.imageOccurrences?.length)) {
+      continue
+    } else if (item.kind === 'steps' && last?.kind === 'steps') {
+      last.tools.push(...(item.tools ?? []))
       last.end = item.time
-    } else rows.push(item.kind === 'bot' ? { kind: 'bot', texts: [item.text], time: item.time, end: item.time } : item)
+    } else if (item.kind === 'event' && last?.kind === 'steps' && selfId && !roster.roomsById?.[sessionId]) {
+      const otherName = item.role === 'report'
+        ? (roster.roomsById?.[item.roomId]?.name ?? t('a group chat'))
+        : (roster.byId?.[item.botId]?.name ?? item.name ?? t('a Bot'))
+      const prefix = item.role === 'report'
+        ? t('Replies from')
+        : ({ stopped: t('Stopped by'), reply: t('Reply from') }[item.role] ?? t('Message from'))
+      last.tools.push({ name: 'step', line: `${prefix} ${otherName}`.trim() })
+      last.end = item.time
+    } else if (item.kind === 'bot' && last?.kind === 'bot') {
+      last.texts.push(item.text)
+      last.imageOccurrences.push(...(item.imageOccurrences ?? (item.images ?? []).map(attachment => ({ attachment, sessionId: item.imageSessionId }))))
+      last.end = item.time
+    } else {
+      rows.push(item.kind === 'bot'
+        ? { kind: 'bot', texts: [item.text], imageOccurrences: item.imageOccurrences ?? (item.images ?? []).map(attachment => ({ attachment, sessionId: item.imageSessionId })), time: item.time, end: item.time }
+        : item.kind === 'steps'
+          ? { ...item, tools: [...(item.tools ?? [])], end: item.time }
+          : item)
+    }
   }
   let before
   return rows.flatMap((row, index) => {
     // Pages are prepended, so a row keeps its distance from the end.
-    const key = rows.length - index
+    const ref = handoffReviewRef(row)
+    const key = ref ? JSON.stringify([sessionId, selfId, ref.partId, ref.id]) : rows.length - index
     const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDelete })
     // A part's first entry shows its time under the part's line, as a chat's first one does.
     if (row.kind === 'divider') {
@@ -604,24 +1608,45 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDel
     case 'divider': return h(PartLine, { key, time: row.time })
     case 'user': return h(EarlierUser, { key, row, actions })
     case 'answer': return h(AnsweredReply, { key, node: { data: row } })
+    case 'approval-interrupted': return h(InterruptedApprovalNotice, { key, row })
+    case 'minimax-native-failure':
+    case 'local-agent-permission-failure':
+    case 'direct-transport-failure':
+    case 'direct-provider-failure':
+      return h(LocalAgentFailureNotice, { key, row })
+    case 'part-handoff-review':
+      return selfId && !roster.roomsById[sessionId] ? h(HandoffReviewCard, { key, botId: selfId, row, actions }) : null
     // A question or view card closed without an answer on it.
     case 'closed': return row.view === undefined
       ? h('div', { key, className: 'bt-q-inline' }, h(SettledQuestion, { question: row.question, closed: row.closed }))
       : h(ClosedView, { key, title: row.title, view: row.view, closed: row.closed })
     // A display-only view replays from the blueprint the host kept on the call.
     case 'view': return h(WidgetCell, { key, sessionId, callId: row.callId, args: { text: name => name === 'title' ? row.title : undefined, value: name => name === 'view' ? row.view : undefined }, done: true, isError: false, roster, actions })
+    case 'patrol':
+      return h(PatrolDetails, { key, text: row.text ?? row.texts?.join('\n\n') ?? '', sessionId, turn: row.turn, roster, actions })
+    case 'steps': {
+      const lines = (row.tools ?? []).map(tool => tool?.line ?? (tool?.label ? `${tool.label} · ${tool.name}` : tool?.name ? `Run ${tool.name}` : '')).filter(Boolean)
+      if (lines.length === 0) return null
+      return h(StepActivityFold, { key, lines, defaultOpen: stepsExpanded(roster.prefs), viewKey: `${sessionId}:hist:${key}` })
+    }
     case 'bot': {
-      const bubbles = h(Bubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : undefined, msgKey: useUi ? `${sessionId}:${row.time}` : undefined, useUi, fold: FOLD_HUGE })
+      const bubbles = h(Bubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : undefined, msgKey: useUi ? `${sessionId}:${row.time}` : undefined, useUi, fold: FOLD_HUGE, textInteractionSource: true })
       const speaker = layoutOf(roster.prefs) === 'flat' ? roster.byId[selfId] : undefined
-      return speaker ? h(Fragment, { key }, h(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles
+      if (!row.imageOccurrences?.length) {
+        return speaker ? h(Fragment, { key }, h(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles
+      }
+      const images = h(BotImages, { occurrences: row.imageOccurrences, sessionId: row.imageSessionId ?? sessionId, actions })
+      return h(Fragment, { key }, speaker ? h(SpeakerHead, { bot: speaker, time: row.time }) : null, bubbles, images)
     }
     case 'btw': return h(BtwCardView, { key, card: row.card, sessionId, actions, onDeleted: onBtwDelete })
     case 'post': {
       // A member's message in a group's earlier part, as the live row shows it.
-      const poster = roster.byId[row.botId] ?? { id: row.botId, name: row.name ?? t('a Bot'), color: 'gray' }
+      const poster = roster.byId[row.botId] ?? { id: row.botId, name: row.name ?? t('a Bot'), color: row.color ?? 'gray' }
       return h(GroupMessage, {
-        key, bot: poster, text: row.file ? stripLongNote(row.text) : row.text, texts: row.texts, room: roster.roomsById[sessionId], roster, actions,
-        msgKey: `${sessionId}:post:${row.seq ?? row.time}`, time: row.time, duration: row.duration,
+        key, bot: poster, text: row.file ? stripLongNote(row.text) : row.text, texts: row.texts,
+        images: row.images, imageOccurrences: row.imageOccurrences, imageSessionId: row.imageSessionId,
+        room: roster.roomsById[sessionId], sessionId, roster, actions,
+        msgKey: `${sessionId}:post:${row.seq ?? row.time}`, time: row.time, duration: row.duration, claims: row.claims, changes: row.changes, useUi,
         whole: row.file ? { length: row.length, load: () => actions.fileText(row.file) } : undefined,
       })
     }
@@ -642,7 +1667,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDel
   }
 }
 
-export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, useUi, actions }) {
+export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, useUi, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, actions }) {
   const roster = useRoster(value => value)
   const data = node.data
   const source = data.source !== null && typeof data.source === 'object' ? data.source : {}
@@ -654,6 +1679,11 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
   const deferred = source.kind === 'bot' && source.deferred === true
   const relayed = isRelayContext(data)
   const turn = node.location?.turn?.turn ?? data.turn
+  const steps = useTurnSteps?.(String(turn)) ?? []
+  const tools = useTurnTools?.(String(turn)) ?? []
+  const hasAudienceSources = typeof useTurnTrigger === 'function'
+  const rawInputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering)
+  const inputs = rawInputs.length > 0 ? rawInputs : (data?.source ? [data] : [])
   // Noted before paint so a folded line never flashes in before its run's first line.
   useLayoutEffect(() => {
     if (relayed) actions.noteTurnPeer(sessionId, turn, source.senderSessionId)
@@ -667,10 +1697,15 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
     const turns = state[sessionId] ?? {}
     return Object.keys(turns).filter(key => turns[key].peer !== undefined).map(key => `${key}:${turns[key].peer}`).join(',')
   })
+  const endedTurns = useTurnClock((state) => {
+    if (!relayed) return ''
+    return Object.entries(state[sessionId] ?? {}).filter(([, entry]) => Number.isFinite(entry.end)).map(([key]) => key).join(',')
+  })
   // A conversation opened for the first time since it began starts under the
   // unread divider, with its opening time below it.
   const visit = useUi(state => state.visits?.[sessionId])
-  const hiddenTurns = roster.exchangeTurns[sessionId]
+  const ownBotChat = isBotOwnChat(roster, sessionId)
+  const hiddenTurns = ownBotChat ? [] : roster.exchangeTurns[sessionId]
   const unreadOpening = useTurnClock((state) => {
     const first = openingTurn(state[sessionId], order, hiddenTurns)
     return first?.turn === turn && unseenSince(visit, first.start) ? clockLabel(first.start) : ''
@@ -681,11 +1716,17 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
     : (body ?? h(CellEmpty))
 
   function triggerBody() {
+    if (source.kind === 'dsbot-continuation') {
+      if (ownBotChat) return null
+      if (!privatePatrol(roster, sessionId, [data]) || contentSourceAudience(sessionId, inputs, turn, patrolSeq(data), actions) !== 'quiet') return null
+      return h(PatrolDetails, { ...patrolDetail(data, steps, tools, inputs, roster, sessionId, turn, actions), sessionId, roster, actions, streaming: steps.some(step => step.status === 'running') })
+    }
     if (source.kind === 'bot') {
       // A part opens with its handoff package, so the earlier parts go right above it.
       if (source.handoff === true) return h(EarlierParts, { sessionId, roster, actions })
       // Group turns belong to the group chat; the member's own chat stays one-to-one.
-      if (source.role === 'kickoff' || source.role === 'room' || source.role === 'goal') return null
+      // Background task handoff notices and computer handback notices are model-only context.
+      if (source.role === 'kickoff' || source.role === 'room' || source.role === 'goal' || source.role === 'task-handoff' || source.role === 'handback') return null
       // The secret card itself shows what the user did; the note to the Bot stays out.
       if (source.role === 'secret' || deferred) return null
       // A profile notice is the user's edit landing in the Bot's chat, not a peer
@@ -693,7 +1734,7 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
       if (source.role === 'update') return h('div', { className: 'bt-event' }, t('Profile updated'))
       if (source.role === 'post') {
         // A post logged into a running round already shows there, not again as a trigger.
-        if (source.logged !== undefined) return null
+        if (source.logged !== undefined || source.ledgerPost === true) return null
         // A member's late failure, its work picked up after a restart, its work the user
         // stopped, or the end of its work shows as an event of the round it opens.
         if (source.failed !== undefined || source.resumed === true || source.stopped === true || source.done === true) return null
@@ -704,7 +1745,12 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
         const text = stripHeader(contentText(data.content))
         // A trigger's data carries no turn; its event seq is the one durable name of this post.
         return h(GroupMessage, {
-          bot: poster, text: file ? stripLongNote(text) : text, room, roster, actions, msgKey: `${sessionId}:post:${data.seq ?? node.key}`, useUi, time: data.time,
+          bot: poster, text: file ? stripLongNote(text) : text,
+          images: (data.content ?? []).filter(block => block.type === 'image').map(block => block.attachment),
+          imageSessionId: sessionId,
+          room, sessionId, roster, actions, msgKey: `${sessionId}:post:${data.seq ?? node.key}`, useUi, time: data.time,
+          claims: source.claims,
+          changes: source.changes,
           whole: file ? { length: source.length, load: () => actions.fileText(file) } : undefined,
         })
       }
@@ -712,10 +1758,33 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
         return h(GroupEvent, { prefix: t('Replies from'), room: roster.roomsById[source.roomId], name: t('a group chat'), roster, actions })
       }
       // A request carried on keeps its role, but its message line was shown already.
-      if (source.role === 'resume' || source.resumed === true) return h('div', { className: 'bt-event' }, t('Picked up its work after a restart'))
-      if (source.role === 'retry' || source.retried === true) return h('div', { className: 'bt-event' }, t('Asked to make the tool call it wrote as text'))
+      if (source.role === 'resume' || source.resumed === true) {
+        const senderBot = source.senderSessionId ? roster.byId[source.senderSessionId] : undefined
+        if (ownBotChat && senderBot) {
+          return h(EventLine, {
+            prefix: `${t('Picked up its work after a restart')} · ${t('Message from')}`,
+            bots: [senderBot],
+            onOpen: bot => actions.openExchange(selfId, bot.id),
+            whole: true,
+          })
+        }
+        return h('div', { className: 'bt-event' }, t('Picked up its work after a restart'))
+      }
+      if (source.role === 'retry' || source.retried === true) {
+        const peerRouting = source.retryReason === 'peer-routing' || (source.retryReason === undefined && contentText(data.content).startsWith('[Internal peer receipt · one-time routing correction]'))
+        return h('div', { className: 'bt-event' }, t(peerRouting ? 'Asked to verify peer-message routing' : 'Asked to make the tool call it wrote as text'))
+      }
       // The repair card's Retry: the user's message is not sent again, nor is the note to the Bot.
       if (source.role === 'continue') return h('div', { className: 'bt-event' }, t('Went on after the failed turn'))
+      const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
+      if (ownBotChat) {
+        return h(EventLine, {
+          prefix: source.role === 'stopped' ? t('Stopped by') : source.role === 'reply' ? t('Reply from') : t('Message from'),
+          bots: [sender],
+          onOpen: bot => actions.openExchange(selfId, bot.id),
+          whole: true,
+        })
+      }
       const run = relayed ? commRunOf(
         order.split(',').filter(Boolean).map(Number),
         Object.fromEntries(peers.split(',').filter(Boolean).map(pair => [Number(pair.slice(0, pair.indexOf(':'))), pair.slice(pair.indexOf(':') + 1)])),
@@ -723,41 +1792,76 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
         hiddenTurns,
       ) : null
       if (run === 'folded') return null
-      const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
-      const count = run?.count ?? (isHiddenTurn(roster, sessionId, turn) ? 2 : 1)
+      const count = run?.count ?? 1
+      const ended = new Set(endedTurns.split(',').filter(Boolean).map(Number))
+      const observedEnds = (run?.turnIds ?? [turn]).filter(id => ended.has(id)).length
       // Peers may be named by any part of their chat, so they are matched by Bot.
       const bots = [sender]
       for (const peer of (run?.peerIds ?? []).map(id => roster.byId[id]).filter(Boolean)) {
         if (!bots.some(bot => bot.id === peer.id)) bots.push(peer)
       }
-      return h(EventLine, {
-        prefix: source.role === 'stopped' ? t('Stopped by') : count > 1 ? t('{count} messages with', { count }) : t('Message from'),
+      const receiptLine = h(EventLine, {
+        prefix: source.role === 'stopped' ? t('Stopped by') : relayed ? t('{count} peer receipt turns from', { count }) : t('Message from'),
         bots,
         onOpen: bot => actions.openExchange(selfId, bot.id),
         whole: true,
       })
+      if (!relayed || source.role === 'stopped') return receiptLine
+      return h('div', { title: t('Each receiving turn counts once. Open a name to see messages sent between these Bots.') },
+        receiptLine,
+        h('div', { className: 'bt-event' }, observedEnds > 0
+          ? t('{count} turns ended · open a name to see the exchange', { count: observedEnds })
+          : t('Received · open a name to see the exchange')))
+    }
+    if (!ownBotChat && source.kind === 'schedule' && privatePatrol(roster, sessionId, [data]) && contentSourceAudience(sessionId, inputs, turn, patrolSeq(data), actions) === 'quiet') {
+      return h(PatrolDetails, { ...patrolDetail(data, steps, tools, inputs, roster, sessionId, turn, actions), sessionId, roster, actions, streaming: steps.some(step => step.status === 'running') })
     }
     if (source.kind === 'schedule') {
       const prompts = reminderPrompts(contentText(data.content))
       return h('div', { className: 'bt-event' }, prompts.length > 0 ? t('Scheduled task: {text}', { text: prompts.join(' · ').slice(0, 80) }) : t('Routine started'))
     }
     if (source.kind === 'user-question-reply' || source.kind === 'goal') return null
+    if (source.kind === 'tool-jobs') {
+      if (!ownBotChat && hasAudienceSources && privateSourceContent(roster, sessionId, inputs, turn, patrolSeq(data), actions)) return null
+      const summary = typeof source.summary === 'string' && source.summary.trim() !== '' ? source.summary.trim() : contentText(data.content).split('\n')[0]
+      return h('div', { className: 'bt-event' }, (summary || t('Update')).slice(0, 80))
+    }
+    if (!ownBotChat && hasAudienceSources && privateSourceContent(roster, sessionId, inputs, turn, patrolSeq(data), actions)) return null
     return h('div', { className: 'bt-event' }, contentText(data.content).slice(0, 80) || t('Update'))
   }
 }
 
-function NewDivider() {
-  return h('div', { className: 'bt-new-sep', role: 'separator', 'aria-label': t('New messages') }, h('span', null, t('New')))
+// The header's new-message pills look for the divider every frame; a query for it
+// walks the whole transcript whenever there is none, so the dividers register here.
+const newDividers = new Set()
+
+export function newDividerIn(scroller) {
+  let first = null
+  for (const node of newDividers) {
+    if (!scroller.contains(node)) continue
+    if (first === null || first.compareDocumentPosition(node) & first.DOCUMENT_POSITION_PRECEDING) first = node
+  }
+  return first
+}
+
+export function NewDivider() {
+  const ref = useRef(null)
+  useLayoutEffect(() => {
+    const node = ref.current
+    newDividers.add(node)
+    return () => { newDividers.delete(node) }
+  }, [])
+  return h('div', { ref, className: 'bt-new-sep', role: 'separator', 'aria-label': t('New messages') }, h('span', null, t('New')))
 }
 
 export function TurnProcessCell({ node, sessionId, turnProcess, useRoster, useUi, useTurnClock, actions }) {
   const open = turnProcess === undefined || !turnProcess.foldable || turnProcess.open
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) turnProcess.setOpen(true)
   }, [open, turnProcess])
   const turn = node?.location?.turn?.turn ?? node?.data?.turn
   const start = node?.location?.turn?.start?.time
-  const hidden = useRoster(roster => isHiddenTurn(roster, sessionId, turn))
+  const hidden = useRoster(roster => !isBotOwnChat(roster, sessionId) && isHiddenTurn(roster, sessionId, turn))
   // Exchange turns hide their replies but still show their trigger chip, so their start
   // counts for separators too.
   useEffect(() => {
@@ -801,13 +1905,45 @@ export function openingTurn(turns, firstTurns, hiddenTurns) {
 // Began after the user last left the conversation and before this visit opened it.
 export const unseenSince = (visit, time) => typeof visit?.seen === 'number' && time > visit.seen && time <= visit.entered
 
+export function privateUserStopAtEnd(roster, sessionId, location, inputs, actions) {
+  const { turn, end } = location
+  const reason = end?.data?.reason
+  if (!Number.isSafeInteger(turn) || turn < 1 || !Number.isSafeInteger(end?.seq)
+    || end.data.turn !== turn || reason?.kind !== 'aborted' || reason.reason?.kind !== 'user') return null
+  const owner = roster.byId?.[sessionId]
+  if (!owner || typeof owner.name !== 'string' || roster.roomsById?.[sessionId]
+    || !(currentPart(owner) === sessionId || owner.parts?.includes(sessionId))
+    || isHiddenTurn(roster, sessionId, turn)) return null
+  const human = inputs.findLast(input => input.source?.kind === 'user'
+    && input.source.roomId === undefined && input.source.senderRoomId === undefined
+    && Number.isSafeInteger(input.seq) && input.seq < end.seq)
+  if (!human || contentSourceAudience(sessionId, inputs, turn, end.seq, actions) !== 'public') return null
+  return { name: owner.name, inputSeq: human.seq }
+}
+
 // An entry in DSH's own turn tail, after what other plugins put there (the cards of
 // the files a turn delivered). The tail sits right before the next turn's first row,
 // so the separator for a pause between turns renders here.
-export function TurnTailCell({ turn: location, sessionId, useTurnClock, useUi, actions }) {
+export function TurnTailCell({ turn: location, sessionId, useTurnClock, useTurnTools, useUi, actions, useRoster, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering }) {
   const turn = location.turn
   // DSH builds the tail from the turn's end, so it is there.
   const time = location.end.time
+  const endSeq = location.end.seq
+  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)), useTurnUser, useTurnSteering)
+  const humanStop = useRoster ? useRoster(roster => privateUserStopAtEnd(roster, sessionId, location, inputs, actions)) : null
+  const tools = useTurnTools?.(String(turn)) ?? []
+  const approval = tools.some(row => row?.root && callTree(row.root).some(call => toolName(call) === 'approve_agent_action'))
+  const [loadedNotice, setNotice] = useState(null)
+  const notice = loadedNotice?.originalAnchor?.sessionId === sessionId && loadedNotice.turn === turn && loadedNotice.seq === endSeq ? loadedNotice : null
+  useEffect(() => {
+    setNotice(null)
+    if (!approval || !Number.isSafeInteger(endSeq) || typeof actions.interruptedApproval !== 'function') return undefined
+    let active = true
+    void actions.interruptedApproval(sessionId, turn, endSeq).then((row) => {
+      if (active) setNotice(row)
+    }, () => {})
+    return () => { active = false }
+  }, [actions, approval, sessionId, turn, endSeq])
   useEffect(() => { actions.noteTurnTime(sessionId, turn, 'end', time) }, [sessionId, turn, time])
   const label = useTurnClock((state) => {
     const start = nextTurnStart(state[sessionId] ?? {}, turn)
@@ -821,10 +1957,15 @@ export function TurnTailCell({ turn: location, sessionId, useTurnClock, useUi, a
     const start = nextTurnStart(state[sessionId] ?? {}, turn)
     return start !== undefined && start > visit.seen && start <= visit.entered
   })
-  if (!label && !fresh) return null
+  if (!label && !fresh && !notice && !humanStop) return null
   return h(Fragment, null,
     label ? h('div', { className: 'bt-time-sep', role: 'separator' }, label) : null,
-    fresh ? h(NewDivider) : null)
+    fresh ? h(NewDivider) : null,
+    notice ? h(InterruptedApprovalNotice, { row: notice }) : null,
+    humanStop ? h('div', {
+      className: 'bt-event', role: 'status', 'data-private-user-stop': '',
+      'data-user-input-seq': humanStop.inputSeq, 'data-terminal-seq': endSeq,
+    }, t("You stopped {name}'s work", { name: humanStop.name })) : null)
 }
 
 export function Shimmer({ children }) {
@@ -888,8 +2029,15 @@ function toolActivity(name, arg, findBot, self) {
     case 'list_bots': return { label: t('Checking the team'), state: 'searching' }
     case 'read_group_chat': return { label: t('Reading {name}', { name: arg('group') ?? t('a group chat') }), state: 'searching' }
     case 'read_own_chat': return { label: t('Looking back through the chat'), state: 'searching' }
+    case 'read_bot_chats': {
+      const who = arg('bot') ? (findBot(arg('bot'))?.name ?? arg('bot')) : null
+      return { label: who ? t('Reading {name}', { name: who }) : t('Looking back through the chat'), state: 'searching' }
+    }
+    case 'bot_remember':
     case 'remember': return { label: t('Saving to memory'), state: 'working' }
+    case 'bot_forget':
     case 'forget': return { label: t('Updating memory'), state: 'working' }
+    case 'bot_recall':
     case 'recall': return { label: t('Checking memory'), state: 'searching' }
     default:
       if (GROUP_PHRASES[name]) return { label: t(GROUP_PHRASES[name]), state: 'sending' }
@@ -921,6 +2069,18 @@ function useLiveNote(actions, sessionId, id, entry) {
   }, [sessionId, id, key])
 }
 
+function helperFailureReason(reply) {
+  let why
+  switch (reply.stopReason) {
+    case 'max-tokens': why = t('Reached the output limit'); break
+    case 'aborted': why = t('Stopped before finishing'); break
+    case 'refusal': why = t('Declined the task'); break
+    case 'error': why = t('Run failed'); break
+    default: why = reply.stopReason ? `${t('Run failed')} (${reply.stopReason})` : (reply.text || t('Run failed')); break
+  }
+  return reply.helper ? `${reply.helper} (${why})` : why
+}
+
 // One non-message row of a group round: the same event line the live view draws
 // for a reply that is not a member's message or the user's own line. `bot` is the
 // resolved member the reply names.
@@ -928,6 +2088,10 @@ function RelayEvent({ reply, bot, sessionId, actions }) {
   if (reply.kind === 'failed') {
     return h('div', { className: 'bt-event bt-event-error', role: 'status', title: [reply.code, reply.status, reply.text].filter(Boolean).join(' · ') },
       t('{name} stopped: {reason}. Switch its model or ask it to go on.', { name: bot.name, reason: failureLabel(reply.code, reply.text) }))
+  }
+  if (reply.kind === 'helper-failed') {
+    return h('div', { className: 'bt-event bt-event-error', role: 'status', title: reply.text || undefined },
+      t("{name}'s background helper did not finish: {reason}. Ask it to go on if it still matters.", { name: bot.name, reason: helperFailureReason(reply) }))
   }
   if (reply.kind === 'lookup') {
     return h('div', { className: 'bt-event' },
@@ -961,14 +2125,21 @@ function RelayEvent({ reply, bot, sessionId, actions }) {
   if (reply.kind === 'folder') {
     return h('div', { className: 'bt-event' }, reply.text)
   }
+  if (reply.kind === 'schedule') {
+    return h('div', { className: 'bt-event' }, reply.text ? t('Scheduled task: {text}', { text: reply.text.slice(0, 80) }) : t('Routine started'))
+  }
   if (reply.kind === 'stopped') {
     return h('div', { className: 'bt-event' }, t("You stopped {name}'s work", { name: bot.name }))
   }
   if (reply.kind === 'done') {
-    return h('div', { className: 'bt-event' }, t('{name} finished its work', { name: bot.name }))
+    const line = h('div', { className: 'bt-event' }, t('{name} finished its work', { name: bot.name }))
+    return reply.changes === undefined ? line : h(Fragment, null, line, h(ChangesCard, { changes: reply.changes, actions }))
   }
   return null
 }
+
+// Rows a later call closed do not change: each is read from the group's book once per page.
+const settledRows = new Map()
 
 function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi, useWork }) {
   const [live, setLive] = useState({ replies: [], speaking: [] })
@@ -988,16 +2159,63 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi
     void tick()
     return () => { stop = true; clearTimeout(timer) }
   }, [done, sessionId, callId])
+  // A settled round names where its rows are in the group's book; one from before
+  // the ledger carries them in its result.
+  const resultText = done ? contentText(content) : ''
+  const range = done ? relayRange(resultText) : undefined
+  const preview = compressedRelayPreview(resultText)
+  const [recovered, setRecovered] = useState(null)
+  useEffect(() => {
+    if (preview === undefined) return undefined
+    let stop = false
+    void actions.groupRelayReplies(sessionId, preview).then(replies => {
+      if (!stop) setRecovered({ sessionId, preview, replies })
+    })
+    return () => { stop = true }
+  }, [sessionId, preview])
+  const rowsKey = range === undefined ? undefined : `${sessionId}:${range.from}:${range.to ?? ''}:${range.anchor ?? ''}`
+  const [view, setView] = useState(() => (rowsKey === undefined ? null : settledRows.get(rowsKey) ?? null))
+  // An open cell that is quiet is read again when the team changes, not on a clock.
+  const quietKey = view?.open === true && view.active !== true ? roster.revision : undefined
+  useEffect(() => {
+    if (rowsKey === undefined) return undefined
+    const known = settledRows.get(rowsKey)
+    if (known !== undefined) { setView(known); return undefined }
+    // The newest call's rows grow while the group works: they are read every second then,
+    // and once when the group is quiet, until the next call closes them.
+    let stop = false
+    let timer
+    let seen = ''
+    const tick = async () => {
+      const next = await actions.groupRows(sessionId, range.from, range.to, range.anchor)
+      if (stop) return
+      if (next !== null && Array.isArray(next?.rows)) {
+        if (!next.open) setCappedMap(settledRows, rowsKey, next)
+        const key = JSON.stringify(next)
+        if (key !== seen) { seen = key; setView(next) }
+        if (!next.open || next.active !== true) return
+      }
+      timer = setTimeout(tick, document.hidden ? 5000 : 1000)
+    }
+    void tick()
+    return () => { stop = true; clearTimeout(timer) }
+  }, [rowsKey, quietKey])
   let replies = live.replies
   let broken = false
-  if (done) {
-    const parsed = parseReplies(contentText(content))
-    replies = parsed.replies.length ? parsed.replies : live.replies
-    broken = parsed.broken
+  if (range !== undefined) {
+    replies = view?.rows ?? live.replies
+  } else if (done) {
+    const restored = recovered?.sessionId === sessionId && recovered.preview === preview ? recovered.replies : null
+    if (Array.isArray(restored)) replies = restored
+    else {
+      const parsed = parseReplies(resultText)
+      replies = parsed.replies.length ? parsed.replies : live.replies
+      broken = parsed.broken
+    }
   }
   // Every member answering in the round is typing; what each is doing comes as text,
   // so the cell redraws only when that changes.
-  const pending = done ? [] : live.speaking
+  const pending = range !== undefined ? (view?.open ? view.speaking ?? [] : []) : done ? [] : live.speaking
   const doing = JSON.parse(useWork?.(work => JSON.stringify(pending.map((id) => {
     const tool = work.bots?.[id]?.tool
     return tool ? [tool, workPhrase(work.bots[id])] : []
@@ -1009,21 +2227,25 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi
   }
   const room = roster.roomsById[sessionId]
   return h('div', { className: 'bt-group-replies' },
-    stackReplies(replies).map(({ reply, index, texts, time, duration }) => {
+    stackReplies(replies).map(({ reply, index, texts, images, time, duration, claims, changes }) => {
       const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? 'gray' }
       if (reply.kind === 'user') {
         return h('div', { key: `user-${index}`, className: 'bt-urow' },
-          h('div', { className: 'bt-ububble' }, h(MarkdownText, { text: reply.text, labels: mdLabels(), variant: 'compact' })),
+          h('div', { className: 'bt-ububble', 'data-text-interaction-source': '' }, h(BotMarkdown, { text: reply.text, labels: mdLabels(), variant: 'compact', actions, sessionId })),
           (reply.via !== undefined || Number.isFinite(time)) ? h('div', { className: 'bt-utime', title: clockLabel(time) }, ...(reply.via !== undefined ? [h(ViaTag, { key: 'via', via: reply.via })] : []), Number.isFinite(time) ? messageClock(time) : null) : null)
-      }
-      if (reply.kind !== undefined) {
-        return h(RelayEvent, { key: `${reply.botId ?? reply.kind}-${index}`, reply, bot, sessionId, actions })
       }
       if (reply.kind === 'goal') {
         return h('div', { key: `goal-${index}`, className: 'bt-event', title: reply.text || undefined },
           h('span', { className: 'bt-event-ico', 'aria-hidden': true }, h(GoalIcon)), goalEventText(reply))
       }
-      return h(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts, room, roster, actions, msgKey: callId ? `${sessionId}:${callId}:${index}` : undefined, useUi, time, duration })
+      if (reply.kind !== undefined) {
+        return h(RelayEvent, { key: `${reply.botId ?? reply.kind}-${index}`, reply, bot, sessionId, actions })
+      }
+      return h(GroupMessage, {
+        key: `${reply.botId}-${index}`, bot, texts, imageOccurrences: images,
+        whole: reply.file ? { length: reply.length, load: () => actions.fileText(reply.file) } : undefined,
+        room, sessionId, roster, actions, msgKey: callId ? `${sessionId}:${callId}:${index}` : undefined, useUi, time, duration, claims, changes,
+      })
     }),
     pending.map((id, at) => {
       const bot = roster.byId[id]
@@ -1038,7 +2260,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi
 // The calls ToolCell draws. A PTC program (`run_code`) dispatches the real tools as
 // its sub-calls, so a call draws by its own name wherever it sits in the tree.
 const isComputerCall = name => name === 'cua' || name?.startsWith('cua_driver_native__') === true
-const DRAWN = new Set(['message_bot', 'stop_bot', 'create_bot', 'update_bot', 'group_relay', 'create_group', 'update_group', 'delete_group', 'post_to_group', 'ask_user', 'request_secret', 'request_connector', 'mail_send', 'ask_user_question', 'show_view', 'browser_handoff', 'read_group_chat', 'remember', 'forget'])
+const DRAWN = new Set(['message_bot', 'stop_bot', 'create_bot', 'update_bot', 'group_relay', 'create_group', 'update_group', 'delete_group', 'post_to_group', 'ask_user', 'request_secret', 'request_connector', 'mail_send', 'ask_user_question', 'show_view', 'browser_handoff', 'read_group_chat', 'bot_remember', 'bot_forget', 'remember', 'forget'])
 // Calls whose card a dock above the composer carries when the call is not drawn.
 const CARDS = new Set(['ask_user', 'request_secret', 'request_connector', 'mail_send', 'show_view', 'browser_handoff', 'computer_handoff'])
 
@@ -1059,17 +2281,39 @@ export function callTree(root) {
 
 // Tells the docks which card calls the transcript draws, so a card shows in one place.
 // A layout effect: an untouched dock drops its copy before the first paint.
-function useShownCards(actions, sessionId, callIds) {
-  const key = JSON.stringify(callIds)
+function useShownCards(actions, sessionId, callIds, probeRef, suppressed = false) {
+  const key = suppressed ? '[]' : JSON.stringify(callIds)
+  const [hiddenAncestor, setHiddenAncestor] = useState(false)
   useLayoutEffect(() => {
+    const el = probeRef?.current
+    if (!el || typeof el.closest !== 'function') {
+      if (hiddenAncestor) setHiddenAncestor(false)
+      return undefined
+    }
+    const check = () => {
+      const hidden = Boolean(el.closest('[hidden],[data-turn-process-hidden],[data-step-coalesced-hidden]'))
+      setHiddenAncestor(prev => (prev === hidden ? prev : hidden))
+    }
+    check()
+    const root = resolveRootChatFlow(el)
+    if (!root || typeof MutationObserver !== 'function') return undefined
+    const obs = new MutationObserver(check)
+    try {
+      obs.observe(root, { attributes: true, subtree: true, attributeFilter: ['hidden', 'data-turn-process-hidden', 'data-step-coalesced-hidden'] })
+    } catch {}
+    return () => obs.disconnect()
+  }, [sessionId, key])
+  useLayoutEffect(() => {
+    if (hiddenAncestor) return undefined
     const ids = JSON.parse(key)
     if (ids.length === 0 || !actions.noteCards) return undefined
     actions.noteCards(sessionId, ids, 1)
     return () => actions.noteCards(sessionId, ids, -1)
-  }, [sessionId, key])
+  }, [sessionId, key, hiddenAncestor])
+  return hiddenAncestor || suppressed
 }
 
-function renderCall(call, { sessionId, roster, actions, useUi, useWork, findBot, heldCards, hooks }) {
+function renderCall(call, { sessionId, roster, actions, useUi, useWork, findBot, heldCards, inlineSuppressed = false, hooks }) {
   const tool = toolName(call)
   const done = call.kind === 'tool-result'
   const { text: arg, value: argValue } = toolArgs(call)
@@ -1077,8 +2321,31 @@ function renderCall(call, { sessionId, roster, actions, useUi, useWork, findBot,
   switch (tool) {
     case 'message_bot': {
       const target = findBot(arg('to')) ?? { name: arg('to') ?? '…', color: 'gray' }
-      if (done && call.isError) return h('div', { className: 'bt-event' }, t("Couldn't message {name}", { name: target.name }))
-      return h(EventLine, { prefix: t('Messaged'), bots: [target], onOpen: bot => bot.id && actions.openExchange(self?.id ?? sessionId, bot.id), whole: true })
+      const receipt = done ? contentText(call.content).trim() : ''
+      const names = [target.name, arg('to')].filter(Boolean)
+      let prefix
+      if (!done) {
+        prefix = 'Messaging'
+      } else if (receipt.startsWith('Not sent again: the outcome of request_id')) {
+        prefix = 'Message status unknown for'
+      } else if (call.isError) {
+        return h('div', { className: 'bt-event' }, t("Couldn't message {name}", { name: target.name }))
+      } else if (names.some(name => (receipt.startsWith(`Delivered to ${name}.`) && /^\s|^$/.test(receipt.slice(`Delivered to ${name}.`.length))) || receipt.startsWith(`Delivered to ${name} while it is working:`))) {
+        prefix = 'Messaged'
+      } else if (names.some(name => receipt.startsWith(`Queued for ${name}:`))) {
+        prefix = 'Queued for'
+      } else if (names.some(name => receipt.startsWith(`Called ${name} in "`)) && receipt.includes('" with your message, as writing "')) {
+        prefix = 'Called in group'
+      } else if (receipt.startsWith('Nothing was sent again:')) {
+        prefix = 'Not sent again to'
+      } else if (receipt.startsWith('Not sent:') || receipt.startsWith('No Bot named ')
+        || receipt === 'Only Bots on the team can use message_bot.' || receipt === 'You cannot message yourself.'
+        || receipt === 'Write a message to send.' || receipt.startsWith('The request_id is ')) {
+        prefix = 'Not sent to'
+      } else {
+        prefix = 'Message status unknown for'
+      }
+      return h(EventLine, { prefix: t(prefix), bots: [target], onOpen: bot => bot.id && actions.openExchange(self?.id ?? sessionId, bot.id), whole: true })
     }
     case 'stop_bot': {
       const target = findBot(arg('bot')) ?? { name: arg('bot') ?? '…', color: 'gray' }
@@ -1115,19 +2382,8 @@ function renderCall(call, { sessionId, roster, actions, useUi, useWork, findBot,
       const room = roster.rooms.find(entry => entry.name === name)
       return h(GroupEvent, { prefix: t(verbs[0]), room: tool === 'delete_group' ? undefined : room, name, roster, actions })
     }
-    case 'ask_user': {
-      const question = roster.questions?.[sessionId]
-      if (!question || question.callId !== call.callId) {
-        // Dismissed or answered by a message: the card stays here, read-only.
-        // Answered on the card: its reply message carries it, so no gap here.
-        const closed = roster.closedCards?.[sessionId]?.[call.callId]
-        if (closed === undefined) return h(CellEmpty, { className: 'bt-q-gone' })
-        const asked = { question: arg('question') ?? '', detail: arg('detail'), options: argValue('options') ?? [], multiSelect: argValue('multiSelect') === true }
-        return h('div', { className: 'bt-q-inline' }, h(SettledQuestion, { question: asked, closed }))
-      }
-      if (heldCards?.[heldCardKey('question', question.id)] > 0) return h(CellEmpty)
-      return h(PendingQuestion, { key: JSON.stringify([sessionId, question.id]), sessionId, question, actions, inline: true, enterToSend: sendsOnEnter(roster.prefs) })
-    }
+    case 'ask_user':
+      return h(AskUserCell, { sessionId, callId: call.callId, arg, argValue, roster, actions, heldCards, inlineSuppressed })
     case 'show_view':
       return h(WidgetCell, { sessionId, callId: call.callId, args: { text: arg, value: argValue }, done, isError: call.isError, roster, actions, heldCards })
     case 'request_secret':
@@ -1154,7 +2410,9 @@ function renderCall(call, { sessionId, roster, actions, useUi, useWork, findBot,
       const room = roster.rooms.find(entry => entry.name === arg('group'))
       return room ? h(GroupEvent, { prefix: t('Read'), room, roster, actions }) : h(CellEmpty)
     }
+    case 'bot_remember':
     case 'remember':
+    case 'bot_forget':
     case 'forget':
       return done ? h(MemoryEvent, { sessionId, scope: arg('scope'), tool, result: contentText(call.content), failed: call.isError === true, code: call.error?.code, roster, actions, findBot }) : h(CellEmpty)
     default:
@@ -1167,22 +2425,159 @@ function renderCall(call, { sessionId, roster, actions, useUi, useWork, findBot,
   }
 }
 
-export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, actions }) {
+const ALWAYS_VISIBLE_TEAM_TOOLS = new Set([
+  'list_bots', 'read_own_chat', 'read_bot_chats', 'bot_recall', 'recall', 'list_secrets',
+  'schedule_list', 'schedule_create', 'schedule_update', 'schedule_delete',
+  'task_list', 'task_create', 'task_send', 'task_stop', 'task_read',
+  'list_bot_models', 'list_capabilities', 'attach_capability', 'detach_capability', 'report_to_user',
+])
+
+function toolStepActivityLine(call) {
+  const tool = toolName(call)
+  if (!tool) return null
+  const { text: arg } = toolArgs(call)
+  const clip = (val, max = 140) => String(val ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
+  if (tool === 'run_code') {
+    if ((call.subCalls?.length ?? 0) > 0) return null
+    const code = clip(arg('code'), 100)
+    return code ? `Run code \`${code}\`` : null
+  }
+  if (/^(read|read_file|view|cat|read_image)$/i.test(tool)) {
+    const p = clip(arg('file_path') ?? arg('path') ?? arg('file'))
+    return p ? `Read ${p}` : null
+  }
+  if (/^(write|write_file)$/i.test(tool)) {
+    const p = clip(arg('file_path') ?? arg('path') ?? arg('file'))
+    return p ? `Write ${p}` : null
+  }
+  if (/^(edit|edit_file|patch|apply_patch|str_replace_editor|multi_edit|replace)$/i.test(tool)) {
+    const p = clip(arg('file_path') ?? arg('path') ?? arg('file'))
+    return p ? `Edit ${p}` : null
+  }
+  if (/^(bash|pwsh|powershell|shell|exec|run_command|terminal)$/i.test(tool)) {
+    const cmd = clip(arg('command') ?? arg('cmd') ?? arg('CommandLine'))
+    return cmd ? `Run \`${cmd}\`` : null
+  }
+  if (/^(grep|search)$/i.test(tool)) {
+    const pat = clip(arg('pattern') ?? arg('query'), 80)
+    const p = clip(arg('path') ?? arg('dir'), 80)
+    return pat ? `Grep \`${pat}\`${p ? ` in ${p}` : ''}` : null
+  }
+  if (/^(glob|list_dir|ls|find)$/i.test(tool)) {
+    const pat = clip(arg('pattern') ?? arg('path') ?? arg('dir'))
+    return pat ? `Search ${pat}` : null
+  }
+  if (/^(web_search|search_web)$/i.test(tool)) {
+    const q = clip(arg('query'), 100)
+    return q ? `Search \`${q}\`` : null
+  }
+  if (/^(web_fetch|fetch|browse|read_browser)$/i.test(tool)) {
+    const u = clip(arg('url') ?? arg('tabId'), 120)
+    return u ? `Fetch ${u}` : (tool === 'read_browser' ? 'Run read_browser' : null)
+  }
+  if (tool === 'subagent' || tool === 'subagent_fork') {
+    const desc = clip(arg('description') ?? arg('label') ?? arg('prompt') ?? arg('task'), 100)
+    return desc ? `Subagent · ${desc}` : `Run ${tool}`
+  }
+  const detail = clip(arg('bot') ?? arg('group') ?? arg('query') ?? arg('scope') ?? arg('name') ?? arg('id') ?? arg('path') ?? arg('url'), 90)
+  if (ALWAYS_VISIBLE_TEAM_TOOLS.has(tool)) {
+    return detail ? `Run ${tool}: ${detail}` : `Run ${tool}`
+  }
+  const raw = (call.argsRaw ?? call.call?.argsRaw ?? '').trim()
+  if (raw === '' || raw === '{}') return null
+  return detail ? `Run ${tool}: ${detail}` : `Run ${tool}`
+}
+
+export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, actions }) {
   const roster = useRoster(value => value)
   const heldCards = useHeldCards?.(state => state[sessionId])
   const root = node.data.root
   const turn = node.location?.turn?.turn ?? root.turn
-  const hidden = isHiddenTurn(roster, sessionId, turn)
+  // Unconditional hook calls: never gate useTurnSteps / useTurnTools on ownBotChat, or roster loading
+  // flips ownBotChat false -> true and crashes ToolCell with a React hook-order error!
+  const rawTurnSteps = typeof useTurnSteps === 'function' ? useTurnSteps(String(turn)) : []
+  const rawTurnTools = typeof useTurnTools === 'function' ? useTurnTools(String(turn)) : undefined
+  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering)
+  const hasAudienceSources = typeof useTurnTrigger === 'function'
+  const ownBotChat = isBotOwnChat(roster, sessionId)
+  const patrolQuiet = hasAudienceSources && privatePatrol(roster, sessionId, inputs, patrolSeq(root)) && contentSourceAudience(sessionId, inputs, turn, patrolSeq(root), actions) === 'quiet'
+  const patrol = !ownBotChat && patrolQuiet
+  const isNonUserOwnTurn = ownBotChat && (
+    patrolQuiet
+    || (hasAudienceSources && privateSourceContent(roster, sessionId, inputs, turn, patrolSeq(root), actions))
+    || isHiddenTurn(roster, sessionId, turn)
+  )
+  const hidden = ownBotChat
+    ? false
+    : (patrol || (hasAudienceSources && privateSourceContent(roster, sessionId, inputs, turn, patrolSeq(root), actions)) || isHiddenTurn(roster, sessionId, turn))
+  const allCalls = callTree(root)
+  const reports = userReports(allCalls)
   const findBot = nameOrId => roster.byId[nameOrId] ?? roster.bots.find(bot => bot.name.toLowerCase() === String(nameOrId ?? '').toLowerCase())
-  const calls = hidden ? [] : callTree(root)
+  const closed = roster.closedCards?.[sessionId]
+  // Hidden non-own-chat turns keep their own calls out of the chat, except settled cards;
+  // in a Bot's own private chat every turn's calls render by default.
+  const calls = hidden
+    ? (patrol
+        ? allCalls.filter(call => CARDS.has(toolName(call)))
+        : allCalls.filter(call => (toolName(call) === 'ask_user' || toolName(call) === 'show_view') && call.callId && closed?.[call.callId] !== undefined))
+    : allCalls
+  const steps = ownBotChat ? (rawTurnSteps ?? EMPTY_TURN_STEPS) : EMPTY_TURN_STEPS
   const drawn = calls.filter(call => DRAWN.has(toolName(call)) || isComputerCall(toolName(call)))
+  const coalescedMap = getCoalescedTurnStepItems({ steps, tools: rawTurnTools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, actions })
+  const toolFallbackIdx = root?.callId != null || root?.callSeq != null || root?.seq != null
+    ? 0
+    : (Array.isArray(rawTurnTools)
+        ? Math.max(0, rawTurnTools.findIndex(item => (item?.root ?? item?.data?.root ?? item) === root))
+        : 0)
+  const coalescedEntry = coalescedMap === null
+    ? null
+    : coalescedMap.get(toolRootKey(root, toolFallbackIdx))
+  let stepLines
+  if (coalescedEntry) {
+    stepLines = coalescedEntry.lines.map((line, index) => ({ key: `${root.callId ?? 'run'}:${index}`, line }))
+  } else if (ownBotChat) {
+    const hasCliStepActivity = steps.some(step => stepActivity(step).length > 0)
+    stepLines = calls
+      .filter(call => !DRAWN.has(toolName(call)) && !isComputerCall(toolName(call)))
+      .filter(call => !(hasCliStepActivity && /^(?:dsbot-|mcp-)/.test(String(call.callId ?? ''))))
+      .map(call => ({ key: call.callId ?? toolName(call), line: toolStepActivityLine(call) }))
+      .filter(entry => Boolean(entry.line))
+  } else {
+    stepLines = []
+  }
   // The newest call still running names the work, so a program reads as the tool it is in.
   const running = root.kind === 'tool-result' ? undefined : calls.findLast(call => call.kind !== 'tool-result')
   const note = running ? toolActivity(toolName(running), toolArgs(running).text, findBot, roster.byId[sessionId]) : null
   // A running tool shows only as the activity row's phrase.
   useLiveNote(actions, sessionId, `tool:${root.callId ?? node.key}`, note)
-  useShownCards(actions, sessionId, drawn.filter(call => (CARDS.has(toolName(call)) || isComputerCall(toolName(call))) && call.callId).map(call => call.callId))
-  if (drawn.length === 0) return h(CellEmpty)
-  const env = { sessionId, roster, actions, useUi, useWork, findBot, heldCards, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } }
-  return h(Fragment, null, drawn.map((call, index) => h(Fragment, { key: call.callId ?? index }, renderCall(call, env))))
+  const toolFlowRef = useRef(null)
+  // If later colleague/background turns have already started after this turn, pin pending question cards
+  // to QuestionDock above the composer so incoming colleague traffic can never push or fold the user's card away!
+  const turnMovedOffBottom = node.location?.turn?.status === 'closed' && Boolean(roster.work?.turns?.[sessionId] && Number.isInteger(turn) && Number(roster.work.turns[sessionId]?.turn) > turn)
+  const inlineSuppressed = useShownCards(actions, sessionId, drawn.filter(call => (CARDS.has(toolName(call)) || isComputerCall(toolName(call))) && call.callId).map(call => call.callId), toolFlowRef, turnMovedOffBottom)
+  useLayoutEffect(() => {
+    if (!ownBotChat) return undefined
+    const flow = resolveRootChatFlow(toolFlowRef.current)
+    if (!flow) return undefined
+    ensureOwnChatStepObserver(flow)
+    scheduleOwnChatStepFolds(flow)
+    return undefined
+  }, [ownBotChat, stepLines.length, drawn.length, reports.length])
+  useLayoutEffect(() => {
+    if (!ownBotChat) return undefined
+    const el = toolFlowRef.current
+    const flow = resolveRootChatFlow(el)
+    return () => { if (flow) scheduleOwnChatStepFolds(flow) }
+  }, [ownBotChat])
+  if (drawn.length === 0 && stepLines.length === 0 && reports.length === 0) return h(CellEmpty)
+  const env = { sessionId, roster, actions, useUi, useWork, findBot, heldCards, inlineSuppressed, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } }
+  return h(Fragment, null,
+    ownBotChat ? h('span', { ref: toolFlowRef, 'data-own-chat-step-anchor': '', 'data-bt-empty': true, hidden: true }) : null,
+    reportBubbles(reports, sessionId, roster, actions, useUi),
+    stepLines.length > 0 ? h(StepActivityFold, {
+      lines: stepLines.map(entry => entry.line),
+      defaultOpen: stepsExpanded(roster.prefs),
+      viewKey: `${sessionId}:tool:${root.callId ?? node.key ?? ''}`,
+    }) : null,
+    drawn.map((call, index) => h(Fragment, { key: call.callId ?? index }, renderCall(call, env))))
 }

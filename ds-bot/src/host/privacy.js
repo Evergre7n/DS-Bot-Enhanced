@@ -2,11 +2,13 @@
 // what it sends out waits for the user. DSH does not fence reads, so this closes the
 // tools DS Bot owns and checks the paths that the file tools and the shell are given;
 // a shell can still reach any file the account can (see docs/plans).
-import { join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { manualDirectory } from './manual-skills.js'
 import { within } from './folders.js'
 import { unquote } from './text.js'
+import { openSessions } from './threads.js'
 
-const FILE_TOOLS = { read: 'file_path', write: 'file_path', edit: 'file_path', read_image: 'file_path', str_replace_editor: 'path' }
+const FILE_TOOLS = { read: 'file_path', write: 'file_path', edit: 'file_path', read_image: 'file_path', str_replace_editor: 'path', read_document: 'path' }
 const WRITE_TOOLS = ['write', 'edit', 'str_replace_editor']
 const SEARCH_TOOLS = ['glob', 'grep']
 const SHELL_TOOLS = ['bash', 'pwsh', 'terminal_open', 'terminal_send']
@@ -30,7 +32,10 @@ export function install(rt) {
   const privateBots = () => Object.values(state.bots).filter(bot => bot.private === true)
   // Deleting a private Bot does not make the files and memory it leaves behind public.
   const protectedBots = () => [...new Map([...(state.privateArchives ?? []), ...privateBots()].map(bot => [bot.id, bot])).values()]
-  const sessionsOf = bot => [...new Set([bot.id, ...(bot.sessionIds ?? [rt.chatOf(bot.id), ...(bot.segments ?? []).map(segment => segment.sessionId), ...rt.groupSessionsOf(bot.id)])])]
+  // Every Session a private Bot speaks from: its own chat, the parts it opened while it
+  // was busy (a background part reads and writes in that Bot's name), its earlier parts
+  // and its groups. A deleted Bot's archive lists them itself.
+  const sessionsOf = bot => [...new Set([bot.id, ...(bot.sessionIds ?? [rt.chatOf(bot.id), ...(bot.segments ?? []).map(segment => segment.sessionId), ...openSessions(bot), ...rt.groupSessionsOf(bot.id)])])]
   const dataRoots = () => [rt.dshHome, rt.home, process.env.DS_BOT_USER_DSH_HOME?.trim()].filter(Boolean)
 
   // A path as it is and as the file system resolves it, folded for comparing. realBeyond
@@ -77,6 +82,7 @@ export function install(rt) {
     join(rt.home, 'learning', 'state.json'),
     join(rt.home, 'ocr.json'),
     join(rt.home, 'secrets.json'),
+    join(rt.home, 'task-reports'),
     join(rt.home, 'memory', 'journal.jsonl'),
     join(rt.home, 'memory', 'journal.torn'),
     join(rt.home, 'memory', 'pending.json'),
@@ -93,7 +99,7 @@ export function install(rt) {
   // The private Bot that `path` belongs to, other than `self`; undefined when it is open.
   // `search` is for tools that walk a folder: a folder that holds a closed one is closed
   // too, and so are the data folders, where the walk cannot be told which files to skip.
-  async function ownerOfPath(path, { self, search = false, base } = {}) {
+  async function ownerOfPath(path, { self, search = false, base, inputAttachmentRead } = {}) {
     const bots = protectedBots()
     if (bots.length === 0) return undefined
     const keys = await spellings(base === undefined ? path : resolve(base, path))
@@ -115,17 +121,61 @@ export function install(rt) {
       // A walk of the archive stays closed while a private Bot's memory is on its way
       // there: until the path is known, the walk cannot be told which folder to skip.
       const moving = search && bots.some(bot => bot.archiving === true)
-      const open = [rt.workDirOf({ botId: self }), teamFolder(), teamMemory, moving ? undefined : memoryArchive, ...ownRegions].filter(Boolean)
+      const open = [rt.workDirOf({ botId: self }), teamFolder(), teamMemory, moving ? undefined : memoryArchive, dirname(manualDirectory()), ...ownRegions].filter(Boolean)
       const folders = (await Promise.all(open.map(spellings))).flat()
       const roots = (await Promise.all(dataRoots().map(spellings))).flat()
       for (const key of keys) {
         if ((!search && ownIds.some(id => key.includes(id))) || folders.some(folder => within(key, folder))) continue
         // Direct reads are closed too, not only walks: an index, pending record or log
         // can hold the same private text without naming the Session in its file name.
-        if (roots.some(root => within(key, root) || (search && within(root, key)))) return other
+        if (roots.some(root => within(key, root) || (search && within(root, key)))) {
+          return inputAttachmentRead !== undefined && await canReadInputAttachment(inputAttachmentRead, self, path) ? undefined : other
+        }
       }
     }
     return undefined
+  }
+
+  // The active call can borrow only the matching attachment kind in its request.
+  async function canReadInputAttachment(exec, self, requestedPath) {
+    const agent = exec.agent
+    const session = agent?.session
+    const attachments = ctx.get?.('attachments')
+    const objectPath = exec.name === 'read_image' ? attachments?.imageHostPath : attachments?.fileHostPath
+    if (self === undefined || !session?.snapshotEvents || rt.selfOf(session.id) !== self
+      || typeof objectPath !== 'function' || !agent.readAttachmentReferences
+      || typeof exec.callId !== 'string' || typeof rt.dshHome !== 'string' || !isAbsolute(requestedPath)) return false
+
+    const home = resolve(rt.dshHome)
+    const target = resolve(requestedPath)
+    if (!within(fold(target), fold(home)) || fold(target) === fold(home)) return false
+    const events = session.snapshotEvents()
+    const calls = events.filter(event => event.type === 'tool/call' && event.data.callId === exec.callId)
+    if (calls.length !== 1 || calls[0].data.name !== exec.name) return false
+    const call = calls[0].data
+    if (exec.signal?.aborted || events.some(event => event.type === 'tool/result'
+      && event.data.turn === call.turn && event.data.step === call.step
+      && event.data.message?.toolCallId === exec.callId)) return false
+    let args
+    try {
+      args = typeof call.arguments === 'string' ? JSON.parse(call.arguments) : call.arguments
+    } catch {
+      return false
+    }
+    if (args?.file_path !== requestedPath) return false
+
+    for (const ref of agent.readAttachmentReferences(exec.callId, call.turn, call.step, exec.name)) {
+      let stored
+      try {
+        stored = objectPath.call(attachments, ref)
+      } catch {
+        continue
+      }
+      if (typeof stored !== 'string' || !isAbsolute(stored) || fold(resolve(stored)) !== fold(target)) continue
+      const leaf = relative(home, resolve(stored))
+      return await rt.realBeyond(target) === join(await rt.realBeyond(home), leaf)
+    }
+    return false
   }
 
   // Text a shell runs: a closed path anywhere in it closes the command. A path that the
@@ -206,9 +256,9 @@ export function install(rt) {
         if (bot) throw closed(bot, 'settings')
         return
       }
-      case 'recall':
-      case 'remember':
-      case 'forget': {
+      case 'bot_recall':
+      case 'bot_remember':
+      case 'bot_forget': {
         const bot = target(args.scope)
         if (bot) throw closed(bot, 'memory')
         return
@@ -247,7 +297,7 @@ export function install(rt) {
     if (name in FILE_TOOLS) {
       const path = args[FILE_TOOLS[name]]
       if (typeof path !== 'string' || path === '') return
-      const bot = await ownerOfPath(path, { self, base: folder() })
+      const bot = await ownerOfPath(path, { self, base: folder(), inputAttachmentRead: name === 'read' || name === 'read_image' ? exec : undefined })
       if (bot) refuse(bot)
       // A private Bot's file changes stay in its own folder unless the user allows them.
       if (isPrivate(self) && WRITE_TOOLS.includes(name)) {

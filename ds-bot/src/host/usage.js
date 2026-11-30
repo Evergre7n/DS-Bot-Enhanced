@@ -13,15 +13,16 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
+import { openSessions } from './threads.js'
 
-const LEDGER_VERSION = 3
-const PAGE_MESSAGES = 400
+const LEDGER_VERSION = 4
+const PAGE_MESSAGES = 200
 const PAGE_TIMEOUT_MS = 20_000
 const SCAN_TIMEOUT_MS = 180_000
-const SCAN_PARALLEL = 4
+const SCAN_PARALLEL = 1
 // A view waits this long for a scan, then answers with what it has.
 const VIEW_WAIT_MS = 6_000
-const RESCAN_AFTER_MS = 5_000
+const RESCAN_AFTER_MS = 30_000
 // An ended part still gets a few events (a title, a late reply) just after it ends.
 const SEAL_AFTER_MS = 60_000
 // Calls are summed per quarter hour, which every time zone offset divides.
@@ -29,7 +30,7 @@ const SLOT_MS = 15 * 60_000
 
 const count = value => (Number.isSafeInteger(value) && value > 0 ? value : 0)
 
-function usageChunk(stream) {
+export function usageChunk(stream) {
   if (!Array.isArray(stream)) return undefined
   for (let index = stream.length - 1; index >= 0; index -= 1) {
     const record = stream[index]
@@ -44,6 +45,51 @@ const tokensOf = usage => ({
   cacheWrite: count(usage.cacheWriteTokens),
   output: count(usage.outputTokens),
 })
+
+// Projects one raw Session event down to the tiny fields foldCalls inspects, dropping
+// bulky tool results, checkpoints, message content, and raw token streams immediately so
+// multi-10k-event cold Sessions never exhaust Electron's 4 GB pointer-compressed heap.
+export function slimUsageEvent(event) {
+  const data = event?.data ?? {}
+  switch (event?.type) {
+    case 'request/header': {
+      const config = data.header?.config
+      return config?.provider && config?.model
+        ? { seq: event.seq, type: 'request/header', data: { header: { config: { provider: config.provider, model: config.model } } } }
+        : undefined
+    }
+    case 'request/context':
+      return data.provider && data.model
+        ? { seq: event.seq, type: 'request/context', data: { provider: data.provider, model: data.model } }
+        : undefined
+    case 'llm/retry-started':
+      return { seq: event.seq, type: 'llm/retry-started', data: { turn: data.turn, step: data.step } }
+    case 'session/end-seed':
+      return data.inherited === true ? { seq: event.seq, type: 'session/end-seed', data: { inherited: true } } : undefined
+    case 'assistant/message':
+    case 'assistant/attempt': {
+      const usage = (event.type === 'assistant/message' ? data.usage : undefined) ?? usageChunk(data.stream)
+      if (usage === undefined || usage === null) return undefined
+      return {
+        seq: event.seq,
+        type: 'assistant/message',
+        time: event.time,
+        data: {
+          turn: data.turn,
+          step: data.step,
+          usage: {
+            inputTokens: count(usage.inputTokens),
+            cacheReadTokens: count(usage.cacheReadTokens),
+            cacheWriteTokens: count(usage.cacheWriteTokens),
+            outputTokens: count(usage.outputTokens),
+          },
+        },
+      }
+    }
+    default:
+      return undefined
+  }
+}
 
 // Folds Session events, oldest first, into one row per billed attempt, as DSH's own
 // tokenUsage projection counts them: a later sample of one attempt replaces the earlier
@@ -136,7 +182,7 @@ function memoryLedger() {
   }
 }
 
-function sqliteLedger(DatabaseSync, path) {
+export function sqliteLedger(DatabaseSync, path) {
   const db = new DatabaseSync(path)
   try {
     // Desktop and Web may share one DSH home; the other writer holds the lock
@@ -144,13 +190,45 @@ function sqliteLedger(DatabaseSync, path) {
     db.exec('PRAGMA busy_timeout = 5000')
     db.exec('PRAGMA journal_mode = WAL')
     const version = db.prepare('PRAGMA user_version').get().user_version
-    // Version 2 lacks only the seal's watermark, so its rows are kept and gain the column.
-    // Desktop and Web may open it at once: the version is read again under the write lock.
-    if (version === 2) {
+    if (version !== LEDGER_VERSION) {
       db.exec('BEGIN IMMEDIATE')
       try {
-        if (db.prepare('PRAGMA user_version').get().user_version === 2) {
-          db.exec(`ALTER TABLE marks ADD COLUMN listed INTEGER;
+        const version = db.prepare('PRAGMA user_version').get().user_version
+        if (version !== LEDGER_VERSION) {
+          if (version === 2) db.exec('ALTER TABLE marks ADD COLUMN listed INTEGER')
+          else if (version !== 3) db.exec(`
+            DROP TABLE IF EXISTS calls;
+            DROP TABLE IF EXISTS call_slots;
+            DROP TABLE IF EXISTS marks;
+            DROP TABLE IF EXISTS owners;
+            DROP TABLE IF EXISTS kinds;
+            CREATE TABLE calls (key TEXT PRIMARY KEY, session TEXT NOT NULL, time INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL, live INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL);
+            CREATE INDEX calls_session ON calls (session);
+            CREATE TABLE marks (session TEXT PRIMARY KEY, through INTEGER NOT NULL, fold TEXT NOT NULL, sealed INTEGER NOT NULL, listed INTEGER);
+            CREATE TABLE owners (session TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL);
+            CREATE TABLE kinds (session TEXT PRIMARY KEY, kind TEXT NOT NULL);`)
+          const add = `
+            INSERT INTO call_slots VALUES (new.session, new.provider, new.model, new.kind, new.time / ${SLOT_MS}, new.input, new.cache_read, new.cache_write, new.output, 1)
+            ON CONFLICT (session, provider, model, kind, slot) DO UPDATE SET
+              input = input + excluded.input, cache_read = cache_read + excluded.cache_read,
+              cache_write = cache_write + excluded.cache_write, output = output + excluded.output, calls = calls + 1;`
+          const remove = (row, from = '') => `
+            UPDATE call_slots SET input = call_slots.input - ${row}.input, cache_read = call_slots.cache_read - ${row}.cache_read,
+              cache_write = call_slots.cache_write - ${row}.cache_write, output = call_slots.output - ${row}.output, calls = calls - 1
+              ${from} WHERE call_slots.session = ${row}.session AND call_slots.provider = ${row}.provider AND call_slots.model = ${row}.model AND call_slots.kind = ${row}.kind AND slot = ${row}.time / ${SLOT_MS};
+            DELETE FROM call_slots WHERE (session, provider, model, kind, slot) = (SELECT ${row}.session, ${row}.provider, ${row}.model, ${row}.kind, ${row}.time / ${SLOT_MS} ${from}) AND calls = 0;`
+          db.exec(`
+            DROP TRIGGER IF EXISTS calls_insert;
+            DROP TRIGGER IF EXISTS calls_delete;
+            DROP TRIGGER IF EXISTS calls_replace;
+            DROP TABLE IF EXISTS call_slots;
+            CREATE TABLE call_slots (session TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL, slot INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY (session, provider, model, kind, slot)) WITHOUT ROWID;
+            INSERT INTO call_slots SELECT session, provider, model, kind, time / ${SLOT_MS}, SUM(input), SUM(cache_read), SUM(cache_write), SUM(output), COUNT(*) FROM calls GROUP BY session, provider, model, kind, time / ${SLOT_MS};
+            CREATE TRIGGER calls_insert AFTER INSERT ON calls BEGIN ${add} END;
+            CREATE TRIGGER calls_delete AFTER DELETE ON calls BEGIN ${remove('old')} END;
+            CREATE TRIGGER calls_replace BEFORE INSERT ON calls WHEN EXISTS (SELECT 1 FROM calls WHERE key = new.key) BEGIN
+              ${remove('prev', 'FROM (SELECT * FROM calls WHERE key = new.key) AS prev')}
+            END;
             PRAGMA user_version = ${LEDGER_VERSION};`)
         }
         db.exec('COMMIT')
@@ -158,18 +236,6 @@ function sqliteLedger(DatabaseSync, path) {
         db.exec('ROLLBACK')
         throw error
       }
-    } else if (version !== LEDGER_VERSION) {
-      db.exec(`
-        DROP TABLE IF EXISTS calls;
-        DROP TABLE IF EXISTS marks;
-        DROP TABLE IF EXISTS owners;
-        DROP TABLE IF EXISTS kinds;
-        CREATE TABLE calls (key TEXT PRIMARY KEY, session TEXT NOT NULL, time INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL, live INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL);
-        CREATE INDEX calls_session ON calls (session);
-        CREATE TABLE marks (session TEXT PRIMARY KEY, through INTEGER NOT NULL, fold TEXT NOT NULL, sealed INTEGER NOT NULL, listed INTEGER);
-        CREATE TABLE owners (session TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL);
-        CREATE TABLE kinds (session TEXT PRIMARY KEY, kind TEXT NOT NULL);
-        PRAGMA user_version = ${LEDGER_VERSION};`)
     }
     const put = db.prepare('INSERT OR REPLACE INTO calls (key, session, time, provider, model, kind, live, input, cache_read, cache_write, output) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
     const dropLogged = db.prepare('DELETE FROM calls WHERE session = ? AND live = 0')
@@ -179,7 +245,7 @@ function sqliteLedger(DatabaseSync, path) {
     const putOwner = db.prepare('INSERT OR REPLACE INTO owners (session, owner, name) VALUES (?, ?, ?)')
     const allKinds = db.prepare('SELECT session, kind FROM kinds')
     const putKind = db.prepare('INSERT OR REPLACE INTO kinds (session, kind) VALUES (?, ?)')
-    const grouped = db.prepare(`SELECT session, provider, model, kind, time / ${SLOT_MS} AS slot, SUM(input) AS input, SUM(cache_read) AS cacheRead, SUM(cache_write) AS cacheWrite, SUM(output) AS output, COUNT(*) AS calls FROM calls GROUP BY session, provider, model, kind, slot`)
+    const grouped = db.prepare('SELECT session, provider, model, kind, slot, input, cache_read AS cacheRead, cache_write AS cacheWrite, output, calls FROM call_slots ORDER BY session, provider, model, kind, slot')
     const insert = (row, live) => put.run(row.key, row.session, row.time, row.provider, row.model, row.kind, live ? 1 : 0, row.input, row.cacheRead, row.cacheWrite, row.output)
     return {
       mark(session) {
@@ -213,7 +279,7 @@ function sqliteLedger(DatabaseSync, path) {
 }
 
 // Every hour bucket in one time zone, as `YYYY-MM-DD HH`.
-function hourKeys(timeZone) {
+export function hourKeys(timeZone) {
   let format
   try {
     format = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
@@ -304,7 +370,10 @@ export function install(rt) {
     const owners = new Map()
     const botOwner = bot => ({ owner: bot.id, name: bot.name })
     for (const bot of Object.values(state.bots)) {
-      for (const sessionId of [bot.id, rt.chatOf(bot.id), ...(bot.segments ?? []).map(segment => segment.sessionId)]) owners.set(sessionId, botOwner(bot))
+      // Every part of the Bot's own chat: the foreground chain, and the parts opened
+      // while it was busy with their own earlier parts. A Session missing here would
+      // make its calls look like DSH's own, so the Bot would seem not to have spent them.
+      for (const sessionId of [bot.id, rt.chatOf(bot.id), ...(bot.segments ?? []).map(segment => segment.sessionId), ...openSessions(bot)]) owners.set(sessionId, botOwner(bot))
     }
     for (const room of Object.values(state.rooms)) {
       for (const sessionId of [rt.sessionOfRoom(room), ...(room.parts ?? []).map(segment => segment.sessionId)].filter(Boolean)) owners.set(sessionId, { owner: `room:${room.id}`, name: room.name })
@@ -369,6 +438,7 @@ export function install(rt) {
       return
     }
     const events = []
+    let oldestSeq
     let beforeSeq
     for (let reached = false; !reached;) {
       const page = await ctx.sessionController.page({
@@ -379,17 +449,20 @@ export function install(rt) {
       }, AbortSignal.any([signal, AbortSignal.timeout(PAGE_TIMEOUT_MS)]))
       const got = page.records.map(record => record.event)
       for (let index = got.length - 1; index >= 0; index -= 1) {
-        if (got[index].seq <= from) {
+        const raw = got[index]
+        if (raw.seq <= from) {
           reached = true
           break
         }
-        events.push(got[index])
+        oldestSeq = raw.seq
+        const slim = slimUsageEvent(raw)
+        if (slim !== undefined) events.push(slim)
       }
       if (!page.hasMore || got.length === 0) break
       beforeSeq = got[0].seq
     }
+    if (oldestSeq !== undefined && oldestSeq !== from + 1) throw new Error(`the history of ${sessionId} came back with a gap`)
     events.reverse()
-    if (events.length > 0 && events[0].seq !== from + 1) throw new Error(`the history of ${sessionId} came back with a gap`)
     const fold = foldCalls(events, mark?.fold)
     ledger.commit(sessionId, {
       rows: fold.rows.map(row => ({ ...row, key: `${sessionId}#${row.key}`, session: sessionId, kind: 'turn' })),
@@ -424,7 +497,7 @@ export function install(rt) {
       for (const sessionId of inGroup()) if (storedKinds.get(sessionId) !== 'group') ledger.setKind(sessionId, 'group')
       const ended = new Set()
       const longAgo = Date.now() - SEAL_AFTER_MS
-      for (const bot of Object.values(state.bots)) for (const segment of bot.segments ?? []) if (segment.endedAt < longAgo) ended.add(segment.sessionId)
+      for (const bot of Object.values(state.bots)) for (const segment of bot.segments ?? []) if (segment.endedAt < longAgo && rt.isRetiring?.(segment.sessionId) !== true) ended.add(segment.sessionId)
       for (const room of Object.values(state.rooms)) {
         for (const segments of Object.values(room.segments ?? {})) for (const segment of segments) if (segment.endedAt < longAgo) ended.add(segment.sessionId)
       }
@@ -649,5 +722,7 @@ export function install(rt) {
     })()
   })
 
-  Object.assign(rt, { usageView, tagUsage, carryUsageTag, ownRequest })
+  // A request DS Bot makes of a local agent CLI outside the model stream.
+  const recordUsage = entry => record(entry)
+  Object.assign(rt, { usageView, tagUsage, carryUsageTag, ownRequest, recordUsage })
 }

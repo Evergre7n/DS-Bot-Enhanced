@@ -1,6 +1,12 @@
-// Interface copy follows the DSH language. Keys are the English text; `zh` maps them.
-// Copy is looked up at render time and every slot outlet re-renders on a language
-// switch, so nothing caches a translated string.
+// Interface copy follows the DSH language. Keys are the English text; `zh`, `zh-TW`,
+// `ja`, `ko`, `es`, `fr` and `de` map them. Copy is looked up at render time and every
+// slot outlet re-renders on a language switch, so nothing caches a translated string.
+import { convertDict, convertHostErrors, toTraditional } from './locales/zh-tw.js'
+import { DSH_JA, HOST_ERRORS_JA, JA } from './locales/ja.js'
+import { DSH_KO, HOST_ERRORS_KO, KO } from './locales/ko.js'
+import { DSH_ES, HOST_ERRORS_ES, ES } from './locales/es.js'
+import { DSH_FR, HOST_ERRORS_FR, FR } from './locales/fr.js'
+import { DSH_DE, HOST_ERRORS_DE, DE } from './locales/de.js'
 
 export const NAMESPACE = 'ds-bot'
 
@@ -8,6 +14,7 @@ const ZH = {
   // Shared
   'Main Bot': '主 Bot',
   Working: '进行中',
+  'A new reply is waiting': "有一条新回复",
   'Waiting for your answer': '等你回答',
   'Waiting for {names}': '等 {names} 交回',
   'Unread activity': '有未读',
@@ -32,6 +39,9 @@ const ZH = {
   'Resize sidebar': '调整侧边栏宽度',
   'Animation': '动画',
   'Bot animation': 'Bot 动画',
+  'Interface motion': '界面动效',
+  Full: '标准',
+  Reduced: '精简',
   'Quiet': '安静',
   'Normal': '正常',
   'Lively': '活泼',
@@ -140,9 +150,14 @@ const ZH = {
   Enable: '启用',
   Disable: '停用',
   'Remove?': '确认移除？',
-  'Not connected': '未连接',
   Disabled: '已停用',
   Capabilities: '能力',
+  'Always on': '常驻',
+  'In catalog': '清单',
+  'In catalog: the Bot loads this only when it needs it.': '清单：Bot 仅在需要时加载此项目。',
+  'Always on via {name}': '通过 {name} 常驻',
+  'In catalog via {name}': '通过 {name} 列入清单',
+  'Allow it in Shared capabilities.': '请在共享能力中允许此项目。',
   'Shared capabilities': '共享能力',
   'Add capability': '添加能力',
   'No capabilities saved': '还没有保存能力',
@@ -176,6 +191,7 @@ const ZH = {
   Edit: '编辑',
   'Click again to delete.': '再点一次删除。',
   Ready: '就绪',
+  'Not ready': '未就绪',
   'Needs approval': '需要批准',
   'No items': '没有项目',
   'Save an MCP server or skill first.': '请先保存 MCP 服务或技能。',
@@ -205,8 +221,10 @@ const ZH = {
   'This DSH cannot load connectors': '这个 DSH 不能加载连接器',
   'No such connector': '没有这个连接器',
   'Classic Agent mode': '经典 Agent 模式',
+  'Switch to classic Agent mode': '切换到经典 Agent 模式',
   'Bot mode': 'Bot 模式',
   'Switch': '切换',
+  'Back to DS Bot': '返回 DS Bot',
   '{model} is not available anymore. Pick another model for me.': '{model} 已经不可用了。给我换一个模型吧。',
   "Hi, I'm {name}. I don't have a model yet. How do you want to set one up?": '你好，我是 {name}。我还没有可用的模型。你想怎么配置？',
   "Hi, I'm {name}. Pick a model for me first. You can change it later in my details.": '你好，我是 {name}。先给我选一个模型吧，以后可以在我的详情里换。',
@@ -227,6 +245,18 @@ const ZH = {
   'Key set outside DS Bot': 'key 在 DS Bot 之外设置',
   'No models': '没有模型',
   '{count} models': '{count} 个模型',
+  'Refresh models': '刷新模型列表',
+  'Refreshing…': '正在刷新…',
+  'Models from the endpoint': '接口返回的模型',
+  "Upstream didn't return": '上游未返回',
+  'Keep the ids you still want by hand.': '想保留的 ID 请手动勾选。',
+  '{added} added · {removed} removed · {count} selected': '新增 {added} · 移除 {removed} · 已选 {count}',
+  'Select at least one model': '至少选择一个模型',
+  'Save anyway': '仍要保存',
+  'The endpoint lists no models.': '这个接口没有列出模型。',
+  '{name} will switch to {model} on its next turn.': '{name} 下一轮会改用 {model}。',
+  '{name} has no model to fall back to; its next turn will fail.': '{name} 没有可回落的模型，下一轮会失败。',
+  'Local agent, not affected: {names}': '本地 Agent，不受影响：{names}',
   // What a Bot runs on
   'Runs on': '运行方式',
   'DS Bot model': 'DS Bot 模型',
@@ -249,11 +279,13 @@ const ZH = {
   'Change and start a new part': '更换并开新的一段',
   // Local agents page
   'Local agents': '本地 Agent',
+  // Add-provider form
+  'Still needed: {fields}': '还差：{fields}',
+  'At least one model': '至少一个模型',
   'This DSH cannot register local agent routes.': '这个 DSH 不能注册本地 Agent 路由。',
   'Detected agents': '已检测到的 Agent',
   Refresh: '刷新',
   'No agent CLIs found': '没有找到 Agent CLI',
-  'Scan again for agent CLIs.': '重新扫描 Agent CLI。',
   'Custom agents': '自定义 Agent',
   'ACP-compatible agents, added by command.': '按命令添加的 ACP 兼容 Agent。',
   'Add agent': '添加 Agent',
@@ -262,15 +294,10 @@ const ZH = {
   'Sign-in command copied. Run it in a terminal: {command}': '登录命令已复制。请在终端运行：{command}',
   'Could not copy the sign-in command. Run this in a terminal: {command}': '没能复制登录命令。请在终端手动运行：{command}',
   Found: '已找到',
-  'Not found': '未找到',
   Arguments: '参数',
   Agent: 'Agent',
-  Sessions: '会话',
-  'Open this earlier session': '打开这个较早的会话',
-  'Session {number}': '会话 {number}',
-  'Current session': '当前会话',
   'This page could not be shown.': '这个页面无法显示。',
-  'Current': '当前',
+  'This view closed because of an error.': '该界面出错，已自动关闭。',
   'This key comes from outside DS Bot, such as an environment variable, and cannot be changed here.': '这个 key 来自 DS Bot 之外（例如环境变量），这里改不了。',
   'and {count} more': '还有 {count} 个',
   'Remove {name}? Bots on its models need another model.': '删除 {name}？用它的模型的 Bot 要换一个模型。',
@@ -311,6 +338,9 @@ const ZH = {
   'This API key is not in the right format.': '这个 API Key 的格式不对。',
   '{provider} did not accept the current API key.': '{provider} 不接受现在的 API Key。',
   '{provider} did not accept the current API key ({status}).': '{provider} 不接受现在的 API Key（{status}）。',
+  'The model service blocked the content': '模型服务的内容审核拦截了这条内容',
+  '{provider} blocked this request with its content filter. The API key is not the problem; edit the input or start a new chat.': '{provider} 的内容审核拦截了这次请求。问题不在 API Key；请修改输入内容或新开一个对话。',
+  '{provider} blocked this request with its content filter ({status}). The API key is not the problem; edit the input or start a new chat.': '{provider} 的内容审核拦截了这次请求（{status}）。问题不在 API Key；请修改输入内容或新开一个对话。',
   '{provider} is out of balance or quota.': '{provider} 的余额或额度不够了。',
   '{provider} is out of balance or quota ({status}).': '{provider} 的余额或额度不够了（{status}）。',
   'The DeepSeek account balance is too low.': 'DeepSeek 账号余额不足。',
@@ -320,6 +350,8 @@ const ZH = {
   'The model service failed.': '模型服务出错了。',
   'DeepSeek Harness stopped before this turn finished.': '这一轮还没完成，DeepSeek Harness 就停下了。',
   'This turn failed.': '这一轮运行失败了。',
+  "The conversation could not be compacted for this model. Try again or choose another model.": "无法为这个模型压缩对话。请重试或选择其他模型。",
+  'Open model settings': '打开模型设置',
   'The model service': '模型服务',
   'DeepSeek account': 'DeepSeek 账号',
   'This Bot': '这个 Bot',
@@ -386,7 +418,11 @@ const ZH = {
   Details: '详情',
   Browser: '浏览器',
   'Browser access': '浏览器权限',
-  'Bots browse, click and fill in forms freely. Posting, uploading, downloading and deleting ask you first unless you allow them here. Payments are always yours: the Bot hands the page to you.': 'Bot 可以自由浏览、点击和填写表单。发布、上传、下载和删除会先征求你的同意，除非你在这里预先允许。付款始终由你自己完成：Bot 会把页面交给你。',
+  'A Bot can read the page you have open: its title, address and visible text. By default it cannot click, type, scroll or open pages.': 'Bot 可以读取你打开的页面：标题、地址和可见文字。默认不能点击、输入、滚动或打开页面。',
+  'How to enable interactive browsing': '如何开启交互式浏览',
+  'In this DSH profile, set browserPlugin to refs, script or task, then restart DS Bot.': '在这个 DSH profile 里把 browserPlugin 设为 refs、script 或 task，然后重启 DS Bot。',
+  'With an interactive plugin, Bots browse, click and fill in forms. Posting, uploading, downloading and deleting ask you first unless you allow them here. Payments are always yours: the Bot hands the page to you.': '启用交互插件后，Bot 可以浏览、点击和填写表单。发布、上传、下载和删除会先征求你的同意，除非你在这里预先允许。付款始终由你自己完成：Bot 会把页面交给你。',
+  'These grants apply only after an interactive browser plugin is enabled.': '这些授权只在启用交互式浏览器插件后生效。',
   'Allowed actions': '已允许的操作',
   'Nothing allowed yet.': '还没有允许的操作。',
   'All sites': '所有网站',
@@ -438,8 +474,6 @@ const ZH = {
   'Name after members': '按成员命名',
   'Rename {name}': '重命名 {name}',
   Rename: '重命名',
-  'Add instructions in Bot settings': '在 Bot 设置里添加说明',
-  'No scheduled tasks yet. To add one, tell the Bot in its chat what to do and when.': '还没有定时任务。要添加，在对话里告诉 Bot 做什么、什么时候做。',
   'The browser is in DSH Desktop and the DS Bot app.': '浏览器在 DSH 桌面版和 DS Bot 应用里。',
   'New tab': '新标签页',
   'Close tab': '关闭标签页',
@@ -455,7 +489,6 @@ const ZH = {
   'Copy of its cookies': '复制它的 cookie',
   'No browsers found': '没有找到浏览器',
   'The Bot controls this browser': 'Bot 正在控制此浏览器',
-  'The Bot is waiting for you': 'Bot 正在等待你',
   'waits for the computer': '等你停手',
   'You control this browser': '你正在控制此浏览器',
   'The Bot handed this browser to you: {reason}': 'Bot 已将此浏览器交给你：{reason}',
@@ -474,7 +507,6 @@ const ZH = {
   'Closing…': '正在关闭…',
   'Import {count} cookies': '导入 {count} 个 cookie',
   'the browser was restarted': '浏览器已重新打开',
-  '{count} skipped': '跳过 {count} 个',
   '{count} session': '{count} 个会话',
   '{count} adjusted': '调整了 {count} 个',
   'Cookies without an expiry stay until the app closes.': '没有过期时间的 cookie 会保留到应用关闭。',
@@ -488,6 +520,37 @@ const ZH = {
   'That file is too large to be a cookie export.': '这个文件太大了，不像是 cookie 导出文件。',
   'That file could not be read.': '这个文件读不了。',
   'This browser encrypts its cookies so only it can read them. Export them to a file first, then import that file.': '这个浏览器把 cookie 加密了，只有它自己能读。先把 cookie 导出成文件，再导入那个文件。',
+  'Keychain access was cancelled. Click Allow when macOS asks to read your browser cookies.': '钥匙串访问被取消了。macOS 询问读取浏览器 cookie 时请点「允许」。',
+  'Remote debugging permission was declined in the browser. Try again and click Allow.': '浏览器拒绝了远程调试授权。请重试并在弹窗里点「允许」。',
+  'Timed out waiting for you to click Allow in the browser.': '等待你在浏览器里点「允许」超时了。',
+  'Another browser profile is active. Switch to the chosen profile window in your browser, then try again.': '当前激活的是另一个浏览器配置。请先在浏览器里切到所选配置的窗口，再重试。',
+  'Import from browser': '从浏览器导入',
+  'Last used': '上次使用',
+  'Browser profile': '浏览器配置',
+  'Paste cookies or cURL…': '粘贴 cookie 或 cURL…',
+  'JSON, cURL, header': 'JSON、cURL、请求头',
+  'Connect to {name}': '连接到 {name}',
+  '{name} protects its cookies on Windows. Enable its built-in remote debugging switch once — no extension needed.': '{name} 在 Windows 上对 cookie 做了保护。打开它自带的远程调试开关一次即可，无需安装扩展。',
+  '1. Open this address in {name}:': '1. 在 {name} 中打开这个地址：',
+  '2. Turn on “Allow remote debugging for this browser instance”, then click Allow when {name} prompts.': '2. 打开「Allow remote debugging for this browser instance」开关，{name} 弹窗时点「允许」。',
+  'Remote debugging detected — ready to import.': '已检测到远程调试，可以导入了。',
+  'Open {name}': '打开 {name}',
+  'Connect and import': '连接并导入',
+  'Paste cookies or cURL': '粘贴 cookie 或 cURL',
+  'Paste Cookie-Editor JSON, Netscape cookies.txt, Copy as cURL, or a Cookie header…': '粘贴 Cookie-Editor JSON、Netscape cookies.txt、Copy as cURL 或 Cookie 请求头…',
+  'Site URL (only needed for plain Cookie headers)': '网站地址（仅粘贴纯 Cookie 请求头时需要）',
+  'Reading…': '读取中…',
+  '{count} storage entries': '{count} 条本地存储',
+  'All sites ({count})': '全部网站 ({count})',
+  'This site ({host})': '当前网站 ({host})',
+  'Filter sites…': '筛选网站…',
+  storage: '含存储',
+  'Keep session logins after app restart': '重启应用后保持会话登录',
+  'Reading {name}…': '正在读取 {name}…',
+  'If {name} or your system asks for permission, click Allow.': '如果 {name} 或系统弹出权限提示，请点「允许」。',
+  'Imported storage for {count} sites': '已导入 {count} 个网站的本地存储',
+  '{count} sites storage': '{count} 个网站本地存储',
+  'page reloaded': '页面已刷新',
   '{count}': '{count} 个',
 
   // Bot settings
@@ -516,6 +579,7 @@ const ZH = {
   'Applies from the next message.': '从下一条消息开始生效。',
   Profile: '资料',
   Label: '标签',
+  'Add a label': '添加标签',
   'Optional. Shown under the name.': '可选，显示在名字下方。',
   'Research, admin…': '研究、行政…',
   'What this Bot does': '这个 Bot 做什么',
@@ -588,6 +652,9 @@ const ZH = {
   'Model for {name}': '{name} 的模型',
   'No models are set up in DeepSeek Harness yet.': 'DeepSeek Harness 里还没有设置模型。',
   'Models and providers…': '模型和服务商…',
+  'Search models': '搜索模型',
+  'Search models…': '搜索模型…',
+  'No matching models.': '没有匹配的模型。',
   Models: '模型',
   'Harness default': 'Harness 默认',
   Saving: '保存中',
@@ -625,7 +692,22 @@ const ZH = {
   'Bubble width': '气泡宽度',
   'Text width': '正文宽度',
   'Show thinking': '显示思考过程',
+  'Expand work steps': '展开工作步骤',
+  'Collapse work steps': '折叠工作步骤',
+  'Work steps · {count}': '工作步骤 · {count} 步',
   'Enter sends message': '回车发送消息',
+  'Background work': '后台工作',
+  'Background commands after (seconds)': '命令转后台（秒）',
+  'Main Bot priority': '主 Bot 插队',
+  'Allow Main Bot messages to jump the queue': '允许主 Bot 消息插队',
+  'When on, every Main Bot knows this is available and can choose per message whether to jump ahead of other Bots and scheduled tasks, right after your own messages.': '开启后，所有主 Bot 会知晓该能力，并可在每次发信时自主选择是否插队（排在普通同事与定时任务之前，仅次于你的直接消息）。',
+  'Account slot': '槽位',
+  'Empty slot': '未存入',
+  'Active slot': '当前',
+  'Save current': '存入当前',
+  '429 cooldown': '429 冷却中',
+  'Dual-account zero-injury hot-swap & 429 auto-failover ready.': '双账号无伤热切与 429 自动无感容灾已就绪。',
+  'Sign in to your second AGY account via "agy acp --login" and save it to Slot B to enable 1-click hot-swap & 429 auto-failover.': '在终端执行 agy acp --login 登录第 2 个 AGY 账号后点击「存入当前」写入槽位 B，即可启用一键热切与 429 自动容灾。',
   'Bring up related memory': '自动带上相关记忆',
   'Group memory size': '群记忆容量',
   'Bot memory size': 'Bot 记忆容量',
@@ -685,13 +767,141 @@ const ZH = {
   'Back to Bots': '返回 Bot 列表',
   'Close settings': '关闭设置',
 
+  // DeepSeek services
+  'DeepSeek services': 'DeepSeek 服务',
+  // Settings navigation & walkthrough
+  Guide: '引导',
+  'Settings guide': '设置引导',
+  Next: '下一步',
+  Team: '团队',
+  Tools: '工具',
+  Providers: '服务商',
+  Basics: '基础',
+  Advanced: '高级',
+  Motion: '动效',
+  'Allow action': '允许操作',
+  'Phone online': '手机已在线',
+  'Search settings': '搜索设置',
+  'No matching settings': '没有匹配的设置',
+  'Show QR code': '显示二维码',
+  'Turn on & pair': '开启并配对',
+  'Waiting for connection…': '等待连接…',
+  'Select Bots': '选择 Bot',
+  'Pick the default model new Bots start with.': '为新建的 Bot 指定默认模型。',
+  'Click the folder menu to change the default team workspace.': '点文件夹菜单，切换 Bot 默认干活的总工作区。',
+  'Click here to expand memory limits and background timeouts.': '点这里展开记忆上限和后台命令超时设置。',
+  'Click a preview card to switch the visual theme.': '点击预览卡片即可切换界面主题。',
+  'Pick a preset color or click the last swatch for a custom color.': '选一个预设强调色，或点最后一个色块自定义。',
+  'Switch between Bubble and Flat layout, or adjust width below.': '切换气泡/平铺排版，并在下方调节宽度。',
+  'Tune interface motion and Bot animation intensity here.': '在这里调节界面动效和 Bot 动画幅度。',
+  'Click any provider row to expand it and enter your API key.': '点击任意服务商展开面板，填入 API 密钥并保存。',
+  'Click here to add a custom OpenAI, Anthropic, or Gemini endpoint.': '点这里接入自定义的 OpenAI、Anthropic 或 Gemini 接口。',
+  'Click here to tune context windows, thinking levels, and model order.': '点这里调整上下文长度、思考档位和模型排序。',
+  'Check the Bots whose model you want to switch together.': '勾选需要批量切换模型的 Bot。',
+  'Click "Select all" or pick a model here to apply it in one click.': '点「全选」或在这里选一个模型，一键应用到已选 Bot。',
+  'Click "Refresh" to scan local CLIs, or "Sign in" to copy the login command.': '点「刷新」扫描本机 CLI，未登录时点「登录」复制登录命令。',
+  'Click "+ Add agent" to register an ACP-compatible command.': '点「添加代理」，通过命令接入自定义 ACP 代理。',
+  'Confirm the API key is ready, or click "Manage models" to set it up.': '先确认密钥已就绪，未配置时点「管理模型」填入。',
+  'Turn on this switch to read images and documents with DeepSeek.': '打开开关，用 DeepSeek 识别图片和文档文字。',
+  'Switch to DeepSeek here for voice replies, or enable dictation below.': '在这里切到 DeepSeek 朗读回复，或在下方开启语音听写。',
+  'Pick your primary Main Bot from this dropdown.': '在这里指定主 Bot，它会固定在侧栏顶部。',
+  'Click "+ New Bot" to create a new team member.': '点「新建 Bot」创建新成员。',
+  'Click any Bot row to edit its role, model, folder, and permissions.': '点击任意 Bot 进入详情，配置角色、模型、文件夹和权限。',
+  'Click "+ Create group chat" to put multiple Bots in one room.': '点「新建群聊」把多个 Bot 拉进同一个群。',
+  'Click a group row to change its members, admin, or shared folder.': '点击已有群聊可调整成员、管理员和群文件夹。',
+  'Click "+ New task" to pick a Bot, schedule, and prompt.': '点「新建任务」，选好执行 Bot、时间和提示词即可自动运行。',
+  'Search an app here, or click "+ Custom" to add your own MCP server.': '在这里搜索应用，或点「自定义」添加自己的 MCP 服务。',
+  'Click "Connect" on any card to sign in or paste credentials.': '点任意卡片右侧的「连接」，按提示授权或填写密钥。',
+  'Click a platform below and follow its steps to bind a Bot.': '选一个聊天平台点击「连接」，按步骤填好凭证并绑定 Bot。',
+  'Click "Turn on & pair" to show a one-time QR code, then scan it on your phone.': '点「开启并配对」生成一次性二维码，用手机端扫码即可连上。',
+  'Click "Edit" here only if you host your own relay server.': '只有自建中继服务器时，才需要点这里修改地址。',
+  'Turn on this switch so other local agents can reach your Bots.': '打开开关，允许本机其他代理访问你的 Bot 团队。',
+  'Enter a client name, click "Create token", then pick allowed Bots below.': '填客户端名称点「生成令牌」，再在下方勾选允许访问的 Bot。',
+  'Turn on this switch and grant system permissions when prompted.': '打开开关，按提示授予辅助功能和录屏权限。',
+  'Pick how each Bot may control the computer from its dropdown.': '在这里为每个 Bot 单独设置电脑操控级别。',
+  'Click "+ Allow action" to pre-approve posting, uploads, downloads, or deletes.': '点「允许操作」为指定 Bot 预先放行发帖、上传、下载或删除。',
+  'Click "+ Add capability" to add a shared MCP server, skill, or pack.': '点「添加能力」创建共享 MCP、技能或能力包，再在 Bot 设置中启用。',
+  'Click here to protect saved keys on disk with a passphrase.': '点这里设置口令，对本地保存的密钥开启静态加密。',
+  'Click "+ Add a key" to save a key and choose which Bots can use it.': '点「添加密钥」手动录入密钥，并选择哪些 Bot 可以使用。',
+  'Switch time ranges here or pick custom dates from the calendar.': '在这里切换时间范围，或点日历选择自定义日期。',
+  'Type a keyword here to jump straight to any setting.': '在这里输入关键词，直接跳到任意设置项。',
+  'Click a provider to enter your API key, or click "+ Add a provider".': '点服务商填入 API 密钥，或点右上角「添加服务商」。',
+  'Select Bots below and pick a model here to switch them together.': '在下方勾选 Bot，再在这里选模型即可一键切换。',
+  'Click "+ New Bot" to add a member, or click any Bot row to edit it.': '点「新建 Bot」添加成员，点下方列表项可单独调整。',
+  'Use the tabs above for connectors or IM, or click here to pair your phone.': '上方标签可切换连接器或 IM，点这里直接扫码连手机。',
+  'Pick a theme, accent color, and layout here. Replay this guide anytime in About DS Bot.': '在这里切换主题、强调色和排版；随时可在「关于 DS Bot」重开引导。',
+  'DeepSeek API': 'DeepSeek API',
+  'DeepSeek Web Search API': 'DeepSeek 联网搜索 API',
+  'Find it in Plugins → Web search.': '在 插件 → 网页搜索 里设置。',
+  'Image and document reading': '图片与文档识别',
+  'Use DeepSeek to read images and documents': '用 DeepSeek 识别图片和文档',
+  'Bots upload selected files to DeepSeek for text recognition; local Office editing is unchanged.': 'Bot 会把选中的文件上传给 DeepSeek 做文字识别；本地 Office 编辑流程不变。',
+  'Text to speech': '文字转语音',
+  'Read replies aloud': '朗读回复',
+  System: '系统',
+  Voice: '声音',
+  'Speech recognition': '语音识别',
+  'Dictation provider': '听写提供方',
+  'Use DeepSeek for dictation': '用 DeepSeek 听写',
+  'In use': '使用中',
+
+  // Phone
+  Phone: '手机',
+  'Off. Phones cannot reach this computer.': '已关闭。手机连不上这台电脑。',
+  'On. Paired phones can use DS Bot here.': '已开启。配对过的手机可以用这台电脑上的 DS Bot。',
+  'Cannot reach the Server. Trying again…': '连不上服务器，正在重试…',
+  'Phone access': '手机访问',
+  'MCP access': 'MCP 访问',
+  'Off. Other agents cannot reach DS Bot.': '已关闭。其他智能体无法访问 DS Bot。',
+  'On. Agents with a token can reach DS Bot at {url}': '已开启。有令牌的智能体可通过 {url} 访问 DS Bot',
+  'Port': '端口',
+  'Only programs on this computer can connect.': '只有本机上的程序可以连接。',
+  'Add a client': '添加客户端',
+  'Each agent gets its own token. It can read chats, send messages and wait for replies; approvals, questions, settings and secrets stay here.': '每个智能体有自己的令牌，可以读对话、发消息、等回复；审批、提问、设置和密钥都留在这里处理。',
+  'Create token': '生成令牌',
+  'Copy the token for {name} now. It is shown once.': '现在复制 {name} 的令牌，它只显示这一次。',
+  'Clients that start a command use: {command}': '需要启动命令的客户端使用：{command}',
+  'Clients': '客户端',
+  'No clients yet': '还没有客户端',
+  'Last used {date}': '上次使用：{date}',
+  'Can reach: {names}': '可访问：{names}',
+  'nothing yet': '暂无',
+  'Beta': '测试版',
+  'Phone app': '手机 App',
+  'Android beta': 'Android 测试版',
+  Server: '服务器',
+  'The Server forwards encrypted messages. Browser access also trusts the page it serves.': '服务器转发加密消息。浏览器访问还需要信任服务器提供的网页。',
+  'The browser runs the page the Server sends. Only use a Server you trust.': '浏览器运行服务器发来的网页。请只使用你信任的服务器。',
+  'Pair a phone': '配对手机',
+  'Scan this code with the DS Bot app on your phone.': '用手机上的 DS Bot App 扫这个码。',
+  'The code works once. It stops working in {count} min.': '这个码只能用一次，{count} 分钟后失效。',
+  'Show a QR code': '显示二维码',
+  'Open in a browser': '在浏览器中打开',
+  'Web browser': '网页浏览器',
+  'Copy browser link': '复制浏览器链接',
+  'Clipboard is not available': '剪贴板不可用',
+  'Your phone scans it once. After that it connects by itself.': '手机扫一次就行，以后会自动连接。',
+  'Turn on phone access first': '请先打开手机访问',
+  Phones: '手机',
+  'No phones yet': '还没有配对的手机',
+  'Paired on {date}': '{date} 配对',
+
   // Context menu
   Unpin: '取消置顶',
   Pin: '置顶',
   Pinned: '已置顶',
   'Mark as Unread': '标为未读',
+  'Mute notifications': '静音通知',
+  'Unmute notifications': '取消静音',
+  Notifications: '通知',
+  'Tell me when a Bot answers while I am looking elsewhere.': 'Bot 在你没看着时回复，提醒我。',
+  'System notifications are turned off for DS Bot. Unread marks still show them.': 'DS Bot 的系统通知已被关闭，仍会用未读标记提示。',
   'Rename Bot': '重命名 Bot',
   'Group settings': '群设置',
+  'Shared to-do': '共享待办',
+  '{count} open': '{count} 项未完成',
+  'No shared to-dos yet. Ask a Bot in this group to add one.': '还没有共享待办。让群里的一个 Bot 加一条。',
+  'Clear completed': '清除已完成',
   'Rename group': '重命名群聊',
   'Copy conversation ID': '复制对话 ID',
   'Hide from sidebar': '从侧栏隐藏',
@@ -703,6 +913,7 @@ const ZH = {
   'New session': '新会话',
   Archive: '归档',
   'Session actions': '会话操作',
+  Plugins: '插件',
   'Plain dsh session': '原生 dsh 会话',
   'just now': '刚刚',
   '{n} min': '{n} 分钟',
@@ -739,6 +950,19 @@ const ZH = {
   'No results': '没有结果',
   'Try a Bot name or words from a message': '试试 Bot 名字或消息里的词',
 
+  // Group history search
+  'Search this group': '搜索这个群',
+  'Search this group’s messages': '搜索这个群的消息',
+  'Search messages in {name}': '在 {name} 里搜索消息',
+  'Type at least two characters': '至少输入两个字',
+  'No messages found': '没有找到消息',
+  'Try a different word': '换个词试试',
+  'Searching…': '搜索中…',
+  'Back to results': '返回结果',
+  'Around this message': '这条消息的前后',
+  '1 match': '1 条结果',
+  '{count} matches': '{count} 条结果',
+
   // Bot exchange
   'Bot exchange': 'Bot 间对话',
   'Bot exchange transcript': 'Bot 间对话记录',
@@ -747,11 +971,19 @@ const ZH = {
   'Show all · {count} characters': '显示全部 · {count} 字',
   'Showing the first {count} characters': '只显示前 {count} 字',
   'Only the start of this message is kept here': '这里只保留了这条消息的开头',
+  'Start of reply': '回复开头',
+  'Back to the start of this reply': '回到这条回复的开头',
+  Contents: '目录',
+  'Sections in this reply': '这条回复的目录',
+  'Sections in this reply: {section}': '这条回复的目录：{section}',
 
   // Time and usage
   'Today {time}': '今天 {time}',
   'Yesterday {time}': '昨天 {time}',
   'Ran for {duration}': '本次用时 {duration}',
+  "No background work detected": "未检测到后台任务",
+  "DS Bot has no recorded tool call or active background task for this reply.": "DS Bot 未记录到这条回复的工具调用或正在运行的后台任务。",
+  'File not found: {path}': '文件不存在：{path}',
   '{tokens} tok · Cache hit {hit}%': '{tokens} tok · 缓存命中 {hit}%',
   '1 turn': '1 轮',
   '{count} turns': '{count} 轮',
@@ -761,6 +993,12 @@ const ZH = {
   '{used} of {total} tokens of context in use': '上下文已用 {used} / {total} tokens',
 
   // Transcript
+  Annotate: '批注',
+  'Annotate quote': '批注引用',
+  Annotation: '批注',
+  'Add an annotation…': '写下批注…',
+  'Add quote and annotation to the composer · Enter': '将引用和批注添加到输入框 · Enter',
+  'Send quote and annotation · Ctrl+Enter': '发送引用和批注 · Ctrl+Enter',
   Footnotes: '脚注',
   'Remove reaction {emoji}': '移除表情 {emoji}',
   'Add reaction': '添加表情',
@@ -779,6 +1017,7 @@ const ZH = {
   '{count} images': '{count} 张图片',
   'Replies from': '群聊回复：',
   'Reply from': '收到回复：',
+  'Replied to': '已回复：',
   'Message from': '收到消息：',
   'Stopped by': '叫停者：',
   '{count} messages with': '{count} 条消息，来自',
@@ -837,7 +1076,7 @@ const ZH = {
   'A Bot': '一个 Bot',
   '{name} is waiting for your approval': '{name} 等你批准',
   '{first} and {second} are waiting for your approval': '{first}、{second} 等你批准',
-  '{first}, {second} and {count} more are waiting for your approval': '{first}、{second} 等 {total} 个等你批准',
+  '{first}, {second} and {count} more are waiting for your approval': '{first}、{second} 等 {count} 个等你批准',
   'Waiting for your approval': '等你批准',
   'in its own chat': '在自己的对话里',
   'Stop all work in this group': '停止本群的所有工作',
@@ -947,6 +1186,7 @@ const ZH = {
   'At least {count} characters.': '至少 {count} 个字符。',
   'Replace value': '替换值',
   'Saving…': '保存中…',
+  'Could not save this file': '保存这个文件失败',
   Save: '保存',
   'Allowing…': '允许中…',
   Allow: '允许',
@@ -981,6 +1221,21 @@ const ZH = {
   ' in their shell, and every value is replaced by ': ' 使用，而且发给模型之前，每个值都会被替换成 ',
   ' before anything goes to a model.': '。',
   'Secrets · {count}': '密钥 · {count}',
+  'Encryption at rest': '静态加密',
+  'Keys are stored in a file only this user can read, but the values are not encrypted.': '密钥存在只有该用户能读的文件里，但值没有加密。',
+  'Encrypt keys at rest': '加密存储密钥',
+  'Passphrase (at least 8 characters)': '口令（至少 8 个字符）',
+  'Repeat the passphrase': '再输一次口令',
+  'The passphrases do not match.': '两次输入的口令不一致。',
+  'Turn on encryption': '开启加密',
+  'Keys are stored encrypted. They stay decrypted in memory while DS Bot runs.': '密钥加密存放；DS Bot 运行期间解密后的值只在内存里。',
+  'Turn off encryption': '关闭加密',
+  'Secrets are locked': '密钥已锁定',
+  'Passphrase': '口令',
+  'Unlock': '解锁',
+  'The passphrase file named by DS_BOT_SECRETS_PASSPHRASE_FILE could not be read.': 'DS_BOT_SECRETS_PASSPHRASE_FILE 指向的口令文件读不到。',
+  'The passphrase in the environment or the passphrase file did not unlock the secrets.': '环境变量或口令文件里的口令解不开密钥。',
+  'No passphrase was found at startup. Enter it here, or set DS_BOT_SECRETS_PASSPHRASE_FILE for unattended starts.': '启动时没有找到口令。在这里输入，或为无人值守启动设置 DS_BOT_SECRETS_PASSPHRASE_FILE。',
   'No keys yet. When a Bot needs one, it shows a card in its chat.': '还没有密钥。Bot 需要时，会在对话里弹出一张卡片。',
   'Add a key': '添加密钥',
 
@@ -1039,6 +1294,12 @@ const ZH = {
   'Removed: {text}': '已删除：{text}',
   'Removed from team memory: {text}': '已从团队记忆删除：{text}',
   'Not changed: {text} ({reason})': '没有改动：{text}（{reason}）',
+  '{count} files changed': '{count} 个文件改动',
+  '{count} file changed': '{count} 个文件改动',
+  'File': '文件',
+  'Review these changes': '打开这次改动审查',
+  'These changes are no longer available': '这些改动已经不可用：会话已归档或改动已被重置',
+  'This window cannot open the change review': '当前窗口无法打开改动审查',
   'Saving to memory': '正在记下',
   'Updating memory': '正在更新记忆',
   'Checking memory': '正在查看记忆',
@@ -1056,12 +1317,9 @@ const ZH = {
   "Memory updated. Open {name}'s memory": '记忆已更新，打开 {name} 的记忆',
 
   // Browser
-  'Close browser': '关闭浏览器',
   'Open browser': '打开浏览器',
   "{name}'s browser": '{name} 的浏览器',
   'Resize panel': '调整面板宽度',
-  '{name} read this page': '{name} 读了这个页面',
-  "{name}'s browser. {name} can read the page shown here.": '{name} 的浏览器。{name} 能读取这里显示的页面。',
   Back: '后退',
   Forward: '前进',
   Stop: '停止',
@@ -1103,6 +1361,8 @@ const ZH = {
   'Downloading the speech model… {pct}%': '正在下载语音模型… {pct}%',
   "Couldn't prepare voice input": '语音输入准备失败',
   'That was too long to recognize': '这段太长了，识别不了',
+  "Couldn't read the reply": '回复朗读失败',
+  "Couldn't reach the speech service": '语音识别服务不可用',
 
   // Usage page
   '24 hours': '24 小时',
@@ -1132,6 +1392,22 @@ const ZH = {
   'Ask about the work so far': '问问目前做到哪了',
   'Answering…': '正在回答…',
   Cancelled: '已取消',
+  // The group task board
+  Tasks: '任务',
+  'In progress': '进行中',
+  'Awaiting review': '待审',
+  Blocked: '阻塞',
+  'Stopped by the user': '用户停止',
+  'Not updated after a restart': '重启后未更新',
+  'Its model call failed ({code})': '模型调用失败（{code}）',
+  'Add a note': '补一句',
+  'Cancel task': '取消任务',
+  'Click again to cancel': '再点一次取消',
+  'History ({count})': '历史（{count}）',
+  'Hide history': '收起历史',
+  'No task is running in this group.': '这个群还没有进行中的任务。',
+  'What should change?': '要补什么？',
+  'Note: {text}': '备注：{text}',
   'Answered from progress so far; nothing was run': '基于目前已有进展的回答，没有执行任何操作',
   'Could not answer.': '没能答上。',
   'Cancel this side question': '取消这次旁路提问',
@@ -1240,6 +1516,11 @@ const ZH = {
   'Settings → Feedback has the details.': '详情见 设置 → 反馈。',
   'Could not reach DSH. Check that it is still running.': '连不上 DSH，请确认它还在运行。',
   '{name} stopped: {reason}. Switch its model or ask it to go on.': '{name} 停下了：{reason}。换个模型，或让它继续。',
+  "{name}'s background helper did not finish: {reason}. Ask it to go on if it still matters.": "{name} 的后台子代理没做完：{reason}。如果还需要，让它继续。",
+  'Run failed': '运行出错',
+  'Reached the output limit': '达到输出上限',
+  'Stopped before finishing': '未完成即停止',
+  'Declined the task': '拒绝了任务',
   'Unknown error': '未知错误',
   'The model has no API key': '模型还没有 API Key',
   'The API key is not in the right format': 'API Key 格式不对',
@@ -1254,13 +1535,23 @@ const ZH = {
   'The model service failed': '模型服务出错',
   'The model took too long to answer': '模型响应超时',
   'Could not reach the model service': '连不上模型服务',
+  "The conversation could not be compacted for the model switch": "切换模型时无法压缩对话",
   'Its group conversation could not open': '它的群聊会话打不开',
   'Its group conversation could not open, so it starts a new one next time': '它的群聊会话打不开，下次会换一个新的',
+  // A long paste, folded into a card
+  'Pasted text · {count} characters': '粘贴的文本 · {count} 字',
+  'Put back': '放回',
+  'Put back into the box': '放回输入框',
+  'Remove pasted text': '删除粘贴的文本',
   // The composer's +
+  // A Session that is still landing
+  'Opening…': '正在打开…',
+  'Still opening…': '还在打开…',
   'Add files': '添加文件',
   'Reference a chat': '引用对话',
   'Chat with {name}': '与 {name} 的对话',
   'Scheduled task': '定时任务',
+  'Open the scheduled tasks of this chat': '打开这个会话的定时任务',
   'Send to': '发给',
   'Scheduled task: {text}': '定时任务：{text}',
   // New group chats
@@ -1291,6 +1582,9 @@ const ZH = {
   'in {name}': '在 {name}',
   'Click again to delete': '再点一次删除',
   'Delete task': '删除任务',
+  'The files attached to this draft could not be put back.': '没发出去的消息里附带的文件没能放回来。',
+  'Pause task': '暂停任务',
+  'Resume task': '恢复任务',
   Once: '一次',
   'Every week': '每周',
   Repeat: '重复',
@@ -1325,6 +1619,9 @@ const ZH = {
   'Repeat every 1 minute to 7 days': '重复间隔要在 1 分钟到 7 天之间',
   'Pick when it runs': '选择什么时候运行',
   'No such task': '没有这个任务',
+  'This task is due now and can’t be paused.': '这个任务已经到点，不能暂停。',
+  'The task just changed. Try again.': '任务刚被改过，再试一次。',
+  'This task’s chat has ended. Delete the task and make it again.': '这个任务所在的对话已结束。删掉它再建一个。',
   'Working folder': '工作文件夹',
   'Working folder: {folder}': '工作文件夹：{folder}',
   Folder: '文件夹',
@@ -1358,22 +1655,45 @@ const ZH = {
   'Some folders are not shown.': '还有一些文件夹没有显示。',
   'Waiting for sign-in…': '等待登录…',
   'This service needs an app client ID': '该服务需要应用 Client ID',
-  'Open the sign-in page': '打开登录页',
   'Paste the address you land on': '粘贴跳转后的地址',
-  'Or paste the address you land on': '或粘贴跳转后的地址',
   'Finish sign-in': '完成登录',
   'Open {host}': '打开 {host}',
   'Client ID': 'Client ID',
   'Client secret (optional)': 'Client secret(可选)',
+  'In OAuth & Permissions at {app}, add this redirect URL:': '在 {app} 的 OAuth & Permissions 里添加这个重定向地址：',
+  'In the app settings, add this redirect URL:': '在应用设置里添加这个重定向地址：',
+  'Turn on the MCP features and scopes the app needs.': '打开应用需要的 MCP 功能和权限范围。',
+  'Copy the Client ID and Client Secret here.': '再把 Client ID 和 Client Secret 填到这里。',
+  'Open app settings': '打开应用设置',
   'Continue': '继续',
   '{name} key': '{name} 密钥',
   '{name} token': '{name} 令牌',
   'Get a key': '获取密钥',
   'Read-only': '只读',
+  'Waiting for teammate': '等待同伴',
+  'Interrupted': '已中断',
+  'Moved from chat': '来自主对话',
+  'Teammate request': '同伴请求',
+  '{count} background tasks · {waiting} needs approval': '{count} 个后台任务 · {waiting} 项待批准',
+  '{count} background tasks running': '{count} 个后台任务运行中',
+  'Sent to background task': '已发给后台任务',
+  'Background tasks': '后台任务',
+  'Active': '进行中',
+  'Completed': '已完成',
+  'Previous item': '上一项',
+  'Next item': '下一项',
+  'Open read-only transcript': '查看只读记录',
+  'Inspect progress without switching the current chat': '查看进度，不切换当前对话',
+  'View details': '查看详情',
+  'Sending to {title}': '发送给「{title}」',
+  'Send follow-up or guidance…': '补充说明或继续指导…',
+  'Hide steps': '隐藏步骤',
+  'Show steps': '显示步骤',
+  'Current chat': '当前对话',
+  'Earlier & parallel sessions': '更早与并行段',
   '{count} tools': '{count} 个工具',
   'Mailbox': '邮箱',
   'Email address': '邮箱地址',
-  'App password / authorization code': '应用密码 / 授权码',
   'Catalog': '目录',
   'App password': '应用专用密码',
   'Authorization code': '授权码',
@@ -1382,6 +1702,7 @@ const ZH = {
   'Finish signing in in your browser.': '在浏览器里完成登录。',
   'Open again': '重新打开',
   'Did not come back here?': '登录后没有回到这里？',
+  'Copied to clipboard': '已复制到剪贴板',
   'Paste the code on {host} and authorize.': '在 {host} 粘贴这个码并授权。',
   'Add another': '再添加一个',
   'QQ, 163, 126, Gmail, iCloud, and other IMAP mail': 'QQ、163、126、Gmail、iCloud 等 IMAP 邮箱',
@@ -1451,13 +1772,7 @@ const ZH = {
   'IMAP host': 'IMAP 服务器',
   'SMTP host': 'SMTP 服务器',
   'Sign in with Google': '使用 Google 登录',
-  'Add account': '添加账户',
-  'Add an account': '添加账户',
-  'No mail accounts yet': '还没有邮箱账户',
   'Verifying…': '正在验证…',
-  'Open the Google sign-in page': '打开 Google 登录页',
-  'Add an address': '添加地址',
-  'Add a command': '添加命令',
   'Import from other apps': '从其他应用导入',
   'Server address': '服务器地址',
   'Command, e.g. npx -y some-mcp': '命令,例如 npx -y some-mcp',
@@ -1473,7 +1788,6 @@ const ZH = {
   'Commerce': '商务',
   'No connectors connected': '未连接任何连接器',
   '{bot} needs {name}': '{bot} 需要 {name}',
-  '{bot} wants to send an email': '{bot} 想发送一封邮件',
   'Mail': '邮件',
   'Subject': '主题',
   'Write a message…': '写邮件正文…',
@@ -1491,6 +1805,175 @@ const ZH = {
   'Sent': '已发送',
   'Failed': '失败',
 
+  "Bot models": "Bot 模型",
+  "Change several Bots": "批量更换 Bot 模型",
+  "{selected} of {total} selected": "已选 {selected} / {total}",
+  "Bots on a local agent keep their own model.": "跑在本地 Agent 上的 Bot 保持自己的模型。",
+  "Select all": "全选",
+  "Changing…": "正在更换…",
+  "Selected Bots": "选中的 Bot",
+  "{model} (not available)": "{model}（当前不可用）",
+  "Changed": "已更换",
+  "Already on this model": "已在使用此模型",
+  "Skipped: runs on a local agent": "已跳过：跑在本地 Agent 上",
+  "Skipped: not available now": "已跳过：当前不可用",
+  "Could not change: {error}": "更换失败：{error}",
+  "Changed {count} of {total} Bots.": "已更换 {count} / {total} 个 Bot。",
+  "Select {name}": "选择 {name}",
+  "Change it in the Bot's settings.": "在 Bot 自己的设置里更换。",
+  "Already on this model: {count}": "已在使用此模型：{count} 个",
+  "Skipped: {count}": "已跳过：{count} 个",
+  "Failed: {count}": "失败：{count} 个",
+  "{count} skipped": "跳过 {count} 个",
+  "No model picked yet": "还没有选模型",
+  "Running": "运行中",
+  // Settings overview, search, and anchors
+  "Add a model provider": "添加模型服务商",
+  "Engine": "引擎",
+  "Last 7 days": "近 7 天",
+  "Local {count}": "本地 {count}",
+  "Needs your attention": "需要处理",
+  "On this page": "本页",
+  "Overview": "概览",
+  "Secrets {count}": "密钥 {count}",
+  "Set up": "去设置",
+  "Plan a three-day trip to Kyoto.": "帮我规划一个三天的京都行程。",
+  "Switch Bots to {model}…": "把 Bot 换成 {model}…",
+  "Switch {names} to {model}?": "把 {names} 换成 {model}？",
+  "Thought for a few seconds": "思考了几秒",
+  "Day one: the eastern temples. Day two: Arashiyama. Day three: Nishiki Market and a quiet tea house.": "第一天：东山的寺院。第二天：岚山。第三天：锦市场，再找一家安静的茶屋。",
+  "Today {count}": "今天 {count}",
+  "Used by {names}": "{names} 在用",
+  "active": "个在跑",
+  "capabilities": "项能力",
+  "connected": "已连接",
+  "models": "个模型",
+  "{provider} needs an API key": "{provider} 需要 API key",
+  "Click here to search any setting, Bot, or model.": "点这里搜索设置项、Bot 或模型。",
+  "Could not read the local model list. CLI default is still available.": "未能读取本地模型列表。仍可选择 CLI 默认模型。",
+  "The model took too long to answer.": "模型回复超时。",
+  "Final reply unavailable. Review the recorded tool results and verify any changes before continuing.": "未收到最终回复。请核对已记录的工具结果，确认文件或外部操作是否生效，再决定如何继续。",
+  "Recorded tool results": "已记录的工具结果",
+  "Read result recorded": "已记录读取结果",
+  "Tool result recorded": "已记录工具结果",
+  "Tool error recorded; effect unverified": "已记录工具错误，操作效果待核",
+  "No tool result recorded; effect unverified": "没有工具结果记录，操作效果待核",
+  "Cancelled before the tool ran": "工具执行前已取消",
+  "Earlier work requires recovery review. Check its recorded result before continuing.": "之前的任务需要恢复核查，请先确认已记录的执行结果。",
+  "The app closed while approval for request #{seq} was pending. The approval was cancelled.": "应用关闭时，原请求 #{seq} 的待处理审批已取消。",
+  "Cancel old task": "取消旧任务",
+  "Old task cancelled. Recorded results are kept.": "旧任务已取消，已记录的执行结果仍保留。",
+  "Could not cancel this old task. It may be busy or already changed.": "暂时无法取消该旧任务，任务可能正在运行或状态已变化。",
+  "Messages queued; they will continue after switching": "消息已排队，切换完成后会自动接续",
+  "{effort} unavailable": "{effort} 不可用",
+  "Saved thinking level {effort} is unavailable. The model default applies.": "已保存的思考强度 {effort} 当前不可用。模型将使用默认设置。",
+  "Review scheduled follow-up #{seq}": "核查定时续件 #{seq}",
+  "Review scheduled follow-up": "核查定时续件",
+  "Review scheduled follow-ups": "核查定时续件",
+  "Loading review…": "正在读取核查详情…",
+  "Couldn’t load review · Retry": "未能读取核查详情 · 重试",
+  "Original request #{seq} · turn {turn}": "原请求 #{seq} · 回合 {turn}",
+  "Old turn status: {status}": "旧回合状态：{status}",
+  "Call #{seq}": "调用 #{seq}",
+  "Error result #{seq}": "错误结果 #{seq}",
+  "Result #{seq}": "结果 #{seq}",
+  "No result recorded": "无已记录结果",
+  "No tool calls recorded": "无已记录工具调用",
+  "No scheduled follow-ups held for review": "没有待核查的定时续件",
+  "Original message ID: {id}": "原消息 ID：{id}",
+  "{count} peer receipt turns from": "{count} 个同事收件回合，来自",
+  "{count} turns ended · open a name to see the exchange": "已有 {count} 个回合结束 · 点姓名查看往来",
+  "Received · open a name to see the exchange": "已收件 · 点姓名查看往来",
+  "Each receiving turn counts once. Open a name to see messages sent between these Bots.": "每个收件回合计一次。点击姓名查看双方实际发送的消息。",
+  "Asked to verify peer-message routing": "已要求核对消息投递并补正",
+  "Messaging": "正在发消息给",
+  "Not sent to": "未发出消息给",
+  "Queued for": "消息已排队给",
+  "Called in group": "已在群内呼叫",
+  "Not sent again to": "未重复发消息给",
+  "Message status unknown for": "消息送达待核实",
+  "Schedule ended": "排程已结束",
+  "Run history": "执行记录",
+  "Refresh history": "刷新记录",
+  "Load older runs": "加载更早的记录",
+  "No run receipts saved yet.": "目前没有保存的执行回执。",
+  "Run history is unavailable.": "执行记录不可用。",
+  "Run history could not be loaded.": "执行记录读取失败。",
+  "Invalid task history request.": "执行记录请求无效。",
+  "Task history changed. Refresh to start again.": "执行记录已变更，请刷新后继续。",
+  "Some run receipts are unavailable.": "部分执行回执不可用。",
+  "Some older runs have been archived or removed.": "部分早期执行记录已归档或清理。",
+  "This run has no turn evidence.": "此回执缺少回合证据。",
+  "The source events could not be read.": "源会话事件读取失败。",
+  "The source event history is partial.": "源会话只保留了部分事件。",
+  "Turn completed": "回合已完成",
+  "Turn failed": "回合失败",
+  "Turn blocked": "回合受阻",
+  "Turn interrupted": "回合中断",
+  "Turn canceled": "回合已取消",
+  "Turn yielded": "回合已让出",
+  "Run still in progress": "执行中",
+  "Waiting to enter a turn": "等待进入回合",
+  "Turn result unknown": "回合结果未知",
+  "Run has no final turn result": "尚无最终回合结果",
+  "Business outcome verified": "业务结果已核实",
+  "Business outcome unverified": "业务结果未核实",
+  "Shared batch turn": "同批次共用回合",
+  "Scheduled for {time}": "计划于 {time}",
+  "Delivered {time}": "已于 {time} 投递",
+  "Hop {number}": "第 {number} 跳",
+  "Turn {number}": "回合 {number}",
+  "Started at event {seq}": "进入事件 {seq}",
+  "Claimed at event {seq}": "领取事件 {seq}",
+  "Ended at event {seq}": "终态事件 {seq}",
+  "Canceled at event {seq}": "取消事件 {seq}",
+  "Events checked through {seq}": "已核对至事件 {seq}",
+  "Source IDs": "来源编号",
+  "Schedule ID": "排程编号",
+  "Occurrence ID": "触发编号",
+  "Source session ID": "源会话编号",
+  "Message ID": "消息编号",
+  "A saved tool proposal requires review": "已保存的工具提议需要核查",
+  "Proposed tools": "提议工具",
+  "Verify MiniMax question replies": "核验 MiniMax 提问回复",
+  "Reads only this Bot’s authorized native question and reply. Off after restart.": "仅读取该 Bot 已授权的原生提问与回复。重启后默认关闭。",
+  "This Bot does not have an authorized dedicated MiniMax profile.": "该 Bot 没有已授权的独立 MiniMax 配置目录。",
+  "Unconfirmed message": "待确认发送的消息",
+  "Unconfirmed messages": "待确认发送的消息",
+  "Discard retry": "丢弃重试",
+  "Only removes this saved retry": "仅移除这条已保存的重试记录",
+  "A saved send needs review": "有已保存的发送记录需要核查",
+  "Original conversation unavailable": "原对话不可用",
+  "Preparing": "准备中",
+  "No result seen": "未见结果",
+  "Canceled before dispatch": "调用前取消",
+  "Error recorded": "已记录错误",
+  "Result recorded": "已记录结果",
+  "Tool": "工具",
+  "Patrol details": "巡检详情",
+  "No body text": "暂无正文",
+  "Patrol record actions": "巡检记录操作",
+  "Patrol tool calls": "巡检工具调用",
+  "Call ID ": "调用 ID ",
+  "Call arguments": "调用参数",
+  "Visible result text": "当前可见的结果文本",
+  "No visible result text": "无可见结果文本",
+  "Background note · {text}": "后台小结 · {text}",
+  "Approval was interrupted; the requested action did not run.": "审批已中断，所请求的操作未执行。",
+  "Review original request #{seq}": "复核原请求 #{seq}",
+  "Completed patrols": "已完成巡检",
+  "Loading history…": "正在读取历史",
+  "Original message ID ": "原消息 ID ",
+  "Entered #{start} · Ended #{end}": "进入 #{start} · 终态 #{end}",
+  "Some patrol history boundaries could not be fully verified": "部分巡检的历史边界无法完整核验",
+  "No completed patrols to review": "暂无可核对的已完成巡检",
+  "Load earlier records": "读取更早记录",
+  "Direct reply allowed: {name}": "同事可直接回我：{name}",
+  "Colleagues reply privately": "同事私回",
+  "Colleague reply audience for this message": "本条同事回复受众",
+  "Colleague replies for this message": "本条同事回复",
+  "Reply privately to Bot": "私回机器人",
+  "Allow {name} to reply to me directly": "允许 {name} 直接回我",
 }
 
 // Host errors stay English, since Bots read them too; they are translated where the
@@ -1541,6 +2024,12 @@ const HOST_ERRORS = [
   [/^(.+) is in or around the folder of (.+), a private Bot, so (.+) cannot work there$/, '$1 在隐私 Bot「$2」的文件夹内或外层，$3 不能在这里工作'],
   [/^(.+) is in or around the folder of (.+), a private Bot, so a group cannot work there$/, '$1 在隐私 Bot「$2」的文件夹内或外层，群聊不能在这里工作'],
   [/^(.+) is in or around the folder of (.+), a private Bot, so it cannot be the team workspace$/, '$1 在隐私 Bot「$2」的文件夹内或外层，不能作为总工作区'],
+  // DeepSeek services: host status reasons, shown where the capability is not ready.
+  [/^The DeepSeek API key \((.+)\) is not set$/, 'DeepSeek API key（$1）还没设置'],
+  [/^This DSH has no speech-to-text service \(voice input is not mounted\)$/, '这个 DSH 没有语音识别服务（语音输入插件未挂载）'],
+  [/^The speech provider is registering$/, '语音识别提供方正在注册'],
+  [/^This DSH has no credential store\.$/, '这个 DSH 没有凭据存储'],
+  [/^DS Bot cannot tell the DeepSeek key from another server's: [\s\S]*$/, 'DS Bot 无法区分 DeepSeek key 和其它服务器的 key，这些服务保持关闭。'],
   // Memory changes the memory panel asked for; the whole message is matched.
   [/^This looks like a key, token, or password[\s\S]*$/, '看起来像密钥、令牌或密码，记忆不会保存这类内容'],
   [/^An entry holds at most (\d+) characters; this one has (\d+)\.[\s\S]*$/, '一条记忆最多 $1 个字符，这条有 $2 个'],
@@ -1551,11 +2040,29 @@ const HOST_ERRORS = [
   [/^No entry in [\s\S]* matches "([\s\S]*)"\.[\s\S]*$/, '找不到「$1」这条记忆'],
   [/^"([\s\S]*)" matches (\d+) entries in [\s\S]*$/, '「$1」对应了 $2 条记忆，请说得更具体'],
   [/^Memory cannot change now: [\s\S]*$/, '现在不能修改记忆：另一个 dsh 正在使用这个 Bot 团队'],
+  [/^Keep a to-do under (\d+) characters\.$/, '待办事项不能超过 $1 个字符。'],
+  [/^The shared to-do list is full \((\d+)\)\. Remove one or clear the completed items\.$/, '共享待办列表已满（$1 条），请先移除一项或清理已完成项。'],
+  [/^The goal of "(.+)" is ([^;]+); ([^ ]+) needs it to be (.+)\.$/, '「$1」的目标当前处于 $2 状态；$3 需要先处于 $4 状态。'],
+  [/^WeChat answered (.+)$/, '微信返回了错误（$1）'],
+  [/^WeChat refused the reply \((.+)\)$/, '微信拒绝了这条回复（$1）'],
+  [/^(Feishu|Slack|QQ|DingTalk|Discord|WeCom) could not open a socket: (.+)$/, '$1 无法建立连接：$2'],
+  [/^WeCom socket failed: (.+)$/, '企业微信连接失败：$1'],
+  [/^The password for (.+) is not saved$/, '还没有保存 $1 的密码'],
+  [/^No capability named (.+)\.$/, '没有叫 $1 的能力。'],
+  [/^(.+) changed since this was proposed$/, '$1 在提出建议后已经改过了'],
+  [/^A skill named (.+) exists now$/, '已经有叫 $1 的技能了'],
+  [/^(.+) is required$/, '请填写 $1'],
+  [/^(.+) must be text$/, '$1 必须是文本'],
 ]
 const HOST_ZH = {
+  'The Server address must start with ws:// or wss://': '服务器地址必须以 ws:// 或 wss:// 开头',
+  'Turn on phone access first': '请先打开手机访问',
+  'This phone is not paired': '这台手机没有配对',
+  'Another dsh has this Bot team open, so phones connect to that one': '另一个 dsh 打开了这个 Bot 团队，手机会连到那一个',
+  'This dsh runs on a Node without WebSocket': '这个 dsh 用的 Node 不支持 WebSocket',
+  'Phones are paired and removed on the computer': '配对和删除手机只能在电脑上做',
   'Request failed': '请求失败',
   'Permissions are not available in this DeepSeek Harness': '这个 DeepSeek Harness 不支持权限设置',
-  'Avatar images must be PNG, JPEG, WebP, or GIF': '头像图片必须是 PNG、JPEG、WebP 或 GIF',
   'Avatar image is too large': '头像图片太大了',
   'A Bot needs a name': 'Bot 需要一个名字',
   'A Bot name cannot contain @, ` or a line break': 'Bot 名字里不能有 @、` 或换行',
@@ -1564,6 +2071,7 @@ const HOST_ZH = {
   'A group chat needs at least two Bots': '群聊至少要两个 Bot',
   'The admin must be a member of the group': '管理员必须是群成员',
   'Unknown group chat': '找不到这个群聊',
+  'Not a member of that group': '这个 Bot 不在这个群聊里',
   'No Bot is left in this group chat': '这个群聊里已经没有 Bot 了',
   'That group chat has been deleted': '这个群聊已经删除了',
   'Hand the admin role to another member instead of leaving the group without one': '请把管理员交给其他成员，不要让群聊没有管理员',
@@ -1602,6 +2110,96 @@ const HOST_ZH = {
   'Nothing to cancel': '没有要取消的内容',
   'Nothing to close': '没有要关闭的内容',
   'DS Bot is still loading this chat.': 'DS Bot 还在加载这个对话。',
+  'This message is no longer kept': '这条消息已经不再保留',
+  'No file named': '没有指定文件',
+  'This file cannot be read here': '这个文件在这里读不了',
+  'That wait is no longer open': '这个等待已经结束了',
+  'Nothing to send': '没有要发送的内容',
+  'This view is no longer open': '这个视图已经关闭了',
+  'This is not a photo DS Bot can send': '这不是 DS Bot 能发送的照片',
+  'A photo did not arrive. Send it again.': '有张照片没传到，请重新发送。',
+  'Nothing to delete': '没有要删除的内容',
+  'Bot browsers are off on this host': '这台主机关闭了 Bot 浏览器',
+  'This Bot has no open browser': '这个 Bot 没有打开的浏览器',
+  'A browser poll needs a clientId': '浏览器轮询缺少 clientId',
+  'This browser is not held': '这个浏览器当前没有在交接中',
+  'This handoff is no longer open': '这次浏览器交接已经结束了',
+  'Avatar images must be PNG, JPEG, WebP, GIF, or SVG': '头像图片必须是 PNG、JPEG、WebP、GIF 或 SVG',
+  'Pick a model before choosing a thinking level': '请先选择模型，再选择思考强度',
+  'Unknown section': '找不到这个分组',
+  'Unknown section color': '未知分组颜色',
+  'Write the to-do first.': '请先写下待办内容。',
+  'That to-do is no longer on the list.': '这条待办已经不在列表里了。',
+  'Write what this group should achieve, in at most 2000 characters.': '请写下这个群要达成的目标，最多 2000 个字符。',
+  'This group has no admin. Set one in the group settings first.': '这个群没有管理员，请先在群设置里指定一位管理员。',
+  'This group already has a goal. Stop it first.': '这个群已经有一个目标了，请先停止它。',
+  'The goal has changed. Look again.': '目标已经变化，请刷新后再试。',
+  'Nothing to do': '没有要做的操作',
+  'Write a note first.': '请先写下备注。',
+  'That task is already finished.': '这个任务已经结束了。',
+  'No such group.': '找不到这个群聊。',
+  'No such task.': '找不到这个任务。',
+  'No open task to cancel.': '没有可取消的进行中任务。',
+  'Sign-in timed out': '登录超时',
+  'The sign-in answer did not match this attempt (state mismatch). Try again.': '登录回调与本次请求不匹配（状态不一致），请重试。',
+  'This connector does not sign in': '这个连接器不需要登录',
+  'This connector has no server address': '这个连接器没有服务器地址',
+  'Connector addresses must start with https://': '连接器地址必须以 https:// 开头',
+  'This service does not publish OAuth sign-in metadata': '这个服务没有公开 OAuth 登录元数据',
+  'Paste a key first': '请先粘贴密钥',
+  'No sign-in is waiting': '当前没有等待中的登录',
+  'Paste the address or the code': '请粘贴回调地址或授权码',
+  'This address is not from this sign-in attempt (state mismatch). Copy the whole address again.': '这个地址不是本次登录返回的（状态不一致），请重新复制完整地址。',
+  'The address has no code': '这个地址里没有授权码',
+  'Enter the client ID': '请输入客户端 ID',
+  'Name the connector': '请填写连接器名称',
+  'Enter an address or a command': '请输入地址或命令',
+  'Only added connectors can be removed': '只能移除自己添加的连接器',
+  'The mail connection closed during verification': '验证期间邮件连接已断开',
+  'Google sign-in is not available in this build': '当前版本不支持 Google 登录',
+  'Enter an email address': '请输入邮箱地址',
+  'Enter the IMAP and SMTP hosts': '请输入 IMAP 和 SMTP 服务器',
+  'No such account': '找不到这个账户',
+  'This card was already answered': '这张卡片已经处理过了',
+  'No Google sign-in is waiting': '当前没有等待中的 Google 登录',
+  'The sign-in answer is not for this attempt': '登录回调不是针对本次请求的',
+  'Google did not say which account this is': 'Google 没有返回这是哪个账户',
+  'This platform is not available yet': '这个平台暂不可用',
+  'Choose a Bot first': '请先选择一个 Bot',
+  'This platform signs in by scanning a code; not available yet': '这个平台需要扫码登录，暂不可用',
+  'No such IM bot': '找不到这个 IM 机器人',
+  'No such platform': '找不到这个平台',
+  'No such chat': '找不到这个聊天',
+  'Choose a Bot or a group': '请选择一个 Bot 或群聊',
+  'This platform has no QR login': '这个平台不支持扫码登录',
+  'Paste the bot token first': '请先粘贴机器人令牌',
+  'Telegram did not say who this token belongs to': 'Telegram 没有返回这个令牌属于哪个机器人',
+  'A webhook or another program uses this bot': '已有 Webhook 或其他程序在使用这个机器人',
+  'This token does not belong to a Discord bot': '这个令牌不属于 Discord 机器人',
+  'Discord gave no usable gateway URL': 'Discord 没有返回可用的网关地址',
+  'These credentials do not belong to a Slack bot': '这些凭据不属于 Slack 机器人',
+  'WeChat answered an unreadable response': '微信返回了无法解析的响应',
+  'WeChat rate limited the request': '微信限制了请求频率',
+  'WeChat refused the token': '微信拒绝了这个令牌',
+  'Use a capability name with lowercase letters, digits, and single hyphens; connector names are reserved.': '能力名称只能用小写字母、数字和单个连字符，不能使用连接器保留名称。',
+  'Arguments must be a list of text values.': '参数必须是文本列表。',
+  'Choose an MCP server, skill, or pack.': '请选择 MCP 服务、技能或套件。',
+  'A capability cannot change its kind. Delete it and save a new one.': '能力不能更改类型，请删除后新建。',
+  'Enter a command for the MCP server.': '请输入 MCP 服务的命令。',
+  'Enter a valid HTTP or HTTPS URL.': '请输入有效的 HTTP 或 HTTPS 地址。',
+  'Only Bots on the team can change capabilities.': '只有团队里的 Bot 可以修改能力。',
+  'Only a Main Bot can change another Bot’s capabilities.': '只有主 Bot 可以修改其他 Bot 的能力。',
+  'This DSH cannot load MCP servers.': '这个 DSH 不能加载 MCP 服务。',
+  'Unknown capability operation.': '未知的能力操作。',
+  'The secrets file is not encrypted.': '密钥文件还没有加密。',
+  'Secrets are already encrypted.': '密钥已经加密了。',
+  'Secrets are not encrypted.': '密钥还没有加密。',
+  'Learning is turned off on this host': '这台主机关闭了学习功能',
+  'AGENTS.md changed since this was proposed': '提出建议后 AGENTS.md 已经改动过了',
+  'The Bot that learned this skill is gone': '学到这个技能的 Bot 已经不在了',
+  'System permissions are not available here': '当前环境不支持系统权限设置',
+  'This host keeps no Bot data folder, so it has no avatar library.': '这台主机没有保存 Bot 数据文件夹，因此没有头像库。',
+  'DS Bot is shutting down': 'DS Bot 正在关闭',
   // Computer use
   'Computer use': '电脑操控',
   'Computer': '电脑',
@@ -1646,11 +2244,69 @@ const HOST_ZH = {
   'Needs your confirmation': '需要你确认',
   'Help needed on the computer': '需要你在电脑上帮忙',
   'You control the computer': '你在操控电脑',
-  'Stop {name}': '停止 {name}',
   '{name} · foreground': '{name} · 前台',
   '{name} waits for the computer': '{name} 等你停手',
 }
 Object.assign(ZH, HOST_ZH)
+
+const ZH_TW = convertDict(ZH)
+const HOST_ERRORS_ZH_TW = convertHostErrors(HOST_ERRORS)
+
+export const LANGUAGES = [
+  { id: 'zh-TW', label: '繁體中文', fallback: 'zh' },
+  { id: 'ja', label: '日本語', fallback: 'en' },
+  { id: 'ko', label: '한국어', fallback: 'en' },
+  { id: 'es', label: 'Español', fallback: 'en' },
+  { id: 'fr', label: 'Français', fallback: 'en' },
+  { id: 'de', label: 'Deutsch', fallback: 'en' },
+]
+
+export const DICTIONARY = {
+  zh: ZH,
+  'zh-TW': ZH_TW,
+  ja: JA,
+  ko: KO,
+  es: ES,
+  fr: FR,
+  de: DE,
+}
+
+const HOST_ERROR_TABLE = {
+  zh: HOST_ERRORS,
+  'zh-TW': HOST_ERRORS_ZH_TW,
+  ja: HOST_ERRORS_JA,
+  ko: HOST_ERRORS_KO,
+  es: HOST_ERRORS_ES,
+  fr: HOST_ERRORS_FR,
+  de: HOST_ERRORS_DE,
+}
+
+const DSH_LOCALE_PACKS = {
+  ja: DSH_JA,
+  ko: DSH_KO,
+  es: ES && DSH_ES,
+  fr: DSH_FR,
+  de: DSH_DE,
+}
+
+const DATE_LOCALES = {
+  zh: 'zh-CN',
+  'zh-TW': 'zh-TW',
+  ja: 'ja-JP',
+  ko: 'ko-KR',
+  es: 'es-ES',
+  fr: 'fr-FR',
+  de: 'de-DE',
+  en: 'en-US',
+}
+
+function resolveLangKey(tag) {
+  const lower = String(tag ?? '').toLowerCase()
+  if (lower === 'zh-tw' || lower === 'zh-hk' || lower === 'zh-mo' || lower.startsWith('zh-hant')) return 'zh-TW'
+  if (lower.startsWith('zh')) return 'zh'
+  const primary = lower.split('-')[0]
+  return Object.hasOwn(DICTIONARY, primary) ? primary : 'en'
+}
 
 const fill = (text, params) => (params
   ? text.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match))
@@ -1664,10 +2320,93 @@ export function installLocale(locale) {
   if (!locale || typeof locale.register !== 'function' || typeof locale.bind !== 'function') return () => {}
   service = locale
   bound = locale.bind(NAMESPACE)
-  const off = locale.register(NAMESPACE, 'zh', ZH)
+  const offs = []
+  const pushOff = (fn) => { if (typeof fn === 'function') offs.push(fn) }
+
+  if (typeof locale.addLanguage === 'function') {
+    const existing = new Set((locale.getLocale?.()?.locales ?? []).map(item => String(item.id).toLowerCase()))
+    for (const def of LANGUAGES) {
+      if (!existing.has(def.id.toLowerCase())) {
+        try { pushOff(locale.addLanguage(def)) } catch { /* already added */ }
+      }
+    }
+  }
+
+  for (const [langId, dict] of Object.entries(DICTIONARY)) {
+    pushOff(locale.register(NAMESPACE, langId, dict))
+  }
+
+  // DS Bot fills locales that other plugins' namespaces lack. Each supplement is tied to
+  // the owner dictionary it was made from, so it leaves when that owner unloads or
+  // re-registers. DSH has no lower-priority registration, so an owner's own locale
+  // registered while the supplement stands still collides with it.
+  const supplements = new Map()
+  const supplementKey = (ns, langId) => `${ns}\0${langId.toLowerCase()}`
+  const dropSupplement = (key) => {
+    const entry = supplements.get(key)
+    if (!entry) return
+    supplements.delete(key)
+    entry.off()
+  }
+  const supplement = (ns, langId, source, make) => {
+    const key = supplementKey(ns, langId)
+    if (supplements.has(key) || locale.dicts.get(ns)?.has(langId.toLowerCase())) return
+    try {
+      const off = locale.register(ns, langId, make())
+      if (typeof off === 'function') supplements.set(key, { ns, source, off })
+    } catch { /* already registered */ }
+  }
+
+  let syncing = false
+  let disposed = false
+  const syncDshNamespaces = () => {
+    if (disposed || syncing || !(locale.dicts instanceof Map)) return
+    syncing = true
+    try {
+      for (const [key, entry] of supplements) {
+        const map = locale.dicts.get(entry.ns)
+        if (![...(map?.values() ?? [])].includes(entry.source)) dropSupplement(key)
+      }
+      for (const [langId, namespaces] of Object.entries(DSH_LOCALE_PACKS)) {
+        for (const [ns, dict] of Object.entries(namespaces ?? {})) {
+          const map = locale.dicts.get(ns)
+          const source = map?.get('en') ?? map?.get('zh')
+          if (source) supplement(ns, langId, source, () => dict)
+        }
+      }
+      for (const [ns, map] of locale.dicts.entries()) {
+        const zhDict = map.get('zh')
+        if (ns !== NAMESPACE && zhDict) supplement(ns, 'zh-TW', zhDict, () => convertDict(zhDict))
+      }
+    } finally {
+      syncing = false
+    }
+  }
+
+  syncDshNamespaces()
+  if (typeof locale.subscribe === 'function') {
+    pushOff(locale.subscribe(syncDshNamespaces))
+  }
+  offs.push(() => {
+    for (const key of supplements.keys()) dropSupplement(key)
+  })
+
+  const origResolveText = typeof locale.resolveText === 'function' ? locale.resolveText.bind(locale) : null
+  if (origResolveText) {
+    locale.resolveText = (text) => {
+      const resolved = origResolveText(text)
+      if (resolveLangKey(language()) === 'zh-TW' && typeof text === 'object' && text !== null && !('zh-tw' in text)) {
+        return toTraditional(resolved)
+      }
+      return resolved
+    }
+    offs.push(() => { locale.resolveText = origResolveText })
+  }
+
   return () => {
+    disposed = true
     if (service === locale) { service = null; bound = null }
-    if (typeof off === 'function') off()
+    for (let i = offs.length - 1; i >= 0; i--) offs[i]()
   }
 }
 
@@ -1677,9 +2416,10 @@ export function t(key, params) {
 
 // A message from the host, in the interface language.
 export function hostText(message) {
-  if (!language().startsWith('zh')) return message
+  const lang = resolveLangKey(language())
+  if (lang === 'en') return message
   if (Object.hasOwn(ZH, message)) return t(message)
-  for (const [pattern, template] of HOST_ERRORS) {
+  for (const [pattern, template] of HOST_ERROR_TABLE[lang] ?? []) {
     if (pattern.test(message)) return message.replace(pattern, template)
   }
   return message
@@ -1691,7 +2431,15 @@ export function language() {
   return typeof active === 'string' ? active : 'en'
 }
 
-export const dateLocale = () => (language().startsWith('zh') ? 'zh-CN' : 'en-US')
+export const dateLocale = () => DATE_LOCALES[resolveLangKey(language())] ?? 'en-US'
 
-// Translations for the tests: the Chinese dictionary itself.
-export const DICTIONARY = { zh: ZH }
+// MarkdownText re-parses when `labels` changes identity, and a streaming message starts
+// over, so one object serves until the language changes the text.
+let labels = null
+export function mdLabels() {
+  const [copyLabel, copiedLabel, footnotes] = [t('Copy'), t('Copied'), t('Footnotes')]
+  if (labels?.code.copyLabel !== copyLabel || labels.code.copiedLabel !== copiedLabel || labels.footnotes !== footnotes) {
+    labels = { code: { copyLabel, copiedLabel }, footnotes }
+  }
+  return labels
+}

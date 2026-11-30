@@ -1,9 +1,11 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // -------------------------------------------------------------------------
 // Text helpers
 import { dateLocale, t } from './i18n.js'
 import { mentionSpans } from '../shared/mentions.js'
 
 export const MENTION_ORIGIN = 'https://bots.local/'
+export const HANDOFF_ACK_TEXT = 'Noted. I have my handoff note and carry on from here.'
 
 // The Bots a text calls, by the rule the group host reads (shared/mentions.js). The
 // speaker's own name takes part so that it is never read as a shorter name inside it
@@ -17,6 +19,241 @@ export function linkMentions(text, bots, selfId) {
     out += `${text.slice(cursor, span.start)}[${text.slice(span.start + 1, span.end).replace(/[[\]\\]/g, '\\$&')}](${MENTION_ORIGIN}${span.bot.id})`
     cursor = span.end
   }
+  return cursor === 0 ? text : out + text.slice(cursor)
+}
+
+const DRIVE_BACKSLASH_PATH = /^[A-Za-z]:\\/
+const FILE_URI_ANY = /file:/i
+const FILE_URI_PREFIX = /^file:/i
+const FILE_URI_WIN_DRIVE = /^file:(?:\/\/(?:localhost)?\/+|\/)([A-Za-z])(?::|\|)([\\/].*)$/i
+const FILE_URI_POSIX_LOCAL = /^file:\/\/(?:localhost\/+|\/+)([^/\\].*)$/i
+
+function normalizeLocalDestination(dest) {
+  if (DRIVE_BACKSLASH_PATH.test(dest)) return dest.replace(/\\/g, '/')
+  const winMatch = FILE_URI_WIN_DRIVE.exec(dest)
+  if (winMatch !== null) return `${winMatch[1]}:${winMatch[2].replace(/\\/g, '/')}`
+  const posixMatch = FILE_URI_POSIX_LOCAL.exec(dest)
+  if (posixMatch !== null) return `/${posixMatch[1].replace(/\\/g, '/')}`
+  return null
+}
+const isEscaped = (text, index) => {
+  let slashes = 0
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i -= 1) slashes += 1
+  return (slashes & 1) === 1
+}
+const lineEnd = (text, from) => {
+  const nl = text.indexOf('\n', from)
+  return nl === -1 ? text.length : nl + 1
+}
+const isBlankLine = (text, start, end) => /^[ \t]*\r?\n?$/.test(text.slice(start, end))
+
+function fenceOpen(line) {
+  const match = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n?$/.exec(line)
+  if (!match) return null
+  const marker = match[1]
+  // CommonMark: backtick fence info strings may not contain backticks.
+  if (marker[0] === '`' && match[2].includes('`')) return null
+  return { char: marker[0], length: marker.length }
+}
+
+function fenceClose(line, fence) {
+  const match = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/.exec(line)
+  return Boolean(match && match[1][0] === fence.char && match[1].length >= fence.length)
+}
+
+// Find the closing run of exactly `ticks` backticks for a CommonMark code span.
+// Code spans may cross single newlines, not blank lines; unmatched ticks are literal.
+function findCodeSpanEnd(text, from, ticks) {
+  let i = from
+  while (i < text.length) {
+    if (text[i] === '\n') {
+      const next = i + 1
+      const nextEnd = lineEnd(text, next)
+      if (next < text.length && isBlankLine(text, next, nextEnd)) return -1
+      i = next
+      continue
+    }
+    if (text[i] === '`') {
+      let end = i
+      while (end < text.length && text[end] === '`') end += 1
+      if (end - i === ticks) return end
+      i = end
+      continue
+    }
+    i += 1
+  }
+  return -1
+}
+
+// Skip optional CommonMark inline-link whitespace (spaces/tabs and up to one newline).
+function skipLinkWs(text, from) {
+  let i = from
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1
+  if (text[i] === '\r' && text[i + 1] === '\n') i += 2
+  else if (text[i] === '\n') i += 1
+  else return i
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1
+  return i
+}
+
+// Scan an optional CommonMark link title ("...", '...', (...)) followed by closing ')'.
+function skipOptionalTitleAndClose(text, from) {
+  let i = skipLinkWs(text, from)
+  if (i >= text.length) return -1
+  if (text[i] === ')') return i + 1
+  const open = text[i]
+  if (open !== '"' && open !== "'" && open !== '(') return -1
+  // A title must be separated from the destination by at least one whitespace character.
+  if (i === from) return -1
+  const close = open === '(' ? ')' : open
+  i += 1
+  while (i < text.length) {
+    const ch = text[i]
+    if (ch === '\\' && i + 1 < text.length) { i += 2; continue }
+    if (ch === '\n') {
+      const nextEnd = lineEnd(text, i + 1)
+      if (i + 1 < text.length && isBlankLine(text, i + 1, nextEnd)) return -1
+      i += 1
+      continue
+    }
+    if (open === '(' && ch === '(') return -1
+    if (ch === close) {
+      const after = skipLinkWs(text, i + 1)
+      return text[after] === ')' ? after + 1 : -1
+    }
+    i += 1
+  }
+  return -1
+}
+
+// CommonMark eats the backslash before ASCII punctuation in a link destination, so a
+// Windows path like `[report.md](C:\work\.dsh\bot\report.md)` loses the separator in
+// front of `.dsh`. Rewrite drive-letter backslash destinations (`C:\...`) to forward
+// slashes before Markdown parses them, while leaving code blocks, code spans, link
+// titles, UNC paths (`\\server`), and already-forward-slash destinations (`C:/...`
+// that may contain valid Markdown escapes like `\[`) untouched.
+export function normalizeFileLinks(text) {
+  if (typeof text !== 'string' || !text.includes('](') || (!text.includes('\\') && !FILE_URI_ANY.test(text))) return text
+  let out = ''
+  let cursor = 0
+  let i = 0
+  let atLineStart = true
+  let canIndentCode = true
+  let fence = null
+
+  while (i < text.length) {
+    if (atLineStart) {
+      const end = lineEnd(text, i)
+      const line = text.slice(i, end)
+      if (fence !== null) {
+        if (fenceClose(line, fence)) fence = null
+        i = end
+        canIndentCode = false
+        continue
+      }
+      if (isBlankLine(text, i, end)) {
+        i = end
+        canIndentCode = true
+        continue
+      }
+      const opened = fenceOpen(line)
+      if (opened !== null) {
+        fence = opened
+        i = end
+        canIndentCode = false
+        continue
+      }
+      if (canIndentCode && /^(?: {4}|\t)/.test(line)) {
+        i = end
+        continue
+      }
+      atLineStart = false
+      canIndentCode = false
+    }
+
+    const ch = text[i]
+    if (ch === '\n') {
+      atLineStart = true
+      i += 1
+      continue
+    }
+
+    if (ch === '`' && !isEscaped(text, i)) {
+      let ticksEnd = i
+      while (ticksEnd < text.length && text[ticksEnd] === '`') ticksEnd += 1
+      const spanEnd = findCodeSpanEnd(text, ticksEnd, ticksEnd - i)
+      if (spanEnd !== -1) {
+        i = spanEnd
+        atLineStart = text[i - 1] === '\n'
+        continue
+      }
+      i = ticksEnd
+      continue
+    }
+
+    if (ch === ']' && text[i + 1] === '(' && !isEscaped(text, i)) {
+      const destStart = skipLinkWs(text, i + 2)
+      let destInnerStart = destStart
+      let destInnerEnd = -1
+      let afterDest = -1
+
+      if (text[destStart] === '<') {
+        destInnerStart = destStart + 1
+        const rawPrefix = text.slice(destInnerStart, destInnerStart + 8)
+        const isRawLocal = DRIVE_BACKSLASH_PATH.test(rawPrefix) || FILE_URI_PREFIX.test(rawPrefix)
+        let j = destInnerStart
+        while (j < text.length && text[j] !== '>' && text[j] !== '\n' && text[j] !== '\r') {
+          if (text[j] === '\\' && j + 1 < text.length && !isRawLocal) {
+            j += 2
+            continue
+          }
+          j += 1
+        }
+        if (text[j] === '>') {
+          destInnerEnd = j
+          afterDest = j + 1
+        }
+      } else {
+        const rawPrefix = text.slice(destStart, destStart + 8)
+        const isRawLocal = DRIVE_BACKSLASH_PATH.test(rawPrefix) || FILE_URI_PREFIX.test(rawPrefix)
+        let j = destStart
+        let depth = 0
+        while (j < text.length) {
+          const c = text[j]
+          if (c === ' ' || c === '\t' || c === '\n' || c === '\r') break
+          if (!isRawLocal && c === '\\' && j + 1 < text.length) { j += 2; continue }
+          if (c === '(') depth += 1
+          else if (c === ')') {
+            if (depth === 0) break
+            depth -= 1
+          }
+          j += 1
+        }
+        if (j > destStart && depth === 0) {
+          destInnerEnd = j
+          afterDest = j
+        }
+      }
+
+      if (afterDest !== -1) {
+        const linkEnd = skipOptionalTitleAndClose(text, afterDest)
+        if (linkEnd !== -1) {
+          const dest = text.slice(destInnerStart, destInnerEnd)
+          const normalized = normalizeLocalDestination(dest)
+          if (normalized !== null && normalized !== dest) {
+            out += text.slice(cursor, destInnerStart) + normalized
+            cursor = destInnerEnd
+          }
+          i = linkEnd
+          atLineStart = text[i - 1] === '\n'
+          continue
+        }
+      }
+    }
+
+    i += 1
+  }
+
   return cursor === 0 ? text : out + text.slice(cursor)
 }
 
@@ -70,7 +307,32 @@ export function elapsedLabel(ms) {
   return `${hours > 0 ? `${hours}h ` : ''}${total >= 60 ? `${Math.floor(total / 60) % 60}m ` : ''}${total % 60}s`
 }
 
-export const contentText = content => (content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n')
+// A model that writes its tool call in DSML form can leave the closing tags in
+// the text block DSH hands the chat. They are wire syntax, not part of the reply.
+const DSML_CLOSING_TAG = /<\/DSML\s+(?:invoke|calls)\s*>/i
+const DSML_EDGE_TOP = /^(?:[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?:\r?\n|$))+/i
+const DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i
+const DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi
+const DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi
+const WIRE_TAIL_LEAK = /(?:[ \t]*<\|START_OF_JSON_ARGUMENTS\|>[\s\S]*$|[ \t]*<<｜place▁holder▁no▁\d+｜>[\s\S]*$)/
+export const stripToolCallTags = (text) => {
+  let value = String(text ?? '')
+  if (WIRE_TAIL_LEAK.test(value)) value = value.replace(WIRE_TAIL_LEAK, '').trimEnd()
+  if (!DSML_CLOSING_TAG.test(value)) return value
+  return value
+    .replace(DSML_EDGE_TOP, '')
+    .replace(DSML_EDGE_END, '')
+    .replace(DSML_TAG_LINE, '')
+    .replace(DSML_TAG_INLINE, (match, offset, whole) => {
+      const before = offset > 0 ? whole[offset - 1] : ''
+      const after = whole[offset + match.length] ?? ''
+      return before && after && !/\s/.test(before) && !/\s/.test(after) ? ' ' : ''
+    })
+}
+export const contentText = content => (content ?? [])
+  .filter(block => block?.type === 'text')
+  .map(block => (typeof block.text === 'string' ? stripToolCallTags(block.text) : ''))
+  .join('\n')
 // A name can contain brackets. Generated headers end at the newline; without a
 // newline, a legacy inline header still stops at its first closing bracket.
 export const HEADER = /^\[(Message from|Reply from|Group chat|Group post from|Bot team setup|Handoff · part|Secret card)(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/
@@ -122,12 +384,265 @@ export function summaryBlocks(text) {
   return blocks
 }
 
+const DSH_INTERNAL_CONTEXT_KINDS = new Set([
+  'tool-registry',
+  'action-cards',
+  'working-directory',
+  'ptc-mode',
+  'plan-mode',
+  'cordis-host-runner',
+  'compact-checkpoint',
+  'user-approval',
+])
+
+// 只从同一会话的原生输入及其祖先回合证明公开；派生索引缺失不会解除私密。
+export function audienceContextSource(source) {
+  return DSH_INTERNAL_CONTEXT_KINDS.has(source?.kind)
+    || (source?.kind === 'runtime-context' && source.form === 'snapshot')
+    || (source?.kind === 'skill-catalog' && source.form === 'catalog')
+    || (source?.kind === 'time-context' && source.form === 'snapshot')
+    // 官方换模提示不改变同回合的真人或私聊受众；提示本身也不证明公开。
+    || source?.kind === 'model-selection'
+    || (['ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall'].includes(source?.kind) && source.form === 'snapshot')
+}
+
+export function sourceAudienceForTurn(turn, readInputs, sessionId, through = Infinity, seen = new Set(), memo = new Map()) {
+  if (!Number.isSafeInteger(turn) || turn < 1 || seen.has(turn) || seen.size >= 32) return 'private'
+  const memoKey = through === Infinity ? `${turn}:${seen.size}` : null
+  if (memoKey !== null && memo.has(memoKey)) return memo.get(memoKey)
+  const path = new Set(seen)
+  path.add(turn)
+  const inputs = (readInputs(turn) ?? []).filter(input => !Number.isFinite(input.seq) || input.seq <= through)
+  const states = []
+  for (const input of inputs) {
+    const source = input?.source
+    if (audienceContextSource(source)) continue
+    if (source?.kind === 'user' || source?.kind === 'user-question-reply'
+      || (source?.kind === 'bot' && (source.audience === 'user' || source.role === 'handback' || (source.role === 'task-report' && !source.work && !source.roomId)))) {
+      states.push('public')
+      continue
+    }
+    if (source?.kind === 'bot' && source.roomId === sessionId && ['post', 'kickoff', 'goal'].includes(source.role)) {
+      states.push('public')
+      continue
+    }
+    if (source?.kind === 'bot' && source.role === 'resume' && source.resumed === true) {
+      const prefix = `resume:${sessionId}:`
+      const suffix = typeof source.exchangeId === 'string' && source.exchangeId.startsWith(prefix) ? source.exchangeId.slice(prefix.length) : ''
+      const parent = /^\d+$/.test(suffix) ? Number(suffix) : undefined
+      states.push(Number.isSafeInteger(parent) && parent > 0 && parent < turn && sourceAudienceForTurn(parent, readInputs, sessionId, Infinity, path, memo) === 'public' ? 'public' : 'private')
+      continue
+    }
+    if (source?.kind === 'schedule') {
+      states.push('quiet')
+      continue
+    }
+    if (source?.kind === 'dsbot-continuation') {
+      if (source.version !== 1 || source.sessionId !== sessionId) {
+        states.push('private')
+        continue
+      }
+      const info = source.routing?.info
+      const resumePrefix = `resume:${sessionId}:`
+      const resumed = info?.kind === 'bot' && info.role === 'resume' && info.resumed === true && typeof info.exchangeId === 'string' && info.exchangeId.startsWith(resumePrefix)
+        ? info.exchangeId.slice(resumePrefix.length) : ''
+      const resumeParent = /^\d+$/.test(resumed) ? Number(resumed) : undefined
+      const publicResume = Number.isSafeInteger(resumeParent) && resumeParent > 0 && resumeParent < turn && sourceAudienceForTurn(resumeParent, readInputs, sessionId, Infinity, path, memo) === 'public'
+      if (info && !(info.kind === 'user' || info.kind === 'user-question-reply' || (info.kind === 'bot' && (info.audience === 'user' || info.role === 'handback' || (info.role === 'task-report' && !info.work && !info.roomId))) || publicResume)) {
+        states.push('private')
+        continue
+      }
+      const refs = [...new Set([
+        source.originTurn,
+        source.previousTurn,
+        source.routing?.originTurn,
+        ...(Array.isArray(source.history?.resumedTurns) ? source.history.resumedTurns : []),
+        source.nativeDelivery?.receipt?.originTurn,
+      ].filter(value => value !== undefined))]
+      if (source.sourceClass === 'schedule' || source.routing?.patrolQuiet === true) {
+        const quietOrigin = source.lane === 'public' && refs.length > 0 && refs.every(ref => Number.isSafeInteger(ref) && ref > 0 && ref < turn && sourceAudienceForTurn(ref, readInputs, sessionId, Infinity, path, memo) !== 'private')
+        states.push(quietOrigin ? 'quiet' : 'private')
+        continue
+      }
+      const publicOrigin = source.lane === 'public' && refs.length > 0 && refs.every(ref => Number.isSafeInteger(ref) && ref > 0 && ref < turn && sourceAudienceForTurn(ref, readInputs, sessionId, Infinity, path, memo) === 'public')
+      states.push(publicOrigin ? 'public' : 'private')
+      continue
+    }
+    if (source?.kind === 'tool-jobs') {
+      const proof = source.dsbotJobNotice
+      const parent = proof?.originTurn
+      const publicOrigin = source.form === 'notice' && proof?.version === 1 && proof.owner === sessionId && proof.lane === 'public'
+        && Number.isSafeInteger(parent) && parent > 0 && parent < turn && sourceAudienceForTurn(parent, readInputs, sessionId, Infinity, path, memo) === 'public'
+      states.push(publicOrigin ? 'public' : 'private')
+      continue
+    }
+    // 同事 request/reply/report、群成员会话、陌生来源均不自行升级到真人受众。
+    states.push('private')
+  }
+  const result = (!states.length || states.includes('private')) ? 'private' : states.at(-1)
+  if (memoKey !== null) memo.set(memoKey, result)
+  return result
+}
+
+export function patrolSeq(value) {
+  const seq = value?.finalNode?.seq ?? value?.seq
+  return Number.isSafeInteger(seq) ? seq : Infinity
+}
+
+export function patrolInputs(turn, trigger, context, user, steering) {
+  return [...(trigger?.(String(turn)) ?? []), ...(context ?? []), ...(user?.(String(turn)) ?? []), ...(steering?.(String(turn)) ?? [])]
+    .map(value => value?.data ?? value)
+    .filter(value => value?.source)
+    .sort((a, b) => patrolSeq(a) - patrolSeq(b))
+}
+
+export function patrolQuietAt(inputs, through = Infinity) {
+  let quiet = false
+  for (const input of inputs) {
+    if (patrolSeq(input) > through) continue
+    const source = input.source ?? {}
+    if (source.kind === 'schedule') quiet = true
+    else if (source.kind === 'dsbot-continuation' && source.version === 1) quiet = source.routing?.patrolQuiet === true
+    else if (source.kind === 'user' || source.kind === 'user-question-reply' || source.audience === 'user') quiet = false
+  }
+  return quiet
+}
+
+export function privatePatrol(roster, sessionId, inputs, through = Infinity) {
+  return !roster.roomsById?.[sessionId]
+    && !inputs.some(input => input.source?.roomId !== undefined || input.source?.senderRoomId !== undefined)
+    && patrolQuietAt(inputs, through)
+}
+
+export function userReports(calls) {
+  const seen = new Set()
+  return calls.filter((call) => {
+    const report = call.meta?.dsbotUserReport
+    const key = call.callId ?? call.seq
+    if (call.kind !== 'tool-result' || call.isError === true || call.error !== undefined || report?.version !== 1 || report.audience !== 'user'
+      || typeof report.message !== 'string' || report.message.trim() === '' || seen.has(key)) return false
+    seen.add(key)
+    return true
+  }).map(call => ({ seq: call.seq, callId: call.callId, time: call.time, message: call.meta.dsbotUserReport.message, images: call.meta.dsbotUserReport.images }))
+}
+
+export function indexedUserReports(reports) {
+  const seen = new Set()
+  return (Array.isArray(reports) ? reports : []).filter(report => Number.isSafeInteger(report.seq)
+    && typeof report.message === 'string' && report.message.trim() !== ''
+    && !seen.has(report.seq) && seen.add(report.seq)).sort((a, b) => a.seq - b.seq)
+}
+
+export function chatTurnData(chat, turn, kind) {
+  try { return chat?.nodes?.turnDataSource(turn, kind)?.getSnapshot?.() ?? [] } catch { return [] }
+}
+
+const chatAudienceCaches = new WeakMap()
+
+export function getChatAudienceCache(chat) {
+  const nodes = chat?.nodes
+  if (!nodes || typeof nodes !== 'object') return undefined
+  let cache = chatAudienceCaches.get(nodes)
+  if (!cache) {
+    cache = { inputsByTurn: new Map(), audienceMemo: new Map() }
+    chatAudienceCaches.set(nodes, cache)
+  }
+  return cache
+}
+
+export function cachedChatPatrolInputs(chat, turn, cache = getChatAudienceCache(chat)) {
+  if (!cache) return chatPatrolInputs(chat, turn)
+  const s0 = chatTurnData(chat, turn, 'turn-trigger')
+  const s1 = chatTurnData(chat, turn, 'context')
+  const s2 = chatTurnData(chat, turn, 'user')
+  const s3 = chatTurnData(chat, turn, 'steering')
+  const hit = cache.inputsByTurn.get(turn)
+  if (hit !== undefined
+      && hit.s0 === s0 && hit.l0 === s0.length
+      && hit.s1 === s1 && hit.l1 === s1.length
+      && hit.s2 === s2 && hit.l2 === s2.length
+      && hit.s3 === s3 && hit.l3 === s3.length) return hit.inputs
+  const inputs = patrolInputs(turn, () => s0, s1, () => s2, () => s3)
+  cache.inputsByTurn.set(turn, { s0, l0: s0.length, s1, l1: s1.length, s2, l2: s2.length, s3, l3: s3.length, inputs })
+  cache.audienceMemo.clear()
+  return inputs
+}
+
+export function chatPatrolInputs(chat, turn) {
+  return patrolInputs(turn, () => chatTurnData(chat, turn, 'turn-trigger'), chatTurnData(chat, turn, 'context'), () => chatTurnData(chat, turn, 'user'), () => chatTurnData(chat, turn, 'steering'))
+}
+
+export function contentSourceAudience(sessionId, inputs, turn, through, actions) {
+  return actions?.historyAudience?.(sessionId, turn, inputs, through)
+    ?? sourceAudienceForTurn(turn, n => (n === turn ? inputs : []), sessionId, through)
+}
+
+export function privateSourceContent(roster, sessionId, inputs, turn, through, actions) {
+  return contentSourceAudience(sessionId, inputs, turn, through, actions) !== 'public'
+}
+
+export function quietPeerPass(inputs, data, roster, sessionId) {
+  if (roster.roomsById?.[sessionId]) return false
+  let peer = false
+  for (const input of inputs) {
+    if (patrolSeq(input) > patrolSeq(data)) continue
+    const source = input.source ?? {}
+    if (source.kind === 'user' || source.kind === 'user-question-reply' || source.audience === 'user') peer = false
+    else if (source.kind === 'dsbot-continuation' && source.version === 1) {
+      const info = source.routing?.info
+      peer = info?.kind === 'bot' && info.audience !== 'user' && typeof info.senderSessionId === 'string' && info.roomId === undefined && info.senderRoomId === undefined
+    } else if (source.kind === 'bot' && typeof source.senderSessionId === 'string' && source.roomId === undefined && source.senderRoomId === undefined
+      && ['request', 'reply', 'stopped'].includes(source.role)) {
+      peer = true
+    }
+  }
+  if (!peer) return false
+  const text = (data.blocks ?? []).filter(block => block.kind === 'text').map(block => block.text ?? '').join('').trim()
+  return text === '[PASS]' || (data.status === 'running' && '[PASS]'.startsWith(text))
+}
+
+export function isBotOwnChat(roster, sessionId) {
+  return Boolean(sessionId && roster?.byId?.[sessionId] && !roster?.roomsById?.[sessionId])
+}
+
+export function publicTurnContent(chat, turn, roster, sessionId) {
+  const cache = getChatAudienceCache(chat)
+  const inputs = cachedChatPatrolInputs(chat, turn, cache)
+  if (!inputs.length) return null
+  const steps = chatTurnData(chat, turn, 'assistant-step')
+  const memo = cache?.audienceMemo ?? new Map()
+  const visible = steps.filter((step) => {
+    const stepSeq = patrolSeq(step)
+    const effThrough = inputs.every(item => !Number.isFinite(item?.seq) || item.seq <= stepSeq) ? Infinity : stepSeq
+    return (
+      !privatePatrol(roster, sessionId, inputs, stepSeq)
+      && sourceAudienceForTurn(turn, n => cachedChatPatrolInputs(chat, n, cache), sessionId, effThrough, undefined, memo) === 'public'
+      && !isHiddenTurn(roster, sessionId, turn)
+    ) && !quietPeerPass(inputs, step, roster, sessionId)
+  })
+    .map(step => ({
+      seq: patrolSeq(step),
+      text: (step.blocks ?? [])
+        .filter(block => block.kind === 'text')
+        .map(block => stripToolCallTags(block.text))
+        .filter(piece => piece.trim() !== '' && piece.trim() !== HANDOFF_ACK_TEXT)
+        .join('\n\n'),
+    }))
+    .filter(step => step.text)
+  const human = inputs.find(input => input.source?.kind === 'user')
+  return { response: visible.at(-1)?.text ?? '', seq: visible.at(-1)?.seq ?? human?.seq ?? 0, prompt: human ? contentText(human.content) : '' }
+}
+
 export function isHiddenTurn(roster, sessionId, turn) {
   if (sessionId === undefined || turn === undefined) return false
   return (roster.exchangeTurns[sessionId] ?? []).includes(turn)
 }
 
-export const toolName = root => root.name || root.call?.name
+const NATIVE_DSBOT_MCP_PREFIX = /^(?:mcp__dsbot(?:_[0-9a-f]{8})?__|mcp_dsbot_(?:[0-9a-f]{8}_)?|dsbot(?:_[0-9a-f]{8})?(?:__|:|\/))/i
+export const toolName = (root) => {
+  const raw = root?.name || root?.call?.name
+  return typeof raw === 'string' ? raw.replace(NATIVE_DSBOT_MCP_PREFIX, '') : raw
+}
 
 export function toolArgs(root) {
   if (typeof root.args?.text === 'function') {
@@ -201,7 +716,7 @@ export function relaysBefore(contexts, steps, step) {
 // Returns null (unknown), 'folded', or { count, peerIds } for the run's first line.
 export function commRunOf(order, peers, turn, hiddenTurns = []) {
   const turns = []
-  for (const entry of order) {
+  for (const entry of new Set(order)) {
     const peer = peers[entry]
     const hidden = hiddenTurns.includes(entry)
     if (hidden && peer === undefined) continue
@@ -212,27 +727,44 @@ export function commRunOf(order, peers, turn, hiddenTurns = []) {
   const previous = turns[at - 1]
   if (previous?.peer !== undefined && previous.hidden) return 'folded'
   let count = 0
+  const turnIds = []
   const peerIds = []
   for (let index = at; index < turns.length; index += 1) {
     const entry = turns[index]
     if (entry.peer === undefined || (index > at && !turns[index - 1].hidden)) break
-    count += entry.hidden ? 2 : 1
+    // 一个收件回合只计一次，隐去回复不构成第二次收件。
+    count += 1
+    turnIds.push(entry.turn)
     if (!peerIds.includes(entry.peer)) peerIds.push(entry.peer)
   }
-  return { count, peerIds }
+  return { count, peerIds, turnIds }
 }
 
 // Latest visible line for a sidebar row; Bot-to-Bot exchange turns stay out of it.
-export function previewOf(list, id, hiddenTurns = []) {
+const previewMemo = new WeakMap()
+export function previewOf(list, id, hiddenTurns = [], reports = [], publicTurn) {
   const outline = list.projectionsBySession?.[id]?.values?.turnOutline ?? list.byId[id]?.projectionValues?.turnOutline
-  if (!Array.isArray(outline)) return ''
+  const publicReports = indexedUserReports(reports)
+  const report = publicReports.at(-1)
+  if (!Array.isArray(outline)) return report?.message.replace(/\s+/g, ' ').trim() ?? ''
+  const memoKey = `${id}|${hiddenTurns.length}|${hiddenTurns.at(-1) ?? ''}|${report?.seq ?? ''}|${Boolean(publicTurn)}`
+  const hit = previewMemo.get(outline)
+  if (hit?.key === memoKey) return hit.value
+  let computed = report?.message.replace(/\s+/g, ' ').trim() ?? ''
   for (let index = outline.length - 1; index >= 0; index -= 1) {
     const entry = outline[index]
+    const visible = publicTurn?.(id, entry.turn) ?? entry
     if (hiddenTurns.includes(entry.turn)) continue
-    const text = entry.response || entry.prompt || ''
-    if (text !== '') return stripHeader(text).replace(/\s+/g, ' ').trim()
+    const text = visible.response || visible.prompt || ''
+    if (text !== '') {
+      computed = report && report.seq > (visible.seq ?? entry.seq)
+        ? report.message.replace(/\s+/g, ' ').trim()
+        : stripHeader(text).replace(/\s+/g, ' ').trim()
+      break
+    }
   }
-  return ''
+  previewMemo.set(outline, { key: memoKey, value: computed })
+  return computed
 }
 
 const formatTokens = count => (count >= 1e6 ? `${(count / 1e6).toFixed(1)}M` : count >= 1e3 ? `${(count / 1e3).toFixed(1)}K` : String(count))
@@ -243,7 +775,7 @@ export function usageOf(list, ids) {
   let cacheRead = 0
   let output = 0
   for (const id of ids) {
-    const usage = list.projectionsBySession?.[id]?.values?.tokenUsage
+    const usage = list.projectionsBySession?.[id]?.values?.tokenUsage ?? list.byId?.[id]?.projectionValues?.tokenUsage
     if (!usage) continue
     input += (usage.uncachedInputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
     cacheRead += usage.cacheReadTokens ?? 0

@@ -1,8 +1,16 @@
+import { absoluteLinks } from './links.js'
+import { privateReplyAttachmentTarget, privateReplyActorFromStage, stagedPrivateReplyAttachments, stagedReplyCanceled, stagedReplyTerminal } from './peer-audience.js'
+import { peerOriginContext, peerOriginForReply } from './peer-origin.js'
 // Delivery: how one Bot, the user, or DS Bot itself puts a message into a Bot Session.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { HISTORY_TIMEOUT_MS, LONG_HEAD, MESSAGE_INLINE_MAX, READ_LINE_MAX, SOURCE_KIND, TEXT_KEPT, TEXT_SHOW_MAX } from './constants.js'
 import { headOf, textOf } from './text.js'
+import { sameConversation } from './threads.js'
+
+const RECEIPT_RESTART = 'Resume handling this same private receipt below. Use the verified assignment and existing tool receipts to identify any unfinished action. Do not resend or redo the closed assignment, replay successful steps, or repeat a user reply already given.'
+const RECEIPT_CLOSED = 'This exchange is closed. End this receipt with exactly [PASS].'
+const RECEIPT_ROUTING = 'This is the private, one-time routing correction for this same receipt. If no further action remains, return exactly [PASS]. Only use message_bot for a distinct unfinished action and check its actual delivery result. If the user must intervene, use a native ask_user or show_view card. Keep this receipt private. A failed send remains unresolved.'
 
 export function install(rt) {
   const { ctx, state } = rt
@@ -21,6 +29,7 @@ export function install(rt) {
     if (abandoned) return `[Waiting given up · ${fromName} did not hand back this work; go on with the work it was for${goesOn}]`
     if (deferred && role === 'reply') return `[Reply from ${fromName} · you read it during your last task; go on with the work it is for now${goesOn}]`
     if (deferred && role === 'report') return `[Group chat "${roomName}" · replies to your post · you read them during your last task; go on with the work they are for now${goesOn}]`
+    if (deferred && role === 'task-report') return `[Background task report · you read it during your last task; go on with the work it is for now${goesOn}]`
     if (deferred && role !== 'room') return `[Message from ${fromName} · you read it during your last task; answer it now]`
     if (retried && role !== 'room') return '[Your last reply wrote a tool call as text, so nothing ran]'
     if (resumed && role === 'resume') return '[DeepSeek Harness restarted while you were working]'
@@ -37,12 +46,157 @@ export function install(rt) {
     // the header stays neutral about who changed the profile.
     if (role === 'update') return '[Your profile was updated — follow the latest version]'
     if (role === 'secret') return '[Secret card]'
+    if (role === 'task') return `[Background task · ${note}]`
+    if (role === 'task-followup') return `[Follow-up from your own chat · ${note}]`
+    if (role === 'task-report') return `[Background task report · ${note}${goesOn}]`
     if (audience === 'user') return `[Message from ${fromName} · the user sees your reply here]`
     return `[Message from ${fromName}]`
   }
 
   // Roles recorded as team exchanges.
   const EXCHANGE_ROLES = new Set(['request', 'reply', 'stopped'])
+
+  // What two Bots say to each other is in the book of the pair (ledger.js), whole, written
+  // before the message goes out. A message is shown once a record says it was delivered.
+  const pairBook = (a, b) => `pair-${[String(a), String(b)].sort().join('-')}`
+  // A pair's book starts from the exchanges a team kept in state.json before the ledger.
+  rt.ledger.importer('pair-', book => state.exchanges
+    .filter(entry => entry.from !== undefined && entry.to !== undefined && pairBook(entry.from, entry.to) === book)
+    .map(entry => ({ ...entry, delivered: true })))
+  // A message shows the text its delivery carried: the last record of its id written before
+  // a delivery mark. A merged request whose replacement never went out keeps the text that did.
+  function pairRecords(a, b) {
+    const written = new Map()
+    const shown = new Map()
+    const marks = []
+    for (const record of rt.ledger.records(pairBook(a, b))) {
+      if (record.event === 'delivered') {
+        if (written.has(record.id)) shown.set(record.id, written.get(record.id))
+        marks.push(record)
+      } else if (record.event === undefined) {
+        written.set(record.id, record)
+        if (record.delivered === true) shown.set(record.id, record)
+      }
+    }
+    return { written, shown, marks }
+  }
+  const pairMessages = (a, b) => [...pairRecords(a, b).shown.values()]
+
+  const SYNTHETIC_PEER_FAILURE = /^[^\r\n]+ (?:could not answer your message:|was stopped before it completed your message\.|ended without answering your question\.)/u
+  const isSyntheticPeerFailure = (record, mark) => mark?.failureRequestId !== undefined
+    || (typeof record?.text === 'string' && SYNTHETIC_PEER_FAILURE.test(record.text))
+
+  function latestSubstantivePairReply(fromId, toId, replyTo) {
+    const { shown, marks } = pairRecords(fromId, toId)
+    let requestDeliveredAt = -1
+    for (let i = 0; i < marks.length; i += 1) {
+      if (marks[i].id === replyTo) requestDeliveredAt = i
+    }
+    if (marks.length > 0) {
+      for (let i = marks.length - 1; i > requestDeliveredAt; i -= 1) {
+        const mark = marks[i]
+        const record = shown.get(mark.id)
+        if (record?.from === fromId && record?.to === toId && record.role === 'reply' && record.replyTo === replyTo
+          && !isSyntheticPeerFailure(record, mark)) {
+          return record
+        }
+      }
+      if (requestDeliveredAt >= 0) return undefined
+    }
+    return [...shown.values()].findLast(record => record.from === fromId && record.to === toId
+      && record.role === 'reply' && record.replyTo === replyTo && !isSyntheticPeerFailure(record, undefined))
+  }
+
+  function deliveredReplyOf(fromId, toId, replyTo) {
+    if (typeof fromId !== 'string' || fromId === '' || typeof replyTo !== 'string' || replyTo === '') return undefined
+    if (typeof toId === 'string' && toId !== '') {
+      if (rt.botOf(fromId) === undefined || rt.botOf(toId) === undefined) {
+        return (state.exchanges ?? []).findLast(entry => entry.from === fromId && entry.to === toId && entry.role === 'reply' && entry.replyTo === replyTo && !isSyntheticPeerFailure(entry, entry))
+      }
+      return latestSubstantivePairReply(fromId, toId, replyTo)
+    }
+    if (rt.botOf(fromId) !== undefined) {
+      for (const otherId of Object.keys(state.bots ?? {})) {
+        if (otherId === fromId) continue
+        const found = latestSubstantivePairReply(fromId, otherId, replyTo)
+        if (found !== undefined) return found
+      }
+    }
+    return (state.exchanges ?? []).findLast(entry => entry.from === fromId && entry.role === 'reply' && entry.replyTo === replyTo && !isSyntheticPeerFailure(entry, entry))
+  }
+
+  const wasReplyDelivered = (fromId, toId, replyTo) => deliveredReplyOf(fromId, toId, replyTo) !== undefined
+
+  function deliveredFailuresOf(fromId, toId, requestId, targetSessionId, parentWork) {
+    if (typeof fromId !== 'string' || typeof toId !== 'string' || typeof requestId !== 'string' || requestId === '') return []
+    if (rt.botOf(fromId) === undefined || rt.botOf(toId) === undefined) return []
+    const wantedWork = typeof parentWork === 'string' && parentWork !== '' ? parentWork : undefined
+    const { written, marks } = pairRecords(fromId, toId)
+    const matches = []
+    for (const mark of marks) {
+      if (mark.failureRequestId !== requestId) continue
+      const markWork = typeof mark.work === 'string' && mark.work !== '' ? mark.work : undefined
+      if (markWork !== wantedWork) continue
+      const message = written.get(mark.id)
+      if (message?.from === fromId && message?.to === toId && sameConversation(state, toId, mark.sessionId, targetSessionId)) {
+        matches.push({ id: mark.id, replyTo: message.replyTo, work: markWork, sessionId: mark.sessionId })
+      }
+    }
+    return matches
+  }
+
+  const wasFailureRequestDelivered = (fromId, toId, requestId, targetSessionId, parentWork) =>
+    deliveredFailuresOf(fromId, toId, requestId, targetSessionId, parentWork).length > 0
+
+  // A recovery input is a new occurrence of the same immutable private receipt.
+  // The pair book supplies its result and the original claim authenticates the
+  // physical recipient session, audience, exact text and attachment references.
+  async function originalPrivateReceipt(agent, sessionId, { fromId, toId, exchangeId, replyTo }) {
+    const unavailable = () => Object.assign(new Error('The original private receipt or its attachments could not be verified in this session.'), {
+      code: 'PEER_RECEIPT_PAYLOAD_UNVERIFIED',
+    })
+    if (agent.session?.id !== sessionId || rt.chatOwners.get(sessionId) !== toId || rt.groupOwners.has(sessionId)) throw unavailable()
+    const reply = exchangeOf(exchangeId, toId, fromId)
+    if (reply?.role !== 'reply' || reply.from !== fromId || reply.to !== toId
+      || reply.replyTo !== replyTo || reply.audience === 'user' || reply.roomId !== undefined
+      || (reply.imageSessionId !== undefined && reply.imageSessionId !== sessionId)
+      || typeof reply.text !== 'string') throw unavailable()
+    const originals = agent.session.snapshotEvents().filter(event => {
+      const source = event.data?.source
+      return event.type === 'user/message' && source?.kind === SOURCE_KIND && source.form === 'relay'
+        && source.role === 'reply' && source.exchangeId === exchangeId && source.replyTo === replyTo
+        && source.senderSessionId === fromId && source.audience !== 'user' && source.roomId === undefined
+        && source.senderRoomId === undefined && source.abandoned !== true && source.work === undefined
+        && source.resumed !== true && source.retried !== true && source.deferred !== true
+    })
+    if (originals.length !== 1) throw unavailable()
+    const original = originals[0].data
+    const [heading, ...blocks] = original.content
+    const delivered = heading?.type === 'text' ? heading.text : undefined
+    const attachments = blocks.filter(block => block.type === 'image' || block.type === 'file')
+    const files = attachments.filter(block => block.type === 'file')
+    if (typeof original.id !== 'string' || original.id.length === 0
+      || typeof delivered !== 'string' || !delivered.endsWith('\n' + reply.text)
+      || (reply.length !== undefined && reply.length !== reply.text.length && files.length === 0)
+      || files.length < (reply.files?.length ?? 0)
+      || attachments.filter(block => block.type === 'image').length < (reply.images?.length ?? 0)) throw unavailable()
+    if (attachments.length > 0) {
+      const storage = ctx.get?.('attachments')
+      if (!storage) throw unavailable()
+      try {
+        for (const { type, attachment } of attachments) {
+          const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+          if (type === 'image') await storage.readImage(attachment, signal)
+          else {
+            for await (const _chunk of storage.readFileStream(attachment, signal)) {
+              // Consume without retaining chunks.
+            }
+          }
+        }
+      } catch { throw unavailable() }
+    }
+    return { id: original.id, text: reply.text, attachments, length: reply.length }
+  }
 
   // `sessionId` defaults to the recipient's own chat; group turns name its group Session.
   // `deferred`: a request the Bot already read mid-turn, handed back to answer in a
@@ -56,57 +210,154 @@ export function install(rt) {
   // which DSH projects for the recipient's model and tools. `length`: the whole message's
   // length when it went as a file (attachLong). `work`: the work (handoffs.js) a
   // result that came back goes on with. `merged`: a request that takes in an earlier
-  // one its recipient had not read, under that one's exchange.
-  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, deferred = false, resumed = false, retried = false, resent = false, merged = false, abandoned = false, recordExchange = true, askedBy, fromRoomId, images = [], files = [], length, work }) {
+  // one its recipient had not read, under that one's exchange. `fromPart`: the Session
+  // of the sending Bot, which a reply comes back to when that is a background part.
+  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw new Error(`Unknown Bot ${toId}`)
     const fromName = senderName ?? from?.name ?? 'You'
     const room = rt.roomOf(roomId)
     const asker = work === undefined ? undefined : rt.botOf(state.works?.[work]?.from)?.name
+    const priorityCaller = fromId ?? (role === 'room' ? askedBy : undefined)
+    const mainBotPriority = priority === true
+      && (rt.mainBotPreemptEnabled?.() === true || rt.state?.prefs?.mainBotPreempt === true)
+      && priorityCaller !== undefined && priorityCaller !== toId && rt.isMain?.(priorityCaller) === true
+      && !deferred && !resumed && !retried && !abandoned && role !== 'reply'
     // Session events reject `undefined` members, so optional fields are omitted instead.
     const source = {
       kind: SOURCE_KIND,
       form: 'relay',
       role,
       exchangeId,
+      ...(mainBotPriority ? { mainBotPriority: true } : {}),
+      ...(independentRequest ? { independentRequest: true } : {}),
+      ...(parentExchangeId ? { parentExchangeId } : {}),
       senderName: fromName,
       ...(work ? { work } : {}),
+      ...(taskId ? { taskId } : {}),
+      ...(imOrigin ? { imOrigin } : {}),
+      ...(peerRequest && role === 'request' ? { peerRequest: true, replyOptional } : {}),
       ...(fromId ? { senderSessionId: fromId } : {}),
+      ...(fromPart ? { senderPart: fromPart } : {}),
+      ...(fromSessionId && rt.chatOwners.get(fromSessionId) === fromId ? { senderChatSessionId: fromSessionId } : {}),
       ...(replyTo ? { replyTo } : {}),
       ...(roomId ? { roomId } : {}),
       ...(audience === 'user' ? { audience } : {}),
       ...(deferred ? { deferred: true } : {}),
       ...(resumed ? { resumed: true } : {}),
       ...(retried ? { retried: true } : {}),
+      ...(retried && retryReason === 'peer-routing' ? { retryReason } : {}),
       ...(askedBy ? { askedBy } : {}),
       ...(fromRoomId ? { senderRoomId: fromRoomId } : {}),
       ...(abandoned ? { abandoned: true } : {}),
     }
     const targetSessionId = sessionId ?? rt.chatOf(toId)
+    const internalReceipt = role === 'reply' && from !== undefined && fromId !== toId
+      && targetSessionId === rt.chatOf(toId) && roomId === undefined && fromRoomId === undefined
+      && audience !== 'user' && work === undefined && !abandoned && taskId === undefined
+    const progressOnAssignment = internalReceipt && parentExchangeId !== undefined && replyTo === undefined
+    const heading = peerRequest && role === 'request'
+      ? `[Message from ${fromName} · ${replyOptional ? 'answer the sender if needed; otherwise return exactly [PASS]' : 'your answer is required and returns to the sender'}; this does not finish the original work]`
+      : progressOnAssignment
+      ? `[Private progress update from ${fromName} on your open assignment · the final reply follows separately; no acknowledgment is needed. End this receipt turn with [PASS].]`
+      : internalReceipt
+      ? (retried ? '[Internal peer receipt · one-time routing correction]'
+        : `[Internal peer receipt from ${fromName} · the original exchange is closed. If nothing else is requested, return only [PASS]. Do not acknowledge the receipt or send a readiness update. Use message_bot only for separate work that actually remains]`)
+      : headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, asker })
+    // On disk before it goes out: a message the book could not keep is not sent, so none is
+    // delivered with no record of it. A resend keeps the record it has; only a merged request
+    // replaces it with its added text.
+    const book = fromId !== undefined && from !== undefined && recordExchange && EXCHANGE_ROLES.has(role) && !deferred && !resumed && !retried ? pairBook(fromId, toId) : undefined
+    if (book !== undefined && (merged || !rt.ledger.records(book).some(record => record.event === undefined && record.id === exchangeId))) {
+      rt.ledger.append(book, { id: exchangeId, from: fromId, to: toId, role, text, time: Date.now(), ...(parentExchangeId ? { parentExchangeId } : {}), ...(images.length ? { images, imageSessionId: targetSessionId } : {}), ...(length !== undefined ? { length, files } : {}), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}), ...(roomId ? { roomId } : {}) })
+      await rt.ledger.written(book)
+    }
     await rt.ensureCapabilities(targetSessionId)
     const agent = await resolveAgent(targetSessionId)
+    const routingCorrection = retried && retryReason === 'peer-routing'
+    const replayRequested = role === 'reply' && !recordExchange && work === undefined && (resumed || routingCorrection)
+    if (replayRequested && !internalReceipt) throw Object.assign(new Error('The original reply does not belong to this private receipt route.'), {
+      code: 'PEER_RECEIPT_PAYLOAD_UNVERIFIED',
+    })
+    const replay = replayRequested
+      ? await originalPrivateReceipt(agent, targetSessionId, { fromId, toId, exchangeId, replyTo }) : undefined
+    // The routing-correction fallback may continue ordinary receipts but must
+    // not enqueue a second copy of an already delivered staged image effect.
+    if (routingCorrection && replay && typeof replyTo === 'string' && exchangeId === replyId(replyTo)
+        && replay.attachments.some(block => block.type === 'image')) {
+      if (agent.session.id !== targetSessionId || rt.chatOwners.get(targetSessionId) !== toId
+          || rt.groupOwners.has(targetSessionId)) throw new Error('The original staged image recipient changed')
+      const proof = exactReplyBook({ exchangeId, requestId: replyTo, owner: fromId, sender: toId,
+        destination: targetSessionId, text: replay.text, length: replay.length,
+        stage: { images: replay.attachments.filter(block => block.type === 'image').map(block => block.attachment) },
+        files: replay.attachments.filter(block => block.type === 'file').map(block => block.attachment) })
+      if (!proof.delivered) throw new Error('The original staged image delivery is unverified; no routing correction was sent')
+      return exchangeId
+    }
+    if (replay) source.receiptOriginalInputId = replay.id
+    const origin = internalReceipt && peerOrigin ? peerOriginContext(rt, peerOrigin, { fromId, toId, sessionId: targetSessionId, exchangeId, replyTo, agent }) : undefined
+    if (origin) source.peerOrigin = origin.origin
+    else if (internalReceipt && peerOrigin) rt.noteFailure?.({ source: 'turn', level: 'warn', code: 'PEER_ORIGIN_UNVERIFIED',
+      text: 'The receipt retained its result but its exact originating human request could not be verified. No public history was substituted.', sessionId: targetSessionId })
+    const originHeading = replay && routingCorrection ? '[Internal peer receipt · one-time routing correction]'
+      : replay ? '[Internal peer receipt · recovery of the same delivered reply]'
+      : origin ? `[Internal peer receipt from ${fromName} · this child exchange is closed; continue only unfinished steps of the verified original human request below. If all are complete, return only [PASS].]` : heading
+    const control = !replay ? '' : routingCorrection ? RECEIPT_ROUTING : receiptOnly ? RECEIPT_CLOSED : RECEIPT_RESTART
+    const result = replay?.text ?? text
+    const resultPrefix = control ? `\n[Host instruction] ${control}\n` : '\n'
+    const originPrefix = origin ? `${origin.text}\n` : replay ? '[Original peer result follows.]\n' : ''
     // A steered message cuts into a running turn at its next step; a follow-up
     // queues for the next turn (see turns.js for how each is routed).
     const message = createUserMessage({
       content: [
-        { type: 'text', text: `${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, asker })}\n${text}` },
-        ...images.map(attachment => ({ type: 'image', attachment })),
-        ...files.map(attachment => ({ type: 'file', attachment })),
+        { type: 'text', text: `${originHeading}${independentRequest && role === 'request' && audience !== 'user' && roomId === undefined ? ' [Your final response is delivered to the sender on this assignment. Finish by returning the result once in your final response. Use message_bot to that sender only for a question needed to proceed or an interim update while work remains.]' : ''}${resultPrefix}${originPrefix}${result}` },
+        ...(replay?.attachments ?? [
+          ...images.map(attachment => ({ type: 'image', attachment })),
+          ...files.map(attachment => ({ type: 'file', attachment })),
+        ]),
       ],
       source,
     })
+    if (verifiedPeerReply && !verifiedPeerReply(agent)) throw new Error('Private reply was canceled or its authority changed before admission')
     if (steer) agent.steer(message)
-    else agent.followup(message)
-    await ctx.sessions.flush(agent.session)
-    if (recordExchange && EXCHANGE_ROLES.has(role) && !deferred && !resumed && !retried) {
+    else if (mainBotPriority && typeof agent.inbox?.prepend === 'function') {
+      agent.followup(message)
+      const inNextTurn = agent.inbox.nextTurn ?? []
+      if (inNextTurn.length > 1 && inNextTurn[0]?.id !== message.id) {
+        const afterUsers = inNextTurn.findIndex(item => item.id !== message.id
+          && item?.source?.kind !== 'user' && item?.source?.kind !== 'user-question-reply'
+          && item?.source?.mainBotPriority !== true)
+        if (afterUsers === 0 && agent.inbox.remove(message.id)) {
+          agent.inbox.prepend('next-turn', message)
+        }
+      }
+    } else agent.followup(message)
+    const durable = await ctx.sessions.flush(agent.session)
+    if (verifiedPeerReply && durable !== true) throw new Error('Private reply recipient journal unacknowledged')
+    // The staged-reply owner verifies the exact journal envelope and writes its
+    // delivered marker. The ordinary queue must not also replay this reply.
+    if (verifiedPeerReply) return exchangeId
+    if (book !== undefined) {
+      rt.ledger.append(book, {
+        event: 'delivered',
+        id: exchangeId,
+        sessionId: targetSessionId,
+        time: Date.now(),
+        ...(typeof failureRequestId === 'string' && failureRequestId !== '' ? { failureRequestId } : {}),
+        ...(typeof work === 'string' && work !== '' ? { work } : {}),
+      })
+      // The message went out either way; a mark that is lost only hides it from the dialog.
+      await rt.ledger.written(book).catch(() => {})
+    } else if (recordExchange && EXCHANGE_ROLES.has(role) && !deferred && !resumed && !retried) {
+      // A message no Bot of the team sent keeps the record it had before the ledger.
       // Recorded once the message is in the Session: an earlier record would show
       // a failed delivery as delivered. The whole text is in its file, or in the
       // Session it goes to; exchangeText reads it back there. Resends keep any
       // existing record; only a merged request replaces it with its added text.
       const kept = headOf(text, TEXT_KEPT)
       const whole = length !== undefined ? { length, files } : kept.length < text.length ? { length: text.length, sessionId: targetSessionId } : {}
-      const entry = { id: exchangeId, from: fromId, to: toId, text: kept, ...whole, role, time: Date.now(), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}) }
+      const entry = { id: exchangeId, from: fromId, to: toId, text: kept, ...whole, ...(parentExchangeId ? { parentExchangeId } : {}), ...(images.length ? { images, imageSessionId: targetSessionId } : {}), role, time: Date.now(), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}) }
       const earlier = state.exchanges.findIndex(other => other.id === exchangeId)
       if (earlier === -1) state.exchanges.push(entry)
       else if (merged) state.exchanges[earlier] = entry
@@ -119,6 +370,9 @@ export function install(rt) {
   // there is its header line, then the text. `whole` is false when only the start could
   // be read (the Session is gone, or the message is past what the dialog shows).
   async function exchangeText(entry) {
+    // A message of the ledger is whole there, or in its file when it went as one.
+    if (entry.ledger === true && entry.files?.length > 0) return await fileText(entry.files[0]) ?? { text: headOf(entry.text, TEXT_SHOW_MAX), whole: false }
+    if (entry.ledger === true) return { text: headOf(entry.text, TEXT_SHOW_MAX), whole: entry.text.length <= TEXT_SHOW_MAX }
     if (entry.length === undefined) return { text: entry.text, whole: true }
     if (entry.files?.length > 0) return await fileText(entry.files[0]) ?? { text: entry.text, whole: false }
     try {
@@ -152,8 +406,8 @@ export function install(rt) {
     }
   }
 
-  // The text of a stored file, up to what the dialogs show.
-  async function fileText(file) {
+  // The text of a stored file, limited to what the dialogs show by default.
+  async function fileText(file, maxLength = TEXT_SHOW_MAX) {
     const attachments = ctx.get?.('attachments')
     if (attachments === undefined) return undefined
     const decoder = new TextDecoder()
@@ -161,7 +415,7 @@ export function install(rt) {
     try {
       for await (const chunk of attachments.readFileStream(file, AbortSignal.timeout(HISTORY_TIMEOUT_MS))) {
         text += decoder.decode(chunk, { stream: true })
-        if (text.length > TEXT_SHOW_MAX) return { text: headOf(text, TEXT_SHOW_MAX), whole: false }
+        if (text.length > maxLength) return { text: headOf(text, maxLength), whole: false }
       }
     } catch (error) {
       rt.warn('ds-bot: file %s not read: %s', file?.name, error)
@@ -171,5 +425,308 @@ export function install(rt) {
     return { text, whole: true }
   }
 
-  Object.assign(rt, { resolveAgent, deliver, exchangeText, attachLong, fileText })
+  const exchangesOf = (a, b) => pairMessages(a, b).map((record) => {
+    const kept = headOf(record.text ?? '', TEXT_KEPT)
+    const { delivered: _delivered, ...rest } = record
+    return { ...rest, text: kept, ...(record.length === undefined && kept.length < (record.text ?? '').length ? { length: record.text.length } : {}) }
+  })
+  const exchangeOf = (id, a, b) => {
+    const record = pairMessages(a, b).find(item => item.id === id)
+    if (record === undefined) return undefined
+    // Imported from before the ledger: as whole as it was kept then.
+    if (record.sessionId !== undefined || (record.length !== undefined && !(record.files?.length > 0))) return record
+    return { ...record, ledger: true }
+  }
+
+  // Staged private attachments only use this work's original pinned physical reply route.
+  const pendingReplies = () => state.stagedPrivateReplySettlements ??= {}
+  const settling = new Map()
+  const required = () => rt.save({ required: true })
+  const replyId = requestId => 'dsbot-staged-peer-' + createHash('sha256').update(requestId).digest('hex')
+  const sameValue = (left, right) => JSON.stringify(left) === JSON.stringify(right)
+  const attachmentIds = blocks => blocks.filter(block => block.type === 'image' || block.type === 'file')
+    .map(block => [block.type, block.attachment?.attachmentId])
+
+  function fullReplyCut(session) {
+    const events = session.snapshotEvents()
+    if (!events.length || events.length !== session.seq || events.some((event, index) => event.seq !== index)) {
+      throw new Error('Private reply journal is not a complete cut')
+    }
+    return events
+  }
+
+  function replyAuthority(row) {
+    const target = privateReplyAttachmentTarget(rt, row.sessionId, row.source)
+    return target?.destination === row.destination && target.owner === row.owner
+      && target.sender === row.sender && target.requestId === row.requestId
+      && (row.parent ? target.work.parent === row.parent && state.works?.[row.parent]?.to === row.sender
+        : !state.works?.[target.work.parent])
+      && !row.recipientStop && sameValue(target.work.privateReplyAttachments, row.stage)
+      && pendingReplies()[row.requestId] === row ? target : undefined
+  }
+
+  function findPrivateReply(recipient, row) {
+    const messages = new Map(), claims = new Map()
+    const queues = { 'next-turn': [], 'next-step': [] }
+    let turn, removed, terminal
+    const validate = (message, event) => {
+      const src = message.source
+      if (src?.kind !== SOURCE_KIND || src.form !== 'relay' || src.role !== 'reply'
+          || src.senderSessionId !== row.owner || src.replyTo !== row.requestId
+          || src.audience === 'user' || src.roomId !== undefined || src.senderRoomId !== undefined) return
+      if (src.exchangeId === 'dsbot-canceled-' + row.requestId) return
+      if (src.exchangeId !== row.exchangeId) throw new Error('A different reply already owns this original')
+      if (!message.id || src.work !== row.parent || src.abandoned || src.resumed || src.retried
+          || message.content?.[0]?.type !== 'text' || !message.content[0].text.endsWith('\n' + row.text)
+          || !sameValue(attachmentIds(message.content), [
+            ...row.stage.images.map(image => ['image', image.attachmentId]),
+            ...row.files.map(file => ['file', file.attachmentId]),
+          ])) throw new Error('Private reply journal identity differs from the prepared envelope')
+      messages.set(message.id, { messageId: message.id, seq: event.seq })
+      return message.id
+    }
+    for (const event of fullReplyCut(recipient)) {
+      const data = event.data
+      if (event.type === 'turn/start') turn = data.turn
+      if (event.type === 'turn/end' && claims.size && [...claims.values()][0].turn === data.turn) {
+        terminal = { kind: data.reason?.kind, seq: event.seq }
+      }
+      if (event.type === 'user/message') {
+        const id = validate(data, event)
+        if (id) {
+          if (claims.has(id)) throw new Error('Duplicate private reply claim')
+          claims.set(id, { messageId: id, seq: event.seq, turn })
+        }
+        for (const key of Object.keys(queues)) queues[key] = queues[key].filter(item => item.id !== data.id)
+      } else if (event.type === 'agent/inbox/spliced') {
+        const queue = queues[data.target], count = data.removedCount ?? 0
+        if (!queue || !Number.isSafeInteger(data.start) || data.start < 0 || data.start > queue.length
+            || !Number.isSafeInteger(count) || count < 0 || data.start + count > queue.length || !Array.isArray(data.inserted)) {
+          throw new Error('Private reply recipient inbox projection is incomplete')
+        }
+        for (const message of data.inserted) validate(message, event)
+        const retired = queue.splice(data.start, count, ...data.inserted)
+        for (const item of retired) {
+          if (messages.has(item.id) && !data.inserted.some(other => other.id === item.id)) {
+            removed = { messageId: item.id, seq: event.seq, outcome: data.outcome ?? 'unclassified' }
+          }
+        }
+      }
+    }
+    if (messages.size > 1 || claims.size > 1) throw new Error('Duplicate private reply journal identity')
+    const claimed = [...claims.values()][0]
+    if (claimed) return { status: 'claimed', ...claimed, ...(terminal ? {terminal} : {}) }
+    const waiting = Object.values(queues).flat().filter(item => messages.has(item.id))
+    if (waiting.length > 1) throw new Error('Duplicate private reply pending identity')
+    if (waiting.length) return { status: 'queued', ...messages.get(waiting[0].id) }
+    if (removed) return { status: 'removed', ...removed }
+    return { status: 'absent' }
+  }
+
+  function exactReplyBook(row) {
+    const book = pairBook(row.owner, row.sender)
+    const records = rt.ledger.records(book).filter(record => record.id === row.exchangeId)
+    const prepared = records.filter(record => record.event === undefined)
+    const delivered = records.filter(record => record.event === 'delivered')
+    if (prepared.length > 1 || delivered.length > 1 || (delivered.length && !prepared.length)) {
+      throw new Error('Private reply ledger is ambiguous')
+    }
+    const first = prepared[0]
+    if (first && (first.from !== row.owner || first.to !== row.sender || first.role !== 'reply'
+        || first.replyTo !== row.requestId || first.text !== row.text || first.imageSessionId !== row.destination
+        || first.audience !== undefined || first.roomId !== undefined || !sameValue(first.images, row.stage.images)
+        || first.length !== row.length || !sameValue(first.files ?? [], row.files))) {
+      throw new Error('Private reply ledger identity differs from the prepared envelope')
+    }
+    if (delivered[0] && delivered[0].sessionId !== row.destination) throw new Error('Private reply ledger recipient changed')
+    return { book, prepared: first !== undefined, delivered: delivered.length === 1 }
+  }
+
+  async function recoverReply(row, agentSource) {
+    if (row?.version !== 2 || row.exchangeId !== replyId(row.requestId) || (row.stage?.images?.length ?? 0) === 0) {
+      throw new Error('Private reply envelope version or identity is invalid')
+    }
+    // Do not route an old envelope to the sender's replacement conversation.
+    if (rt.chatOwners.get(row.destination) !== row.sender || rt.groupOwners.has(row.destination)
+        || rt.chatOwners.get(row.sessionId) !== row.owner) throw new Error('Private reply physical owner changed')
+    const recipient = await resolveAgent(row.destination)
+    if (recipient.session.id !== row.destination || await ctx.sessions.flush(recipient.session) !== true) {
+      throw new Error('Private reply recipient journal unacknowledged')
+    }
+    let observed = findPrivateReply(recipient.session, row)
+    let mark = exactReplyBook(row)
+    if (observed.status === 'removed') {
+      if (row.recipientStop?.messageId !== observed.messageId || observed.outcome !== 'canceled') {
+        // A removed unclaimed item never proves delivery. A shutdown admitted by
+        // current DSH preserves inbox. Legacy or ambiguous removal stays held.
+        throw new Error('An unclaimed private reply was removed without matching explicit cancellation proof')
+      }
+      if (state.works?.[row.requestId]?.privateReplyAttachments?.originalInputId === row.stage.originalInputId) {
+        rt.closeWork?.(row.requestId, rt.botOf(row.owner)?.name ?? 'The other Bot',
+          'The private reply was canceled before the original sender read it.', { canceled: true })
+      }
+      delete pendingReplies()[row.requestId]
+      try { await required() } catch (error) { pendingReplies()[row.requestId] = row; throw error }
+      return { disposition: 'recipient-canceled' }
+    }
+    if (observed.status === 'absent') {
+      if (mark.delivered) throw new Error('Private reply ledger has no corresponding durable journal receipt')
+      const authority = replyAuthority(row)
+      const source = agentSource ?? (authority && await resolveAgent(row.sessionId))?.session
+      if (!authority || !source || stagedReplyCanceled(rt, source, row.stage, row.native)) {
+        // A complete cut proves no delivery. An invalid source can never move this reply.
+        if (pendingReplies()[row.requestId] === row) {
+          delete pendingReplies()[row.requestId]
+          try { await required() } catch (error) { pendingReplies()[row.requestId] = row; throw error }
+        }
+        return { disposition: 'canceled-or-no-longer-owned' }
+      }
+      // Also verify the same completed terminal after cold restart; partial text or a
+      // newer turn with an unrelated owner cannot dispatch this prepared envelope.
+      fullReplyCut(source)
+      const matchesTerminal = () => {
+        const terminal = stagedReplyTerminal(source, row.stage, row.terminalSeq, rt)
+        return terminal && terminal.finalSeq === row.finalSeq && terminal.fingerprint === row.finalFingerprint
+      }
+      if (!matchesTerminal()) throw new Error('Prepared private reply lost its durable original terminal')
+      const verify = agent => agent === recipient && !!replyAuthority(row)
+        && !stagedReplyCanceled(rt, source, row.stage, row.native) && matchesTerminal()
+      await deliver({ fromId: row.owner, toId: row.sender, sessionId: row.destination,
+        text: row.text, role: 'reply', replyTo: row.requestId, exchangeId: row.exchangeId,
+        images: row.stage.images, ...(row.files.length ? { files: row.files, length: row.length } : {}),
+        ...(row.parent ? { work: row.parent } : {}), ...(row.peerOrigin ? { peerOrigin: row.peerOrigin } : {}), verifiedPeerReply: verify })
+      if (await ctx.sessions.flush(recipient.session) !== true) throw new Error('Private reply journal unacknowledged after admission')
+      observed = findPrivateReply(recipient.session, row)
+      mark = exactReplyBook(row)
+    }
+    if (!['queued', 'claimed'].includes(observed.status) || !mark.prepared) throw new Error('Private reply has no durable exact receipt')
+    if (!mark.delivered) {
+      rt.ledger.append(mark.book, { event: 'delivered', id: row.exchangeId, sessionId: row.destination, time: Date.now() })
+      await rt.ledger.written(mark.book)
+    }
+    // Only now remove work or its prepared envelope. The independently keyed
+    // envelope outlives normal close/drop/abandon handlers and their async saves.
+    if (replyAuthority(row)) rt.closeWork?.(row.requestId, rt.botOf(row.owner)?.name ?? 'The other Bot', row.answer)
+    const proof = { disposition: 'delivered', sessionId: row.destination, exchangeId: row.exchangeId, ...observed }
+    if (pendingReplies()[row.requestId] === row) {
+      // A native finality record has its own durable ACK. Keep this exact receipt
+      // through that ACK so a restart cannot turn success into owner-unavailable.
+      if (row.native) {
+        row.delivered = proof
+        await required()
+      } else {
+        delete pendingReplies()[row.requestId]
+        try { await required() } catch (error) { pendingReplies()[row.requestId] = row; throw error }
+      }
+    }
+    return proof
+  }
+
+  function hasDeliveredStagedPrivateReply(id, owner, sender) {
+    if (!id || !owner || !sender) return false
+    const entry = exchangeOf(replyId(id), sender, owner)
+    return entry?.replyTo === id && entry.from === owner && entry.to === sender && entry.role === 'reply'
+  }
+
+  async function retireStagedPrivateReply(requestId, proof) {
+    const row = pendingReplies()[requestId]
+    if (!row?.native || proof.disposition !== 'delivered' || !sameValue(row.delivered, proof)) return
+    delete pendingReplies()[requestId]
+    try { await required() } catch (error) { pendingReplies()[requestId] = row; throw error }
+  }
+
+  async function markStagedPrivateReceiptStop(agent) {
+    if (!agent?.session || rt.readOnly?.() !== undefined) return
+    const matches = Object.values(state.stagedPrivateReplySettlements ?? {}).filter(row =>
+      row.destination === agent.session.id && rt.chatOwners.get(row.destination) === row.sender)
+    let changed = false
+    for (const row of matches) {
+      const receipt = findPrivateReply(agent.session, row)
+      if (receipt.status !== 'queued') continue
+      row.recipientStop = { messageId: receipt.messageId, at: Date.now() }
+      changed = true
+    }
+    if (changed) await required()
+  }
+
+  function oneStagedReply(id, fn) {
+    if (settling.has(id)) return settling.get(id)
+    const pending = Promise.resolve().then(fn).finally(() => settling.delete(id))
+    settling.set(id, pending)
+    return pending
+  }
+
+  function finishStagedPrivateReply({ sessionId, source, text, long, terminalSeq, native }) {
+    const requestId = source.exchangeId
+    return oneStagedReply(requestId, async () => {
+      let row = pendingReplies()[requestId]
+      if (!row) {
+        const target = privateReplyAttachmentTarget(rt, sessionId, source)
+        const stage = stagedPrivateReplyAttachments(rt, sessionId, source)
+        if (!target || !stage) return { disposition: 'canceled-or-no-longer-owned' }
+        const { session } = await resolveAgent(sessionId)
+        if (session.id !== sessionId || await ctx.sessions.flush(session) !== true) throw new Error('Private reply source journal unacknowledged')
+        if (stagedReplyCanceled(rt, session, stage, native) || !sameValue(stage, stagedPrivateReplyAttachments(rt, sessionId, source))) {
+          return { disposition: 'canceled-or-no-longer-owned' }
+        }
+        fullReplyCut(session)
+        const terminal = stagedReplyTerminal(session, stage, terminalSeq, rt)
+        if (!terminal) throw new Error('Only the original completed substantive answer can include the staged images')
+        const parent = state.works?.[target.work.parent] ? target.work.parent : undefined
+        const peerOrigin = !parent ? peerOriginForReply(rt, requestId, target.owner, target.sender) : undefined
+        row = { version: 2, requestId, exchangeId: replyId(requestId), sessionId, owner: target.owner,
+          sender: target.sender, destination: target.destination, source: structuredClone(source), stage: structuredClone(stage),
+          terminalSeq: terminal.seq, finalSeq: terminal.finalSeq, finalFingerprint: terminal.fingerprint,
+          answer: text, text: long?.text ?? text, files: long?.files ?? [],
+          ...(long?.length !== undefined ? { length: long.length } : {}),
+          ...(parent ? { parent } : {}), ...(peerOrigin ? { peerOrigin } : {}), ...(native ? { native } : {}) }
+        pendingReplies()[requestId] = row
+        try { await required() }
+        catch (error) {
+          if (pendingReplies()[requestId] === row) delete pendingReplies()[requestId]
+          throw error
+        }
+      } else if (row.sessionId !== sessionId || row.source.senderSessionId !== source.senderSessionId || row.terminalSeq !== terminalSeq) {
+        throw new Error('A different turn cannot take over this private reply envelope')
+      }
+      return recoverReply(row)
+    })
+  }
+
+  function heldReplyError(requestId, error) {
+    rt.noteFailure?.({ source: 'turn', level: 'warn', code: 'STAGED_PRIVATE_REPLY_HELD',
+      text: 'Private reply retained for proof before any retry: ' + String(error?.message ?? error).slice(0, 180) })
+  }
+
+  async function recoverStagedPrivateReplies() {
+    // Do the durable envelopes before considering stage-only work.
+    for (const [id, row] of Object.entries(state.stagedPrivateReplySettlements ?? {})) {
+      if (row.native && row.delivered) {
+        const settled = Object.values(state.localAgents?.peerFinality ?? {}).some(held => held.state === 'settled'
+          && held.delivered?.exchangeId === row.exchangeId && held.delivered?.messageId === row.delivered.messageId)
+        if (settled) { await retireStagedPrivateReply(id, row.delivered).catch(error => heldReplyError(id, error)); continue }
+      }
+      await oneStagedReply(id, () => recoverReply(row)).catch(error => heldReplyError(id, error))
+    }
+    for (const [id, work] of Object.entries(state.works ?? {})) {
+      const stage = work.privateReplyAttachments
+      if (stage?.version !== 2 || stage.native || pendingReplies()[id] || rt.waitsWork(id)) continue
+      try {
+        const { session } = await resolveAgent(stage.sessionId)
+        if (session.id !== stage.sessionId || await ctx.sessions.flush(session) !== true) throw new Error('Private reply source history unavailable')
+        const terminal = stagedReplyTerminal(session, stage, undefined, rt)
+        const source = privateReplyActorFromStage(stage)
+        if (!terminal || stagedReplyCanceled(rt, session, stage)) continue
+        const name = rt.botOf(stage.owner)?.name ?? 'The other Bot'
+        const text = rt.answerText(id, absoluteLinks(terminal.text, rt.sessionFolder?.(session)), name)
+        const long = text.length > MESSAGE_INLINE_MAX ? await attachLong(text, 'Answer from ' + name + '.txt') : undefined
+        await finishStagedPrivateReply({ sessionId: stage.sessionId, source, text, long, terminalSeq: terminal.seq })
+      } catch (error) { heldReplyError(id, error) }
+    }
+  }
+  Object.assign(rt, {
+    resolveAgent, deliver, exchangeText, attachLong, fileText, exchangesOf, exchangeOf,
+    deliveredReplyOf, wasReplyDelivered, deliveredFailuresOf, wasFailureRequestDelivered,
+    finishStagedPrivateReply, recoverStagedPrivateReplies, retireStagedPrivateReply, hasDeliveredStagedPrivateReply, markStagedPrivateReceiptStop,
+  })
 }

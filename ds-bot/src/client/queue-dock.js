@@ -83,8 +83,8 @@ function EditField({ text, onChange, onSave, onCancel }) {
     'aria-label': t('Edit queued message'),
     onChange: event => onChange(event.target.value),
     onKeyDown: (event) => {
-      if (event.key === 'Escape') { event.stopPropagation(); onCancel() }
-      else if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); onSave() }
+      if (event.key === 'Escape' && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.stopPropagation(); onCancel() }
+      else if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); onSave() }
     },
   })
 }
@@ -96,8 +96,13 @@ function RowButton({ label, title, disabled, onClick, children }) {
 // One item renders directly; several default to a collapsible count header; an
 // empty queue renders nothing. Rows still in flight show a sending state with
 // disabled actions until their queue rows arrive.
-export function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
+export function QueueDock({ sessionId, useRoster, hooks, useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
   const inbox = useProjection?.('inbox')
+  const roster = typeof useRoster === 'function' ? useRoster(v => v) : hooks?.roster?.getSnapshot?.()
+  const isOwnBotChat = sessionId !== undefined
+    ? (roster ? Boolean(roster.byId?.[sessionId] && !roster.roomsById?.[sessionId]) : true)
+    : false
+  const isSwitching = Boolean(sessionId && roster?.byId?.[sessionId]?.switching)
   const pendingSubmissions = useSession?.((s) => s.pendingSubmissions) ?? EMPTY_QUEUE
   const queue = useMemo(() => {
     const rows = (inbox?.['next-turn'] ?? EMPTY_QUEUE).filter(row => OWN_QUEUE_KINDS.has(row.source?.kind))
@@ -111,6 +116,49 @@ export function QueueDock({ useSession, useProjection, updateQueue, loadImage, r
   const rowCount = queue.length + pendingQueue.length
   const running = useSession?.((s) => s.running) === true
   const queueMutable = useSession?.((s) => s.subagent === null || s.subagent === undefined || s.subagent.address?.mode === 'continuable') ?? true
+  const autoSteerTrackRef = useRef({ sessionId: null, seeded: false, seenIds: new Set(), liveRpcIds: new Set() })
+  useEffect(() => {
+    const track = autoSteerTrackRef.current
+    if (track.sessionId !== (sessionId ?? null)) {
+      track.sessionId = sessionId ?? null
+      track.seeded = false
+      track.seenIds = new Set()
+      track.liveRpcIds = new Set()
+    }
+    for (const sub of pendingSubmissions) {
+      if (sub?.placement === 'queued' && sub.requestId !== undefined) {
+        track.liveRpcIds.add(sub.requestId)
+      }
+    }
+    if (inbox === undefined) return
+    if (!track.seeded) {
+      track.seeded = true
+      for (const row of queue) {
+        const rpcId = row?.source && typeof row.source === 'object' ? row.source.rpcId : undefined
+        if (rpcId === undefined || !track.liveRpcIds.has(rpcId)) {
+          track.seenIds.add(row.id)
+        }
+      }
+    }
+    if (!isOwnBotChat || isSwitching || !running || !queueMutable || typeof updateQueue !== 'function') {
+      for (const row of queue) track.seenIds.add(row.id)
+      return
+    }
+    const freshUserRows = []
+    for (const row of queue) {
+      if (track.seenIds.has(row.id)) continue
+      track.seenIds.add(row.id)
+      if (row.source?.kind === 'user') freshUserRows.push(row)
+    }
+    if (freshUserRows.length === 0) return
+    void (async () => {
+      for (const row of freshUserRows) {
+        try {
+          await updateQueue(row.id, { kind: 'steer' })
+        } catch { /* converges naturally if turn ended concurrently */ }
+      }
+    })()
+  }, [inbox, isOwnBotChat, isSwitching, pendingSubmissions, queue, queueMutable, running, sessionId, updateQueue])
   const [editing, setEditing] = useState(null)
   const [busy, setBusy] = useState(null)
   const [collapsed, setCollapsed] = useState(true)

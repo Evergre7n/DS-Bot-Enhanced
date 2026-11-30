@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Connectors: outside services every Bot can use. One engine mounts each
 // connected service's MCP server on the plugin context through the local
 // gateway (gateway.js), so every Bot gets mcp__<id>__* tools while credentials
@@ -23,9 +24,10 @@ const CHECK_TIMEOUT_MS = 15_000
 const SIGN_IN_TIMEOUT_MS = 10 * 60_000
 const SECRET_REF = /\$DSH_SECRET_([A-Z][A-Z0-9_]*)/g
 const MAX_REQUESTS = 20
+const GITHUB_API = 'https://api.github.com'
 
 // Asks GitHub who the token belongs to. Any token GitHub accepts passes.
-export async function signIn(token, { api = 'https://api.github.com', fetch: request = fetch } = {}) {
+export async function signIn(token, { api = GITHUB_API, fetch: request = fetch } = {}) {
   let response
   try {
     response = await request(`${api.replace(/\/$/, '')}/user`, {
@@ -45,7 +47,7 @@ export async function signIn(token, { api = 'https://api.github.com', fetch: req
 export function install(rt) {
   const { ctx, state } = rt
   for (const entry of CATALOG) CONNECTOR_IDS.add(entry.id)
-  const options = rt.config.github === false ? null : { api: 'https://api.github.com', ...rt.config.github }
+  const options = rt.config.github === false ? null : { api: GITHUB_API, ...rt.config.github }
   const insecure = (url) => !/^https:\/\//i.test(String(url))
   let stopped = false
   let queue = Promise.resolve()
@@ -53,13 +55,22 @@ export function install(rt) {
   const statuses = new Map()
   const pendings = new Map()
   const refreshes = new Map()
+  const refreshCooldownUntil = new Map()
   const gateways = { gw: null }
   const pluginP = { p: null }
 
+  // An added remote server that signs in with OAuth takes the same shape as a
+  // catalog OAuth entry, so credentials, mounts, refresh, and rows need no
+  // separate path. Rows added before this have no `oauth` flag and stay as they were.
+  const customEntry = (id, custom) => {
+    const added = { id, name: custom.name, category: 'custom', about: custom.url ?? custom.command ?? '', auth: { kind: 'custom' }, custom }
+    if (custom.oauth !== true || custom.url === undefined) return added
+    return { ...added, auth: { kind: 'oauth' }, remote: { url: custom.url } }
+  }
   const entries = () => {
     const list = [...CATALOG.filter(entry => entry.id !== 'github' || options !== null)]
     for (const [id, saved] of Object.entries(state.connectors ?? {})) {
-      if (saved?.custom) list.push({ id, name: saved.custom.name, category: 'custom', about: saved.custom.url ?? saved.custom.command ?? '', auth: { kind: 'custom' }, custom: saved.custom })
+      if (saved?.custom) list.push(customEntry(id, saved.custom))
     }
     return list
   }
@@ -71,7 +82,7 @@ export function install(rt) {
     }
     if (catalog !== undefined) return catalog
     const custom = state.connectors?.[id]?.custom
-    if (custom !== undefined) return { id, name: custom.name, category: 'custom', about: custom.url ?? custom.command ?? '', auth: { kind: 'custom' }, custom }
+    if (custom !== undefined) return customEntry(id, custom)
     return undefined
   }
   const known = (id) => {
@@ -86,7 +97,7 @@ export function install(rt) {
   const credentialOf = (id) => {
     const entry = entryFor(id)
     if (entry === undefined) return undefined
-    if (entry.auth.kind === 'none' || entry.auth.kind === 'custom') return {}
+    if (entry.auth.kind === 'none') return {}
     if (entry.auth.kind === 'oauth') {
       const token = rt.secretValue(tokenSecretOf(id))
       return token === undefined ? undefined : { Authorization: `Bearer ${token}` }
@@ -100,9 +111,19 @@ export function install(rt) {
   const hasCredential = (id) => {
     const entry = entryFor(id)
     if (entry === undefined) return false
-    if (entry.custom !== undefined) return true
     if (entry.auth.kind === 'none') return state.connectors?.[id] !== undefined
     return credentialOf(id) !== undefined
+  }
+
+  // Header names are case-insensitive (RFC 9110 §5.1), but object keys are not:
+  // a typed `authorization` must be replaced by the sign-in token, not kept next
+  // to it. Replace by name ignoring case so exactly one auth header goes out.
+  const setHeader = (headers, name, value) => {
+    const lower = name.toLowerCase()
+    for (const existing of Object.keys(headers)) {
+      if (existing.toLowerCase() === lower) delete headers[existing]
+    }
+    headers[name] = value
   }
 
   // What the gateway sends upstream for a connector.
@@ -112,19 +133,20 @@ export function install(rt) {
     let url = entry.custom?.url ?? entry.remote?.url
     if (url === undefined) return undefined
     const headers = { ...(entry.headers ?? {}) }
+    // An added server keeps the headers the user typed; its sign-in token goes on top.
+    for (const [name, raw] of Object.entries(entry.custom?.headers ?? {})) {
+      headers[name] = String(raw).replace(SECRET_REF, (_m, n) => rt.secretValue(n) ?? '')
+    }
     const cred = credentialOf(id)
-    if (entry.auth.kind === 'oauth' && cred !== undefined) Object.assign(headers, cred)
+    if (entry.auth.kind === 'oauth' && cred !== undefined) {
+      for (const [name, value] of Object.entries(cred)) setHeader(headers, name, value)
+    }
     if (entry.auth.kind === 'key' && cred !== undefined) {
-      if (entry.auth.header) headers[entry.auth.header] = `${entry.auth.prefix ?? ''}${cred.key}`
+      if (entry.auth.header) setHeader(headers, entry.auth.header, `${entry.auth.prefix ?? ''}${cred.key}`)
       else if (entry.auth.query) {
         const parsed = new URL(url)
         parsed.searchParams.set(entry.auth.query, cred.key)
         url = String(parsed)
-      }
-    }
-    if (entry.custom !== undefined) {
-      for (const [name, raw] of Object.entries(entry.custom.headers ?? {})) {
-        headers[name] = String(raw).replace(SECRET_REF, (_m, n) => rt.secretValue(n) ?? '')
       }
     }
     return { url, headers }
@@ -177,9 +199,17 @@ export function install(rt) {
     if (mount?.fiber !== undefined) await Promise.resolve().then(() => mount.fiber.dispose()).catch(() => {})
   }
 
-  async function mountOne(id) {
+  const mountFailureBackoff = new Map()
+  const BACKOFF_BASE_MS = 15 * 60_000
+  const BACKOFF_MAX_MS = 60 * 60_000
+
+  async function mountOne(id, { force = false } = {}) {
     const fp = await fingerprint(id)
-    if (mounts.get(id)?.fp === fp) return
+    if (mounts.get(id)?.fp === fp && statuses.get(id)?.state === undefined) return
+    if (!force) {
+      const priorFail = mountFailureBackoff.get(id)
+      if (priorFail && priorFail.fp === fp && Date.now() < priorFail.nextRetryAt) return
+    }
     await unmount(id)
     statuses.set(id, { state: 'connecting' })
     try {
@@ -189,31 +219,63 @@ export function install(rt) {
       const fiber = ctx.plugin(plugin, config)
       const mount = { fp, fiber }
       mounts.set(id, mount)
-      await fiber.await()
+      let mountTimer
+      try {
+        await Promise.race([
+          fiber.await(),
+          new Promise((_, reject) => {
+            mountTimer = setTimeout(() => reject(new Error('Connector startup timed out after 45s')), 45_000)
+            mountTimer.unref?.()
+          }),
+        ])
+      } finally {
+        clearTimeout(mountTimer)
+      }
       if (stopped || mounts.get(id) !== mount) return
+      mountFailureBackoff.delete(id)
       statuses.delete(id)
       settleRequests(id)
     } catch (error) {
       await unmount(id)
       mounts.set(id, { fp })
-      statuses.set(id, { state: 'error', error: reason(error) })
-      rt.warn('ds-bot: connector %s failed: %s', id, statuses.get(id).error)
+      const errText = reason(error)
+      statuses.set(id, { state: 'error', error: errText })
+      const prev = mountFailureBackoff.get(id)
+      const count = (prev && prev.fp === fp ? prev.count : 0) + 1
+      const delay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * (2 ** Math.min(count - 1, 4)))
+      mountFailureBackoff.set(id, { fp, count, nextRetryAt: Date.now() + delay, lastError: errText })
+      if (!prev || prev.lastError !== errText || force) {
+        rt.warn('ds-bot: connector %s failed (backoff %dm): %s', id, Math.round(delay / 60_000), errText)
+      }
     }
   }
 
-  async function reconcile() {
+  async function reconcile(force = false) {
     for (const id of mounts.keys()) {
-      if (!hasCredential(id)) await unmount(id)
+      if (!hasCredential(id)) {
+        mountFailureBackoff.delete(id)
+        await unmount(id)
+      }
     }
-    for (const entry of entries()) {
-      if (entry.id === 'mail' || !hasCredential(entry.id)) continue
-      await mountOne(entry.id)
-    }
+    const candidates = entries().filter(entry => entry.id !== 'mail' && hasCredential(entry.id))
+    // Mount local stdio MCP connectors (e.g. playwright, zai-mcp-server) first so they never wait behind remote OAuth handshakes.
+    candidates.sort((a, b) => Number(Boolean(b.custom?.command)) - Number(Boolean(a.custom?.command)))
+    const concurrency = Math.min(4, candidates.length)
+    let cursor = 0
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+      while (cursor < candidates.length && !stopped) {
+        const next = candidates[cursor++]
+        await mountOne(next.id, { force })
+      }
+    }))
   }
   const sync = (force = false) => {
     queue = queue.then(async () => {
-      if (force) { for (const id of mounts.keys()) await unmount(id) }
-      await reconcile()
+      if (force) {
+        mountFailureBackoff.clear()
+        for (const id of mounts.keys()) await unmount(id)
+      }
+      await reconcile(force)
     }).catch(error => rt.warn('ds-bot: connectors: %s', reason(error)))
     return queue
   }
@@ -258,11 +320,20 @@ export function install(rt) {
     return typeof body?.[entry.whoami.field] === 'string' ? body[entry.whoami.field] : undefined
   }
 
+  // close() waits for the connections still open on the listener, and a browser
+  // keeps one alive: the callback port would stay bound after the attempt ends.
+  const closeListener = (listener) => new Promise(resolve => {
+    if (listener?.listening !== true) { resolve(); return }
+    for (const socket of listener.loopbackSockets ?? []) socket.destroy()
+    listener.loopbackSockets?.clear()
+    try { listener.close(() => resolve()) } catch { resolve() }
+  })
+
   async function endPending(id, status) {
     const pending = pendings.get(id)
     pendings.delete(id)
     if (pending?.timer !== undefined) clearTimeout(pending.timer)
-    if (pending?.listener !== undefined) await new Promise(resolve => pending.listener.close(resolve)).catch(() => {})
+    await closeListener(pending?.listener)
     if (status !== undefined) statuses.set(id, status)
     else statuses.delete(id)
   }
@@ -278,6 +349,12 @@ export function install(rt) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end('<!doctype html><title>Signed in</title><p style="font-family:sans-serif;margin:3em;text-align:center">Signed in — you can close this tab and go back to DS Bot.</p>')
       void ready({ code: url.searchParams.get('code'), state: url.searchParams.get('state'), iss: url.searchParams.get('iss'), error: url.searchParams.get('error'), errorDescription: url.searchParams.get('error_description') }).catch(error => rt.warn('ds-bot: connector sign-in callback failed: %s', reason(error)))
+    })
+    const sockets = new Set()
+    listener.loopbackSockets = sockets
+    listener.on('connection', socket => {
+      sockets.add(socket)
+      socket.on('close', () => sockets.delete(socket))
     })
     listener.on('error', error => {
       if (listener.listening) rt.warn('ds-bot: connector sign-in listener failed: %s', error?.code ?? 'error')
@@ -300,30 +377,42 @@ export function install(rt) {
   }
 
   async function startBrowserFlow(id, entry, pending) {
-    const { listener, fixed, redirectUri } = await loopback(({ code, state, iss, error, errorDescription }) => completeBrowser(id, { code, state, iss, error, errorDescription }))
-    const saved = state.connectors?.[id]
-    const persist = async (client) => {
-      const { clientSecret, ...rest } = client
-      if (clientSecret !== undefined) await writeSecret(clientSecretOf(id), clientSecret, `${entry.name} connector`)
-      await saveState(id, { client: rest })
+    const bound = pending.listener === undefined
+      ? await loopback(({ code, state, iss, error, errorDescription }) => completeBrowser(id, { code, state, iss, error, errorDescription }))
+      : pending
+    const { listener, fixed, redirectUri } = bound
+    // A reused listener arrives with the replaced attempt's timeout, which would
+    // otherwise end this one when it fires.
+    const { timer: previousTimer, ...rest } = pending
+    if (previousTimer !== undefined) clearTimeout(previousTimer)
+    pendings.set(id, { ...rest, listener, fixed, redirectUri })
+    try {
+      const saved = state.connectors?.[id]
+      const persist = async (client) => {
+        const { clientSecret, ...rest } = client
+        if (clientSecret !== undefined) await writeSecret(clientSecretOf(id), clientSecret, `${entry.name} connector`)
+        await saveState(id, { client: rest })
+      }
+      const resolved = await oauth.resolveClient(entry, pending.discovery, redirectUri, fixed, saved?.client ? { ...saved.client, clientSecret: rt.secretValue(clientSecretOf(id)) } : undefined, { persist })
+      if (resolved === null) {
+        statuses.set(id, { state: 'needs-client' })
+        return
+      }
+      // Refresh needs to know which client signed in; DCR already persisted its result.
+      if (resolved.via !== 'dcr') await saveState(id, { client: { via: resolved.via, clientId: resolved.clientInformation.client_id } })
+      const stateParam = randomBytes(16).toString('base64url')
+      const { url, codeVerifier } = await oauth.beginBrowser(pending.discovery, resolved.clientInformation, redirectUri, { state: stateParam })
+      pendings.set(id, {
+        ...pending, kind: 'browser', listener, fixed, redirectUri, codeVerifier, expectedState: stateParam,
+        clientInformation: resolved.clientInformation,
+        row: { kind: 'browser', url },
+        timer: setTimeout(() => void expire(id), SIGN_IN_TIMEOUT_MS),
+      })
+      statuses.set(id, { state: 'connecting' })
+    } catch (error) {
+      await endPending(id, { state: 'error', error: reason(error) })
+      throw error
     }
-    const resolved = await oauth.resolveClient(entry, pending.discovery, redirectUri, fixed, saved?.client ? { ...saved.client, clientSecret: rt.secretValue(clientSecretOf(id)) } : undefined, { persist })
-    if (resolved === null) {
-      pendings.set(id, { ...pending, listener, redirectUri })
-      statuses.set(id, { state: 'needs-client' })
-      return
-    }
-    // Refresh needs to know which client signed in; DCR already persisted its result.
-    if (resolved.via !== 'dcr') await saveState(id, { client: { via: resolved.via, clientId: resolved.clientInformation.client_id } })
-    const stateParam = randomBytes(16).toString('base64url')
-    const { url, codeVerifier } = await oauth.beginBrowser(pending.discovery, resolved.clientInformation, redirectUri, { state: stateParam })
-    pendings.set(id, {
-      ...pending, kind: 'browser', listener, redirectUri, codeVerifier, expectedState: stateParam,
-      clientInformation: resolved.clientInformation,
-      row: { kind: 'browser', url },
-      timer: setTimeout(() => void expire(id), SIGN_IN_TIMEOUT_MS),
-    })
-    statuses.set(id, { state: 'connecting' })
   }
 
   async function expire(id) {
@@ -408,6 +497,7 @@ export function install(rt) {
   // One refresh per connector at a time; read-only windows never write.
   function refreshConnector(id) {
     if (refreshes.has(id)) return refreshes.get(id)
+    if ((refreshCooldownUntil.get(id) ?? 0) > Date.now()) return Promise.resolve(false)
     const job = (async () => {
       const saved = state.connectors?.[id]
       const readOnly = rt.readOnly()
@@ -419,6 +509,7 @@ export function install(rt) {
       let path = saved?.client?.via ?? 'inferred'
       if (refresh === undefined || saved?.oauth === undefined) {
         statuses.set(id, { state: 'needs-sign-in' })
+        refreshCooldownUntil.set(id, Date.now() + 10 * 60_000)
         rt.warn('ds-bot: connector %s token refresh failed (client: %s; missing refresh token or OAuth metadata)', id, path)
         return false
       }
@@ -436,6 +527,7 @@ export function install(rt) {
         if (via === undefined && clientId !== undefined) path = `inferred/${clientVia}`
         if (clientId === undefined) {
           statuses.set(id, { state: 'needs-sign-in' })
+          refreshCooldownUntil.set(id, Date.now() + 10 * 60_000)
           rt.warn('ds-bot: connector %s token refresh failed (client: %s; no OAuth client)', id, path)
           return false
         }
@@ -453,11 +545,17 @@ export function install(rt) {
           tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
         })
         statuses.delete(id)
+        refreshCooldownUntil.delete(id)
         rt.warn('ds-bot: connector %s token refresh succeeded (client: %s)', id, path)
         return true
       } catch (error) {
-        if (oauth.invalidGrant(error)) statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again' })
-        else statuses.set(id, { state: 'error', error: reason(error) })
+        if (oauth.invalidGrant(error)) {
+          statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again' })
+          refreshCooldownUntil.set(id, Date.now() + 10 * 60_000)
+        } else {
+          statuses.set(id, { state: 'error', error: reason(error) })
+          refreshCooldownUntil.set(id, Date.now() + 60_000)
+        }
         rt.warn('ds-bot: connector %s token refresh failed (client: %s; %s)', id, path, oauth.invalidGrant(error) ? 'invalid_grant' : 'refresh error')
         return false
       }
@@ -505,7 +603,7 @@ export function install(rt) {
       if (rows.length === 0) return 'No connectors are set up.'
       const lines = rows.map((entry) => {
         const connected = entry.id === 'mail' ? mailHasAccounts() : (statuses.get(entry.id)?.state === undefined && mounts.has(entry.id)) || hasCredential(entry.id)
-        const usable = !offFor(entry.id).includes(bot.id)
+        const usable = !isDisabledFor(entry.id, bot.id)
         return `- ${entry.name} (${entry.id}) — ${entry.about} — ${connected ? 'connected' : 'not connected'}${usable ? '' : '; turned off for you'}`
       })
       return ['Connectors:', ...lines].join('\n')
@@ -530,8 +628,9 @@ export function install(rt) {
       if (bot === undefined) return 'Only Bots on the team can use request_connector.'
       const connected = id === 'mail' ? mailHasAccounts() : hasCredential(id)
       const signIn = statuses.get(id)?.state === 'needs-sign-in'
-      if (connected && !signIn && !offFor(id).includes(bot.id)) return `${entry.name} is already connected; use its tools (mcp__${id}__*).`
-      if (offFor(id).includes(bot.id)) return `${entry.name} is turned off for you. The user can turn it on in your details.`
+      if (connected && !signIn && !isDisabledFor(id, bot.id)) return `${entry.name} is already connected; use its tools (mcp__${id}__*).`
+      if (isDisabledFor(id, bot.id)) return `${entry.name} is turned off for you. The user can turn it on in your details.`
+      if (rt.taskOwners?.has(agentId)) return 'Background tasks cannot show connector cards. Finish or report back to your own chat so it can ask the user.'
       if (rt.groupOwners.has(agentId)) return 'Connector cards only work in your own chat. Tell the group you will ask the user in your own chat, and call request_connector there.'
       if (!rt.chatOwners.has(agentId)) return 'Connector cards only work in your current own chat.'
       const readOnly = rt.readOnly()
@@ -557,6 +656,16 @@ export function install(rt) {
   }))
 
   const offFor = id => state.connectors?.[id]?.offFor ?? []
+  const isDisabledFor = (id, botId) => {
+    if (offFor(id).includes(botId)) return true
+    const allow = state.connectors?.[id]?.onFor
+    return Array.isArray(allow) && !allow.includes(botId)
+  }
+
+  async function publishDsBotIssue(_botId, _draft) {
+    // Hard-disabled by local privacy gate: never transmit DS Bot diagnostics or issue drafts to public GitHub.
+    return undefined
+  }
 
   // --- import -------------------------------------------------------------
 
@@ -611,6 +720,7 @@ export function install(rt) {
 
   // --- view & endpoints ---------------------------------------------------
 
+  let toolCounts
   const rowFor = (entry) => {
     const saved = state.connectors?.[entry.id]
     const status = statuses.get(entry.id)
@@ -626,23 +736,41 @@ export function install(rt) {
       state: state_,
       ...(status?.error !== undefined ? { error: status.error } : {}),
       account: saved?.account ?? (id => id === 'github' ? saved?.login : undefined)(entry.id) ?? null,
-      ...(remote && connected && entry.auth.kind !== 'none' ? { readOnly: saved?.readOnly === true } : {}),
-      ...(remote && connected && (entry.auth.kind === 'oauth' || entry.auth.kind === 'key') ? { readOnly: saved?.readOnly === true } : {}),
+      // Signing in rewrites a row's auth to OAuth, so an added remote server asks about
+      // read-only by what it has (an address) rather than by how it signs in; a catalog
+      // entry with no sign-in keeps the switch off.
+      ...(remote && connected && (entry.auth.kind === 'oauth' || entry.auth.kind === 'key' || (entry.custom !== undefined && entry.auth.kind === 'custom')) ? { readOnly: saved?.readOnly === true } : {}),
       offFor: saved?.offFor ?? [],
-      tools: gateways.gw?.toolCount?.(entry.id) ?? 0,
+      tools: toolCounts !== undefined ? (toolCounts.get(entry.id) ?? 0) : (gateways.gw?.toolCount?.(entry.id) ?? 0),
       ...(entry.custom !== undefined ? { custom: true } : {}),
       ...(pendings.has(entry.id) ? { pending: pendings.get(entry.id).row } : {}),
+      // The client form shows this address: the service's app must answer on it.
+      ...(pendings.get(entry.id)?.redirectUri !== undefined ? { redirectUri: pendings.get(entry.id).redirectUri } : {}),
     }
   }
 
-  const connectorsView = () => ({
-    connectors: entries().filter(entry => entry.id !== 'mail').map(rowFor),
-    mail: rt.mailView?.() ?? { accounts: [], google: false },
-  })
+  const connectorsView = () => {
+    const connectors = entries().filter(entry => entry.id !== 'mail')
+    if (toolCounts === undefined && typeof ctx.tools?.definitions === 'function') {
+      const prefixes = connectors.map(entry => [entry.id, `mcp__${entry.id}__`])
+        .sort((a, b) => b[1].length - a[1].length)
+      toolCounts = new Map()
+      for (const tool of ctx.tools.definitions() ?? []) {
+        if (!tool.name.startsWith('mcp__')) continue
+        const owner = prefixes.find(([, prefix]) => tool.name.startsWith(prefix))
+        if (owner) toolCounts.set(owner[0], (toolCounts.get(owner[0]) ?? 0) + 1)
+      }
+    }
+    return {
+      connectors: connectors.map(rowFor),
+      mail: rt.mailView?.() ?? { accounts: [], google: false },
+    }
+  }
 
   const endpoints = {
     async 'connector-connect'(body) {
       const entry = known(body.id)
+      refreshCooldownUntil.delete(entry.id)
       if (entry.id === 'github' && options === null) throw new Error('No such connector')
       if (entry.auth.kind === 'none') {
         await saveState(entry.id, { connectedAt: Date.now() })
@@ -691,6 +819,7 @@ export function install(rt) {
     },
     async 'connector-retry'(body) {
       const entry = known(body.id)
+      refreshCooldownUntil.delete(entry.id)
       statuses.delete(entry.id)
       await rt.loadSecrets()
       await sync(true)
@@ -748,11 +877,14 @@ export function install(rt) {
       const command = typeof body.command === 'string' ? body.command.trim() : undefined
       if (url !== undefined && insecure(url) && !/^http:\/\/(localhost|127\.)/i.test(url)) throw new Error('Connector addresses must start with https://')
       if (url === undefined && command === undefined) throw new Error('Enter an address or a command')
+      // An address can sign in with OAuth instead of a fixed header; commands cannot.
+      const oauth = body.oauth === true && url !== undefined
+      if (body.oauth === true && url === undefined) throw new Error('OAuth sign-in needs an address')
       const taken = new Set(Object.keys(state.connectors ?? {}))
       const id = customId(name, taken)
       CONNECTOR_IDS.add(id)
       const custom = url !== undefined
-        ? { name, url, headers: body.headers && typeof body.headers === 'object' ? body.headers : {} }
+        ? { name, url, headers: body.headers && typeof body.headers === 'object' ? body.headers : {}, ...(oauth ? { oauth: true } : {}) }
         : { name, command, args: Array.isArray(body.args) ? body.args.map(String) : [], env: body.env && typeof body.env === 'object' ? body.env : {} }
       await saveState(id, { custom, connectedAt: Date.now() })
       await sync(true)
@@ -826,38 +958,51 @@ export function install(rt) {
     return endpoints[endpoint](body ?? {})
   }
 
-  ctx.on('tools/change', () => { rt.reapplyToolMasks?.() })
+  ctx.on?.('tools/change', () => {
+    toolCounts = undefined
+    rt.reapplyToolMasks?.()
+  })
 
   ctx.effect(() => {
     stopped = false
-    void rt.load().then(() => rt.loadSecrets()).then(() => sync())
+    let bootSyncTimer
+    void rt.load().then(() => rt.loadSecrets()).then(() => {
+      if (stopped) return
+      bootSyncTimer = setTimeout(() => { if (!stopped) void sync() }, 2500)
+      bootSyncTimer.unref?.()
+    })
     return () => {
       stopped = true
-      for (const pending of pendings.values()) if (pending.timer !== undefined) clearTimeout(pending.timer)
-      for (const pending of pendings.values()) pending.listener?.close()
+      if (bootSyncTimer !== undefined) clearTimeout(bootSyncTimer)
+      const released = [...pendings.values()].map(pending => {
+        if (pending.timer !== undefined) clearTimeout(pending.timer)
+        return closeListener(pending.listener)
+      })
       pendings.clear()
       const closing = [...mounts.values()].map(mount => Promise.resolve().then(() => mount.fiber?.dispose()).catch(() => {}))
       mounts.clear()
       const gw = gateways.gw
       gateways.gw = null
-      return Promise.all([...closing, gw?.close(), mailApi.dispose()])
+      return Promise.all([...released, ...closing, gw?.close(), mailApi.dispose()])
     }
   }, 'ds-bot: connectors')
 
   Object.assign(rt, {
     connectorsView,
     connectorEndpoint,
+    publishDsBotIssue,
     connectorOffFor: (botId) => {
       const prefixes = []
       for (const entry of entries()) {
-        if (!offFor(entry.id).includes(botId)) continue
+        if (!isDisabledFor(entry.id, botId)) continue
         if (entry.id === 'mail') prefixes.push('mail_')
         else prefixes.push(`mcp__${entry.id}__`)
       }
       return prefixes
     },
+    connectorIsReadOnly: id => state.connectors?.[id]?.readOnly === true,
     connectorSettleRequests: settleRequests,
-    secretsChanged: () => { void sync() },
+    secretsChanged: () => { refreshCooldownUntil.clear(); void sync() },
     connectorsInternals: { mounts, statuses, pendings, gateways, refreshConnector, upstreamOf },
   })
 }

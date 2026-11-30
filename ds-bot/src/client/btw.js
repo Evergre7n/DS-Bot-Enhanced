@@ -1,13 +1,11 @@
 // The earlier `/btw` aside cards. Their contents are read-only; the user can
 // delete a card when it is no longer wanted.
 import { createElement as h, useEffect, useState } from 'react'
-import { MarkdownText } from './dsh-primitives.js'
-import { hostText, t } from './i18n.js'
+import { BotMarkdown } from './bot-markdown.js'
+import { hostText, mdLabels, t } from './i18n.js'
 import { CloseIcon } from './icons.js'
 import { messageClock } from './text.js'
 import { dockCards, sessionCards, tailCards } from './btw-model.js'
-
-export const mdLabels = () => ({ code: { copyLabel: t('Copy'), copiedLabel: t('Copied') }, footnotes: t('Footnotes') })
 
 export function failureText(card) {
   const raw = typeof card.error === 'string' ? card.error : card.error?.message
@@ -67,7 +65,7 @@ export function BtwCardView({ card, compact = false, sessionId, actions, onDelet
   h('p', { className: 'bt-btw-note' }, t('Answered from progress so far; nothing was run')),
   open ? h('div', { className: 'bt-btw-body' },
     card.status === 'failed' ? h('p', { className: 'bt-btw-fail' }, failureText(card)) : null,
-    answer !== '' ? h('div', { className: 'bt-btw-answer' }, h(MarkdownText, { text: answer, labels: mdLabels(), variant: 'compact' })) : null) : null)
+    answer !== '' ? h('div', { className: 'bt-btw-answer' }, h(BotMarkdown, { text: answer, labels: mdLabels(), variant: 'compact', actions, sessionId: card.partId ?? sessionId })) : null) : null)
 }
 
 export function useTurnFacts(sessionId, actions) {

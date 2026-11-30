@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 // DSH updates: a released DS Bot may name the DSH release it was verified
 // against (`dsBot.verifiedDsh` in package.json); a release that names none
 // offers nothing. The newest released bot wins: offering that version and
@@ -6,7 +7,7 @@
 // runtime lives inside its bundle and only its own updater moves it, to the
 // newest release it finds, so the client offers it only when that release is
 // the verified one.
-import { spawn } from 'node:child_process'
+import { findExecutable, spawnAgent } from './local-agents/discover.js'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
@@ -147,8 +148,13 @@ export function install(rt) {
     Object.assign(status, { phase: 'installing', error: null })
     const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
     const args = ['install', '-g', `${DSH_PACKAGE}@${chosen.version}`]
-    const runner = rt.dshSpawn ?? ((command, argv, options) => spawn(command, argv, options))
-    running = runner(npm, args, { windowsHide: true })
+    const runner = rt.dshSpawn ?? ((command, argv, options) => spawnAgent(findExecutable(command) ?? command, argv, options))
+    try {
+      running = runner(npm, args, { windowsHide: true })
+    } catch (error) {
+      Object.assign(status, { phase: 'failed', error: String(error?.message ?? error).slice(0, 600) })
+      return view()
+    }
     let output = ''
     running.stdout?.on?.('data', chunk => { output = `${output}${chunk}`.slice(-4000) })
     running.stderr?.on?.('data', chunk => { output = `${output}${chunk}`.slice(-4000) })
@@ -166,7 +172,18 @@ export function install(rt) {
   }
 
   // Whatever npm is still running when the plugin unloads dies with it.
-  ctx.effect(() => () => running?.kill?.(), 'ds-bot: dsh update install')
+  ctx.effect(() => () => {
+    const proc = running
+    if (!proc) return
+    if (process.platform === 'win32' && Number.isInteger(proc.pid) && proc.pid > 0) {
+      try {
+        const killer = spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+        killer.on('error', () => {})
+        killer.unref?.()
+      } catch {}
+    }
+    try { proc.kill?.() } catch {}
+  }, 'ds-bot: dsh update install')
 
   Object.assign(rt, { dshUpdateCheck: check, dshUpdateStart: start, dshUpdateView: view })
 }

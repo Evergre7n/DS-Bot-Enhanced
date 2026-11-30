@@ -1,16 +1,39 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
+import { peerReplyIntent } from '../../../@deepseek-ai/dsh-api-session-controller/lib/peer-reply-intent.js'
 // Client channel: the team view the browser renders, and the POST /api/bot endpoints.
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { DS_BOT_INTERNAL_PROMPT, PROMPT_INTENT_METADATA, promptContentIdentity, promptRequestMessagesFromEvent, promptRequestVerdict } from '@deepseek-ai/dsh-api-session-controller'
+import { PUBLISH_ISSUE } from './issue-report.js'
 import { install as installBtw } from './btw.js'
 import { install as installSide } from './side.js'
 import { handoffReply, questionReply, viewReply } from './parts.js'
+import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { validateViewAnswer } from 'deep-view/core'
-import { COLORS, EXTRA_COLORS, ROUTE } from './constants.js'
+import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, ROUTE } from './constants.js'
 
-const LANGUAGES = { zh: 'Chinese (简体中文)', en: 'English' }
+const STAGED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+const STAGED_MS = 30 * 60_000
+
+const LANGUAGES = {
+  zh: 'Chinese (简体中文)',
+  'zh-tw': 'Traditional Chinese (繁體中文)',
+  'zh-hk': 'Traditional Chinese (繁體中文)',
+  'zh-mo': 'Traditional Chinese (繁體中文)',
+  'zh-hant': 'Traditional Chinese (繁體中文)',
+  en: 'English',
+  ja: 'Japanese (日本語)',
+  ko: 'Korean (한국어)',
+  es: 'Spanish (Español)',
+  fr: 'French (Français)',
+  de: 'German (Deutsch)',
+}
 const RUN_STATS = ['sessionStats', 'tokenUsage', 'contextPressure']
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
+const promptConflict = () => Object.assign(new Error('This request ID already belongs to different content. Use a new request ID for a new message.'), { code: 'bot/request-conflict' })
+const promptUnverified = () => Object.assign(new Error('The original request exists, but its attachment identity cannot be verified. Keep it for review; no new input was admitted.'), { code: 'bot/request-unverified' })
+const promptHistoryPending = () => Object.assign(new Error('DS Bot is checking earlier sends. Retry this same request when the history check finishes.'), { code: 'bot/request-unverified' })
 // Programming and file system errors are DS Bot's own faults, logged with their stack;
 // any other error is a refusal whose message is meant for the user.
 const isInternal = error => error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError
@@ -20,24 +43,99 @@ const MEMORY_LIMIT_MIN = 1_000
 const MEMORY_LIMIT_MAX = 200_000
 
 export function errorCode(error) {
+  if (error?.code === 'session/request-conflict') return 'bot/request-conflict'
+  if (error?.code === 'session/request-unverified') return 'bot/request-unverified'
   if (typeof error?.code === 'string' && error.code.startsWith('bot/')) return error.code
   return isInternal(error) ? 'bot/internal' : 'bot/refused'
+}
+
+// Unlike ask_user, a native form belongs to an open RPC. Keep its callback
+// and the temporary card together in memory. A cold restart cannot answer it.
+export function createMiniMaxQuestionCards(rt) {
+  const cards = new Map()
+  function visible(questions) {
+    if (!cards.size) return questions
+    const projected = { ...questions }
+    for (const [sessionId, entry] of cards) {
+      if (!Object.hasOwn(projected, sessionId) && entry.current()) projected[sessionId] = entry.card
+    }
+    return projected
+  }
+  function open(sessionId, botId, question, signal, owns) {
+    const current = () => !signal.aborted && owns() && rt.chatOwners.get(sessionId) === botId
+      && rt.chatOf(botId) === sessionId && !rt.groupOwners.has(sessionId) && !rt.taskOwners?.has(sessionId)
+      && rt.own(rt.state.questions, sessionId) === undefined
+    if (!current() || cards.has(sessionId)) return Promise.reject(new Error('The active MiniMax chat cannot open a question.'))
+    const detail = [question.detail, question.other?.title, question.other?.description].filter(Boolean).join(' · ')
+    const card = {
+      id: randomUUID(), question: question.title, ...(detail ? { detail } : {}),
+      ...(question.other ? { allowCustom: true } : {}),
+      options: Array.from(question.options.keys(), label => {
+        const description = question.descriptions.get(label)
+        return description === undefined ? { label } : { label, description }
+      }),
+      multiSelect: false, askedAt: Date.now(),
+    }
+    return new Promise((resolve, reject) => {
+      const entry = { card, current, settle }
+      function settle(value, error) {
+        if (cards.get(sessionId) !== entry) return
+        cards.delete(sessionId)
+        signal.removeEventListener('abort', abort)
+        if (error) reject(error)
+        else resolve(value)
+        Promise.resolve().then(() => rt.save()).catch(() => {})
+      }
+      const abort = () => settle(undefined, new Error('The native question closed.'))
+      cards.set(sessionId, entry)
+      signal.addEventListener('abort', abort, { once: true })
+      Promise.resolve().then(() => rt.save()).catch(abort)
+    })
+  }
+  function respond(sessionId, questionId, answer) {
+    const entry = cards.get(sessionId)
+    if (!entry || entry.card.id !== questionId || !entry.current())
+      throw Object.assign(new Error('This MiniMax question is no longer open.'), { code: 'bot/stale' })
+    if (answer === null) { entry.settle(null); return true }
+    const selected = answer?.selected
+    const custom = answer?.custom
+    if (Array.isArray(selected) && selected.length === 1 && (custom === undefined || custom === '')
+        && entry.card.options.some(option => option.label === selected[0])) entry.settle(selected[0])
+    else if (Array.isArray(selected) && selected.length === 0 && entry.card.allowCustom === true
+        && typeof custom === 'string' && custom.trim() !== '') entry.settle({ custom })
+    else throw invalid(entry.card.allowCustom ? 'Choose one option or enter an answer on the MiniMax question.'
+      : 'Choose one option on the MiniMax question.')
+    return true
+  }
+  return { visible, open, respond, has: sessionId => cards.has(sessionId) }
 }
 
 export function install(rt) {
   installBtw(rt)
   installSide(rt)
   const { ctx, state } = rt
+  const miniMaxQuestions = createMiniMaxQuestionCards(rt)
+  rt.openMiniMaxQuestion = miniMaxQuestions.open
+  let clientPromptRecovery
+  const clientPromptRecoveryStop = new AbortController()
+  const clientPromptWrites = new Map()
 
   // The DSH interface language of the last browser that asked for the team.
   let uiLocale
-  rt.uiLanguage = () => (uiLocale === undefined ? undefined : LANGUAGES[uiLocale.split('-')[0].toLowerCase()] ?? uiLocale)
+  rt.uiLanguage = () => {
+    if (uiLocale === undefined) return undefined
+    const lower = uiLocale.toLowerCase()
+    return LANGUAGES[lower] ?? LANGUAGES[lower.split('-')[0]] ?? uiLocale
+  }
 
+  // Photos staged by `stage-image`, kept until the message that names them is sent.
+  const staged = new Map()
   const ok = value => ({ ok: true, value })
   const fail = (message, code = 'bot/error') => ({ ok: false, error: { code, message, details: {} } })
   // Models come from DSH, not state.json, so a provider added on the Models pages of Settings
   // changes the view without a new revision.
   const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}`
+  const publicCards = cards => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, { imOrigin, ...card }]) => [sessionId, card]))
   const view = () => ({
     revision: state.revision,
     workspaceId: state.workspaceId ?? null,
@@ -47,26 +145,34 @@ export function install(rt) {
     // `sessionId` is the Bot's current own-chat part; `parts` its earlier ones.
     // `waiting`: the Bot holds its greeting until the user picks its model or fixes
     // what failed it. `blocked`: the facts of a failure only the user can fix (turns.js).
-    bots: Object.values(state.bots).map(({ segments, kickoff, ...bot }) => ({
-      ...bot, sessionId: rt.chatOf(bot.id), parts: (segments ?? []).map(segment => segment.sessionId), ...(kickoff ? { waiting: true } : {}),
-      // `engine` is the Bot's local-agent route, present only on abots.
-      ...(rt.localAgentBadge?.(bot.model ?? bot.appliedModel) !== undefined ? { engine: rt.localAgentBadge(bot.model ?? bot.appliedModel) } : {}),
-    })),
+    bots: Object.values(state.bots).map(({ segments, kickoff, tasks: _rawTasks, ...bot }) => {
+      const tail = rt.chatTail(rt.chatOf(bot.id))
+      const botTasks = rt.taskViewOf?.(state.bots[bot.id]) ?? []
+      return {
+        ...bot, sessionId: rt.chatOf(bot.id), parts: (segments ?? []).map(segment => segment.sessionId),
+        ...(botTasks.length > 0 ? { tasks: botTasks } : {}),
+        ...(kickoff ? { waiting: true } : {}),
+        // `engine` is the Bot's local-agent route, present only on abots.
+        ...(rt.localAgentBadge?.(bot.model ?? bot.appliedModel) !== undefined ? { engine: rt.localAgentBadge(bot.model ?? bot.appliedModel) } : {}),
+        ...(tail ? { lastAt: tail.lastAt, preview: tail.preview } : {}),
+      }
+    }),
     // `sessionId` is the group's own Session's current part, `ownParts` its earlier
     // ones; `parts` the members' hidden group Sessions and their earlier segments,
     // for usage.
     rooms: Object.values(state.rooms).map(({ log, seen, paused, sessions, segments, parts: ownParts, ...room }) => {
       const parts = [...Object.values(sessions ?? {}), ...Object.values(segments ?? {}).flat().map(segment => segment.sessionId), ...(ownParts ?? []).map(segment => segment.sessionId)]
       const last = (log ?? []).filter(line => line.kind === undefined).at(-1)
-      return { ...room, sessionId: rt.sessionOfRoom(room), ownParts: (ownParts ?? []).map(segment => segment.sessionId), parts, ...(last ? { preview: last.who === 'User' ? last.text : `${last.who}：${last.text}` } : {}) }
+      return { ...room, sessionId: rt.sessionOfRoom(room), ownParts: (ownParts ?? []).map(segment => segment.sessionId), parts, ...(last ? { lastAt: last.time, preview: last.who === 'User' ? last.text : `${last.who}：${last.text}` } : {}) }
     }),
     // Deleted private Bots whose folder, memory and chats stay closed to the others.
     privateArchives: rt.archivesView(),
     exchangeTurns: state.exchangeTurns,
-    questions: state.questions,
-    views: state.views ?? {},
+    userReportsBySession: state.userReportsBySession ?? {},
+    userReportIndexCoverageBySession: state.userReportIndexCoverageBySession ?? {},
+    questions: miniMaxQuestions.visible(publicCards(state.questions)),
+    views: publicCards(state.views),
     closedCards: state.closedCards ?? {},
-    closedViews: state.closedViews ?? {},
     // Aside answers of each Bot's current part, newest first. Not part of the
     // model-visible history; earlier parts send their cards on their own pages.
     btwCards: rt.btwView?.() ?? {},
@@ -79,6 +185,8 @@ export function install(rt) {
     sections: state.sections ?? [],
     // Key names and who may use them; values never leave the host.
     secrets: rt.secretsView(),
+    // How the secrets file is stored and whether this process can read it now.
+    secretStore: rt.secretStoreStatus(),
     capabilities: rt.capabilityLibraryView(),
     secretRequests: state.secretRequests ?? {},
     connectorRequests: state.connectorRequests ?? {},
@@ -86,6 +194,7 @@ export function install(rt) {
     colors: [...COLORS, ...EXTRA_COLORS],
     models: rt.cachedCatalog(),
     defaultModel: rt.cachedDefault() ?? null,
+    profileDefaultModel: rt.defaultRef() ?? null,
     permissions: rt.permissionCatalog?.() ?? null,
     modelsKey: modelsKey(),
     prefs: state.prefs,
@@ -108,20 +217,31 @@ export function install(rt) {
   // turn there runs; the approvals waiting; per Bot, who it waits for to hand back work;
   // and per Session, when its running turn began.
   const live = () => ({
+    secretStore: rt.secretStoreStatus(),
+    secrets: rt.secretsView(),
     activity: rt.activityView(),
-    work: { bots: rt.workView(), rooms: rt.roomWorkView(), approvals: rt.approvalsView(), waiting: rt.waitingView?.() ?? {}, turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {} },
+    work: { bots: rt.workView(), agents: rt.agentWorkView?.() ?? {}, rooms: rt.roomWorkView(), approvals: rt.approvalsView(), waiting: rt.waitingView?.() ?? {}, turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {} },
     memoryNews: rt.memoryNews(),
     memoryReviews: rt.memoryReviews(),
     learning: rt.learningView(),
     learningSettled: rt.learningSettledView(),
     connectors: rt.connectorsView(),
     capabilityStatuses: rt.capabilityStatusesView(),
+    phone: rt.phoneView(),
+    mcp: rt.mcpView(),
     imStatus: rt.imStatusView?.() ?? {},
     imVia: rt.imViaView?.() ?? {},
+    // Why this host cannot write the team, or null. It changes without a save — the
+    // other dsh can quit while this window stays open and this host takes the lock
+    // over — so a window learns that it may write again without a reload.
+    readOnly: rt.readOnly() ?? null,
     // Computer use live state: per-Bot control, leases, pending app cards and holds.
     // Named apart from the state view's `computer`: the live answer merges into the
     // same object and would wipe its `enabled` and `provider` fields.
     computerLive: rt.computerLive?.() ?? {},
+    // Browser holds (handoffs and takeovers) change without bumping state.revision,
+    // so they ride on live() to reconcile unchanged-revision polls.
+    browserHolds: rt.browserChannel?.holdSnapshot?.() ?? {},
   })
   // The live fields' sources are spread across the host with no single change
   // counter, so the serialized answer itself is the detector: a poll whose `live`
@@ -131,15 +251,20 @@ export function install(rt) {
   const liveRun = randomUUID()
   let liveSeq = 0
   let liveCache = null
+  let liveCacheAt = 0
+  let lastReportRefreshAt = 0
   const liveAnswer = () => {
+    const now = Date.now()
+    if (process.env.DS_BOT_APP === '1' && liveCache !== null && now - liveCacheAt < 200) return liveCache
     const value = live()
     const json = JSON.stringify(value)
+    liveCacheAt = now
     if (liveCache?.json === json) return liveCache
     return liveCache = { key: `${liveRun}:${++liveSeq}`, value, json }
   }
   // What a host that only reads the team may still answer.
   // Updates change the dsh profile, not the team, so a reading host may run them too.
-  const READS = new Set(['state', 'models', 'efforts', 'providers', 'provider-models', 'earlier', 'chat', 'run-stats', 'room-progress', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models'])
+  const READS = new Set(['secret-store', 'secret-unlock', 'state', 'constitution-status', 'interrupted-approval', 'direct-empty-reply-notice', 'schedule-history', 'local-agent-minimax-readback', 'models', 'efforts', 'providers', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize'])
 
   async function setPrefs(body) {
     if (body.theme !== undefined) {
@@ -155,6 +280,11 @@ export function install(rt) {
       if (body.motion === null || body.motion === 'normal') delete state.prefs.motion
       else if (body.motion === 'quiet' || body.motion === 'lively') state.prefs.motion = body.motion
       else throw invalid('Motion must be quiet, normal or lively')
+    }
+    if (body.effects !== undefined) {
+      if (body.effects === null || body.effects === 'full') delete state.prefs.effects
+      else if (body.effects === 'reduced' || body.effects === 'off') state.prefs.effects = body.effects
+      else throw invalid('Effects must be full, reduced or off')
     }
     if (body.layout !== undefined) {
       if (body.layout === null || body.layout === 'bubble') delete state.prefs.layout
@@ -184,40 +314,74 @@ export function install(rt) {
       if (body.thinking === true) state.prefs.thinking = true
       else if (body.thinking === false || body.thinking === null) delete state.prefs.thinking
     }
+    if (body.expandSteps !== undefined) {
+      if (body.expandSteps === true) state.prefs.expandSteps = true
+      else if (body.expandSteps === false || body.expandSteps === null) delete state.prefs.expandSteps
+    }
     if (body.enterToSend !== undefined) {
       if (body.enterToSend === false) state.prefs.enterToSend = false
       else if (body.enterToSend === true || body.enterToSend === null) delete state.prefs.enterToSend
     }
+    if (body.backgroundAfterSec !== undefined) {
+      const seconds = body.backgroundAfterSec
+      if (seconds === null) delete state.prefs.backgroundAfterSec
+      else if (Number.isInteger(seconds) && seconds >= 0 && seconds <= BACKGROUND_AFTER_MAX_SEC) state.prefs.backgroundAfterSec = seconds
+      else throw invalid(`The background wait is 0 to ${BACKGROUND_AFTER_MAX_SEC} seconds`)
+    }
     if (body.memoryAutoRecall !== undefined) {
       if (body.memoryAutoRecall === false) state.prefs.memoryAutoRecall = false
       else delete state.prefs.memoryAutoRecall
+    }
+    if (body.mainBotPreempt !== undefined) {
+      if (body.mainBotPreempt === true) state.prefs.mainBotPreempt = true
+      else if (body.mainBotPreempt === false || body.mainBotPreempt === null) delete state.prefs.mainBotPreempt
     }
     if (body.memoryLimits !== undefined) {
       const sizes = Object.entries(body.memoryLimits ?? {}).filter(([scope, size]) => MEMORY_LIMIT_SCOPES.has(scope) && Number.isInteger(size) && size >= MEMORY_LIMIT_MIN && size <= MEMORY_LIMIT_MAX)
       if (sizes.length === 0) delete state.prefs.memoryLimits
       else state.prefs.memoryLimits = { ...state.prefs.memoryLimits, ...Object.fromEntries(sizes) }
     }
-    return rt.save()
+    await rt.save()
+    if (body.defaultBotModel !== undefined) await rt.syncRoomSessions?.()
   }
 
   const handle = async (endpoint, payload, signal) => {
     try {
+      if (endpoint !== 'state' || !payload?.since) {
+        const now = Date.now()
+        rt.lastInteractiveClientAt = now
+        globalThis.__dsbotLastInteractiveAt = now
+      }
+      rt.lastClientRequestAt = Date.now()
       const body = payload ?? {}
       await rt.refresh()
       const readOnly = rt.readOnly()
       if (readOnly !== undefined && !READS.has(endpoint)) return fail(readOnly, 'bot/read-only')
       switch (endpoint) {
         case 'state': {
+          const nowMs = Date.now()
+          if (process.env.DS_BOT_APP !== '1' || nowMs - lastReportRefreshAt >= 8_000) {
+            lastReportRefreshAt = nowMs
+            Promise.resolve(rt.refreshUserReportIndex?.()).catch(error => rt.warn?.('ds-bot: recent report index refresh failed: %s', error))
+          }
           if (typeof body.locale === 'string' && /^[a-z]{2,3}(-[\w-]+)?$/i.test(body.locale)) uiLocale = body.locale
           if (readOnly === undefined) await rt.bootstrap()
-          await rt.catalog()
+          if (rt.cachedCatalog().length > 0) void rt.catalog().catch(() => {})
+          else if (typeof body.locale === 'string' && (!body.since || body.since < 0)) {
+            await Promise.race([
+              rt.catalog().catch(() => {}),
+              new Promise((resolve) => { const timer = setTimeout(resolve, 350); timer.unref?.() }),
+            ])
+          } else await rt.catalog()
           await rt.loadSecrets()
           const answer = liveAnswer()
           if (body.since === state.revision && (body.models === undefined || body.models === modelsKey())) {
             if (body.live === answer.key) return ok({ revision: state.revision, unchanged: true, liveKey: answer.key })
             return ok({ revision: state.revision, unchanged: true, liveKey: answer.key, ...answer.value })
           }
-          return ok({ ...view(), liveKey: answer.key, ...answer.value })
+          // A phone asks for photos by reference and fetches each once (`avatar`).
+          const out = { ...view(), liveKey: answer.key, ...answer.value }
+          return ok(body.avatars === 'ref' ? rt.slimAvatars(out) : out)
         }
         case 'models':
           await rt.catalog({ fresh: true })
@@ -234,6 +398,13 @@ export function install(rt) {
           const ms = await rt.thinkingOf(sessionId, turn)
           return ok(ms === undefined ? {} : { ms })
         }
+        case 'constitution-status': {
+          await rt.load()
+          const ids = typeof body.sessionId === 'string'
+            ? [body.sessionId]
+            : (ctx.get?.('agents')?.list?.() ?? []).map(agent => agent.session?.id).filter(id => typeof id === 'string' && rt.isBotSession(id))
+          return ok({ sessions: ids.map(sessionId => ({ sessionId, botId: rt.selfOf(sessionId), ...(rt.constitutionGateStatus?.(sessionId) ?? { active: false, ready: false, reason: 'not_installed' }) })) })
+        }
         // Model providers and their keys, for a window without DSH's own Models page.
         case 'providers':
           return ok(await rt.providersView())
@@ -245,6 +416,8 @@ export function install(rt) {
           return ok(await rt.addProvider(body))
         case 'provider-models':
           return ok(await rt.discoverModels(body))
+        case 'provider-models-save':
+          return ok(await rt.saveProviderModels(body))
         case 'provider-remove':
           return ok(await rt.removeProvider(String(body.provider ?? '')))
         case 'duplicate-bot':
@@ -256,12 +429,12 @@ export function install(rt) {
           return ok(state.prefs)
         case 'exchange': {
           await rt.load()
-          const pair = new Set([body.a, body.b])
-          return ok(state.exchanges.filter(entry => pair.has(entry.from) && pair.has(entry.to)))
+          return ok(rt.exchangesOf(body.a, body.b))
         }
         case 'exchange-text': {
           await rt.load()
-          const entry = state.exchanges.find(item => item.id === body.id)
+          const entry = (body.a !== undefined && body.b !== undefined ? rt.exchangeOf(body.id, body.a, body.b) : undefined)
+            ?? state.exchanges.find(item => item.id === body.id)
           if (entry === undefined) return fail('This message is no longer kept', 'bot/stale')
           return ok(await rt.exchangeText(entry))
         }
@@ -276,7 +449,17 @@ export function install(rt) {
           return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined))
         case 'chat':
           await rt.load()
-          return ok(await rt.chatPage(String(body.botId ?? ''), body.cursor ?? undefined))
+          if (body.handoffReview !== undefined) {
+            const detail = await rt.readPartHandoffReview(String(body.botId ?? ''), body.handoffReview ?? {})
+            return detail === undefined ? fail('No review in this private chat', 'bot/not-found') : ok(detail)
+          }
+          return ok(await rt.chatPage(String(body.botId ?? ''), body.cursor ?? undefined, body.steps === true, body.patrolReview === true))
+        case 'interrupted-approval':
+          await rt.load()
+          return ok(await rt.interruptedApprovalOf(String(body.sessionId ?? ''), body.turn, body.endSeq))
+        case 'direct-empty-reply-notice':
+          await rt.load()
+          return ok(await rt.directReplyNoticeOf(String(body.sessionId ?? ''), body.turn))
         // DSH's own whole-log figures for the current part of a Bot's chat, the ones its
         // status bar shows; a window without that bar shows them in the Bot's details.
         case 'run-stats': {
@@ -285,7 +468,29 @@ export function install(rt) {
           if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
           const projections = ctx.get?.('sessionProjections')
           if (projections === undefined) return ok(null)
-          const agent = await rt.resolveAgent(rt.chatOf(bot.id))
+          const sid = rt.chatOf(bot.id)
+          const warmAgent = ctx.get?.('agents')?.get?.(sid)
+          if (warmAgent?.session) return ok(projections.snapshot(warmAgent.session, RUN_STATS).values)
+          const projCache = ctx.get?.('sessionProjectionCache')
+          const persistence = ctx.get?.('sessionPersistence')
+          if (projCache?.cachedSnapshot && typeof persistence?.stat === 'function') {
+            try {
+              const statRec = await persistence.stat(sid)
+              if (statRec?.header) {
+                const cached = projCache.cachedSnapshot(statRec.header, RUN_STATS)
+                if (cached?.values) return ok(cached.values)
+              }
+            } catch {}
+          } else if (projCache?.cachedSnapshot && typeof ctx.get?.('sessionQuery')?.listSessions === 'function') {
+            try {
+              const rec = (await ctx.get('sessionQuery').listSessions()).find(r => r.header?.id === sid)
+              if (rec?.persisted) {
+                const cached = projCache.cachedSnapshot(rec.header, RUN_STATS)
+                if (cached?.values) return ok(cached.values)
+              }
+            } catch {}
+          }
+          const agent = await rt.resolveAgent(sid)
           return ok(projections.snapshot(agent.session, RUN_STATS).values)
         }
         case 'usage':
@@ -294,11 +499,39 @@ export function install(rt) {
         case 'room-progress': {
           // Any part id of the group's own Session means the group itself.
           const room = rt.roomOf(body.roomId) ?? rt.roomOf(rt.pastOwners.get(body.roomId)?.roomId)
-          return ok([...rt.roomProgress.entries()].filter(([, entry]) => entry.roomId === (room?.id ?? body.roomId)).map(([callId, entry]) => ({ callId, replies: entry.replies, speaking: entry.slots.filter(slot => slot.status === 'speaking').map(slot => slot.id) })))
+          return ok([...rt.roomProgress.entries()].filter(([, entry]) => entry.roomId === (room?.id ?? body.roomId)).map(([callId, entry]) => ({ callId, replies: rt.groupRows(entry.roomId, entry.from), speaking: entry.slots.filter(slot => slot.status === 'speaking').map(slot => slot.id) })))
         }
+        // Search a group's messages, newest first, each hit with its neighbours.
+        // `before` (a seq) or `offset` continues into older hits.
+        case 'group-search': {
+          await rt.load()
+          const room = rt.roomOf(body.roomId) ?? rt.roomOf(rt.pastOwners.get(body.roomId)?.roomId)
+          if (room === undefined) return fail('Unknown group chat', 'bot/not-found')
+          return ok(rt.groupSearch(room.id, body.query, { before: body.before, offset: body.offset }))
+        }
+        // Whether a turn's change review can still be opened: the Host serves a turn's
+        // summary until its Session is disposed.
+        case 'changes-check':
+          return ok(rt.changesAvailable?.(String(body.sessionId ?? ''), Number(body.seq)) === true)
+        // The rows a settled round of a group chat shows, from its book.
+        case 'group-rows': {
+          await rt.load()
+          const room = rt.roomOf(body.roomId) ?? rt.roomOf(rt.pastOwners.get(body.roomId)?.roomId)
+          const from = Number(body.from)
+          const to = body.to === undefined ? undefined : Number(body.to)
+          if (room === undefined || !Number.isInteger(from) || (to !== undefined && !Number.isInteger(to))) return ok({ rows: [], open: false, speaking: [] })
+          const view = rt.groupRowsView(room.id, from, to, typeof body.anchor === 'string' ? body.anchor : undefined)
+          // The newest call's rows grow while the group works; who is answering shows under them.
+          const active = view.open && rt.roomActive(room.id)
+          const speaking = active ? [...rt.roomProgress.values()].filter(round => round.roomId === room.id).flatMap(round => round.slots.filter(slot => slot.status === 'speaking').map(slot => slot.id)) : []
+          return ok({ ...view, active, speaking })
+        }
+        case 'group-relay-replies':
+          await rt.load()
+          return ok(rt.groupRelayReplies(body.sessionId, body.preview))
         case 'create-bot': {
           await rt.bootstrap()
-          const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, workDir: body.workDir, section: body.section, sectionId: body.sectionId })
+          const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, workDir: body.workDir, permission: body.permission, section: body.section, sectionId: body.sectionId })
           return ok(bot)
         }
         case 'update-bot':
@@ -345,7 +578,7 @@ export function install(rt) {
           return ok(view())
         case 'create-room': {
           await rt.load()
-          const room = await rt.createRoom({ members: Array.isArray(body.members) ? body.members : [], name: body.name, section: body.section, sectionId: body.sectionId, ...(typeof body.admin === 'string' ? { admin: body.admin } : {}) })
+          const room = await rt.createRoom({ members: Array.isArray(body.members) ? body.members : [], name: body.name, permission: body.permission, section: body.section, sectionId: body.sectionId, ...(typeof body.admin === 'string' ? { admin: body.admin } : {}) })
           if (body.greet === true) await rt.greetRoom(room.id).catch(error => rt.warn('ds-bot: greeting in %s failed: %s', room.name, error))
           return ok(room)
         }
@@ -366,6 +599,23 @@ export function install(rt) {
           })
           return ok({ room: view().rooms.find(entry => entry.id === room.id), changes })
         }
+        // The user ticks, removes, or clears completed shared to-dos in the group's
+        // details; members read and change the same list with the group_todo tool.
+        case 'room-todo': {
+          await rt.load()
+          const room = rt.roomOf(String(body.roomId ?? ''))
+          if (room === undefined) return fail('Unknown group chat', 'room/not-found')
+          if (body.action === 'clear') {
+            const removed = await rt.clearDoneRoomTodos(room.id)
+            return ok({ removed: removed.length, todos: room.todos ?? [] })
+          }
+          if (body.action === 'remove') {
+            const item = await rt.removeRoomTodo(room.id, String(body.id ?? ''))
+            return ok({ item, todos: room.todos ?? [] })
+          }
+          const item = await rt.setRoomTodoDone(room.id, String(body.id ?? ''), typeof body.done === 'boolean' ? body.done : undefined)
+          return ok({ item, todos: room.todos ?? [] })
+        }
         case 'folders':
         case 'folder-pick':
         case 'folder-list':
@@ -377,6 +627,9 @@ export function install(rt) {
         case 'add-agent':
           await rt.load()
           return ok(await rt.addAgent())
+        case 'agent-chat':
+          await rt.load()
+          return ok(await rt.agentPage(String(body.agentId ?? ''), body.cursor ?? undefined, body.steps === true))
         case 'agent-session':
           await rt.load()
           return ok({ sessionId: await rt.createAgentSession(body.agentId, body.workspaceId) })
@@ -439,14 +692,59 @@ export function install(rt) {
           const result = await rt.goalControl(String(body.roomId ?? ''), body)
           return result.error !== undefined ? fail(result.error, result.code ?? 'bot/refused') : ok(view())
         }
-        case 'dismiss-question':
+        // The task board's two panel actions. A note the user adds is kept on the task
+        // and posted into the group as the user's own message that calls its owner, so
+        // the Bot acts on it where the work runs, as if the user had typed it there.
+        case 'task-note': {
           await rt.load()
-          if (rt.own(state.questions, body.sessionId) !== undefined) {
-            rt.closeCard(body.sessionId, state.questions[body.sessionId], 'dismissed')
-            delete state.questions[body.sessionId]
-            await rt.save()
+          const roomId = String(body.roomId ?? '')
+          const result = rt.taskNote(roomId, String(body.id ?? ''), body.text)
+          if (result.error !== undefined) return fail(result.error, 'bot/refused')
+          const bot = rt.botOf(result.task.botId)
+          await rt.save()
+          if (bot !== undefined) {
+            await rt.sendUser({
+              sessionId: roomId,
+              content: [{ type: 'text', text: `@${bot.name} ${result.task.notes.at(-1).text}` }],
+            })
           }
+          return ok(view())
+        }
+        case 'task-cancel': {
+          await rt.load()
+          const result = rt.taskCancel(String(body.roomId ?? ''), String(body.id ?? ''))
+          if (result.error !== undefined) return fail(result.error, 'bot/refused')
+          await rt.save()
+          return ok(view())
+        }
+        case 'stop-chat':
+          return ok(await rt.stopChat(String(body.botId ?? ''), { reviewTurn: body.reviewTurn, reviewSessionId: body.reviewSessionId, reviewQuery: body.reviewQuery === true, reviewOriginalId: body.reviewOriginalId, reviewRequestId: body.reviewRequestId, approval: body.approval }))
+        case 'stop-agent':
+          return ok(await rt.stopAgent(String(body.agentId ?? '')))
+        case 'dismiss-question': {
+          const { sessionId, questionId } = body
+          if (typeof sessionId !== 'string' || sessionId === ''
+              || (questionId !== undefined && (typeof questionId !== 'string' || questionId === '')))
+            return fail('Nothing to dismiss', 'bot/invalid')
+          await rt.load()
+          const question = rt.own(state.questions, sessionId)
+          if (question === undefined) {
+            if (miniMaxQuestions.has(sessionId)) return ok(miniMaxQuestions.respond(sessionId, questionId, null))
+            return questionId === undefined ? ok(true) : fail('This question is no longer open', 'bot/stale')
+          }
+          if (questionId !== undefined) {
+            if (question.id !== questionId) return fail('This question is no longer open', 'bot/stale')
+          } else {
+            // Older clients can dismiss the ordinary card in the current private part.
+            const botId = rt.chatOwners.get(sessionId)
+            if (botId === undefined || rt.chatOf(botId) !== sessionId || rt.groupOwners.has(sessionId))
+              return fail('This question is no longer open', 'bot/stale')
+          }
+          rt.closeCard(sessionId, question, 'dismissed')
+          delete state.questions[sessionId]
+          await rt.save()
           return ok(true)
+        }
         case 'dismiss-view':
           await rt.load()
           if (rt.own(state.views, body.sessionId) !== undefined) {
@@ -460,6 +758,10 @@ export function install(rt) {
         case 'secret-cancel':
         case 'secret-update':
         case 'secret-delete':
+        case 'secret-store':
+        case 'secret-unlock':
+        case 'secret-encrypt':
+        case 'secret-decrypt':
           await rt.load()
           return ok(await rt.secretEndpoint(endpoint, body))
         case 'connector-connect':
@@ -481,6 +783,17 @@ export function install(rt) {
         case 'mail-sign-in-code':
           await rt.load()
           return ok(await rt.connectorEndpoint(endpoint, body))
+        case 'phone-set':
+        case 'phone-pair':
+        case 'phone-pair-cancel':
+        case 'phone-remove':
+          return ok(await rt.phoneEndpoint(endpoint, body))
+        case 'mcp-set':
+        case 'mcp-client-add':
+        case 'mcp-client-update':
+        case 'mcp-client-remove':
+          await rt.load()
+          return ok(await rt.mcpEndpoint(endpoint, body))
         case 'capability-save':
         case 'capability-delete':
         case 'capability-approve':
@@ -490,6 +803,8 @@ export function install(rt) {
         case 'schedules':
         case 'schedule-create':
         case 'schedule-delete':
+        case 'schedule-pause':
+        case 'schedule-history':
           await rt.load()
           return ok(await rt.scheduleEndpoint(endpoint, body))
         case 'memory-view':
@@ -506,43 +821,47 @@ export function install(rt) {
         case 'learning-answer':
           await rt.load()
           return ok(await rt.learningEndpoint(endpoint, body))
+        // The mobile API (mobile.js).
+        case 'hello':
+        case 'notices':
+        case 'avatar':
+        case 'room-chat':
+        case 'image':
+        case 'file-download':
+        case 'markdown-image':
+        case 'usage-summary':
+        case 'memory-edit':
+        case 'memory-add':
+          await rt.load()
+          return ok(await rt.mobileEndpoint(endpoint, body))
         case 'answer-question': {
           if (typeof body.sessionId !== 'string') return fail('Nothing to send', 'bot/invalid')
           await rt.load()
+          if (miniMaxQuestions.has(body.sessionId) && rt.own(state.questions, body.sessionId) === undefined) {
+            if (body.answer === null) return fail('Choose one option on the MiniMax question.', 'bot/invalid')
+            return ok(miniMaxQuestions.respond(body.sessionId, body.questionId, body.answer))
+          }
           return ok(await rt.answerQuestion(body.sessionId, body.questionId, body.answer))
         }
         case 'view-reply': {
           if (typeof body.sessionId !== 'string') return fail('Nothing to send', 'bot/invalid')
           await rt.load()
-          const past = rt.pastOwners.get(body.sessionId)
-          const sessionId = rt.botOf(body.sessionId) ? rt.chatOf(body.sessionId) : past && past.roomId === undefined ? rt.chatOf(past.botId) : body.sessionId
-          const pending = rt.own(state.views, sessionId)
-          if (pending === undefined || pending.id !== body.viewId) return fail('This view is no longer open', 'bot/stale')
-          const checked = validateViewAnswer(pending.view, body.action, body.values)
-          if (checked.error !== undefined) return fail(checked.error, 'bot/invalid')
-          const reply = viewReply(pending, body.action, body.values)
-          if (reply === undefined) return fail('Nothing to send', 'bot/invalid')
-          // Claim the view before queueing so a second answer is refused.
-          delete state.views[sessionId]
-          try {
-            await rt.ensureCapabilities(sessionId)
-            const agent = await rt.resolveAgent(sessionId)
-            agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: reply.source }))
-            await ctx.sessions.flush(agent.session)
-          } catch (error) {
-            state.views[sessionId] ??= pending
-            throw error
-          }
-          await rt.save()
-          return ok(true)
+          return ok(await rt.answerView(body.sessionId, body.viewId, body.action, body.values))
         }
-        case 'send': {
-          const text = String(body.text ?? '').trim()
-          if (text === '' || typeof body.sessionId !== 'string') return fail('Nothing to send', 'bot/invalid')
-          await rt.load()
-          await rt.sendUser({ sessionId: body.sessionId, content: [{ type: 'text', text }] })
-          return ok(true)
+        // A photo for the next `send`, one per call: a phone's link carries a few MB per
+        // message, so photos travel one by one and the message names them.
+        case 'stage-image': {
+          const mediaType = String(body.mediaType ?? '')
+          const data = typeof body.data === 'string' ? body.data : ''
+          if (!STAGED_TYPES.has(mediaType) || data === '' || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return fail('This is not a photo DS Bot can send', 'bot/invalid')
+          const now = Date.now()
+          for (const [id, entry] of staged) if (entry.at < now - STAGED_MS) staged.delete(id)
+          const id = randomUUID()
+          staged.set(id, { mediaType, data, at: now })
+          return ok({ id })
         }
+        case 'send':
+          return await clientPrompt(body)
         case 'btw-delete': {
           if (typeof body.sessionId !== 'string' || body.sessionId === '' || typeof body.cardId !== 'string' || body.cardId === '') return fail('Nothing to delete', 'bot/invalid')
           await rt.load()
@@ -583,6 +902,12 @@ export function install(rt) {
           return ok(rt.dshUpdateStart?.())
         case 'repo-stars':
           return ok(await rt.repoStars())
+        case 'browser-frame': {
+          if (rt.browserFrame === undefined && rt.browserChannel === undefined) return fail('Bot browsers are off on this host', 'bot/browser-off')
+          const frame = typeof rt.browserFrame === 'function' ? await rt.browserFrame(String(body.botId ?? '')) : undefined
+          if (frame === undefined) return fail('This Bot has no open browser', 'bot/not-found')
+          return ok(frame)
+        }
         // The Desktop window's long poll for read_browser, and its answers.
         case 'browser-wait': {
           if (rt.browserChannel === undefined) return fail('Bot browsers are off on this host', 'bot/browser-off')
@@ -603,7 +928,7 @@ export function install(rt) {
           // Taking over a handoff keeps its reason, note, and call, so its card stays up.
           const asked = rt.browserChannel.holdOf(botId)
           rt.browserChannel.setHold(botId, asked?.callId !== undefined
-            ? { by: 'user', reason: asked.reason, note: asked.note, callId: asked.callId }
+            ? { by: 'user', reason: asked.reason, note: asked.note, callId: asked.callId, ...(asked.sessionId !== undefined ? { sessionId: asked.sessionId } : {}) }
             : { by: 'user', reason: 'takeover', note: 'The user is controlling this browser.' })
           return ok(true)
         }
@@ -622,7 +947,9 @@ export function install(rt) {
           rt.browserChannel.setHold(botId, null)
           if (hold.callId === undefined) return ok(true)
           try {
-            const sessionId = rt.chatOf(botId)
+            // The answer goes back to the thread that raised the handoff: a background
+            // part the user was not reading must not be answered in the foreground chat.
+            const sessionId = threadCurrentOfPart(rt.botOf(botId), hold.sessionId) ?? rt.chatOf(botId)
             const reply = handoffReply(hold, body.outcome)
             await rt.ensureCapabilities(sessionId)
             const agent = await rt.resolveAgent(sessionId)
@@ -660,16 +987,18 @@ export function install(rt) {
         case 'im-login-wait':
           await rt.load()
           return ok(await rt.imEndpoint(endpoint, body))
+        case 'local-agent-minimax-readback':
         case 'local-agents':
         case 'local-agent-models':
         case 'local-agent-refresh':
         case 'local-agent-add':
         case 'local-agent-update':
         case 'local-agent-remove':
+        case 'local-agent-agy-save-slot':
+        case 'local-agent-agy-switch-slot':
+        case 'local-agent-agy-clear-slot':
           await rt.load()
           return ok(await rt.localAgentsEndpoint(endpoint, body))
-        // "New session" and "open an earlier session" on an abot's chat: ordinary
-        // parts moves (parts.js), the same mechanism every Bot's chat uses.
         case 'bot-new-part': {
           await rt.load()
           const bot = rt.botOf(String(body.botId ?? ''))
@@ -682,6 +1011,33 @@ export function install(rt) {
           if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
           return ok(await rt.switchPart(bot.id, String(body.sessionId ?? '')))
         }
+        case 'bot-stop-task': {
+          await rt.load()
+          const bot = rt.botOf(String(body.botId ?? ''))
+          if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
+          return ok(await rt.stopTask(bot.id, String(body.taskId ?? '')))
+        }
+        case 'bot-task-send': {
+          await rt.load()
+          const bot = rt.botOf(String(body.botId ?? ''))
+          if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
+          const taskId = String(body.taskId ?? '')
+          const task = (bot.tasks ?? []).find(item => item?.id === taskId)
+          if (task === undefined) return fail('Unknown task', 'bot/not-found')
+          const text = String(body.text ?? '').trim()
+          if (text === '') return fail('Message text is required', 'bot/invalid')
+          return ok(await rt.deliverToTask(taskId, { text, role: 'task-followup', note: 'User follow-up' }))
+        }
+        case 'bot-task-read': {
+          await rt.load()
+          const bot = rt.botOf(String(body.botId ?? ''))
+          if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
+          return ok(await rt.taskPage(bot.id, String(body.taskId ?? ''), body.cursor, body.steps === true))
+        }
+        case 'deepseek-services':
+        case 'deepseek-services-config':
+        case 'deepseek-synthesize':
+          return ok(await rt.deepseekEndpoint(endpoint, body, signal))
         case 'diagnostics':
           await rt.load()
           return ok(await rt.diagnostics.report(body))
@@ -705,30 +1061,415 @@ export function install(rt) {
     }
   }
 
+  rt.channelCall = handle
+  rt.phoneServe(handle)
+
   // How a user message reaches a Session: a Bot id, a group chat's id, or an earlier
   // part of either resolves to its current part. `content` is the prompt blocks DSH
   // takes (text, image, file receipts); `requestId` lands on the message's source.
-  async function sendUser({ sessionId: ref, content, requestId = randomUUID() }) {
+  function ownThreadTarget(ref, past = rt.pastOwners.get(ref)) {
+    if (rt.botOf(ref)) return rt.chatOf(ref)
+    const taskOwner = rt.taskOwners?.get(ref)
+    if (taskOwner !== undefined) {
+      if (taskOwner.roomId !== undefined) {
+        const room = rt.roomOf(taskOwner.roomId)
+        return room === undefined ? undefined : rt.sessionOfRoom(room)
+      }
+      return rt.chatOf(taskOwner.botId)
+    }
+    if (past !== undefined && past.roomId === undefined) {
+      const bot = rt.botOf(past.botId)
+      if (threadOfPart(bot, ref)?.thread === 'task') return rt.chatOf(past.botId)
+      return threadCurrentOfPart(bot, ref) ?? rt.chatOf(past.botId)
+    }
+    return undefined
+  }
+
+  const sendTarget = ref => {
     const past = rt.pastOwners.get(ref)
     const room = rt.roomOf(ref)
-    const sessionId = rt.botOf(ref) ? rt.chatOf(ref)
-      : room !== undefined ? rt.sessionOfRoom(room)
-        : past?.roomId === undefined && past !== undefined ? rt.chatOf(past.botId)
-          : past !== undefined ? rt.sessionOfRoom(rt.roomOf(past.roomId)) : ref
+    return ownThreadTarget(ref, past)
+      ?? (room !== undefined ? rt.sessionOfRoom(room)
+        : past !== undefined ? rt.sessionOfRoom(rt.roomOf(past.roomId)) : ref)
+  }
+
+  // Owner-authenticated browser, phone, and native prompts into this DS Bot
+  // team share one workspace ledger. Other native principals and IM/schedule
+  // deliveries keep their own ingress scopes.
+  const clientPromptKey = id => promptContentIdentity({ channel: 'ds-bot/client-send', id }).sha256
+  const promptOwner = ref => {
+    const taskOwner = rt.taskOwners?.get(ref)
+    if (taskOwner !== undefined) return taskOwner.roomId ?? taskOwner.botId
+    const past = rt.pastOwners.get(ref) ?? rt.groupOwners.get(ref)
+    if (past?.botId && past?.roomId && rt.groupOwners.has(ref)) return `group-member:${past.roomId}:${past.botId}`
+    if (past?.botId && past?.roomId) {
+      const room = rt.roomOf(past.roomId)
+      if ((room?.segments?.[past.botId] ?? []).some(seg => seg?.sessionId === ref)) return `group-member:${past.roomId}:${past.botId}`
+      return past.roomId
+    }
+    return rt.botOf(ref)?.id ?? rt.roomOf(ref)?.id ?? rt.chatOwners.get(ref) ??
+      rt.roomOwners.get(ref) ?? past?.roomId ?? past?.botId ?? ref
+  }
+  const legacyPromptOwner = ref => rt.botOf(ref)?.id ?? rt.pastOwners.get(ref)?.botId ?? rt.roomOf(ref)?.id ?? ref
+
+  function savedClientPrompts() {
+    const ledger = state.clientPromptClaims
+    if (ledger === undefined) return undefined
+    if (ledger?.version !== 1 || !ledger.claims || typeof ledger.claims !== 'object' || Array.isArray(ledger.claims)) throw promptUnverified()
+    return ledger
+  }
+
+  async function recoverClientPrompts() {
+    const ledger = savedClientPrompts() ?? { version: 1, claims: Object.create(null), scanned: Object.create(null), complete: false }
+    const { claims } = ledger
+    const scanned = ledger.scanned ??= Object.create(null)
+    const sessions = new Map([
+      ...rt.chatOwners,
+      ...rt.roomOwners,
+      ...[...rt.taskOwners].map(([id]) => [id, promptOwner(id)]),
+      ...[...rt.pastOwners].map(([id]) => [id, promptOwner(id)]),
+      ...[...rt.groupOwners].map(([id]) => [id, promptOwner(id)]),
+    ])
+    for (const bot of state.privateArchives ?? []) {
+      sessions.set(bot.sessionId ?? bot.id, bot.id)
+      for (const part of bot.segments ?? []) sessions.set(part.sessionId, bot.id)
+    }
+    const query = ctx.get('sessionQuery')
+    const stop = clientPromptRecoveryStop.signal
+    let complete = false
+    try {
+      const pending = []
+      for (const [sessionId, owner] of sessions) {
+        if (!sessionId || !owner) continue
+        const was = scanned[sessionId]
+        if (was && was.owner !== owner) throw promptUnverified()
+        if (was?.done) continue
+        pending.push([sessionId, was ?? { owner, floor: -1 }])
+      }
+      // One exact passive snapshot per session. A timeout applies to one
+      // journal read; the number of unrelated chats cannot exhaust it.
+      const readSession = async ([sessionId, scan]) => {
+        const timeout = AbortSignal.timeout(30_000)
+        const signal = AbortSignal.any([stop, timeout])
+        try {
+          return await query.observeSession(sessionId, { signal, projectionMode: 'none' })
+        } catch (error) {
+          if (stop.aborted) stop.throwIfAborted()
+          if (timeout.aborted) throw promptHistoryPending()
+          if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND' && scan.floor < 0 && scan.throughSeq === undefined) return undefined
+          throw error
+        }
+      }
+      // Keep deterministic ownership fold order, release every observation,
+      // and limit the number of cold log snapshots retained simultaneously.
+      for (let i = 0; i < pending.length; i += 4) {
+        stop.throwIfAborted()
+        const batch = pending.slice(i, i + 4)
+        const reads = await Promise.allSettled(batch.map(readSession))
+        try {
+          for (const [offset, [sessionId, scan]] of batch.entries()) {
+            stop.throwIfAborted()
+            const result = reads[offset]
+            if (result.status === 'rejected') throw result.reason
+            const observation = result.value
+            if (!observation || observation.header.cwd === undefined) {
+              if (scan.floor >= 0 || scan.throughSeq !== undefined) throw promptUnverified()
+            } else {
+              if (observation.header.origin === 'subagent') throw promptUnverified()
+              const through = scan.throughSeq ?? observation.cursor
+              if (through > observation.cursor || through < scan.floor) throw promptUnverified()
+              const before = scan.beforeSeq ?? through + 1
+              for (let seq = Math.min(through + 1, before) - 1; seq > scan.floor; seq--) {
+                const event = observation.events[seq]
+                const messages = event.type === 'agent/inbox/spliced' ? event.data.inserted
+                  : event.type === 'user/message' ? [event.data.message ?? event.data] : []
+                for (const message of messages) {
+                  const source = message.source
+                  if (source?.kind !== 'user' || typeof source.rpcId !== 'string' || source.principal !== undefined) continue
+                  const saved = source.clientIntentIdentity
+                  const key = clientPromptKey(source.rpcId)
+                  const old = claims[key]
+                  if (saved?.version !== 1 || !/^[0-9a-f]{64}$/.test(saved.sha256)) {
+                    if (!old) claims[key] = { owner: scan.owner, sessionId, messageId: message.id, unattributed: true }
+                    else if (old.unattributed && (old.sessionId !== sessionId || old.messageId !== message.id)) old.ambiguous = true
+                    continue
+                  }
+                  if (old && !old.unattributed && (old.owner !== scan.owner || old.sha256 !== saved.sha256 || old.messageId !== message.id)) {
+                    claims[key] = { conflict: true }
+                  } else if (!old || old.unattributed) {
+                    claims[key] = { owner: scan.owner, sessionId, sha256: saved.sha256, messageId: message.id, admitted: true, historical: true }
+                  }
+                }
+              }
+              scan.throughSeq = through
+            }
+            scan.done = true
+            scanned[sessionId] = scan
+          }
+        } finally {
+          for (const read of reads) if (read.status === 'fulfilled') read.value?.[Symbol.dispose]()
+        }
+      }
+      complete = true
+    } finally {
+      ledger.complete = complete
+      state.clientPromptClaims = ledger
+      try { await rt.save({ required: true }) } catch (error) {
+        ledger.complete = false
+        throw error
+      }
+      if (state.clientPromptClaims !== ledger) throw promptUnverified()
+    }
+    return ledger
+  }
+
+  const readClientPromptLedger = () => clientPromptRecovery ??
+    (savedClientPrompts()?.complete ? savedClientPrompts() : (clientPromptRecovery = recoverClientPrompts()
+      .finally(() => { clientPromptRecovery = undefined })))
+
+  async function guardOwnerPrompt({ ref, resolveTarget, requestId, identityFor, legacy, prepare, admit, acknowledged }) {
+    const key = clientPromptKey(requestId)
+    const execute = async () => {
+      const ledger = await readClientPromptLedger()
+      clientPromptRecoveryStop.signal.throwIfAborted()
+      if (rt.readOnly() !== undefined) throw Object.assign(new Error(rt.readOnly()), { code: 'bot/read-only' })
+      const owner = promptOwner(ref)
+      const sessionId = resolveTarget()
+      const intentIdentity = identityFor(owner)
+      const prior = ledger.claims[key]
+      if (prior?.unattributed) {
+        // The old raw RID locates review evidence inside this local owner scope;
+        // it does not identify a new owner or prove a replay is the same input.
+        if (prior.ambiguous || prior.owner !== owner || !legacy?.content.every(part => part?.type === 'text')) throw promptUnverified()
+        if (await acknowledgeSentUser(prior.sessionId, requestId, undefined, true, legacy)) return acknowledged()
+        throw promptUnverified()
+      }
+      if (prior?.conflict || prior && prior.owner !== owner) throw promptConflict()
+      const aliases = prior?.historical ? [owner, prior.sessionId, legacyPromptOwner(ref)] : [owner]
+      if (prior && !aliases.some(alias => identityFor(alias).sha256 === prior.sha256)) throw promptConflict()
+      if (prior?.admitted) return acknowledged()
+      // A reservation may predate a crash or failed persistence. Never route it
+      // to a different part while its original enqueue outcome is unknown.
+      const receipt = prior && await acknowledgeSentUser(prior.sessionId, requestId, intentIdentity, true)
+      if (receipt) {
+        if (state.clientPromptClaims !== ledger || ledger.claims[key] !== prior) throw promptUnverified()
+        if (receipt.pending) {
+          const agent = ctx.get('agents')?.get(prior.sessionId)
+          if (typeof agent?.retryUnclaimedPersistenceFailure !== 'function') {
+            throw Object.assign(new Error('The original prompt is saved, but its pending turn cannot be resumed now. Keep the same request ID.'), { code: 'bot/persistence-unconfirmed' })
+          }
+          // Release only the matching still-unclaimed pre-step persistence hold.
+          agent.retryUnclaimedPersistenceFailure(requestId)
+        }
+        prior.admitted = true
+        return acknowledged()
+      }
+      if (prior && prior.sessionId !== sessionId) throw promptUnverified()
+      const prepared = await prepare?.(intentIdentity)
+      if (prepared?.skip !== undefined) return prepared.skip
+      const claim = prior ?? { owner, sessionId, sha256: intentIdentity.sha256, admitted: false }
+      if (!prior || prior.persisted !== true) {
+        ledger.claims[key] = claim
+        try { await rt.save({ required: true }) } catch (error) {
+          if (ledger.claims[key] === claim) delete ledger.claims[key]
+          throw error
+        }
+        claim.persisted = true
+      }
+      if (state.clientPromptClaims !== ledger || ledger.claims[key] !== claim) throw promptUnverified()
+      const result = await admit(intentIdentity, prepared?.content, sessionId, claim)
+      claim.admitted = true
+      if (state.clientPromptClaims !== ledger || ledger.claims[key] !== claim) throw promptUnverified()
+      return result
+    }
+    const previous = clientPromptWrites.get(key)
+    const result = (previous ?? Promise.resolve()).catch(() => {}).then(execute)
+    clientPromptWrites.set(key, result)
+    try { return await result } finally {
+      if (clientPromptWrites.get(key) === result) clientPromptWrites.delete(key)
+    }
+  }
+
+  async function clientPrompt(body) {
+    const text = String(body.text ?? '').trim()
+    const ids = Array.isArray(body.images) ? body.images.map(String) : []
+    const ref = body.sessionId
+    if ((text === '' && ids.length === 0) || typeof ref !== 'string') return fail('Nothing to send', 'bot/invalid')
+    await rt.load()
+    const requestId = typeof body.requestId === 'string' && body.requestId.length > 0 ? body.requestId : randomUUID()
+    const replyIntent = peerReplyIntent(body.peerReplyIntent)
+    if (replyIntent !== undefined && rt.roomOf(ref) !== undefined) throw invalid('Peer reply audience is for a Bot own chat; group replies stay in their group.')
+    return guardOwnerPrompt({
+      ref, resolveTarget: () => sendTarget(ref), requestId, acknowledged: () => ok(true),
+      legacy: ids.length === 0 ? { content: [{ type: 'text', text }], replyIntent } : undefined,
+      identityFor: target => promptContentIdentity({ target, text, images: ids, ...(replyIntent === undefined ? {} : { peerReplyIntent: replyIntent }) }),
+      prepare: async intentIdentity => {
+        const images = ids.map(id => staged.get(id))
+        if (images.some(entry => entry === undefined)) {
+          if (await acknowledgeSentUser(ref, requestId, intentIdentity)) return { skip: ok(true) }
+          return { skip: fail('A photo did not arrive. Send it again.', 'bot/stale') }
+        }
+        return { content: [
+          ...(text === '' ? [] : [{ type: 'text', text }]),
+          ...images.map(({ mediaType, data }) => ({ type: 'image', mediaType, data })),
+        ] }
+      },
+      admit: async (intentIdentity, content, sessionId, claim) => {
+        const actualSessionId = await rt.sendUser({ sessionId: ref, admissionSessionId: sessionId, requestId, intentIdentity,
+          peerReplyIntent: replyIntent, content })
+        if (typeof actualSessionId === 'string' && actualSessionId.length > 0 && claim) claim.sessionId = actualSessionId
+        for (const id of ids) staged.delete(id)
+        return ok(true)
+      },
+    })
+  }
+
+  ctx.on('session/ds-bot-owner-prompt', async (request, next) => {
+    await rt.refresh()
+    const ref = request.sessionId
+    const managed = rt.chatOwners.has(ref) || rt.roomOwners.has(ref) ||
+      rt.taskOwners?.has(ref) || rt.groupOwners.has(ref) || rt.pastOwners.has(ref)
+    if (!managed) return undefined
+    if (rt.readOnly() !== undefined) throw Object.assign(new Error(rt.readOnly()), { code: 'bot/read-only' })
+    return guardOwnerPrompt({
+      ref, resolveTarget: () => ref, requestId: request.requestId, acknowledged: () => ({ accepted: true }),
+      legacy: { content: request.content, replyIntent: request.peerReplyIntent },
+      identityFor: target => promptContentIdentity({
+        target, nativeContent: request.content, mode: request.mode,
+        clientTimeZone: request.clientTimeZone, peerReplyIntent: request.peerReplyIntent,
+      }),
+      admit: intentIdentity => next({ ...request, [PROMPT_INTENT_METADATA]: intentIdentity }),
+    })
+  })
+
+  // 只查请求明确指向的会话。旧 part/Bot 别名另查同一个 own-chat 的登记 parts；
+  // 显式新 session 不继承其他 session 的 RID，群成员私聊也不会混入群本体。
+  const receiptTargets = ref => {
+    const current = sendTarget(ref)
+    const ids = new Set([current])
+    if (ref === current) return [...ids]
+    const past = rt.pastOwners.get(ref)
+    const taskOwner = rt.taskOwners?.get(ref)
+    const bot = rt.botOf(ref) ?? (taskOwner?.roomId === undefined && taskOwner?.botId !== undefined ? rt.botOf(taskOwner.botId) : undefined)
+      ?? (past?.roomId === undefined && past?.botId !== undefined ? rt.botOf(past.botId) : undefined)
+    if (bot !== undefined) {
+      ids.add(ref)
+      for (const part of bot.segments ?? []) ids.add(part.sessionId)
+      for (const task of bot.tasks ?? []) {
+        if (task?.roomId === undefined) {
+          if (task?.sessionId) ids.add(task.sessionId)
+          for (const seg of task?.segments ?? []) if (seg?.sessionId) ids.add(seg.sessionId)
+        }
+      }
+    } else {
+      const room = rt.roomOf(ref) ?? (taskOwner?.roomId !== undefined ? rt.roomOf(taskOwner.roomId) : undefined)
+        ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+      if (room !== undefined) for (const part of room.parts ?? []) ids.add(part.sessionId)
+    }
+    const ordered = bot !== undefined || (past?.roomId !== undefined && past?.botId === undefined) || taskOwner !== undefined
+      ? [ref, ...ids] : [...ids]
+    return [...new Set(ordered)].filter(id => typeof id === 'string' && id.length > 0)
+  }
+
+  async function acknowledgeSentUser(ref, requestId, intentIdentity, exactSession = false, legacy) {
+    const signal = AbortSignal.timeout(30_000)
+    for (const sessionId of exactSession ? [ref] : receiptTargets(ref)) {
+      signal.throwIfAborted()
+      const session = exactSession ? undefined : ctx.sessions.get(sessionId)
+      let observed = session?.snapshotEvents() ?? []
+      if (session === undefined) {
+        let beforeSeq
+        let throughSeq
+        const pages = []
+        while (true) {
+          const page = await ctx.sessionController.events({
+            address: { kind: 'session', sessionId }, maxMessages: 256,
+            ...(throughSeq === undefined ? {} : { throughSeq }),
+            ...(beforeSeq === undefined ? {} : { beforeSeq }),
+          }, signal)
+          throughSeq ??= page.cursor
+          const events = page.records.filter(record => record.type === 'event').map(record => record.event)
+          pages.unshift(events)
+          if (!page.hasMore) break
+          const next = events[0]?.seq
+          if (!Number.isSafeInteger(next) || beforeSeq !== undefined && next >= beforeSeq) throw new Error('Prompt receipt history did not advance')
+          beforeSeq = next
+        }
+        observed = pages.flat()
+      }
+      let matching = observed.flatMap(event => promptRequestMessagesFromEvent(event, requestId))
+      if (legacy) matching = matching.filter(message => message.source?.principal === undefined && message.source?.clientIntentIdentity === undefined)
+      const verdict = legacy
+        ? promptRequestVerdict(matching, requestId, promptContentIdentity(legacy.content), 'promptIdentity', legacy.content)
+        : promptRequestVerdict(matching.filter(message => message.source?.clientIntentIdentity !== undefined), requestId, intentIdentity, 'clientIntentIdentity')
+      if (verdict === 'absent') continue
+      if (verdict === 'conflict') throw Object.assign(new Error('This request ID already belongs to different content. Use a new request ID for a new message.'), { code: 'bot/request-conflict' })
+      if (verdict !== 'same') throw Object.assign(new Error('The original request exists, but its attachment identity cannot be verified. Keep it for review; no new input was admitted.'), { code: 'bot/request-unverified' })
+      if (legacy && matching.some(message => promptContentIdentity(peerReplyIntent(message.source?.peerReplyIntent) ?? null).sha256 !==
+        promptContentIdentity(peerReplyIntent(legacy.replyIntent) ?? null).sha256)) throw promptConflict()
+      const attached = ctx.sessions.get(sessionId) ?? session
+      if (attached !== undefined && await ctx.sessions.flush(attached) !== true) throw Object.assign(new Error('Prompt persistence was not acknowledged; check the same original request.'), { code: 'bot/persistence-unconfirmed' })
+      if (exactSession && intentIdentity !== undefined) {
+        const original = matching.find(message => message.source?.clientIntentIdentity?.sha256 === intentIdentity.sha256)
+        const event = original && observed.find(entry => promptRequestMessagesFromEvent(entry, requestId).some(message => message.id === original.id))
+        const persistence = ctx.get('sessionPersistence')
+        if (!event || persistence === undefined) throw promptUnverified()
+        const handle = await persistence.open(sessionId, 'read', { signal })
+        try {
+          const { events: [stored] } = await handle.read(event.seq, 1, { signal })
+          if (stored?.seq !== event.seq || stored.type !== event.type) throw promptUnverified()
+          const receipt = promptRequestMessagesFromEvent(stored, requestId).find(message => message.id === original.id)
+          if (!receipt || receipt.source?.clientIntentIdentity?.sha256 !== intentIdentity.sha256 ||
+              receipt.source?.promptIdentity?.sha256 !== original.source?.promptIdentity?.sha256 ||
+              promptContentIdentity(receipt.content).sha256 !== promptContentIdentity(original.content).sha256 ||
+              promptContentIdentity(peerReplyIntent(receipt.source?.peerReplyIntent) ?? null).sha256 !==
+                promptContentIdentity(peerReplyIntent(original.source?.peerReplyIntent) ?? null).sha256) throw promptUnverified()
+        } finally {
+          await handle.close()
+        }
+        // Apply the standard inbox splice records to the observed session cut.
+        // An already claimed or removed request keeps its ordinary acknowledgement.
+        const pending = { 'next-turn': [], 'next-step': [] }
+        let claimed = false
+        for (const entry of observed) {
+          if (entry.type === 'user/message' && promptRequestMessagesFromEvent(entry, requestId).some(message => message.id === original.id)) claimed = true
+          if (entry.type !== 'agent/inbox/spliced') continue
+          const { target, start, removedCount, inserted } = entry.data
+          if (target === 'next-turn' || target === 'next-step') pending[target].splice(start, removedCount, ...inserted.map(message => message.id))
+        }
+        return { pending: !claimed && (pending['next-turn'].includes(original.id) || pending['next-step'].includes(original.id)) }
+      }
+      return true
+    }
+    return false
+  }
+
+  async function sendUser({ sessionId: ref, admissionSessionId, content, requestId = randomUUID(), intentIdentity, peerReplyIntent: replyIntent }) {
+    let sessionId = admissionSessionId ?? sendTarget(ref)
+    const ownerBotId = rt.chatOwners.get(sessionId)
+    if (ownerBotId !== undefined && !rt.groupOwners.has(sessionId) && !rt.taskOwners?.has(sessionId)) {
+      const bot = rt.botOf(ownerBotId)
+      if (rt.shouldMoveForeground?.(bot, sessionId)) {
+        sessionId = await rt.handoffForeground(bot, sessionId)
+      }
+    }
     await rt.ensureCapabilities(sessionId)
     await ctx.sessionController.prompt({
       requestId,
+      [DS_BOT_INTERNAL_PROMPT]: true,
+      ...(replyIntent === undefined ? {} : { peerReplyIntent: replyIntent }),
+      ...(intentIdentity === undefined ? {} : { [PROMPT_INTENT_METADATA]: intentIdentity }),
       sessionId,
       mode: 'queue',
       content,
     }, AbortSignal.timeout(30_000))
+    return sessionId
   }
 
   // The user's answer to an ask_user card, from the web or an IM chat. A Bot id or an
   // earlier part of its own chat means the current one.
-  async function answerQuestion(sessionRef, questionId, answer) {
-    const past = rt.pastOwners.get(sessionRef)
-    const sessionId = rt.botOf(sessionRef) ? rt.chatOf(sessionRef) : past && past.roomId === undefined ? rt.chatOf(past.botId) : sessionRef
+  async function answerQuestion(sessionRef, questionId, answer, requestId) {
+    const sessionId = ownThreadTarget(sessionRef) ?? sessionRef
     const question = rt.own(state.questions, sessionId)
     if (question === undefined || question.id !== questionId) throw Object.assign(new Error('This question is no longer open'), { code: 'bot/stale' })
     const reply = questionReply(question, answer)
@@ -738,7 +1479,7 @@ export function install(rt) {
     try {
       await rt.ensureCapabilities(sessionId)
       const agent = await rt.resolveAgent(sessionId)
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: reply.source }))
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
       await ctx.sessions.flush(agent.session)
     } catch (error) {
       state.questions[sessionId] ??= question
@@ -748,7 +1489,39 @@ export function install(rt) {
     return true
   }
 
-  Object.assign(rt, { sendUser, answerQuestion })
+  async function answerView(sessionRef, viewId, action, values, requestId) {
+    const sessionId = ownThreadTarget(sessionRef) ?? sessionRef
+    const pending = rt.own(state.views, sessionId)
+    if (pending === undefined || pending.id !== viewId) throw Object.assign(new Error('This view is no longer open'), { code: 'bot/stale' })
+    const checked = validateViewAnswer(pending.view, action, values)
+    if (checked.error !== undefined) throw Object.assign(new Error(checked.error), { code: 'bot/invalid' })
+    const reply = viewReply(pending, action, values)
+    if (reply === undefined) throw Object.assign(new Error('Nothing to send'), { code: 'bot/invalid' })
+    // Claim the view before queueing so a second answer is refused.
+    delete state.views[sessionId]
+    let consumed = false
+    let issueReportResult
+    try {
+      await rt.ensureCapabilities(sessionId)
+      const agent = await rt.resolveAgent(sessionId)
+      if (pending.issueDraft !== undefined && action === PUBLISH_ISSUE && checked.confirmed === true) {
+        // Persist the claim before sending a write that cannot be safely retried.
+        await rt.save({ required: true })
+        consumed = true
+        issueReportResult = await rt.settleIssueReport(sessionId, pending.issueDraft)
+        reply.text = JSON.stringify({ ...JSON.parse(reply.text), issueReportResult })
+      }
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
+      await ctx.sessions.flush(agent.session)
+    } catch (error) {
+      if (!consumed) state.views[sessionId] ??= pending
+      throw error
+    }
+    await rt.save()
+    return issueReportResult === undefined ? true : { issueReportResult }
+  }
+
+  Object.assign(rt, { sendUser, answerQuestion, answerView })
 
   // An exact Fetch route on the shared /api channel; the browser authenticates with its session cookie.
   ctx.effect(() => ctx.connection.fetch.register({
@@ -768,6 +1541,9 @@ export function install(rt) {
     // Registered last, so this disposer runs before the state lock is released.
     // In-flight side questions abort here; their entries stay answering for the
     // next owner.
-    return () => Promise.all([rt.btwDispose?.(), rt.sideDispose?.()])
+    return () => {
+      clientPromptRecoveryStop.abort()
+      return Promise.all([rt.btwDispose?.(), rt.sideDispose?.(), clientPromptRecovery?.catch(() => {})])
+    }
   }, 'ds-bot: load state')
 }

@@ -25,6 +25,8 @@ export const DEFAULTS = Object.freeze({
 
 const USER_AGENT = 'deepseek-harness/0.0.1'
 const SNIPPET_CHARS = 500
+// A provider's long model-readable extract (WebSearchSource.summary) beside the display snippet.
+const SUMMARY_CHARS = 1000
 const PROMPT = query => `Perform a web search for the query: ${query}`
 
 const MINUTE = 60_000
@@ -126,16 +128,18 @@ const attrOf = (attrs, attr) => {
 const plain = value => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '')
 
 /** One portable source from plain-text fields; empty optional fields are omitted rather than invented. */
-const sourceOf = (url, title, snippet, publishedAt) => {
+const sourceOf = (url, title, snippet, publishedAt, summary) => {
   const href = httpUrl(url)
   if (href === undefined) return undefined
   const cleanTitle = plain(title)
   const cleanSnippet = plain(snippet)
+  const cleanSummary = plain(summary)
   const date = str(publishedAt)
   return {
     url: href,
     ...cleanTitle ? { title: clip(cleanTitle, 300) } : {},
     ...cleanSnippet ? { snippet: clip(cleanSnippet, SNIPPET_CHARS) } : {},
+    ...cleanSummary ? { summary: clip(cleanSummary, SUMMARY_CHARS) } : {},
     ...date ? { publishedAt: date } : {},
   }
 }
@@ -215,7 +219,10 @@ export function readGemini(body) {
 
 const URL_KEYS = ['url', 'uri', 'link']
 const TITLE_KEYS = ['title', 'name', 'site_name']
+// Keep `summary` ahead of `content` so existing providers that return both still show the
+// summary as the display snippet. The same `summary` field is also kept via SUMMARY_KEYS.
 const SNIPPET_KEYS = ['snippet', 'summary', 'content', 'description', 'cited_text', 'text']
+const SUMMARY_KEYS = ['summary']
 const DATE_KEYS = ['published_date', 'publish_date', 'publish_time', 'page_age', 'date', 'last_updated']
 // Media links are not results, and a response that echoes the request's tools is not a search.
 const NOT_SOURCES = new Set(['image_url', 'images', 'image', 'icon', 'favicon', 'logo', 'logo_url', 'thumbnail', 'tools'])
@@ -229,7 +236,7 @@ export function findSources(body) {
     if (depth > 16 || value === null || typeof value !== 'object') return
     if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return }
     const url = URL_KEYS.map(key => httpUrl(value[key])).find(Boolean)
-    if (url !== undefined) found.push(sourceOf(url, firstText(value, TITLE_KEYS), firstText(value, SNIPPET_KEYS), firstText(value, DATE_KEYS)))
+    if (url !== undefined) found.push(sourceOf(url, firstText(value, TITLE_KEYS), firstText(value, SNIPPET_KEYS), firstText(value, DATE_KEYS), firstText(value, SUMMARY_KEYS)))
     for (const [key, child] of Object.entries(value)) if (!NOT_SOURCES.has(key)) visit(child, depth + 1)
   }
   visit(body, 0)
@@ -264,9 +271,9 @@ export const AUTH_STYLES = { bearer, 'x-api-key': key => ({ 'x-api-key': key }),
 // One trailing /v1 belongs to the root, as in dsh's DeepSeek adapter and pi-ai's model listing.
 const messagesRoot = base => (new URL(base).pathname.replace(/\/+$/, '').endsWith('/v1') ? trimSlash(base) : `${trimSlash(base)}/v1`)
 
-// Bounds what an endpoint that ignores the search tool can cost, while leaving a thinking model
-// room to reach the search: dsh's own DeepSeek search uses the same cap.
-const OUTPUT_CAP = 4096
+// 搜索生成统一使用 100000；精确路由已知的较小模型上限继续生效。
+const OUTPUT_CAP = 100000
+const outputCap = (...values) => Math.min(OUTPUT_CAP, ...values.filter(value => Number.isSafeInteger(value) && value > 0))
 
 /** The standard search tool of each wire protocol. */
 export const PROTOCOL_SEARCHES = {
@@ -275,11 +282,11 @@ export const PROTOCOL_SEARCHES = {
     url: base => `${messagesRoot(base)}/messages`,
     // Anthropic reads x-api-key; compatible gateways often read Bearer.
     auth: key => ({ 'x-api-key': key, ...bearer(key) }),
-    request: ({ model, query }) => ({
+    request: ({ model, query, maxOutputTokens }) => ({
       headers: { 'anthropic-version': '2023-06-01' },
       body: {
         model,
-        max_tokens: OUTPUT_CAP,
+        max_tokens: outputCap(maxOutputTokens),
         messages: [{ role: 'user', content: [{ type: 'text', text: PROMPT(query) }] }],
         tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }],
       },
@@ -290,15 +297,15 @@ export const PROTOCOL_SEARCHES = {
     name: 'OpenAI Responses web_search tool',
     url: base => `${trimSlash(base)}/responses`,
     auth: bearer,
-    request: ({ model, query }) => ({ body: { model, input: PROMPT(query), tools: [{ type: 'web_search' }], max_output_tokens: OUTPUT_CAP } }),
+    request: ({ model, query, maxOutputTokens }) => ({ body: { model, input: PROMPT(query), tools: [{ type: 'web_search' }], max_output_tokens: outputCap(maxOutputTokens) } }),
     read: readResponses,
   },
   gemini: {
     name: 'Gemini google_search tool',
     url: (base, model) => `${trimSlash(base)}/models/${encodeURIComponent(model)}:generateContent`,
     auth: key => ({ 'x-goog-api-key': key }),
-    request: ({ query }) => ({
-      body: { contents: [{ role: 'user', parts: [{ text: PROMPT(query) }] }], tools: [{ google_search: {} }], generationConfig: { maxOutputTokens: OUTPUT_CAP } },
+    request: ({ query, maxOutputTokens }) => ({
+      body: { contents: [{ role: 'user', parts: [{ text: PROMPT(query) }] }], tools: [{ google_search: {} }], generationConfig: { maxOutputTokens: outputCap(maxOutputTokens) } },
     }),
     read: readGemini,
   },
@@ -318,6 +325,10 @@ const UNKNOWN_PROTOCOL = ['responses', 'messages']
  * `$maxResults` in a body are replaced per call. Each path is joined to the route's own origin.
  */
 export const SEARCH_APIS = Object.freeze([
+  // api-docs.deepseek.com/guides/search; a search with no matches answers results: [], a
+  // successful unbilled search — so it ends native probing instead of paying for another
+  // native endpoint (the keyless fallback still runs).
+  { id: 'deepseek', name: 'DeepSeek Search API', hosts: ['api.deepseek.com'], path: '/v1/tools/search', maxResults: 50, maxQueryChars: 128, body: { query: '$query', count: '$maxResults', need_content: false } },
   // docs.ollama.com/capabilities/web-search
   { id: 'ollama', name: 'Ollama web search API', hosts: ['ollama.com'], path: '/api/web_search', maxResults: 10, body: { query: '$query', max_results: '$maxResults' } },
   // platform.kimi.ai; an empty result is not billed.
@@ -326,14 +337,14 @@ export const SEARCH_APIS = Object.freeze([
   { id: 'zhipu', name: 'Zhipu web search API', hosts: ['open.bigmodel.cn', 'api.z.ai'], path: '/api/paas/v4/web_search', maxResults: 50, maxQueryChars: 70, body: { search_query: '$query', search_engine: 'search_std', count: '$maxResults' } },
   // MiMo searches only through this Chat Completions plugin tool, once the Web Search plugin is
   // enabled for the key. Each keyword is one billed search, so one keyword per query; the answer
-  // text is discarded, so it stays short and without thinking.
+  // text is discarded; thinking remains disabled.
   {
     id: 'mimo', name: 'MiMo web_search plugin', hosts: ['xiaomimimo.com', '*.xiaomimimo.com'], path: '/v1/chat/completions', auth: ['bearer', 'api-key'], maxResults: 5,
     body: {
       model: '$model',
       messages: [{ role: 'user', content: '$query' }],
       tools: [{ type: 'web_search', force_search: true, max_keyword: 1, limit: '$maxResults' }],
-      max_completion_tokens: 256,
+      max_completion_tokens: '$maxOutputTokens',
       thinking: { type: 'disabled' },
       stream: false,
     },
@@ -349,7 +360,7 @@ const fill = (template, values) => {
 
 const usesModel = api => JSON.stringify(api.body).includes('"$model"')
 
-function declaredCandidate(api, origin, model) {
+function declaredCandidate(api, origin, model, maxOutputTokens) {
   const url = `${origin}${api.path}`
   // A path such as `//other.example` must not move the key to another origin.
   if (new URL(url).origin !== origin) return undefined
@@ -364,6 +375,7 @@ function declaredCandidate(api, origin, model) {
       body: fill(api.body, {
         $query: api.maxQueryChars === undefined ? query : [...query].slice(0, api.maxQueryChars).join(''),
         $model: model,
+        $maxOutputTokens: outputCap(maxOutputTokens),
         $maxResults: clamp(maxResults ?? 8, 1, api.maxResults ?? 10),
       }),
     }),
@@ -371,9 +383,9 @@ function declaredCandidate(api, origin, model) {
   }
 }
 
-function protocolCandidate(id, base, model) {
+function protocolCandidate(id, base, model, maxOutputTokens) {
   const shape = PROTOCOL_SEARCHES[id]
-  return { id, name: shape.name, url: shape.url(base, model), model, auth: shape.auth, request: call => shape.request({ ...call, model }), read: shape.read }
+  return { id, name: shape.name, url: shape.url(base, model), model, auth: shape.auth, request: call => shape.request({ ...call, model, maxOutputTokens }), read: shape.read }
 }
 
 /**
@@ -389,12 +401,15 @@ export function planNative(route, searchApis = SEARCH_APIS) {
   const candidates = []
   for (const api of searchApis) {
     if (!hostMatches(api.hosts, url.hostname)) continue
+    // The route's own key authenticates a declared API, so it is planned only on https:
+    // a plain-http base would put the bearer token on the wire in the clear.
+    if (url.protocol !== 'https:') continue
     if (model === undefined && usesModel(api)) continue
-    const candidate = declaredCandidate(api, url.origin, model)
+    const candidate = declaredCandidate(api, url.origin, model, route.maxOutputTokens)
     if (candidate !== undefined) candidates.push(candidate)
   }
   const shapes = route.api === undefined ? UNKNOWN_PROTOCOL : BY_PROTOCOL[route.api] ?? []
-  if (model !== undefined) for (const id of shapes) candidates.push(protocolCandidate(id, base, model))
+  if (model !== undefined) for (const id of shapes) candidates.push(protocolCandidate(id, base, model, route.maxOutputTokens))
   if (candidates.length > 0) return { candidates }
   return {
     candidates,
@@ -533,6 +548,7 @@ const errorDetail = (text) => {
  * @param deps.route - the asking Session's route: `{ provider, model, api, baseURL, apiKeyEnv, account, headers }`.
  * @param deps.resolveKey - credential reference → key, or undefined.
  * @param deps.resolveAccountToken - endpoint → DeepSeek account token, or undefined.
+ * @param deps.resolveModelInfo - exact provider/model → known model output default/limit, or undefined.
  * @param deps.fetch - the HTTP client for native searches.
  * @param deps.webFetch - `ctx.web.fetch`.
  */
@@ -599,12 +615,21 @@ export function createAutoSearchProvider(deps, config = {}) {
     let route
     try { route = deps.route() } catch (error) { return { reason: `the conversation's model route could not be read: ${reasonOf(error)}` } }
     if (route === undefined) return { reason: 'no conversation model route is known for this search' }
+    let deadline = now() + options.nativeTimeoutMs
+    let modelInfo
+    if (deps.resolveModelInfo !== undefined && str(route.model) !== undefined) {
+      const { timeout, timer } = timeoutAfter(options.nativeTimeoutMs)
+      try {
+        modelInfo = await deps.resolveModelInfo(route.provider, route.model, signal === undefined ? timeout.signal : AbortSignal.any([signal, timeout.signal]))
+      } catch { /* 未知元数据仍沿用路由已知上限。 */ } finally { clearTimeout(timer) }
+    }
+    if (signal?.aborted) throw aborted(signal)
+    route = { ...route, maxOutputTokens: outputCap(route.maxOutputTokens, modelInfo?.defaultMaxTokens) }
     const plan = planNative(route, options.searchApis)
     if (plan.candidates.length === 0) return { reason: plan.reason }
     const keyOf = candidate => [route.provider, candidate.url, candidate.model ?? ''].join('\n')
     const works = candidate => memory.get(keyOf(candidate))?.works === true
     const ordered = [...plan.candidates.filter(works), ...plan.candidates.filter(candidate => !works(candidate))]
-    let deadline = now() + options.nativeTimeoutMs
     const notes = []
     let credential
     for (const candidate of ordered) {
@@ -746,9 +771,12 @@ export function routeOf(ctx) {
   } catch { section = undefined }
   const [catalogApi, catalogBase, catalogKey] = CATALOG[provider] ?? []
   const account = provider === 'deepseek-account'
+  const model = str(request.model)
+  const configuredModel = Array.isArray(section?.models) ? section.models.find(entry => entry.id === model) : undefined
   return {
     provider,
-    model: str(request.model),
+    model,
+    maxOutputTokens: outputCap(configuredModel?.maxTokens),
     api: str(section?.api) ?? catalogApi,
     baseURL: str(section?.baseURL) ?? (DSH_DEEPSEEK_ROUTES.has(provider) ? str(envOf(ctx)('DEEPSEEK_BASE_URL')) : undefined) ?? catalogBase,
     apiKeyEnv: account ? undefined : str(section?.apiKeyEnv) ?? catalogKey,
@@ -769,6 +797,7 @@ export function apply(ctx, config = {}) {
       return credentials === undefined ? env(ref) : (await credentials.resolve(ref))?.value
     },
     resolveAccountToken: endpoint => ctx.get('deepseekAccount')?.resolveToken(endpoint),
+    resolveModelInfo: (provider, model, signal) => ctx.get('llm')?.resolveModelInfo(provider, model, signal),
     fetch: (url, init) => fetch(url, init),
     webFetch: (request, signal) => ctx.web.fetch(request, signal),
   }, config))

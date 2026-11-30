@@ -1,3 +1,5 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
+import { replaceFileSync } from './files.js'
 // Hand-offs: the work Bots give each other, and what each Bot is doing right now.
 //
 // A Bot's request to another Bot is a piece of work. What the recipient hands on while
@@ -10,10 +12,19 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path'
 import { LATE_ANSWER, TEXT_KEPT } from './constants.js'
 import { headOf } from './text.js'
+import { ownChatSessions, threadCurrentOfPart } from './threads.js'
 
 const minutes = since => {
   const count = Math.floor((Date.now() - since) / 60_000)
   return count < 1 ? 'for less than a minute' : `for ${count} min`
+}
+// A card can wait for days.
+const forHowLong = since => {
+  const hours = Math.floor((Date.now() - since) / 3_600_000)
+  if (hours < 1) return minutes(since)
+  if (hours < 24) return `for ${hours} hour${hours === 1 ? '' : 's'}`
+  const days = Math.floor(hours / 24)
+  return `for ${days} day${days === 1 ? '' : 's'}`
 }
 
 export function install(rt) {
@@ -44,11 +55,11 @@ export function install(rt) {
     if (text.length <= TEXT_KEPT || !writes()) return undefined
     const name = resultName(id)
     const path = resultPath(name)
-    const temp = `${path}.${process.pid}.tmp`
+    const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
     try {
       mkdirSync(resultsDir, { recursive: true })
       writeFileSync(temp, text, 'utf8')
-      renameSync(temp, path)
+      replaceFileSync(temp, path)
       return name
     } catch (error) {
       rt.warn('ds-bot: result of work %s not kept whole: %s', id, error)
@@ -64,10 +75,10 @@ export function install(rt) {
     const name = keptName(file)
     if (name === undefined || !writes()) return
     try {
-      // save() can resolve without writing during shutdown. Check the durable
-      // references too, so an old state can still recover its result after restart.
-      const saved = JSON.parse(readFileSync(join(rt.home, 'state.json'), 'utf8'))
-      if (Object.values(saved.works ?? {}).some(work => (work.results ?? []).some(result => result.file === name))) return
+      const inMemoryWorks = rt.state?.works
+      if (inMemoryWorks !== undefined) {
+        if (Object.values(inMemoryWorks).some(work => (work?.results ?? []).some(result => result.file === name))) return
+      }
       rmSync(resultPath(name), { force: true })
     } catch {}
   }
@@ -98,9 +109,12 @@ export function install(rt) {
   // `parent`: the work the sender was doing when it sent this one. `child`: the
   // session id of the subagent a run of this work belongs to — the run, not the
   // child, is the sub-work, so a child that is continued hands up a result per run.
-  function openWork(id, { from, to, parent, fromRoom, room, name, child }) {
+  // `fromPart`: the part of the sender's own chat it wrote from, which its answer goes
+  // back to when that is a background part.
+  function openWork(id, { from, to, parent, fromRoom, room, name, child, fromPart, peerOrigin, summary }) {
     const above = parent === undefined ? undefined : works()[parent]
-    works()[id] = { ...(from ? { from } : {}), ...(to ? { to } : {}), ...(room ? { room } : {}), ...(above ? { parent } : {}), ...(fromRoom ? { fromRoom } : {}), ...(name ? { name } : {}), ...(child ? { child } : {}), open: [], results: [], at: Date.now() }
+    const cleanSummary = typeof summary === 'string' && summary.trim() !== '' ? headOf(summary.replace(/\s+/gu, ' ').trim(), 240) : undefined
+    works()[id] = { ...(peerOrigin?.ownerBotId === from ? { peerOrigin } : {}), ...(from ? { from } : {}), ...(to ? { to } : {}), ...(room ? { room } : {}), ...(above ? { parent } : {}), ...(fromRoom ? { fromRoom } : {}), ...(fromPart ? { fromPart } : {}), ...(name ? { name } : {}), ...(child ? { child } : {}), ...(cleanSummary ? { summary: cleanSummary } : {}), open: [], results: [], at: Date.now() }
     if (above !== undefined) above.open.push(id)
     save()
   }
@@ -186,6 +200,7 @@ export function install(rt) {
     if (work === undefined) return
     const { parent } = work
     delete works()[id]
+    for (const child of Object.values(works())) if (child.parent === id) delete child.parent
     const above = works()[parent]
     if (above !== undefined) above.open = above.open.filter(other => other !== id)
     for (const result of work.results ?? []) whole.delete(result.id)
@@ -235,7 +250,7 @@ export function install(rt) {
   // Who asked for the work, as the turn that answers a request sees its trigger.
   const askedBy = workId => {
     const work = works()[workId]
-    return work === undefined ? undefined : { kind: 'bot', role: 'request', exchangeId: workId, senderSessionId: work.from, ...(work.fromRoom ? { senderRoomId: work.fromRoom } : {}) }
+    return work === undefined ? undefined : { kind: 'bot', role: 'request', exchangeId: workId, senderSessionId: work.from, ...(work.fromPart ? { senderPart: work.fromPart } : {}), ...(work.fromRoom ? { senderRoomId: work.fromRoom } : {}) }
   }
   // The answer that goes up: what the Bot said last for this work, then what came back.
   function answerText(workId, reply, botName) {
@@ -332,7 +347,7 @@ export function install(rt) {
     const text = reason === 'gone'
       ? cap(target) + ' is no longer on the team, so no reply can come back for the work handed to it. The user gave up waiting for that answer: this counts as its result. Go on with the work you were given, and say plainly that this answer is missing.'
       : 'No reply came back from ' + target + ', and the user gave up waiting for it. This counts as its result: go on with the work you were given, and say plainly that this answer is missing.'
-    rememberAbandoned(id, { at: Date.now(), from: work.from, to: work.to, room: work.room, parent: work.parent, name, reason, ...(parent.to !== undefined ? { waiting: parent.to } : {}) })
+    rememberAbandoned(id, { at: Date.now(), from: work.from, to: work.to, room: work.room, parent: work.parent, name, reason, ...(work.privateReplyAttachments ? { stagedPrivateReply: true } : {}), ...(parent.to !== undefined ? { waiting: parent.to } : {}) })
     closeWork(id, name, text, { abandoned: true, abandonedAt: Date.now(), abandonedReason: reason })
     // The wait is over now, not when the Bot next reads the result.
     parent.open = parent.open.filter(other => other !== id)
@@ -343,9 +358,10 @@ export function install(rt) {
       const said = reason === 'gone'
         ? target + ' is no longer on the team, so the work you handed it has no answer. The user gave up waiting for it; this is its result. Go on with the work you were given.'
         : 'No reply came back from ' + target + ', and the user gave up waiting for it. This is its result: go on with the work you were given.'
+      const targetSession = work.fromPart === undefined ? undefined : threadCurrentOfPart(rt.botOf(waitingBot), work.fromPart)
       void rt.deliver({
         fromId: work.to !== undefined && rt.botOf(work.to) !== undefined ? work.to : undefined,
-        fromName: name, toId: waitingBot, text: said, role: 'reply', replyTo: id,
+        fromName: name, toId: waitingBot, ...(targetSession ? { sessionId: targetSession } : {}), text: said, role: 'reply', replyTo: id,
         exchangeId: randomUUID(), work: work.parent, abandoned: true, recordExchange: false,
       }).catch(error => rt.warn('ds-bot: giving up the wait for %s was not delivered: %s', waitingBot, error))
     }
@@ -359,14 +375,43 @@ export function install(rt) {
   // running child must not be given up on a guess.
   function reconcileLostWorks() {
     if (rt.readOnly?.() !== undefined) return
+    let dirty = false
     for (const [id, work] of Object.entries(works())) {
-      if (work.parent === undefined || works()[work.parent] === undefined) continue
-      if (!works()[work.parent].open.includes(id)) continue
-      const gone = work.room !== undefined ? rt.roomOf(work.room) === undefined
-        : work.to !== undefined ? rt.botOf(work.to) === undefined
-          : false
-      if (gone) abandonWork(id, 'gone')
+      if (work.parent !== undefined && works()[work.parent] !== undefined && works()[work.parent].open.includes(id)) {
+        const gone = work.room !== undefined ? rt.roomOf(work.room) === undefined
+          : work.to !== undefined ? rt.botOf(work.to) === undefined
+            : false
+        if (gone) abandonWork(id, 'gone')
+        continue
+      }
+      if (work.parent !== undefined && works()[work.parent] === undefined) {
+        delete work.parent
+        dirty = true
+      }
+      const rootTargetGone = (work.from !== undefined && rt.botOf(work.from) === undefined)
+        || (work.to !== undefined && rt.botOf(work.to) === undefined)
+        || (work.room !== undefined && rt.roomOf(work.room) === undefined)
+      const staleOrphanLeaf = (!Array.isArray(work.open) || work.open.length === 0)
+        && (!Array.isArray(work.results) || work.results.length === 0)
+        && typeof work.at === 'number'
+        && Date.now() - work.at > 24 * 3_600_000
+        && ![...rt.live.values()].some(entry => entry?.turn !== undefined && (workOf(entry.info) === id || workOf(entry.info) === work.parent))
+      if (work.parent === undefined && (rootTargetGone || staleOrphanLeaf)) {
+        dropWork(id)
+      } else if (work.parent !== undefined && staleOrphanLeaf && Date.now() - work.at > 48 * 3_600_000) {
+        dropWork(id)
+      }
     }
+    for (const work of Object.values(works())) {
+      if (!Array.isArray(work.open) || work.open.length === 0) continue
+      const settledIds = new Set((work.results ?? []).map(item => item?.id).filter(Boolean))
+      const filtered = work.open.filter(openId => works()[openId] !== undefined || settledIds.has(openId))
+      if (filtered.length !== work.open.length) {
+        work.open = filtered
+        dirty = true
+      }
+    }
+    if (dirty) save()
   }
   // A host without a context (the narrow tests) has no startup to reconcile. The sweep
   // waits a tick: the team file loads through every module's own setup, and this module
@@ -388,10 +433,17 @@ export function install(rt) {
   // What a Bot is doing, in one line for the Bots that work with it.
   function statusOf(botId) {
     const chat = rt.chatOf(botId)
-    const sessions = [...new Set([chat, ...(rt.groupSessionsOf?.(botId) ?? [])])]
+    // A Bot's own chat may keep parts running in the background, as its group Sessions
+    // may run: a Bot working there is not idle, and the line says where.
+    const bot = rt.botOf(botId)
+    const own = bot === undefined ? [chat] : ownChatSessions(bot)
+    const sessions = [...new Set([...own, ...(rt.groupSessionsOf?.(botId) ?? [])])]
     const place = sessionId => {
       const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId)
-      return room ? `in group "${room.name}"` : 'in its own chat'
+      if (room) return `in group "${room.name}"`
+      const task = rt.taskBySession?.(sessionId)?.task
+      if (task !== undefined) return `in background task "${task.title}"`
+      return 'in its own chat'
     }
     const forWhom = (sessionId, info) => {
       if (rt.groupOwners.has(sessionId)) return info?.askedBy && nameOf(info.askedBy) ? `, for ${nameOf(info.askedBy)}` : ''
@@ -414,15 +466,25 @@ export function install(rt) {
       const entry = rt.live.get(sessionId)
       lines.push(`working ${place(sessionId)} ${minutes(entry.since ?? Date.now())}${forWhom(sessionId, entry.info)}${doing(entry)}`)
     }
-    for (const { work, out } of held(busyWith(running))) {
+    const activeBusy = busyWith(running)
+    for (const { work, out } of held(activeBusy)) {
       if (work.to !== botId) continue
       const forName = nameOf(work.from) ? `, for ${nameOf(work.from)}` : ''
       const on = [...new Set(out.map(({ work: child }) => (child.room ? `group "${rt.roomOf(child.room)?.name ?? 'a group'}"` : child.name ?? nameOf(child.to) ?? 'a teammate')))]
       lines.push(on.length > 0 ? `waiting for ${on.join(' and ')} to hand back work${forName}` : `about to go on with work${forName}, whose results came back`)
     }
+    // Surface direct inbound open works owed to colleagues (e.g. OpsBot5 waiting on OpsBot2 after restart/model switch)
+    for (const [workId, work] of Object.entries(works())) {
+      if (work.to !== botId || (work.open?.length ?? 0) > 0 || activeBusy.has(workId)) continue
+      const askerName = nameOf(work.from)
+      if (!askerName) continue
+      const brief = work.summary ? `: "${work.summary.slice(0, 120)}"` : ''
+      lines.push(`owed hand-off reply to ${askerName} (waiting ${forHowLong(work.at ?? Date.now())})${brief}`)
+    }
     if (lines.length === 0) lines.push('idle')
-    if (state.questions?.[chat] !== undefined) lines.push('a question card in its own chat waits for the user\'s answer')
-    if (state.views?.[chat] !== undefined) lines.push('a view card in its own chat waits for the user\'s answer')
+    for (const [kind, card] of [['question', state.questions?.[chat]], ['view', state.views?.[chat]]]) {
+      if (card !== undefined) lines.push(`a ${kind} card in its own chat has waited for the user's answer ${forHowLong(card.askedAt)}`)
+    }
     const unread = new Map()
     for (const args of rt.unreadOf?.(chat) ?? []) {
       const name = nameOf(args.fromId)

@@ -1,7 +1,8 @@
 // The Claude Code engine: one process per session, stream-json both ways.
 // stdin takes user/control JSON messages; stdout streams the assistant's
 // events until a `result` ends the turn.
-import { cleanEnv, spawnAgent } from './discover.js'
+import { cleanEnv, findEngineExecutable, spawnAgent } from './discover.js'
+import { lineSplitter } from './lines.js'
 
 // Claude Code tools that only read; the rest may change files or run something.
 const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead'])
@@ -29,8 +30,20 @@ export class ClaudeEngine {
     return session.prompt(blocks)
   }
 
+  canSteer(session) {
+    return session.running === true
+  }
+
+  steer(session, input) {
+    return session.steer(input)
+  }
+
   cancel(session) {
     session.cancel()
+  }
+
+  compact(session) {
+    return session.compact()
   }
 
   // The adapter stopped reading this session. A process takes its model and tool
@@ -75,7 +88,7 @@ class ClaudeSession {
 
   async start({ cwd, resumeId, system, mode, mcp, model }) {
     if (this.child !== undefined) return this
-    const bin = this.engine.findExecutable(this.engine.engine.command)
+    const bin = findEngineExecutable(this.engine.engine, name => this.engine.findExecutable(name))
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.engine.name} is not installed`), { code: 'NO_ADAPTER' })
     // Fixture scripts in tests ride in spec.args ahead of the real CLI flags.
     // The stream-json formats only exist in print mode: without `--print` the
@@ -109,21 +122,12 @@ class ClaudeSession {
     let stderr = ''
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-4_000) })
-    const fail = (message) => Object.assign(
+    const fail = message => Object.assign(
       new Error(stderr.trim() === '' ? message : `${message}: ${stderr.trim().split('\n').slice(-5).join(' ')}`),
       { code: 'LOCAL_AGENT_EXIT' },
     )
-    let rest = ''
     child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk) => {
-      rest += chunk
-      let at
-      while ((at = rest.indexOf('\n')) !== -1) {
-        const line = rest.slice(0, at).trim()
-        rest = rest.slice(at + 1)
-        if (line !== '') this.onLine(line)
-      }
-    })
+    child.stdout.on('data', lineSplitter(line => this.onLine(line)))
     // Writing to a CLI that has already exited fails asynchronously on stdin,
     // not on the child: without this listener the host dies with an unhandled
     // stream error. The failure goes into the session queue instead.
@@ -167,14 +171,28 @@ class ClaudeSession {
       case 'system':
         if (event.subtype === 'init') {
           this.cliSessionId = event.session_id
+          this.model = event.model
           for (const resolve of this.idWaiters.splice(0)) resolve(this.cliSessionId)
-        }
+        } else if (event.subtype === 'compact_boundary') this.emit({ type: 'compaction', status: 'completed' })
+        else if (event.subtype === 'status' && event.status === 'compacting') this.emit({ type: 'compaction', status: 'started' })
         break
       case 'assistant': {
+        // The CLI sends its own diagnostic as an assistant envelope before the terminal result.
+        if (typeof event.error === 'string' && event.error) {
+          this.cliError = event.error
+          break
+        }
+        // Each response carries its usage, and what it read plus what it wrote is
+        // what the context holds now. A subagent's (parent_tool_use_id) is its own.
+        const usage = event.message?.usage
+        if (usage !== undefined && event.parent_tool_use_id == null) {
+          const used = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'].reduce((sum, key) => sum + (usage[key] ?? 0), 0)
+          if (used > 0) this.emit({ type: 'context', used })
+        }
         for (const block of event.message?.content ?? []) {
           if (block.type === 'text') this.emit({ type: 'text', text: block.text ?? '' })
           else if (block.type === 'thinking') this.emit({ type: 'thought', text: block.thinking ?? '' })
-          else if (block.type === 'tool_use') this.emit({ type: 'activity', text: `▸ ${block.name ?? 'tool'}` })
+          else if (block.type === 'tool_use') this.emit({ type: 'activity', text: `▸ ${claudeActivity(block)}`, ...(String(block.name ?? '').startsWith('mcp__dsbot__') ? { team: true } : {}) })
         }
         break
       }
@@ -184,9 +202,9 @@ class ClaudeSession {
           const tool = request.tool_name ?? 'tool'
           this.emit({
             type: 'permission', id: event.request_id,
-            reply: (optionId) => this.write({
+            reply: optionId => this.write({
               type: 'control_response',
-              response: { subtype: 'success', request_id: event.request_id, response: optionId === 'allow' ? { behavior: 'allow', updatedInput: request.input ?? {} } : { behavior: 'deny' } },
+              response: { subtype: 'success', request_id: event.request_id, response: optionId === 'allow' ? { behavior: 'allow', updatedInput: request.input ?? {} } : { behavior: 'deny', message: 'The user denied this action.' } },
             }),
             action: `Run ${tool}`,
             detail: JSON.stringify(request.input ?? {}).slice(0, 4_000),
@@ -196,20 +214,38 @@ class ClaudeSession {
         }
         break
       }
-      case 'result':
+      case 'result': {
+        const cliError = this.cliError
+        this.cliError = undefined
         // A resume of a conversation the CLI no longer has ends at once, before
         // init and with no turn.
-        if (this.resumeId !== undefined && this.cliSessionId === undefined && event.is_error === true && (event.num_turns ?? 0) === 0) {
+        if (!cliError && this.resumeId !== undefined && this.cliSessionId === undefined && event.is_error === true && (event.num_turns ?? 0) === 0) {
           this.resumeMissing = true
           // It exits next and reads no more input.
           this.dead = true
           this.emit({ type: 'error', error: Object.assign(new Error(`${this.engine.engine.name} no longer has this conversation`), { code: 'LOCAL_AGENT_EXIT' }) })
           break
         }
-        this.emit(event.subtype === 'success' || event.is_error !== true
-          ? { type: 'done', reason: 'stop', usage: usageOf(event.usage) }
-          : { type: 'error', error: new Error(event.result ?? 'the agent failed') })
+        {
+          // modelUsage names each model's window; the session's own model decides.
+          const models = Object.entries(event.modelUsage ?? {})
+          const size = (models.find(([name]) => name === this.model) ?? models.toSorted((a, b) => (b[1]?.contextWindow ?? 0) - (a[1]?.contextWindow ?? 0))[0])?.[1]?.contextWindow
+          if (typeof size === 'number' && size > 0) this.emit({ type: 'context', size })
+        }
+        this.running = false
+        if (event.is_error === true || (event.subtype !== undefined && event.subtype !== 'success')) {
+          const detail = typeof event.result === 'string' && event.result ? event.result : (cliError ?? 'Claude Code failed')
+          const error = Object.assign(new Error(detail), {
+            code: cliError === 'authentication_failed' ? 'LOCAL_AGENT_AUTH_REQUIRED' : 'LOCAL_AGENT_ERROR',
+          })
+          this.emit({ type: 'error', error })
+        } else if (event.subtype === 'success' || event.is_error === false) {
+          this.emit({ type: 'done', reason: 'stop', usage: usageOf(event.usage) })
+        } else {
+          this.emit({ type: 'error', error: new Error('Claude Code returned a result with no completion status') })
+        }
         break
+      }
       default: break
     }
   }
@@ -219,16 +255,23 @@ class ClaudeSession {
   whenSessionId() {
     if (this.cliSessionId !== undefined) return Promise.resolve(this.cliSessionId)
     if (this.dead) return Promise.resolve(undefined)
-    return new Promise(resolve => { this.idWaiters.push(resolve) })
+    return new Promise((resolve) => { this.idWaiters.push(resolve) })
   }
 
   prompt(blocks) {
-    this.write({ type: 'user', message: { role: 'user', content: blocks } })
+    this.running = true
+    this.write({ type: 'user', message: { role: 'user', content: claudeContent(blocks) } })
     return Promise.resolve()
   }
 
-  async steer(thread, text) {
-    this.prompt([{ type: 'text', text }])
+  steer(input) {
+    return this.prompt(Array.isArray(input) ? input : [{ type: 'text', text: input }])
+  }
+
+  // `/compact` in stream-json runs the CLI's own compaction and ends with a result.
+  compact() {
+    this.prompt([{ type: 'text', text: '/compact' }])
+    return true
   }
 
   cancel() {
@@ -238,14 +281,66 @@ class ClaudeSession {
 
   kill() {
     this.dead = true
-    this.child?.kill('SIGTERM')
-    setTimeout(() => { try { this.child?.kill('SIGKILL') } catch {} }, 5_000).unref?.()
+    const proc = this.child
     this.child = undefined
+    if (!proc) return
+    try { proc.kill('SIGTERM') } catch {}
+    setTimeout(() => {
+      try {
+        if (proc.exitCode === null) proc.kill('SIGKILL')
+      } catch {}
+    }, 5_000).unref?.()
   }
+}
+
+function claudeActivity(block) {
+  const name = block.name ?? 'tool'
+  const input = block.input !== null && typeof block.input === 'object' ? block.input : {}
+  const command = input.command ?? input.cmd
+  const detail = typeof command === 'string' && command.trim() !== ''
+    ? `\`${command.trim().slice(0, 160)}\``
+    : [input.description, input.file_path, input.path, input.pattern, input.url, input.query]
+      .find(value => typeof value === 'string' && value.trim() !== '')?.trim().slice(0, 120)
+  return detail ? `${name} ${detail}` : name
+}
+
+// Supports both 0.3.10 resolved `{ type: 'image', mediaType, data }` blocks and
+// V136 data-URL `{ type: 'image', url: 'data:image/...;base64,...' }` blocks.
+function claudeImageSource(block) {
+  const inline = block.url ?? (typeof block.data === 'string' && block.data.startsWith('data:') ? block.data : undefined)
+  if (inline !== undefined) {
+    const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/.exec(inline)
+    if (!match || Buffer.from(match[2], 'base64').toString('base64') !== match[2]) {
+      throw new Error('Claude image requires valid inline base64 bytes')
+    }
+    return { type: 'base64', media_type: match[1], data: match[2] }
+  }
+  const mediaType = block.mediaType ?? block.mimeType ?? 'image/png'
+  const data = String(block.data ?? '')
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mediaType)
+      || data === '' || Buffer.from(data, 'base64').toString('base64') !== data) {
+    throw new Error('Claude image requires valid inline base64 bytes')
+  }
+  return { type: 'base64', media_type: mediaType, data }
+}
+
+function claudeContent(blocks) {
+  const out = []
+  for (const block of blocks) {
+    if (block.type === 'image') {
+      out.push({ type: 'image', source: claudeImageSource(block) })
+    } else if (block.type === 'text') {
+      if ((block.text ?? '') !== '') out.push({ type: 'text', text: block.text })
+    } else {
+      throw new Error('Unsupported Claude input block')
+    }
+  }
+  return out.length > 0 ? out : [{ type: 'text', text: '' }]
 }
 
 const usageOf = usage => (usage === undefined ? undefined : {
   inputTokens: usage.input_tokens ?? 0,
   outputTokens: usage.output_tokens ?? 0,
   ...(usage.cache_read_input_tokens ? { cacheReadTokens: usage.cache_read_input_tokens } : {}),
+  ...(usage.cache_creation_input_tokens ? { cacheWriteTokens: usage.cache_creation_input_tokens } : {}),
 })

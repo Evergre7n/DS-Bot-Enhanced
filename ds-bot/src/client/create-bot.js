@@ -9,6 +9,7 @@ import { createPayload, freshBotName, startModel } from './bot-draft.js'
 import { ModelMenu, useAgentModels } from './model-menu.js'
 import { CliList, ReadingModels, RunModeSwitch, useLocalAgents } from './agent-cards.js'
 import { agentAvatar, modelsFor, routeOf } from './agent-routes.js'
+import { PermissionPicker } from './permission-picker.js'
 import { hostText, t } from './i18n.js'
 import { nameProblem } from '../shared/mentions.js'
 
@@ -23,6 +24,7 @@ const randomLook = (avoid = {}) => {
 // `inline` drops the pane's header for a form shown inside Settings.
 export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBack, onCreated, inline = false }) {
   const [look, setLook] = useState(() => randomLook())
+  const [permission, setPermission] = useState(undefined)
   const [image, setImage] = useState(null)
   const [library, setLibrary] = useState(false)
   const [name, setName] = useState(start?.name ?? '')
@@ -36,9 +38,11 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const fileRef = useRef(null)
   const frame = useRef(null)
   const localAgents = useLocalAgents(mode === 'local')
-  const [reading, readModels] = useAgentModels(actions)
+  const modelDiscovery = useAgentModels(actions)
+  const [discovery, readModels] = modelDiscovery
   const local = mode === 'local'
   const chosen = local ? agentModel : model
+  const reading = discovery?.route === routeOf(chosen) && discovery.reading === true
   useEscape(onBack)
   // Inside Settings the form opens below other sections, so it scrolls itself into view.
   useEffect(() => { if (inline) frame.current?.scrollIntoView({ block: 'start', behavior: 'smooth' }) }, [])
@@ -47,12 +51,16 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const clash = roster.bots.some(bot => bot.name.toLowerCase() === finalName.toLowerCase())
   const problem = nameProblem(finalName)
   const blocked = busy || clash || Boolean(problem) || (local && chosen === '')
+  const switchMode = (next) => {
+    setMode(next)
+    setEffort(undefined)
+  }
   const create = async () => {
     if (blocked) return
     setError('')
     setBusy(true)
     try {
-      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: local ? undefined : effort, brief, ownLook, sectionId: start?.sectionId }))
+      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: effort ?? undefined, brief, ownLook, sectionId: start?.sectionId, permission }))
       onCreated(bot)
     } catch (failure) {
       setError(failure?.message ?? String(failure))
@@ -66,12 +74,13 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   }
   const pickAgent = (agent) => {
     setAgentModel(`${agent.route}/default`)
+    setEffort(undefined)
     readModels(agent.route)
   }
   const worn = local && chosen !== '' && !ownLook ? agentAvatar(routeOf(chosen))?.image : undefined
   const previewLook = image ? { ...look, image } : worn ? { ...look, image: worn } : look
   const card = h('div', { className: 'bt-create-card' },
-    h(RunModeSwitch, { mode, setMode }),
+    h(RunModeSwitch, { mode, setMode: switchMode }),
     h('div', { className: 'bt-create-preview' },
       // The key remounts the mark, so every new pick plays the pop.
       h('span', { key: `${look.shape}:${look.color}:${previewLook.image ? 'photo' : ''}`, className: 'bt-create-pop' },
@@ -106,12 +115,24 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
       h(CliList, { ...localAgents, selected: routeOf(chosen), onPick: pickAgent, actions })) : null,
     !local || chosen !== '' ? h('div', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Model'), local && reading ? h(ReadingModels) : null),
-      h(ModelMenu, { bot: { id: 'new-bot', name: finalName, model: chosen || undefined, effort: local ? undefined : effort }, roster, actions, wide: true, onPick: (ref) => { if (local) { setAgentModel(ref); return } setModel(ref); setEffort(undefined) }, onPickEffort: picked => setEffort(picked ?? null) }),
+      h(ModelMenu, {
+        bot: { id: 'new-bot', name: finalName, model: chosen || undefined, effort: effort ?? undefined },
+        roster, actions, wide: true, modelDiscovery,
+        onPick: (ref) => {
+          if (local) setAgentModel(ref)
+          else setModel(ref)
+          setEffort(undefined)
+        },
+        onPickEffort: picked => setEffort(picked ?? null),
+      }),
       h('span', { className: 'bt-note' }, chosen
         ? t('The Bot runs on this model. You can change it later in its details.')
         : modelsFor(roster.models).length > 0
           ? t('Pick a model here, or the Bot asks for one in its chat.')
           : t('Add a provider and a model in DeepSeek Harness first, or pick one in the Bot\'s chat later.'))) : null,
+    roster.permissions?.options?.length ? h('div', { className: 'bt-create-step' },
+      h('span', null, t('Permissions')),
+      h(PermissionPicker, { catalog: roster.permissions, saved: permission ?? roster.permissions.defaultPreset, repick: permission === undefined, onPick: setPermission })) : null,
     error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error) : null,
     h('div', { className: 'bt-create-foot' },
       h('button', { type: 'button', className: 'bt-soft', onClick: onBack }, canGoBack ? t('Back') : t('Cancel')),

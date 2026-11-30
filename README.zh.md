@@ -1,23 +1,53 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg"><img src="docs/images/logo.svg" alt="DS Bot" width="260"></picture></p>
 
-# DS Bot
+# DS Bot Enhanced
 
-[English](README.md) | 中文
+**面向 20+ 长驻智能体跨多后端混合接入的 7×24 协作增强版**
 
-![版本](https://img.shields.io/badge/版本-v0.3_预览-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.1-4D6BFE) ![许可](https://img.shields.io/badge/许可-Apache_2.0-green)
+[English](README.md) | 中文 · [修改台账](MODIFICATIONS.md) · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md)
 
-DS Bot 是一个基于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（简称 dsh）的开源项目，提供独立桌面应用和 dsh 插件两种形态。它将 dsh 改造为 bot 形式，你可以与自己创建的 bot 交流、工作。
+![许可](https://img.shields.io/badge/许可-Apache_2.0-green) ![上游基线](https://img.shields.io/badge/上游-Fei--Craft%2FDS--Bot-blue)
 
-## 赞助
+本仓库基于 [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot)（Apache-2.0）构建并独立维护，专为 **20+ 长驻智能体同时接入多渠道模型与原生 CLI 后端** 的全天候协作场景打造。重点补齐了异构后端混跑时的协议兼容、流式断连自救、额度熔断与跨重启无损续接，并实现多主帅优先级调度、30 槽位瞬时切换、私聊与群聊双向记忆热同步及本地隐私加固。本项目与上游原作者团队无隶属或背书关系。
 
-<table>
-<tr>
-<td width="180" align="center"><a href="https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=readme&campaign_id=dsbot&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/modelgo-dark.svg"><img src="docs/images/sponsors/modelgo.svg" alt="ModelGo" width="150"></picture></a></td>
-<td>ModelGo 是一个稳定、高效的企业级 AI API 聚合平台，一个 API Key 即可调用 Claude、OpenAI、Gemini、DeepSeek 等主流 AI 模型。当前注册即享 6 折 deepseek v4.1 flash。<br>另为 DS-Bot 用户提供专属福利：注册即送 $0.5 额度，完成首次 API 调用再送 $2，充值赠金最高至 $10！立即体验：<a href="https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=readme&campaign_id=dsbot&ad_group_id=readme">ModelGo 官网</a></td>
-</tr>
-</table>
+---
 
-<h2></h2>
+## 核心增强与修复全集
+
+### 一、多渠道后端接入兼容与容灾修复
+
+- **第三方 OpenAI / Anthropic 兼容推理路由**：
+  - 修复未声明静态 `reasoning.efforts` 的推理模型在分段交接（`parts.js`）与上下文管家决策（`steward.js`）中默认深度思考耗尽 `8,192` 输出上限导致截断的缺陷；交接上限提升至 `16,384` tokens（输入预算按 `480k` 字符安全截断）并默认请求 `low` 思考强度，遇不支持该参数的非思考模型自动剥离参数无感回退；支持末次截断完整章节抢救与双通道 JSON 决策提取。
+  - 修复长程多步工具回合偶遇网关瞬态报错（`PI_AI_ERROR` 上游超时、`502/503/504`、`ECONNRESET`）直接中断整轮任务的问题，新增最多 `3` 次指数退避（`5s → 12s → 25s`）原步自救重试；针对瞬态 `429`（`RATE_LIMIT` / 无可用健康节点）新增路线级 `15s → 30s → 60s` 冷却重试。
+- **Antigravity CLI 原生 ACP 后端（`local-antigravity`）**：
+  - 新增双账号槽位（Slot A / Slot B）Windows DPAPI 加密存储、一键热切换与 `429 RESOURCE_EXHAUSTED` 自动序列化故障转移（空闲进程即时轮转、在途繁忙进程待回合结案后平滑退役，跨账号无缝桥接会话，OAuth 令牌刷新保持身份 ID 稳定）。
+  - 修复确定性会话（`deterministicKey`）闲置关闭重开时重复拉取 MCP 工具目录导致超时的缺陷，支持安全复用已验证目录缓存；修复 `danger-full-access` 下 `accept-edits` 映射与按席位隔离/共享工作目录逻辑。
+- **Cursor CLI 原生 ACP 后端（`local-cursor-cli`）**：
+  - 修复回合中途流式连接重置（`RetriableError: [aborted/canceled/unavailable]` / `ECONNRESET`）导致的半截断流故障，校验已结案工具状态后自动注入恢复提示续传，双重失败不落残缺回复；临时偏好目录完整保留 `authInfo` 与模型缓存并软链共享 `acp-sessions`。
+- **ZCode CLI 原生 ACP 后端（`nativeZcode`）**：
+  - 放宽 Windows 模型切换与思考档位协商超时至 `90 s` 并支持瞬态超时重试；当前思考档位已匹配时幂等跳过冗余 `setOption`；提供可选无头桥接器，支持仅在内存态屏蔽重型桌面 LSP 插件而不改动磁盘原 `config.json`。
+- **MiniMax Code CLI 原生 ACP 后端（`nativeMiniMax`）**：
+  - 穿透通用 `ACP_UPSTREAM_ERROR` 壳码精准识别套餐额度触顶（`2056`）并归入 `LOCAL_AGENT_QUOTA` 立即挂起止损，消除多轮无效紧循环重试；补齐受管单选问卷表单回读校验。
+- **Loopback MCP、连接器与跨后端重启续接**：
+  - 放宽慢冷启动下 Loopback MCP 工具目录等待窗口；`replaceFile` 与门闩快照读取支持 Windows `EPERM` / `EBUSY` 并发文件锁退避重试；宿主重启后自动分层并行认领恢复未结案回合（`resumeAll`）；外部 MCP 连接器握手超时按 `15–60` 分钟指数退避并优先挂载本地 stdio 连接器。
+
+### 二、多主帅调度与同事消息防串台修复
+
+- **多主帅（Multi-Main-Bot）逐条可选插队抢占**：所有主帅席位可在 `message_bot` 与 `post_to_group` 中按消息显式传入 `priority: true`，排在普通同事消息与定时任务之前、真人直接消息之后，在安全步边界触发让路并带 3 回合防饿死上限。
+- **真人对话保护与插话（Steer）修复**：阻止后台同事 `message_bot` 抢占插入正在进行的人类公开回合（防止发给同事的内容串入真人窗口或挤掉待答 `ask_user` 选项卡）；修复非人类回合转向时 `REPLY_KIND` 未定义异常；持久化跨重启 `openWork` 委托摘要并在 `statusOf` 中显式提示待回传欠账。
+- **「已回复」状态横幅真态门控**：修复长工具回合运行中在中间步骤重复刷出多条假「已回复：`<Bot>`」横幅、以及回合报错失败仍显示「已回复」的界面误导，严格仅在整轮回合正常完结的最终纯文本步渲染唯一一次。
+
+### 三、30 槽位满帧前端与跨场双向灵魂同步
+
+- **统一 30 槽位热缓存与 8 槽位活跃 DOM 视口**：全队热驻留 `30` 个会话槽位并将挂载在文档树中的活跃 DOM 严格限制在 `8` 个以内，消除 20+ 席位切换白屏与历史加载等待；修复 `sessions.retain` 同步重入栈溢出；侧边栏全行 `React.memo`、`updatedAt` `3 s` 粗分桶、GPU `::after` 悬停图层与 `90 ms` 驻留防抖；向前加载历史（`earlierPage`）单次 RPC 自动跳过纯内部同事步骤页直达真人对话；完善本地 `file:///` Markdown 链接规范化与图片灯箱预览。
+- **20,000 字符私聊 ↔ 群聊双向灵魂热同步（`soul-sync.js`）**：每个智能体在私聊与群聊进入新回合首步（`step === 1`）时，通过界面隐形 `snapshot` 自动增量同步另一侧最新对话（单次预算 `20,000` 字符，单条 `<=6,500` 字符无损保留，超长保头尾并附精确锚点），零界面气泡污染且不击穿前缀 KV 缓存。
+
+### 四、本地隐私安全门与 7×24 存储自维护
+
+- **纯本地诊断安全门**：彻底移除向公网 GitHub 自动创建 Issue 的外发链路与捆绑提单诱导技能，所有诊断报告仅脱敏保存至本机 `<home>/logs/local-issues/`；自动更新检查默认改为显式按需开启。
+- **`state.json` 与 SQLite 全文索引自维护**：定时将 `>512 B` 的历史分段交接笔记外置至 `part-notes/`、剥离冗余继承字段、清理指向已删智能体的孤儿 `works` 与过期收据；`slimIndexEvent` / `slimUsageEvent` 在历史扫描时丢弃重型流块降内存；`chat-index.sqlite` 定期执行被动 WAL 检查点，体积超 `450 MB` 时自动分批裁剪 `>14` 天已封存同事刷屏索引行，同时 100% 永久保留用户私聊 `own_messages` 与原始 `.zstd` 会话日志。
+
+---
 
 ![和 Chief 说一句话，它就把 bot 和群聊建好](docs/images/team.zh.png)
 
