@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { renameSync } from 'node:fs'
 import { rename } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -27,14 +28,21 @@ export async function replaceFile(temp, path, check = () => {}) {
   }
 }
 
+const SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4))
+
 export function replaceFileSync(temp, path) {
   for (let attempt = 1; ; attempt += 1) {
     try {
       return renameSync(temp, path)
     } catch (error) {
       if (process.platform !== 'win32' || attempt >= TRIES || !BUSY.has(error?.code)) throw error
-      const waitUntil = Date.now() + Math.min(120, 15 * attempt)
-      while (Date.now() < waitUntil) { /* brief spin for transient Windows AV/indexer handle */ }
+      const waitMs = Math.min(120, 15 * attempt)
+      try {
+        Atomics.wait(SYNC_SLEEP_BUF, 0, 0, waitMs)
+      } catch {
+        const waitUntil = Date.now() + waitMs
+        while (Date.now() < waitUntil) { /* fallback only on worker threads disallowing Atomics.wait */ }
+      }
     }
   }
 }

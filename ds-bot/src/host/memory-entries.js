@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Memory as text: the entry and file format (Agent Memory Repo), and the checks an
 // entry passes. Nothing here touches the disk.
 import { createHash, randomBytes } from 'node:crypto'

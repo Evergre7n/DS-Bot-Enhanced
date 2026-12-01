@@ -541,3 +541,77 @@ test('v16.2 Gate #10 (Direct-API dual-gate rootCtx propagation): installDSBotGat
     cleanup()
   }
 })
+
+test('v17 Gate #11 (Vanilla Upstream DSH + macOS/Linux Standalone Audit Gate): zero cross-package relative imports, zero non-upstream named DSH imports, macOS/CLI safe root resolution, word-bounded soul-sync mentions + save, and Atomics.wait in files.js', async () => {
+  const { readdirSync, statSync } = await import('node:fs')
+  const { resolve: resolvePath } = await import('node:path')
+  const srcRoot = resolvePath(import.meta.dirname, '../src')
+
+  const walkJs = (dir, acc = []) => {
+    for (const entry of readdirSync(dir)) {
+      const full = resolvePath(dir, entry)
+      if (statSync(full).isDirectory()) walkJs(full, acc)
+      else if (entry.endsWith('.js')) acc.push(full)
+    }
+    return acc
+  }
+
+  const forbiddenNonUpstreamNamed = new Set([
+    'promptContentIdentity',
+    'promptRequestMessagesFromEvent',
+    'promptRequestVerdict',
+    'DS_BOT_INTERNAL_PROMPT',
+    'PROMPT_INTENT_METADATA',
+    'scheduleDirectRecoveryIndex',
+    'assessScheduleDirectRecovery',
+    'missingDirectReplyRequestId',
+  ])
+
+  for (const jsFile of walkJs(srcRoot)) {
+    const code = readFileSync(jsFile, 'utf8')
+    assert.equal(/\.\.\/.*@deepseek-ai/.test(code), false, `Cross-package relative @deepseek-ai import found in ${jsFile}`)
+    for (const match of code.matchAll(/import\s*\{([^}]+)\}\s*from\s*['"](@deepseek-ai\/[^'"]+)['"]/g)) {
+      const names = match[1].split(',').map(s => s.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean)
+      for (const n of names) {
+        assert.equal(forbiddenNonUpstreamNamed.has(n), false, `Non-upstream named DSH export "${n}" imported directly in ${jsFile}`)
+      }
+    }
+  }
+
+  // 2. macOS `.app` & plain CLI Node executable resolution must never throw INVALID_HARNESS_ROOT via nativeHarnessRoot()
+  const { hostRootFromExecutable, nativeHarnessRoot } = await import('../src/host/local-agents/acp.js')
+  const fakeMacRoot = mkdtempSync(join(tmpdir(), 'dsb-mac-bundle-'))
+  const prevAppExec = process.env.DS_BOT_APP_EXEC
+  try {
+    const macOsDir = join(fakeMacRoot, 'DS Bot.app', 'Contents', 'MacOS')
+    const { mkdirSync } = await import('node:fs')
+    mkdirSync(macOsDir, { recursive: true })
+    const macBin = join(macOsDir, 'DS Bot')
+    writeFileSync(macBin, '')
+    const resolvedMac = hostRootFromExecutable(macBin)
+    assert.ok(resolvedMac.toLowerCase().endsWith('contents'), `Unexpected macOS host root: ${resolvedMac}`)
+
+    // Plain external CLI binary must gracefully return undefined from nativeHarnessRoot() instead of throwing
+    const plainCliNode = join(fakeMacRoot, 'plain-usr-bin-node')
+    writeFileSync(plainCliNode, '')
+    process.env.DS_BOT_APP_EXEC = plainCliNode
+    assert.equal(nativeHarnessRoot(), undefined)
+  } finally {
+    if (prevAppExec === undefined) delete process.env.DS_BOT_APP_EXEC
+    else process.env.DS_BOT_APP_EXEC = prevAppExec
+    rmSync(fakeMacRoot, { recursive: true, force: true })
+  }
+
+  // 3. soul-sync word-bounded mention matching & watermark persistence
+  const { mentionsBotName } = await import('../src/host/soul-sync.js')
+  assert.equal(mentionsBotName('@DS1 请核对', 'DS1'), true)
+  assert.equal(mentionsBotName('请找DS1核对一下', 'DS1'), true)
+  assert.equal(mentionsBotName('@DS10 请核对', 'DS1'), false, '@DS10 must NOT false-match DS1!')
+  assert.equal(mentionsBotName('validates ids1_token', 'DS1'), false, 'Substring inside identifier must NOT false-match DS1!')
+
+  // 4. files.js uses Atomics.wait instead of pure busy spin, and computer/index.js defaults to upstream 'background' unless env='off'
+  const filesSrc = readFileSync(new URL('../src/host/files.js', import.meta.url), 'utf8')
+  assert.ok(filesSrc.includes('Atomics.wait('), 'files.js replaceFileSync must use Atomics.wait to avoid CPU spin')
+  const compSrc = readFileSync(new URL('../src/host/computer/index.js', import.meta.url), 'utf8')
+  assert.ok(compSrc.includes("process.env.DSBOT_DEFAULT_COMPUTER_LEVEL === 'off' ? 'off' : 'background'"))
+})

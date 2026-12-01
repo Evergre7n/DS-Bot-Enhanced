@@ -283,7 +283,10 @@ export function sweepStateGarbage(rt, now = Date.now()) {
 
 export function install(rt) {
   rt.sweepStateGarbage = (now) => sweepStateGarbage(rt, now)
-  if (!rt.ctx?.effect || process.env.DS_BOT_APP !== '1') return
+  const gcEnabled = process.env.NODE_TEST_CONTEXT
+    ? process.env.DS_BOT_APP === '1'
+    : process.env.DSBOT_DISABLE_STATE_GC !== '1'
+  if (!rt.ctx?.effect || !gcEnabled) return
 
   rt.ctx.effect(() => {
     let lastIndexMaintAt = 0

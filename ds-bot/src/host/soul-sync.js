@@ -1,9 +1,10 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Bidirectional Continuity-of-Soul Hot Sync (Private Chat <-> Group Chats)
 // Injects incremental cross-surface context as an invisible `form: 'snapshot'` message
-// at turn entry (`agent/pre-step`, step 0 only) so every Bot maintains one unified
-// awareness across its private DM and group rooms without breaking Prefix KV Cache
-// or blocking concurrent turns.
+// at turn entry (`agent/pre-step`, step === 1 only). In DSH `@deepseek-ai/dsh-agent-loop`,
+// `agent/pre-step` `decision.messages` contains ONLY the newly claimed turn-entry input
+// (appended after all 1..N-1 historical messages), so prepending `snapshotMsg` before the
+// new user message preserves 100% of prior-turn Prefix KV Cache.
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { cleanText } from './diagnostics.js'
 
@@ -69,6 +70,16 @@ export function packWithinBudget(items, totalBudget = SOUL_SYNC_TOTAL_BUDGET, ov
   return kept.join('\n\n')
 }
 
+export function mentionsBotName(text, botName) {
+  const name = String(botName ?? '').trim()
+  if (!name || !text) return false
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // Match `@BotName` or standalone `BotName` bounded by non-ASCII-word characters so
+  // `@DS10` or `"ids1"` never false-matches `DS1`, while CJK surroundings (`找DS1核对`) match cleanly.
+  const rx = new RegExp(`(?:^|[^A-Za-z0-9_-])@?${escaped}(?![A-Za-z0-9_-])`, 'iu')
+  return rx.test(String(text))
+}
+
 function isRelevantRoomLine(line, bot) {
   if (!line || typeof line !== 'object') return false
   if (line.kind === 'working' || line.kind === 'approval' || line.kind === 'lookup') return false
@@ -78,8 +89,8 @@ function isRelevantRoomLine(line, bot) {
   if (line.botId === undefined || line.botId === bot.id) return true
   // Keep colleague group posts that mention this Bot or @all/全体
   const txt = String(line.text ?? '')
-  if (/@(?:all|everyone|所有人|全体)\b/i.test(txt)) return true
-  if (bot.name && txt.toLowerCase().includes(bot.name.toLowerCase())) return true
+  if (/@(?:all|everyone|所有人|全体)(?![A-Za-z0-9_-])/iu.test(txt)) return true
+  if (bot.name && mentionsBotName(txt, bot.name)) return true
   return false
 }
 
@@ -118,7 +129,9 @@ export function install(rt) {
     })
 
     if (latest !== null) {
+      const changed = !watermark || watermark.partNumber !== latest.partNumber || watermark.seq !== latest.seq
       store.toGroup[sessionId] = { partNumber: latest.partNumber, seq: latest.seq, at: Date.now() }
+      if (changed) void rt.save?.().catch(() => {})
     }
     if (!rows || rows.length === 0) return undefined
 
@@ -165,6 +178,7 @@ export function install(rt) {
     const seenByRoom = (store.toOwn[sessionId] ??= {})
     const allItems = []
 
+    let watermarkChanged = false
     for (const room of rooms) {
       const log = Array.isArray(room.log) ? room.log : []
       if (log.length === 0) continue
@@ -175,7 +189,10 @@ export function install(rt) {
         ? log.filter(line => isRelevantRoomLine(line, bot)).slice(-INITIAL_ROOM_ROWS)
         : log.filter(line => Number.isInteger(line?.seq) && line.seq > prevSeq && isRelevantRoomLine(line, bot)).slice(-MAX_FETCH_ROOM_ROWS)
 
-      seenByRoom[room.id] = maxSeqInRoom
+      if (seenByRoom[room.id] !== maxSeqInRoom) {
+        seenByRoom[room.id] = maxSeqInRoom
+        watermarkChanged = true
+      }
       if (candidates.length === 0) continue
 
       for (const line of candidates) {
@@ -205,6 +222,7 @@ export function install(rt) {
       }
     }
 
+    if (watermarkChanged) void rt.save?.().catch(() => {})
     if (allItems.length === 0) return undefined
     allItems.sort((a, b) => (a.time - b.time) || (a.seq - b.seq))
     const bodyBlock = packWithinBudget(allItems, SOUL_SYNC_TOTAL_BUDGET - 300, 'call read_group_chat for earlier group lines')

@@ -1,6 +1,7 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { privateChildReplyReady, privateReplyCanceled, privateWorkReceiptStillPending, stagedPrivateReplyAttachments, stagedReplyCanceled, substantivePeerReply } from './peer-audience.js'
 import { peerOriginForReply } from './peer-origin.js'
-import { resolveJobNotice } from '../../../@deepseek-ai/dsh-agent-loop/lib/job-audience.js'
+import { resolveJobNotice } from './dsh-compat/job-audience.js'
 import { installCanceledDirectWorks, isCanceledDirectReceipt } from './canceled-direct-work.js'
 // Turns: what each Bot Session is doing now (for its mascot), which turns another Bot
 // triggered, the waiters and inboxes of group rounds, and routing a finished turn's reply.

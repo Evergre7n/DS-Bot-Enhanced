@@ -1,6 +1,7 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // 此检查只约束 message_bot 的同事回复受众；report_to_user 与群聊保留各自契约。
-import { peerReplyIntent } from '../../../@deepseek-ai/dsh-api-session-controller/lib/peer-reply-intent.js'
-import { isAttachedToolFeedback, resolveJobNotice } from '../../../@deepseek-ai/dsh-agent-loop/lib/job-audience.js'
+import { peerReplyIntent } from './dsh-compat/peer-reply-intent.js'
+import { isAttachedToolFeedback, resolveJobNotice } from './dsh-compat/job-audience.js'
 
 const contextOnly = source => source?.kind === 'runtime-context' && source.form === 'snapshot'
   || source?.kind === 'skill-catalog' && source.form === 'catalog'

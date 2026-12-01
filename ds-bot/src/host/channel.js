@@ -1,9 +1,9 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
-import { peerReplyIntent } from '../../../@deepseek-ai/dsh-api-session-controller/lib/peer-reply-intent.js'
+import { peerReplyIntent } from './dsh-compat/peer-reply-intent.js'
 // Client channel: the team view the browser renders, and the POST /api/bot endpoints.
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { DS_BOT_INTERNAL_PROMPT, PROMPT_INTENT_METADATA, promptContentIdentity, promptRequestMessagesFromEvent, promptRequestVerdict } from '@deepseek-ai/dsh-api-session-controller'
+import { DS_BOT_INTERNAL_PROMPT, PROMPT_INTENT_METADATA, promptContentIdentity, promptRequestMessagesFromEvent, promptRequestVerdict } from './dsh-compat.js'
 import { PUBLISH_ISSUE } from './issue-report.js'
 import { install as installBtw } from './btw.js'
 import { install as installSide } from './side.js'

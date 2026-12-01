@@ -40,12 +40,13 @@
 ### 三、30 槽位满帧前端与跨场双向灵魂同步
 
 - **统一 30 槽位热缓存与 8 槽位活跃 DOM 视口**：全队热驻留 `30` 个会话槽位并将挂载在文档树中的活跃 DOM 严格限制在 `8` 个以内，消除 20+ 席位切换白屏与历史加载等待；修复 `sessions.retain` 同步重入栈溢出；侧边栏全行 `React.memo`、`updatedAt` `3 s` 粗分桶、GPU `::after` 悬停图层与 `90 ms` 驻留防抖；向前加载历史（`earlierPage`）单次 RPC 自动跳过纯内部同事步骤页直达真人对话；完善本地 `file:///` Markdown 链接规范化与图片灯箱预览。
-- **20,000 字符私聊 ↔ 群聊双向灵魂热同步（`soul-sync.js`）**：每个智能体在私聊与群聊进入新回合首步（`step === 1`）时，通过界面隐形 `snapshot` 自动增量同步另一侧最新对话（单次预算 `20,000` 字符，单条 `<=6,500` 字符无损保留，超长保头尾并附精确锚点），零界面气泡污染且不击穿前缀 KV 缓存。
+- **20,000 字符私聊 ↔ 群聊双向灵魂热同步（`soul-sync.js`）**：每个智能体在私聊与群聊进入新回合首步（`step === 1`）时，通过界面隐形 `snapshot` 自动增量同步另一侧最新对话（单次预算 `20,000` 字符，单条 `<=6,500` 字符无损保留，超长保头尾并附精确锚点；词边界精确识别 `@BotName` 并自动 `rt.save()` 持久化水印）。因 DSH `agent/pre-step` 的 `decision.messages` 仅承载追加在既有 `1..N-1` 轮历史最末尾的本轮新认领输入，既往轮次前缀 KV 缓存 100% 保持不变。
 
-### 四、本地隐私安全门与 7×24 存储自维护
+### 四、原版 DSH 跨平台直跑兼容、隐私安全门与 7×24 存储自维护
 
+- **原版上游 DSH 与 macOS / Linux / CLI 开箱直跑兼容（`dsh-compat.js`）**：内置自包含兼容桥消除跨包相对引用与非上游私有导出依赖，兼容 macOS `.app`、Linux 与纯 CLI 启动，`replaceFileSync` 改用 `Atomics.wait` 内核零 CPU 休眠，桌面与 CLI 模式统一启用后台状态自维护。
 - **纯本地诊断安全门**：彻底移除向公网 GitHub 自动创建 Issue 的外发链路与捆绑提单诱导技能，所有诊断报告仅脱敏保存至本机 `<home>/logs/local-issues/`；自动更新检查默认改为显式按需开启。
-- **突破 Windows Electron 4 GiB V8 堆上限与冷缓存瘦身**：补齐 `acp.js` / `native-project-registration.js` 对独立原生 `node.exe` Host 进程与 `DS_BOT_APP_EXEC` 的完整兼容，并附带可选 Windows 原生 `12 GiB` Host 启动补丁（`--max-old-space-size=12288`，绕过 Electron V8 Pointer Compression 的 `4,192 MiB` 硬天花板，平滑回退 Electron）与服务端重复冷日志缓存瘦身（`coldLogMemo` `30 → 4`、`SessionObservationReader` `30 → 6`、`MAX_CACHED_COLD_EVENTS` `30,000 → 8,000`），根治 20+ 长会话集群定期 V8 OOM 重启问题。
+- **可选 Windows 12 GiB 原生 Node.js Host 桌面补丁**：补齐 `acp.js` / `native-project-registration.js` 对独立 `runtime/node.exe` 与 `DS_BOT_APP_EXEC` 的支持，并在 `optional-electron-shell-patches/`（含配套 `start-window.mjs`）提供 `--max-old-space-size=12288` 启动方案以绕过 Windows Electron V8 Pointer Compression 的 `4,192 MiB` 堆上限（缺省平滑回退 Electron）；`optional-dsh-runtime-patches/` 独立收录可选 DSH 流式解压让步与缓存调优补丁（`ZSTD_DECODE_YIELD_INTERVAL_MS` `500 ms → 15 ms`、`COLD_LOG_MEMO_MAX_ENTRIES` `2 → 4`、`PREPARED_SESSION_CACHE_SIZE` `1/5 → 6`、`MAX_CACHED_COLD_EVENTS` `4,000 → 8,000`，含完整同级模块）。
 - **`state.json` 与 SQLite 全文索引自维护**：定时将 `>512 B` 的历史分段交接笔记外置至 `part-notes/`、剥离冗余继承字段、清理指向已删智能体的孤儿 `works` 与过期收据；`slimIndexEvent` / `slimUsageEvent` 在历史扫描时丢弃重型流块降内存；`chat-index.sqlite` 定期执行被动 WAL 检查点，体积超 `450 MB` 时自动分批裁剪 `>14` 天已封存同事刷屏索引行，同时 100% 永久保留用户私聊 `own_messages` 与原始 `.zstd` 会话日志。
 
 ---

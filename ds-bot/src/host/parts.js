@@ -16,7 +16,7 @@ import { replaceFile } from './files.js'
 // The next part opens with the handoff package: the note, the latest messages word for
 // word, and where the rest is. Input that arrives meanwhile waits and moves along.
 // read_own_chat searches every part, the condensed messages included.
-import { resolveJobNotice, jobVisibility, verifiedUserReport, isAttachedToolFeedback } from '../../../@deepseek-ai/dsh-agent-loop/lib/job-audience.js'
+import { resolveJobNotice, jobVisibility, verifiedUserReport, isAttachedToolFeedback } from './dsh-compat/job-audience.js'
 import { randomUUID } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs'
 import { unlink, writeFile } from 'node:fs/promises'
@@ -573,7 +573,10 @@ export function install(rt) {
 
   function externalizeSegmentNote(sessionId, segObj) {
     if (!segObj || typeof segObj.note !== 'string' || segObj.note.length <= 512) return segObj
-    if (readOnly() || typeof rt.home !== 'string' || process.env.DS_BOT_APP !== '1') return segObj
+    const enabled = process.env.NODE_TEST_CONTEXT
+      ? process.env.DS_BOT_APP === '1'
+      : process.env.DSBOT_DISABLE_PART_NOTE_EXT !== '1'
+    if (readOnly() || typeof rt.home !== 'string' || !enabled) return segObj
     const safeName = `${String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_')}.md`
     try {
       const notesDir = join(rt.home, 'part-notes')

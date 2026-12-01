@@ -1,9 +1,10 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createHash } from 'node:crypto'
-import { scheduleDirectRecoveryIndex } from '@deepseek-ai/dsh-agent-loop'
+import { scheduleDirectRecoveryIndex } from './dsh-compat.js'
 import { canceledSources } from './canceled-direct-work.js'
 // Outbound authority belongs to the original call's durable input, never to text
 // quoted by a colleague, the current live turn, or a tool's recipient argument.
-import { isAttachedToolFeedback, resolveJobNotice } from '../../../@deepseek-ai/dsh-agent-loop/lib/job-audience.js'
+import { isAttachedToolFeedback, resolveJobNotice } from './dsh-compat/job-audience.js'
 
 const PRIVATE = Object.freeze({ kind: 'private' })
 const PUBLIC = Object.freeze({ kind: 'public' })

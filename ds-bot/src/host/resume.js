@@ -12,7 +12,7 @@
 // request itself is never sent again there.
 import { privateWorkReceiptStillPending, substantivePeerReply } from './peer-audience.js'
 import { finalScheduleReason, inspectScheduleHistory, isScheduleInput } from './schedule-lineage.js'
-import { scheduleDirectRecoveryIndex, assessScheduleDirectRecovery, missingDirectReplyRequestId } from '@deepseek-ai/dsh-agent-loop'
+import { scheduleDirectRecoveryIndex, assessScheduleDirectRecovery, missingDirectReplyRequestId, promptContentIdentity } from './dsh-compat.js'
 import { randomUUID } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
@@ -21,7 +21,6 @@ import { HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX
 import { answerSender, cutOffText, failureLine, standalonePeerReceiptSource, turnFailure } from './turns.js'
 import { textOf } from './text.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
-import { promptContentIdentity } from '@deepseek-ai/dsh-api-session-controller'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 
 // Long enough for DSH to finish opening its workspaces after a start.

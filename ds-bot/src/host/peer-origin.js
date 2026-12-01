@@ -1,6 +1,7 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // 同事的答案只是数据；原真人指令只回给原持有人和原物理会话，不能交给执行者。
 import { createHash } from 'node:crypto'
-import { toolImageContext } from '../../../@deepseek-ai/dsh-agent-loop/lib/job-audience.js'
+import { toolImageContext } from './dsh-compat/job-audience.js'
 
 const sha = value => createHash('sha256').update(value).digest('hex')
 const textOf = data => (data?.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('')

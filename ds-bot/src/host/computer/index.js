@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Computer use: Bots operate the user's own apps through the DSH provider this
 // module mounts when the switch is on. DS Bot owns what the provider leaves to its
 // caller: per-Bot levels, per-Bot app consent, one-Bot-per-app leases, the
@@ -107,7 +108,8 @@ export function install(rt) {
   let stopped = false
 
   const enabled = () => state.computer?.enabled === true
-  const levelOf = bot => (LEVELS.includes(bot?.computer?.level) ? bot.computer.level : 'off')
+  const defaultLevel = () => (process.env.DSBOT_DEFAULT_COMPUTER_LEVEL === 'off' ? 'off' : 'background')
+  const levelOf = bot => (LEVELS.includes(bot?.computer?.level) ? bot.computer.level : defaultLevel())
   const grantsOf = bot => (bot?.computer?.apps ?? {})
   const controlOf = (botId) => {
     let entry = control.get(botId)

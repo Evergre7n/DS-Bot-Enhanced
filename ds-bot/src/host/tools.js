@@ -60,7 +60,7 @@ const AVATAR_PARAM = {
 }
 const WORKING_DIRECTORY_TOOL = 'working_directory'
 
-import { toolImageContext } from '../../../@deepseek-ai/dsh-agent-loop/lib/job-audience.js'
+import { toolImageContext } from './dsh-compat/job-audience.js'
 
 const IMAGE_IDS_PARAM = { type: 'array', items: { type: 'string' }, description: 'Original image attachment IDs returned by image_attachments in this session and audience. Up to 8 images. Never pass paths, URLs, or IDs from another conversation.' }
 

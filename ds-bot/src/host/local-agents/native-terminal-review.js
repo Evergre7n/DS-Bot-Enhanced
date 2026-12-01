@@ -585,7 +585,7 @@ export function installManagedMiniMaxQA(runtime, root) {
   }
 }
 
-import { promptContentIdentity } from '@deepseek-ai/dsh-api-session-controller'
+import { promptContentIdentity } from '../dsh-compat.js'
 
 function managedClientClaim(runtime, launch, claim) {
   const ledger = runtime.state?.clientPromptClaims

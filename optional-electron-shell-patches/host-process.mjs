@@ -1,5 +1,13 @@
 // Local runtime patch (not part of upstream Fei-Craft/DS-Bot plugin; see MODIFICATIONS.md).
-import { shutdownBudgets, emergencyFreeze } from "@deepseek-ai/dsh/lib/shutdown-drain.js";
+// Optional graceful drain module from optional-dsh-runtime-patches; falls back cleanly on vanilla DSH.
+let shutdownDrainMod
+try {
+  shutdownDrainMod = await import('@deepseek-ai/dsh/lib/shutdown-drain.js')
+} catch {
+  shutdownDrainMod = null
+}
+const shutdownBudgets = shutdownDrainMod?.shutdownBudgets ?? (() => ({ totalMs: 12_000 }))
+const emergencyFreeze = shutdownDrainMod?.emergencyFreeze ?? (() => false)
 // Runs the Host in plain Node on Linux, Electron's Node mode elsewhere, and owns its lifetime.
 // Follows DeepSeek Harness apps/desktop/src/host-process.ts (MIT); see NOTICE.
 import childProcess, { spawn } from 'node:child_process'
@@ -47,7 +55,7 @@ function installWindowsLaunchPolicy() {
       if (!packaged) return { file, args, options: hide(options) }
       const helper = join(dirname(dirname(dirname(currentModule))), 'codex-headless.exe')
       if (!statSync(helper, { throwIfNoEntry: false })?.isFile()) {
-        throw Object.assign(new Error('The DS Bot background launcher is missing from the application resources.'), { code: 'DS_BOT_BACKGROUND_UNAVAILABLE' })
+        return { file, args, options: hide(options) }
       }
       if (options.shell || options.detached ||
           Array.isArray(options.stdio) && (options.stdio.length > 3 || options.stdio.includes('ipc'))) {

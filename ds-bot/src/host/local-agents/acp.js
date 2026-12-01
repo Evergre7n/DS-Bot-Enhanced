@@ -79,20 +79,46 @@ async function dshBridgePath() {
   return dshBridgePromise
 }
 
-// 兼容受管 `<root>/app/DS Bot/DS Bot.exe`、`<root>/app/DS Bot 0.3.10/DS Bot.exe`、`<root>/runtime/node.exe` 及直放 exe 的可携副本。
+// 兼容跨平台桌面壳与独立 Node 启动布局（Windows / macOS `.app` / Linux / `runtime/node`）。
 export function hostRootFromExecutable(execPath = process.env.DS_BOT_APP_EXEC || process.execPath) {
+  if (typeof process.env.DS_BOT_HOST_ROOT === 'string' && process.env.DS_BOT_HOST_ROOT) {
+    return realpathSync.native(process.env.DS_BOT_HOST_ROOT)
+  }
   const executable = realpathSync.native(execPath)
   const base = basename(executable).toLowerCase()
   const installed = dirname(executable)
-  if (base === 'node.exe' && basename(installed).toLowerCase() === 'runtime') {
+  // `<root>/runtime/node.exe` or `<root>/runtime/bin/node`
+  if ((base === 'node.exe' || base === 'node') && basename(installed).toLowerCase() === 'runtime') {
     return dirname(installed)
   }
-  if (base !== 'ds bot.exe') {
-    throw Object.assign(new Error('The Cursor gate requires a recognized host-owned DS Bot executable layout.'), { code: 'INVALID_HARNESS_ROOT' })
+  if (base === 'node' && basename(installed).toLowerCase() === 'bin' && basename(dirname(installed)).toLowerCase() === 'runtime') {
+    return dirname(dirname(installed))
   }
-  return isHostAppDirName(basename(installed)) && basename(dirname(installed)).toLowerCase() === 'app'
-    ? dirname(dirname(installed))
-    : installed
+  // Linux packaged primary-runtime: `<resources>/primary-runtime/dependencies/node/bin/node`
+  if (
+    base === 'node'
+    && basename(installed).toLowerCase() === 'bin'
+    && basename(dirname(installed)).toLowerCase() === 'node'
+    && basename(dirname(dirname(installed))).toLowerCase() === 'dependencies'
+    && basename(dirname(dirname(dirname(installed)))).toLowerCase() === 'primary-runtime'
+  ) {
+    return dirname(dirname(dirname(dirname(installed))))
+  }
+  // macOS packaged bundle: `<.../DS Bot.app>/Contents/MacOS/DS Bot`
+  if (
+    (base === 'ds bot' || base === 'ds-bot')
+    && basename(installed).toLowerCase() === 'macos'
+    && basename(dirname(installed)).toLowerCase() === 'contents'
+  ) {
+    return dirname(installed)
+  }
+  // Windows / Linux desktop binary: `DS Bot.exe`, `DS Bot`, or `ds-bot`
+  if (base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot') {
+    return isHostAppDirName(basename(installed)) && basename(dirname(installed)).toLowerCase() === 'app'
+      ? dirname(dirname(installed))
+      : installed
+  }
+  throw Object.assign(new Error('The Cursor gate requires a recognized host-owned DS Bot executable layout.'), { code: 'INVALID_HARNESS_ROOT' })
 }
 
 export function preferredNodeExecutable(execPath = process.env.DS_BOT_APP_EXEC || process.execPath) {
@@ -101,11 +127,19 @@ export function preferredNodeExecutable(execPath = process.env.DS_BOT_APP_EXEC |
     const candidate = join(root, 'runtime', process.platform === 'win32' ? 'node.exe' : 'bin/node')
     if (existsSync(candidate)) return { command: candidate, isElectron: false }
   } catch {}
-  return { command: execPath, isElectron: Boolean(process.versions.electron) && basename(execPath).toLowerCase() === 'ds bot.exe' }
+  const base = basename(execPath).toLowerCase()
+  return {
+    command: execPath,
+    isElectron: Boolean(process.versions.electron) && (base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot'),
+  }
 }
 
 export function nativeHarnessRoot() {
-  return hostRootFromExecutable(process.env.DS_BOT_APP_EXEC || process.execPath)
+  try {
+    return hostRootFromExecutable(process.env.DS_BOT_APP_EXEC || process.execPath)
+  } catch {
+    return undefined
+  }
 }
 
 export const cursorSelection = (value) => {
