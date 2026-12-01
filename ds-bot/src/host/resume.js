@@ -634,6 +634,44 @@ export function install(rt) {
   // picked up. A turn that ends, or still runs, before one starts here outlived the
   // last run: only DS Bot restarted (the plugin reloaded) and DSH went on.
   let firstTurn = pendingRecoveryTurns.size > 0 ? new Map() : undefined
+  let startupResumeSettled = false
+
+  const collectRefIds = (out, obj) => {
+    if (!obj || typeof obj !== 'object') return
+    for (const key of ['exchangeId', 'work', 'replyTo']) {
+      const val = obj[key]
+      if (typeof val === 'string' && val !== '') out.add(val)
+    }
+  }
+
+  rt.referencedInflightWorkIds = () => {
+    if (!startupResumeSettled) return null
+    const ids = new Set()
+    for (const rec of Object.values(turns)) collectRefIds(ids, rec?.trigger)
+    for (const list of Object.values(queued)) {
+      if (!Array.isArray(list)) continue
+      for (const item of list) collectRefIds(ids, item?.args)
+    }
+    for (const [, row] of pendingRecoveryTurns) collectRefIds(ids, row?.record?.trigger)
+    for (const row of unknownRecoveryTurns) collectRefIds(ids, row?.record?.trigger)
+    for (const key of sending.keys()) {
+      const idx = key.indexOf('\u0000')
+      if (idx >= 0 && idx + 1 < key.length) ids.add(key.slice(idx + 1))
+    }
+    const agents = ctx?.get?.('agents')
+    if (agents && typeof agents.values === 'function') {
+      for (const agent of agents.values()) {
+        for (const msg of [...(agent?.inbox?.nextTurn ?? []), ...(agent?.inbox?.nextStep ?? [])]) {
+          const src = msg?.source
+          collectRefIds(ids, src)
+          collectRefIds(ids, src?.routing?.info)
+          for (const joined of src?.routing?.joined ?? []) collectRefIds(ids, joined?.info)
+          for (const later of src?.routing?.later ?? []) collectRefIds(ids, later?.info)
+        }
+      }
+    }
+    return ids
+  }
   ctx.on('session/event', (session, event) => {
     const id = session?.id
     if (id === undefined) return
@@ -2154,6 +2192,13 @@ export function install(rt) {
       await rt.settleRoomBatches?.()
       void Promise.resolve(rt.reconcileCanceledDirectWorks?.(logOf)).catch(error => rt.warn('ds-bot: canceled request recovery failed: %s', error))
         .then(() => rt.recoverStagedPrivateReplies?.()).catch(error => rt.warn('ds-bot: staged image reply recovery failed: %s', error))
+        .finally(() => {
+          if (stopped || rt.readOnly() !== undefined) return
+          startupResumeSettled = true
+          try { rt.reconcileLostWorks?.() } catch (error) { rt.warn('ds-bot: post-resume work reconcile failed: %s', error) }
+        })
+    } else {
+      startupResumeSettled = true
     }
     return true
   }

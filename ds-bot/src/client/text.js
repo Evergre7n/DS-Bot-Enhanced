@@ -403,7 +403,7 @@ export function audienceContextSource(source) {
     || (source?.kind === 'time-context' && source.form === 'snapshot')
     // 官方换模提示不改变同回合的真人或私聊受众；提示本身也不证明公开。
     || source?.kind === 'model-selection'
-    || (['ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall'].includes(source?.kind) && source.form === 'snapshot')
+    || (['ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'ds-bot-soul-sync'].includes(source?.kind) && source.form === 'snapshot')
 }
 
 export function sourceAudienceForTurn(turn, readInputs, sessionId, through = Infinity, seen = new Set(), memo = new Map()) {

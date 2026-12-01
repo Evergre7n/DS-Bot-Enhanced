@@ -13,7 +13,7 @@ const contextOnly = source => source?.kind === 'runtime-context' && source.form 
   || source?.kind === 'skill-catalog' && source.form === 'catalog'
   || source?.kind === 'time-context' && source.form === 'snapshot'
   || source?.kind === 'model-selection' && source.form === 'notice'
-  || ['ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall'].includes(source?.kind) && source.form === 'snapshot'
+  || ['ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'ds-bot-soul-sync'].includes(source?.kind) && source.form === 'snapshot'
   || source?.kind === 'working-directory'
   || source?.kind === 'bot' && (source.role === 'task-handoff' || (source.role === 'update' && source.senderSessionId === undefined))
 const same = (a, b) => a.kind === b.kind && a.roomId === b.roomId

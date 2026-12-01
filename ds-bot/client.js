@@ -18303,7 +18303,7 @@ var DSH_INTERNAL_CONTEXT_KINDS = /* @__PURE__ */ new Set([
   "user-approval"
 ]);
 function audienceContextSource(source) {
-  return DSH_INTERNAL_CONTEXT_KINDS.has(source?.kind) || source?.kind === "runtime-context" && source.form === "snapshot" || source?.kind === "skill-catalog" && source.form === "catalog" || source?.kind === "time-context" && source.form === "snapshot" || source?.kind === "model-selection" || ["ds-bot-group-memory", "ds-bot-memory-update", "ds-bot-memory-recall"].includes(source?.kind) && source.form === "snapshot";
+  return DSH_INTERNAL_CONTEXT_KINDS.has(source?.kind) || source?.kind === "runtime-context" && source.form === "snapshot" || source?.kind === "skill-catalog" && source.form === "catalog" || source?.kind === "time-context" && source.form === "snapshot" || source?.kind === "model-selection" || ["ds-bot-group-memory", "ds-bot-memory-update", "ds-bot-memory-recall", "ds-bot-soul-sync"].includes(source?.kind) && source.form === "snapshot";
 }
 function sourceAudienceForTurn(turn, readInputs, sessionId, through = Infinity, seen = /* @__PURE__ */ new Set(), memo2 = /* @__PURE__ */ new Map()) {
   if (!Number.isSafeInteger(turn) || turn < 1 || seen.has(turn) || seen.size >= 32) return "private";

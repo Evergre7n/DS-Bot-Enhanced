@@ -615,3 +615,120 @@ test('v17 Gate #11 (Vanilla Upstream DSH + macOS/Linux Standalone Audit Gate): z
   const compSrc = readFileSync(new URL('../src/host/computer/index.js', import.meta.url), 'utf8')
   assert.ok(compSrc.includes("process.env.DSBOT_DEFAULT_COMPUTER_LEVEL === 'off' ? 'off' : 'background'"))
 })
+
+test('v17.1 Gate #12 (Soul-sync audience whitelist regression): human turns preceded by ds-bot-soul-sync snapshot remain public in client & host', async () => {
+  const { audienceContextSource, sourceAudienceForTurn } = await import('../src/client/text.js')
+  const { outboundToolAudience } = await import('../src/host/peer-audience.js')
+  const { humanPeerReplyIntent } = await import('../src/host/human-reply-intent.js')
+
+  const soulSyncSource = { kind: 'ds-bot-soul-sync', form: 'snapshot' }
+  assert.equal(audienceContextSource(soulSyncSource), true, 'client/text.js must treat ds-bot-soul-sync snapshot as context-only')
+
+  // Reproduce Chief Turn 23 exact input sequence: soul-sync at seq 869 followed by user prompt at seq 871
+  const turn23Inputs = [
+    { seq: 869, source: soulSyncSource },
+    { seq: 871, source: { kind: 'user', rpcId: 'rpc-23' } },
+  ]
+  const aud = sourceAudienceForTurn(23, t => (t === 23 ? turn23Inputs : []), 'session-chief')
+  assert.equal(aud, 'public', 'Human turn with prepended ds-bot-soul-sync must classify as public so main reply bubble renders!')
+
+  // Verify host peer-audience & human-reply-intent also ignore ds-bot-soul-sync snapshot
+  const mockEvents = [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { id: 'm-sync', source: soulSyncSource, content: [{ type: 'text', text: 'sync' }] } },
+    { seq: 3, type: 'user/message', data: { id: 'm-user', source: { kind: 'user', rpcId: 'rpc-1', peerReplyIntent: { version: 1, replyTo: 'me' } }, content: [{ type: 'text', text: '先做部门全员评估' }] } },
+    { seq: 4, type: 'tool/call', data: { turn: 1, callId: 'call-1', name: 'message_bot' } },
+  ]
+  const rt = {
+    chatOwners: new Map([['sid-chief', 'bot-chief']]),
+    groupOwners: new Map(),
+    taskOwners: new Map(),
+  }
+  const exec = {
+    callId: 'call-1',
+    agent: { id: 'sid-chief', session: { id: 'sid-chief', snapshotEvents: () => mockEvents } },
+  }
+  assert.equal(outboundToolAudience(rt, exec).kind, 'public', 'Host outboundToolAudience must preserve PUBLIC on human turn with soul-sync')
+  assert.equal(humanPeerReplyIntent(rt, exec).status, 'bound', 'Host humanPeerReplyIntent must preserve user reply policy on human turn with soul-sync')
+
+  const partsSrc = readFileSync(new URL('../src/host/parts.js', import.meta.url), 'utf8')
+  assert.ok(partsSrc.includes("'ds-bot-soul-sync'"), 'host/parts.js audienceContextSource must also include ds-bot-soul-sync')
+})
+
+test('v17.1 Gate #13 (Orphan stale handoff works bottom-up reconciliation): prunes dead leaf/parent works without false messages while preserving live, queued, recent, and pre-resume works', async () => {
+  const { install: installHandoffs } = await import('../src/host/handoffs.js')
+  const tmpHome = mkdtempSync(join(tmpdir(), 'dsb-handoff-reconcile-'))
+  try {
+    const oldAt = Date.now() - 36 * 3_600_000
+    const recentAt = Date.now() - 2 * 60_000
+    const deliveredMessages = []
+    let inflightSet = null // Start in pre-resume state!
+
+    const state = {
+      bots: {
+        a: { id: 'a', name: 'DS1', sessionId: 'sid-a', tasks: [] },
+        b: { id: 'b', name: 'ZCode1', sessionId: 'sid-b', tasks: [] },
+        c: { id: 'c', name: 'MiniMax3', sessionId: 'sid-c', tasks: [] },
+        d: { id: 'd', name: 'AGY3', sessionId: 'sid-d', tasks: [] },
+      },
+      rooms: {},
+      works: {
+        // Branch 1: Stale orphan chain (parent1 -> deadChild1, 36h old, neither live nor queued)
+        parent1: { from: 'a', to: 'b', open: ['deadChild1'], results: [], at: oldAt },
+        deadChild1: { from: 'b', to: 'c', parent: 'parent1', open: [], results: [], at: oldAt },
+        // Branch 2: Active live turn child (parent2 -> liveChild2)
+        parent2: { from: 'a', to: 'b', open: ['liveChild2'], results: [], at: oldAt },
+        liveChild2: { from: 'b', to: 'c', parent: 'parent2', open: [], results: [], at: oldAt },
+        // Branch 3: Queued delivery child (parent3 -> queuedChild3)
+        parent3: { from: 'a', to: 'd', open: ['queuedChild3'], results: [], at: oldAt },
+        queuedChild3: { from: 'd', to: 'c', parent: 'parent3', open: [], results: [], at: oldAt },
+        // Branch 4: Fresh work inside grace window
+        freshLeaf: { from: 'a', to: 'b', open: [], results: [], at: recentAt },
+      },
+    }
+
+    const rt = {
+      home: tmpHome,
+      state,
+      live: new Map([
+        ['sid-c', { turn: 5, info: { role: 'request', exchangeId: 'liveChild2', audience: 'bot' } }],
+      ]),
+      save: async () => {},
+      load: async () => {},
+      warn: () => {},
+      botOf: id => state.bots[id],
+      roomOf: id => state.rooms[id],
+      deliver: async msg => { deliveredMessages.push(msg) },
+      referencedInflightWorkIds: () => inflightSet,
+    }
+    installHandoffs(rt)
+
+    // Phase A: Before startup recovery finishes (inflightSet === null), surviving-bot works must NOT be pruned
+    assert.equal(rt.reconcileLostWorks(), 0)
+    assert.ok(state.works.deadChild1 !== undefined, 'Must wait for startup recovery before pruning stale works')
+
+    // Phase B: Startup recovery settled, queuedChild3 is in inflight queue
+    inflightSet = new Set(['queuedChild3'])
+    const prunedCount = rt.reconcileLostWorks()
+    assert.equal(prunedCount, 2, 'Both deadChild1 and its unreferenced parent1 must be pruned bottom-up')
+    assert.equal(state.works.deadChild1, undefined)
+    assert.equal(state.works.parent1, undefined)
+    assert.equal(deliveredMessages.length, 0, 'Silent stale pruning must NOT spam teammates with abandon deliveries')
+
+    // Live, queued, and fresh works must remain intact
+    assert.ok(state.works.liveChild2 !== undefined)
+    assert.ok(state.works.parent2 !== undefined)
+    assert.deepEqual(state.works.parent2.open, ['liveChild2'])
+    assert.ok(state.works.queuedChild3 !== undefined)
+    assert.ok(state.works.parent3 !== undefined)
+    assert.deepEqual(state.works.parent3.open, ['queuedChild3'])
+    assert.ok(state.works.freshLeaf !== undefined)
+
+    // Sidebar waitingView() must now reflect ONLY true active/queued waits (b -> c, d -> c), zero stale waits!
+    const waiting = rt.waitingView()
+    assert.deepEqual(waiting.b.bots, ['c'])
+    assert.deepEqual(waiting.d.bots, ['c'])
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true })
+  }
+})

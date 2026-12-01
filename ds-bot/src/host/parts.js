@@ -339,7 +339,7 @@ function audienceContextSource(source) {
     || (source?.kind === 'skill-catalog' && source.form === 'catalog')
     || (source?.kind === 'time-context' && source.form === 'snapshot')
     || source?.kind === 'model-selection'
-    || (['ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall'].includes(source?.kind) && source.form === 'snapshot')
+    || (['ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'ds-bot-soul-sync'].includes(source?.kind) && source.form === 'snapshot')
     || (source?.kind === SOURCE_KIND && source.role === 'task-handoff')
 }
 

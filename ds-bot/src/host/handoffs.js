@@ -373,9 +373,17 @@ export function install(rt) {
   // file states for certain. A subagent run is left to the menu: whether its Session
   // still exists cannot be told apart from a DSH that cannot read Sessions, and a
   // running child must not be given up on a guess.
-  function reconcileLostWorks() {
-    if (rt.readOnly?.() !== undefined) return
+  const STALE_WORK_GRACE_MS = 15 * 60_000
+  const WORK_RECONCILE_INTERVAL_MS = 5 * 60_000
+  const ACTIVE_BG_TASK_STATUSES = new Set(['running', 'waiting_work', 'waiting_approval'])
+
+  function reconcileLostWorks({ graceMs = STALE_WORK_GRACE_MS } = {}) {
+    if (rt.readOnly?.() !== undefined) return 0
     let dirty = false
+    let pruned = 0
+    const droppedResultFiles = []
+
+    // 1. Settle waits whose target Bot or group was deleted from the team.
     for (const [id, work] of Object.entries(works())) {
       if (work.parent !== undefined && works()[work.parent] !== undefined && works()[work.parent].open.includes(id)) {
         const gone = work.room !== undefined ? rt.roomOf(work.room) === undefined
@@ -391,27 +399,113 @@ export function install(rt) {
       const rootTargetGone = (work.from !== undefined && rt.botOf(work.from) === undefined)
         || (work.to !== undefined && rt.botOf(work.to) === undefined)
         || (work.room !== undefined && rt.roomOf(work.room) === undefined)
-      const staleOrphanLeaf = (!Array.isArray(work.open) || work.open.length === 0)
-        && (!Array.isArray(work.results) || work.results.length === 0)
-        && typeof work.at === 'number'
-        && Date.now() - work.at > 24 * 3_600_000
-        && ![...rt.live.values()].some(entry => entry?.turn !== undefined && (workOf(entry.info) === id || workOf(entry.info) === work.parent))
-      if (work.parent === undefined && (rootTargetGone || staleOrphanLeaf)) {
+      if (work.parent === undefined && rootTargetGone) {
         dropWork(id)
-      } else if (work.parent !== undefined && staleOrphanLeaf && Date.now() - work.at > 48 * 3_600_000) {
-        dropWork(id)
+        pruned += 1
       }
     }
-    for (const work of Object.values(works())) {
-      if (!Array.isArray(work.open) || work.open.length === 0) continue
-      const settledIds = new Set((work.results ?? []).map(item => item?.id).filter(Boolean))
-      const filtered = work.open.filter(openId => works()[openId] !== undefined || settledIds.has(openId))
-      if (filtered.length !== work.open.length) {
-        work.open = filtered
-        dirty = true
+
+    // 2. Once startup recovery has settled (or in unit tests without resume.js), prune
+    //    orphaned leaf works bottom-up when no live turn, queued delivery, active task,
+    //    room round, or subagent session references them past the grace window.
+    const inflightIds = typeof rt.referencedInflightWorkIds === 'function'
+      ? rt.referencedInflightWorkIds()
+      : new Set()
+    if (inflightIds !== null) {
+      const now = Date.now()
+      const protectedIds = new Set(inflightIds)
+      const liveSessionIds = new Set()
+      for (const [sessionId, entry] of rt.live.entries()) {
+        if (entry?.turn === undefined) continue
+        liveSessionIds.add(sessionId)
+        const activeWork = workOf(entry.info)
+        if (activeWork) protectedIds.add(activeWork)
+        for (const key of ['exchangeId', 'work', 'replyTo']) {
+          const val = entry.info?.[key]
+          if (typeof val === 'string' && val !== '') protectedIds.add(val)
+        }
+      }
+      for (const bot of Object.values(state.bots ?? {})) {
+        for (const task of bot?.tasks ?? []) {
+          if (!task || !ACTIVE_BG_TASK_STATUSES.has(task.status)) continue
+          const sid = task.sessionId
+          const taskAlive = (sid && liveSessionIds.has(sid))
+            || (sid && rt.waitsForApproval?.(sid) === true)
+            || (sid && (rt.unreadOf?.(sid)?.length ?? 0) > 0)
+            || (now - (task.updatedAt ?? task.startedAt ?? 0) < graceMs)
+          if (!taskAlive) continue
+          for (const key of ['exchangeId', 'workId', 'id']) {
+            const val = task[key]
+            if (typeof val === 'string' && val !== '') protectedIds.add(val)
+          }
+        }
+      }
+      const roomWork = rt.roomWorkView?.() ?? {}
+      for (const [id, work] of Object.entries(works())) {
+        if (work.child && (liveSessionIds.has(work.child) || (rt.unreadOf?.(work.child)?.length ?? 0) > 0)) {
+          protectedIds.add(id)
+        }
+        if (work.room !== undefined && Array.isArray(roomWork[work.room]) && roomWork[work.room].length > 0) {
+          protectedIds.add(id)
+        }
+      }
+
+      for (let pass = 0; pass < 16; pass += 1) {
+        let passChanged = false
+        for (const [id, work] of Object.entries(works())) {
+          if (work === undefined) continue
+          if (work.parent !== undefined && works()[work.parent] === undefined) {
+            delete work.parent
+            dirty = true
+            passChanged = true
+          }
+          const aliveSelf = protectedIds.has(id)
+            || (typeof work.at === 'number' && now - work.at < graceMs)
+          if (Array.isArray(work.open) && work.open.length > 0) {
+            const settledIds = new Set((work.results ?? []).map(item => item?.id).filter(Boolean))
+            const filtered = work.open.filter(openId => works()[openId] !== undefined || (aliveSelf && settledIds.has(openId)))
+            if (filtered.length !== work.open.length) {
+              work.open = filtered
+              dirty = true
+              passChanged = true
+            }
+          }
+          const openLen = Array.isArray(work.open) ? work.open.length : 0
+          if (openLen === 0 && !aliveSelf) {
+            const parentId = work.parent
+            delete works()[id]
+            if (parentId !== undefined && works()[parentId] !== undefined && Array.isArray(works()[parentId].open)) {
+              works()[parentId].open = works()[parentId].open.filter(other => other !== id)
+            }
+            for (const result of work.results ?? []) {
+              whole.delete(result.id)
+              if (result.file) droppedResultFiles.push(result.file)
+            }
+            dirty = true
+            passChanged = true
+            pruned += 1
+          }
+        }
+        if (!passChanged) break
+      }
+    } else {
+      for (const work of Object.values(works())) {
+        if (!Array.isArray(work.open) || work.open.length === 0) continue
+        const settledIds = new Set((work.results ?? []).map(item => item?.id).filter(Boolean))
+        const filtered = work.open.filter(openId => works()[openId] !== undefined || settledIds.has(openId))
+        if (filtered.length !== work.open.length) {
+          work.open = filtered
+          dirty = true
+        }
       }
     }
-    if (dirty) save()
+
+    if (dirty) {
+      void rt.save().then(() => {
+        for (const file of droppedResultFiles) dropResult(file)
+      }).catch(() => {})
+    }
+    return pruned
   }
   // A host without a context (the narrow tests) has no startup to reconcile. The sweep
   // waits a tick: the team file loads through every module's own setup, and this module
@@ -420,7 +514,14 @@ export function install(rt) {
     const timer = setTimeout(() => {
       void rt.load().then(() => reconcileLostWorks()).catch(error => rt.warn('ds-bot: lost waits not settled: %s', error))
     }, 0)
-    return () => clearTimeout(timer)
+    const periodic = setInterval(() => {
+      try { reconcileLostWorks() } catch (error) { rt.warn('ds-bot: periodic work reconcile failed: %s', error) }
+    }, WORK_RECONCILE_INTERVAL_MS)
+    periodic?.unref?.()
+    return () => {
+      clearTimeout(timer)
+      clearInterval(periodic)
+    }
   }, 'ds-bot: lost hand-offs')
 
   // A deleted Bot answers no more work and waits for none.
@@ -494,5 +595,5 @@ export function install(rt) {
     return lines.join('; ')
   }
 
-  Object.assign(rt, { workOf, openWork, closeWork, dropWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned })
+  Object.assign(rt, { workOf, openWork, closeWork, dropWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned, reconcileLostWorks })
 }
