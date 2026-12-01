@@ -21,7 +21,7 @@
   - 修复长程多步工具回合偶遇网关瞬态报错（`PI_AI_ERROR` 上游超时、`502/503/504`、`ECONNRESET`）直接中断整轮任务的问题，新增最多 `3` 次指数退避（`5s → 12s → 25s`）原步自救重试；针对瞬态 `429`（`RATE_LIMIT` / 无可用健康节点）新增路线级 `15s → 30s → 60s` 冷却重试。
 - **Antigravity CLI 原生 ACP 后端（`local-antigravity`）**：
   - 新增双账号槽位（Slot A / Slot B）Windows DPAPI 加密存储、一键热切换与 `429 RESOURCE_EXHAUSTED` 自动序列化故障转移（空闲进程即时轮转、在途繁忙进程待回合结案后平滑退役，跨账号无缝桥接会话，OAuth 令牌刷新保持身份 ID 稳定）。
-  - 修复确定性会话（`deterministicKey`）闲置关闭重开时重复拉取 MCP 工具目录导致超时的缺陷，支持安全复用已验证目录缓存；修复 `danger-full-access` 下 `accept-edits` 映射与按席位隔离/共享工作目录逻辑。
+  - 修复确定性会话（`deterministicKey`）闲置关闭重开时重复拉取 MCP 工具目录导致超时的缺陷，支持安全复用已验证目录缓存；按唯一 `live.contextKey` 隔离 Windows 确定性命名管道并在残留句柄碰撞（`EADDRINUSE`）时自动无感降级为随机管道；修复 `danger-full-access` 下 `accept-edits` 映射与按席位隔离/共享工作目录逻辑。
 - **Cursor CLI 原生 ACP 后端（`local-cursor-cli`）**：
   - 修复回合中途流式连接重置（`RetriableError: [aborted/canceled/unavailable]` / `ECONNRESET`）导致的半截断流故障，校验已结案工具状态后自动注入恢复提示续传，双重失败不落残缺回复；临时偏好目录完整保留 `authInfo` 与模型缓存并软链共享 `acp-sessions`。
 - **ZCode CLI 原生 ACP 后端（`nativeZcode`）**：

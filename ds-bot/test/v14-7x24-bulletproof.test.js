@@ -468,3 +468,76 @@ test('v16 Gate #8 (Native Node.js 12GiB Host compatibility): hostRootFromExecuta
     rmSync(fakeRoot, { recursive: true, force: true })
   }
 })
+
+test('v16.1 Gate #9 (Chief EADDRINUSE named-pipe collision guard): concurrent LoopbackMcp deterministic keys isolate by contextKey and gracefully fall back on lingering pipe collision', async () => {
+  const { LoopbackMcp } = await import('../src/host/local-agents/mcp.js')
+  const adapterSrc = readFileSync(new URL('../src/host/local-agents/adapter.js', import.meta.url), 'utf8')
+  assert.ok(
+    adapterSrc.includes("deterministicKey: live.contextKey ?? `${live.sessionId}:${live.schedulerAudience ?? 'public'}`"),
+    'adapter.js must key deterministic MCP pipes by unique live.contextKey!',
+  )
+
+  if (process.platform === 'win32') {
+    const secret = '0123456789abcdef0123456789abcdef0123456789abcdef'
+    const sharedKey = `test-collision-${Date.now()}`
+    const mcp1 = new LoopbackMcp(() => [], async () => ({ text: 'ok' }), undefined, {
+      compactSchemas: true,
+      deterministicSecret: secret,
+      deterministicKey: sharedKey,
+    })
+    const mcp2 = new LoopbackMcp(() => [], async () => ({ text: 'ok' }), undefined, {
+      compactSchemas: true,
+      deterministicSecret: secret,
+      deterministicKey: sharedKey,
+    })
+    try {
+      const pipe1 = await mcp1.listenPipe()
+      const pipe2 = await mcp2.listenPipe()
+      assert.ok(pipe1?.startsWith('\\\\.\\pipe\\dsbot-mcp-'))
+      assert.ok(pipe2?.startsWith('\\\\.\\pipe\\dsbot-mcp-'))
+      assert.notEqual(pipe1, pipe2, 'Second LoopbackMcp must gracefully fall back to a fresh unique pipe instead of throwing EADDRINUSE!')
+      assert.equal(mcp2.deterministicPipeFallback, true)
+    } finally {
+      mcp1.close()
+      mcp2.close()
+    }
+  }
+})
+
+test('v16.2 Gate #10 (Direct-API dual-gate rootCtx propagation): installDSBotGate registers on ctx.root so separate Cordis plugin contexts skip duplicate read-gate blocking', async () => {
+  const hostGateSrc = readFileSync(new URL('../src/host/gate/dsbot-host.js', import.meta.url), 'utf8')
+  assert.ok(
+    hostGateSrc.includes('const rootCtx = ctx?.root ?? ctx') && hostGateSrc.includes('hostDirectRegistry.set(rootCtx, coversDirectSession)'),
+    'dsbot-host.js must register coversDirectSession on ctx.root as well as derived plugin ctx!',
+  )
+  const { installDSBotGate } = await import('../src/host/gate/dsbot-host.js')
+  const sharedRoot = {}
+  const dsbotPluginCtx = {
+    root: sharedRoot,
+    llm: { adapterStream: async function* () {} },
+    tools: { guard: () => () => {} },
+    on: () => () => {},
+    effect: () => {},
+  }
+  const siblingGatePluginCtx = { root: sharedRoot }
+  const cleanup = installDSBotGate(
+    {
+      ctx: dsbotPluginCtx,
+      isBotSession: () => true,
+      selfOf: id => id,
+      botOf: id => ({ id, name: 'Step3' }),
+      isLocalAgentRoute: () => false,
+    },
+    {
+      createSystemMessage: t => ({ role: 'system', content: [{ type: 'text', text: t }] }),
+      isAgentLoopRequest: () => true,
+    },
+  )
+  try {
+    const reg = globalThis[Symbol.for('dsbot.host-direct-gate.v1')]
+    const checkViaRoot = reg.get(siblingGatePluginCtx) ?? reg.get(siblingGatePluginCtx.root)
+    assert.equal(typeof checkViaRoot, 'function', 'Sibling Cordis plugin context must resolve coversDirectSession via ctx.root!')
+  } finally {
+    cleanup()
+  }
+})

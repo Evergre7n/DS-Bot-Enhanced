@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { restrictPipeToCurrentUser } from './mcp-pipe-acl.js'
 // The loopback MCP server: one per CLI session, Streamable HTTP on 127.0.0.1
 // with a random port and a per-session bearer token. It serves only the DS
@@ -154,10 +155,16 @@ export class LoopbackMcp {
     if (this.pipeOpening !== undefined) return this.pipeOpening
     const opening = (async () => {
       const user = createHash('sha256').update(userInfo().username.toLowerCase()).digest('hex').slice(0, 16)
-      const suffix = this.deterministicPipeSuffix ?? randomBytes(24).toString('hex')
-      const pipeName = String.raw`\\.\pipe\dsbot-mcp-${user}-${suffix}`
-      const maxAttempts = this.deterministicPipeSuffix !== undefined ? 4 : 1
+      const hasDeterministic = this.deterministicPipeSuffix !== undefined
+      // Retry deterministic suffix up to 4 times (~240ms), then fall back once to a fresh random suffix
+      // so a lingering OS/sibling pipe handle never crashes an active turn with EADDRINUSE.
+      const maxAttempts = hasDeterministic ? 5 : 1
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const useFallbackRandom = hasDeterministic && attempt === maxAttempts - 1
+        const suffix = (!hasDeterministic || useFallbackRandom)
+          ? randomBytes(24).toString('hex')
+          : this.deterministicPipeSuffix
+        const pipeName = String.raw`\\.\pipe\dsbot-mcp-${user}-${suffix}`
         const server = createServer((request, response) => void this.serve(request, response).catch(() => {
           if (!response.headersSent) response.writeHead(500)
           response.end()
@@ -172,11 +179,12 @@ export class LoopbackMcp {
           if (this.closed) { server.close(); throw Object.assign(new Error('The MCP session closed while binding IPC.'), { code: 'MCP_SESSION_CLOSED' }) }
           this.pipeServer = server
           this.pipeName = pipeName
+          if (useFallbackRandom) this.deterministicPipeFallback = true
           return pipeName
         } catch (error) {
           try { server.close() } catch {}
           if (error?.code === 'EADDRINUSE' && attempt + 1 < maxAttempts && !this.closed) {
-            await wait(40 * (attempt + 1))
+            if (attempt + 1 < maxAttempts - 1) await wait(40 * (attempt + 1))
             continue
           }
           if (error?.code === 'EACCES' || error?.code === 'EPERM') throw Object.assign(new Error('Windows denied the current-user MCP named pipe; policy was not changed.'), { code: 'LOCAL_AGENT_MCP_IPC_DENIED', cause: error })

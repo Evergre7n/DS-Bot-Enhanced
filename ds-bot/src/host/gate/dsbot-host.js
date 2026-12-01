@@ -276,7 +276,9 @@ export function installDSBotGate(rt, { createSystemMessage, isAgentLoopRequest, 
     try { return Boolean(inspect(target, route)); }
     catch { return false; }
   };
+  const rootCtx = ctx?.root ?? ctx;
   hostDirectRegistry.set(ctx, coversDirectSession);
+  if (rootCtx && rootCtx !== ctx) hostDirectRegistry.set(rootCtx, coversDirectSession);
   const hostOwnerRegistry = (globalThis[HOST_SESSION_OWNERS] instanceof WeakMap)
     ? globalThis[HOST_SESSION_OWNERS]
     : (globalThis[HOST_SESSION_OWNERS] = new WeakMap());
@@ -288,11 +290,14 @@ export function installDSBotGate(rt, { createSystemMessage, isAgentLoopRequest, 
     return undefined;
   };
   hostOwnerRegistry.set(ctx, resolveSessionRole);
+  if (rootCtx && rootCtx !== ctx) hostOwnerRegistry.set(rootCtx, resolveSessionRole);
   const cleanup = () => {
     if (!active) return;
     active = false;
     if (hostDirectRegistry.get(ctx) === coversDirectSession) hostDirectRegistry.delete(ctx);
+    if (rootCtx && hostDirectRegistry.get(rootCtx) === coversDirectSession) hostDirectRegistry.delete(rootCtx);
     if (hostOwnerRegistry.get(ctx) === resolveSessionRole) hostOwnerRegistry.delete(ctx);
+    if (rootCtx && hostOwnerRegistry.get(rootCtx) === resolveSessionRole) hostOwnerRegistry.delete(rootCtx);
     if (Object.getOwnPropertyDescriptor(service, 'adapterStream')?.value === wrapped) {
       if (originalDescriptor) Object.defineProperty(service, 'adapterStream', originalDescriptor);
       else delete service.adapterStream;

@@ -21,7 +21,7 @@ An independently maintained Apache-2.0 fork of [Fei-Craft/DS-Bot](https://github
   - Rescues long multi-step tool turns from transient gateway errors (`PI_AI_ERROR` upstream timeouts, `502/503/504`, `ECONNRESET`) via up to `3` exponential-backoff step retries (`5s → 12s → 25s`), plus route-level `15s → 30s → 60s` cooldowns for transient `429` rate limits.
 - **Antigravity CLI Native ACP Backend (`local-antigravity`)**:
   - Dual-account slots (Slot A / Slot B) backed by Windows DPAPI encryption, 1-click hot-swap, and serialized `429 RESOURCE_EXHAUSTED` auto-failover (closing idle workers immediately while retiring busy workers gracefully after turn settlement, preserving stable account IDs across OAuth refreshes).
-  - Reuses verified MCP tool catalogues across deterministic session idle re-opens (preventing `LOCAL_AGENT_TOOL_CATALOGUE_UNAVAILABLE` timeouts) and maps `danger-full-access` cleanly to `accept-edits`.
+  - Reuses verified MCP tool catalogues across deterministic session idle re-opens (preventing `LOCAL_AGENT_TOOL_CATALOGUE_UNAVAILABLE` timeouts), isolates Windows deterministic MCP named pipes per `live.contextKey` with automatic random-pipe fallback on lingering `EADDRINUSE` collisions, and maps `danger-full-access` cleanly to `accept-edits`.
 - **Cursor CLI Native ACP Backend (`local-cursor-cli`)**:
   - Recovers mid-turn stream disconnects (`RetriableError` / `ECONNRESET`) after checking settled tool states without emitting truncated partial replies, while preserving `authInfo` and model caches in isolated preference directories.
 - **ZCode CLI Native ACP Backend (`nativeZcode`)**:

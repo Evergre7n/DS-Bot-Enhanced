@@ -1069,7 +1069,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       compactSchemas: live.spec.nativeAntigravity === true,
       ...(live.spec.nativeAntigravity === true ? {
         deterministicSecret: this.mcpSecret,
-        deterministicKey: `${live.sessionId}:${live.schedulerAudience ?? 'public'}`,
+        deterministicKey: live.contextKey ?? `${live.sessionId}:${live.schedulerAudience ?? 'public'}`,
       } : {}),
     })
     await mcp.listen()
