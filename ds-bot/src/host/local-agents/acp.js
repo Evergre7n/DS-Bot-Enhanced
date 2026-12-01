@@ -79,29 +79,33 @@ async function dshBridgePath() {
   return dshBridgePromise
 }
 
-// 兼容受管 `<root>/app/DS Bot/DS Bot.exe`、`<root>/app/DS Bot 0.3.10/DS Bot.exe` 及直放 exe 的可携副本。
-export function hostRootFromExecutable(execPath = process.execPath) {
+// 兼容受管 `<root>/app/DS Bot/DS Bot.exe`、`<root>/app/DS Bot 0.3.10/DS Bot.exe`、`<root>/runtime/node.exe` 及直放 exe 的可携副本。
+export function hostRootFromExecutable(execPath = process.env.DS_BOT_APP_EXEC || process.execPath) {
   const executable = realpathSync.native(execPath)
-  if (basename(executable).toLowerCase() !== 'ds bot.exe') {
+  const base = basename(executable).toLowerCase()
+  const installed = dirname(executable)
+  if (base === 'node.exe' && basename(installed).toLowerCase() === 'runtime') {
+    return dirname(installed)
+  }
+  if (base !== 'ds bot.exe') {
     throw Object.assign(new Error('The Cursor gate requires a recognized host-owned DS Bot executable layout.'), { code: 'INVALID_HARNESS_ROOT' })
   }
-  const installed = dirname(executable)
   return isHostAppDirName(basename(installed)) && basename(dirname(installed)).toLowerCase() === 'app'
     ? dirname(dirname(installed))
     : installed
 }
 
-export function preferredNodeExecutable(execPath = process.execPath) {
+export function preferredNodeExecutable(execPath = process.env.DS_BOT_APP_EXEC || process.execPath) {
   try {
     const root = hostRootFromExecutable(execPath)
     const candidate = join(root, 'runtime', process.platform === 'win32' ? 'node.exe' : 'bin/node')
     if (existsSync(candidate)) return { command: candidate, isElectron: false }
   } catch {}
-  return { command: execPath, isElectron: true }
+  return { command: execPath, isElectron: Boolean(process.versions.electron) && basename(execPath).toLowerCase() === 'ds bot.exe' }
 }
 
 export function nativeHarnessRoot() {
-  return hostRootFromExecutable(process.execPath)
+  return hostRootFromExecutable(process.env.DS_BOT_APP_EXEC || process.execPath)
 }
 
 export const cursorSelection = (value) => {

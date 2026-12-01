@@ -45,6 +45,7 @@
 ### 四、本地隐私安全门与 7×24 存储自维护
 
 - **纯本地诊断安全门**：彻底移除向公网 GitHub 自动创建 Issue 的外发链路与捆绑提单诱导技能，所有诊断报告仅脱敏保存至本机 `<home>/logs/local-issues/`；自动更新检查默认改为显式按需开启。
+- **突破 Windows Electron 4 GiB V8 堆上限与冷缓存瘦身**：补齐 `acp.js` / `native-project-registration.js` 对独立原生 `node.exe` Host 进程与 `DS_BOT_APP_EXEC` 的完整兼容，并附带可选 Windows 原生 `12 GiB` Host 启动补丁（`--max-old-space-size=12288`，绕过 Electron V8 Pointer Compression 的 `4,192 MiB` 硬天花板，平滑回退 Electron）与服务端重复冷日志缓存瘦身（`coldLogMemo` `30 → 4`、`SessionObservationReader` `30 → 6`、`MAX_CACHED_COLD_EVENTS` `30,000 → 8,000`），根治 20+ 长会话集群定期 V8 OOM 重启问题。
 - **`state.json` 与 SQLite 全文索引自维护**：定时将 `>512 B` 的历史分段交接笔记外置至 `part-notes/`、剥离冗余继承字段、清理指向已删智能体的孤儿 `works` 与过期收据；`slimIndexEvent` / `slimUsageEvent` 在历史扫描时丢弃重型流块降内存；`chat-index.sqlite` 定期执行被动 WAL 检查点，体积超 `450 MB` 时自动分批裁剪 `>14` 天已封存同事刷屏索引行，同时 100% 永久保留用户私聊 `own_messages` 与原始 `.zstd` 会话日志。
 
 ---

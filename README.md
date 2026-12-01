@@ -45,6 +45,7 @@ An independently maintained Apache-2.0 fork of [Fei-Craft/DS-Bot](https://github
 ### 4. Local-First Privacy Gate & 7×24 Storage Hygiene
 
 - **Local-Only Diagnostic Privacy Gate**: Disables public GitHub issue submission and unsolicited bug-report skills, saving redacted diagnostic reports strictly to `<home>/logs/local-issues/`; makes update polling opt-in.
+- **Escaping Windows Electron's 4 GiB V8 Heap Ceiling & Host Cold-Cache Slimming**: Adds full standalone `runtime/node.exe` + `DS_BOT_APP_EXEC` support in `acp.js` and `native-project-registration.js`, accompanied by optional Windows desktop launcher patches (`host-process.mjs` / `host.mjs`, `--max-old-space-size=12288` with graceful Electron fallback) to lift V8's `4,192 MiB` Pointer Compression OOM ceiling to `12,480 MiB`, plus optional Host cold-cache trimming (`coldLogMemo` `30 -> 4`, `SessionObservationReader` `30 -> 6`, `MAX_CACHED_COLD_EVENTS` `30,000 -> 8,000`).
 - **Automated `state.json` & SQLite FTS5 Maintenance**: Externalizes `>512 B` segment notes to `part-notes/`, prunes orphan `works` from deleted Bots and stale receipts, slims event projections during history/usage scans, runs passive SQLite WAL checkpoints, and trims `>14`-day sealed colleague chatter above `450 MB` while preserving 100% of user `own_messages` and `.zstd` logs.
 
 ---

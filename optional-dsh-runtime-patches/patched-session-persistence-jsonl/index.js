@@ -2287,7 +2287,7 @@ async function prepareCatalogFacts(parentId, sources, compression, signal) {
 * observation and the resume that immediately follows it reuse one parsed
 * log, so the memo only needs the sessions in flight between those steps.
 */
-const COLD_LOG_MEMO_MAX_ENTRIES = 30;
+const COLD_LOG_MEMO_MAX_ENTRIES = 4;
 const DEFAULT_COMPRESSION = "zstd";
 /**
 * Internal scheduling constant, not deployment configuration: balance

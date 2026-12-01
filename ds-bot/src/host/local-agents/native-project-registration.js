@@ -62,14 +62,21 @@ function minimaxRegistration(engine, installationRoot, resolveCommand = command 
   } catch { return undefined }
 }
 
-export function minimaxSpec(spec, { execPath = process.execPath } = {}) {
+export function minimaxSpec(spec, { execPath = process.env.DS_BOT_APP_EXEC || process.execPath } = {}) {
   try {
     const executable = canonical(execPath)
-    if (path.basename(executable).toLowerCase() !== 'ds bot.exe') return spec
+    const base = path.basename(executable).toLowerCase()
     const installed = path.dirname(executable)
-    const root = isHostAppDirName(path.basename(installed)) && path.basename(path.dirname(installed)).toLowerCase() === 'app'
-      ? path.dirname(path.dirname(installed))
-      : installed
+    let root
+    if (base === 'node.exe' && path.basename(installed).toLowerCase() === 'runtime') {
+      root = path.dirname(installed)
+    } else if (base === 'ds bot.exe') {
+      root = isHostAppDirName(path.basename(installed)) && path.basename(path.dirname(installed)).toLowerCase() === 'app'
+        ? path.dirname(path.dirname(installed))
+        : installed
+    } else {
+      return spec
+    }
     return minimaxRegistration(spec, root)
       ? { ...spec, nativeMiniMax: true, modes: { 'read-only': ['plan'], 'workspace-write': ['default'], 'danger-full-access': ['default'] } }
       : spec

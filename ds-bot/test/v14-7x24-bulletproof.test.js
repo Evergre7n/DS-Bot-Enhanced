@@ -440,3 +440,31 @@ test('v15 Gate #7 (OpsBot2 -> OpsBot1 False "Replied to" Banner & PI_AI_ERROR Up
   assert.equal(mockRt.state.works['dead-bot-work'], undefined, 'Orphan work from deleted Bot must be removed')
   assert.deepEqual(mockRt.state.works['valid-work'].open, [], 'Dangling open child reference must be cleaned')
 })
+
+test('v16 Gate #8 (Native Node.js 12GiB Host compatibility): hostRootFromExecutable and minimaxSpec resolve host root cleanly from runtime/node.exe and DS_BOT_APP_EXEC', async () => {
+  const { hostRootFromExecutable } = await import('../src/host/local-agents/acp.js')
+  const { minimaxSpec } = await import('../src/host/local-agents/native-project-registration.js')
+
+  const fakeRoot = mkdtempSync(join(tmpdir(), 'dsb-native-host-root-'))
+  try {
+    const rtDir = join(fakeRoot, 'runtime')
+    const appDir = join(fakeRoot, 'app', 'DS Bot 0.3.10')
+    const { mkdirSync } = await import('node:fs')
+    mkdirSync(rtDir, { recursive: true })
+    mkdirSync(appDir, { recursive: true })
+    const fakeNode = join(rtDir, 'node.exe')
+    const fakeExe = join(appDir, 'DS Bot.exe')
+    writeFileSync(fakeNode, '')
+    writeFileSync(fakeExe, '')
+
+    const resolvedFromNode = hostRootFromExecutable(fakeNode)
+    const resolvedFromExe = hostRootFromExecutable(fakeExe)
+    assert.equal(resolvedFromNode.toLowerCase(), resolvedFromExe.toLowerCase())
+
+    // minimaxSpec must not throw when execPath is runtime/node.exe
+    const spec = minimaxSpec({ name: 'MiniMax', command: 'minimax', args: [] }, { execPath: fakeNode })
+    assert.equal(spec.name, 'MiniMax')
+  } finally {
+    rmSync(fakeRoot, { recursive: true, force: true })
+  }
+})

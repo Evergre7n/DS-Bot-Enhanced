@@ -11,9 +11,9 @@ const SESSION_QUERY_READ_WINDOW_MAX = 50;
 /** Default maximum number of concurrent persisted-log reads in one batch read. */
 const SESSION_QUERY_DEFAULT_PERSISTED_INSPECT_CONCURRENCY = 1;
 /** Default maximum number of cold prepared-Session observations retained for reuse. */
-const SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE = 30;
-/** Maximum event count of a cold Session allowed to linger unpinned in the V8 4GB pointer-compressed heap. */
-const SESSION_QUERY_MAX_CACHED_COLD_EVENTS = 3e4;
+const SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE = 6;
+/** Maximum event count of a cold Session allowed to linger unpinned in Host heap. */
+const SESSION_QUERY_MAX_CACHED_COLD_EVENTS = 8e3;
 /** Typed session-query failure whose `code` is one closed taxonomy member. */
 var SessionQueryError = class extends HarnessError {
 	constructor(message, code, options) {
