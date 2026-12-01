@@ -20,8 +20,8 @@ const INITIAL_DELAY_MS = 800
 const PRIORITY_INTERVAL_MS = 260
 const NORMAL_INTERVAL_MS = 320
 const OPEN_TIMEOUT_MS = 15000
-export const MAX_DECK_SLOTS = 12
-export const MAX_DOM_MOUNTED_SLOTS = 6
+export const MAX_DECK_SLOTS = 6
+export const MAX_DOM_MOUNTED_SLOTS = 4
 const USER_IDLE_WAIT_MS = 1800
 
 function ensureInactiveFreezeStyle() {
@@ -373,7 +373,7 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     dwellPrewarmTimer = setTimeout(() => {
       dwellPrewarmTimer = null
       if (!disposed) prefetchDataOnly(id)
-    }, 110)
+    }, 140)
     return true
   }
 
@@ -521,11 +521,9 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     if (mainChanged && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
       try { window.dispatchEvent(new CustomEvent('dsbot-deck-switch', { detail: { sessionId: mainId } })) } catch { /* ignore */ }
     }
-    if (surf.mode === 'bot' && roster.getSnapshot().ready && mounted.size < Math.min(6, slotCap)) {
-      const { highPriority } = prioritizedTeamSessions()
-      const hasUnmounted = [...highPriority].slice(0, Math.min(6, slotCap)).some(id => !mounted.has(id))
-      if (hasUnmounted) schedulePump(180)
-    }
+    // NOTE: Background auto-pump (`runWarmPump`) is intentionally disabled so oversized
+    // background sessions (e.g. 10-12 MB compressed .zstd / 1,000+ step CLI sessions) are
+    // NEVER pulled into the Renderer V8 heap unless the user hovers (>=140ms) or clicks them!
   }
 
   const onListChange = () => {

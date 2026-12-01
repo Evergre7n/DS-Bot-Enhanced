@@ -479,7 +479,21 @@ function getCoalescedTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn,
   const safeSteps = Array.isArray(steps) ? steps : EMPTY_TURN_STEPS
   const lastStep = safeSteps.at(-1)
   const lastInput = Array.isArray(inputs) ? inputs.at(-1) : undefined
-  const subKey = `${getCoalesceObjId(safeSteps)}:${safeSteps.length}:${lastStep?.seq ?? ''}:${lastStep?.status ?? ''}:${lastStep?.blocks?.length ?? 0}:${isNonUserOwnTurn ? 1 : 0}:${turnClosed ? 1 : 0}:${turnFailed ? 1 : 0}:${sessionId ?? ''}:${getCoalesceObjId(roster?.byId)}:${Array.isArray(inputs) ? inputs.length : 0}:${lastInput?.seq ?? ''}`
+  // IMPORTANT: Do NOT include `getCoalesceObjId(safeSteps)` in `subKey`!
+  // During streaming reasoning, `useTurnSteps` allocates a fresh `steps` array on every token chunk (30-60Hz),
+  // which previously caused 0% cache hits and forced O(N) full-turn `callTree` + sort passes across 1,000+ steps per token!
+  // Instead, fingerprint only step count + last step's non-reasoning text/tool block count & status.
+  let lastVisibleSig = ''
+  if (lastStep?.blocks) {
+    let txtLen = 0
+    let toolCnt = 0
+    for (const b of lastStep.blocks) {
+      if (b?.kind === 'text') txtLen += (b.text?.length ?? 0)
+      else if (b?.kind !== 'reasoning') toolCnt += 1
+    }
+    lastVisibleSig = `${txtLen}:${toolCnt}`
+  }
+  const subKey = `${safeSteps.length}:${lastStep?.step ?? lastStep?.seq ?? ''}:${lastStep?.status ?? ''}:${lastVisibleSig}:${tools.length}:${isNonUserOwnTurn ? 1 : 0}:${turnClosed ? 1 : 0}:${turnFailed ? 1 : 0}:${sessionId ?? ''}:${getCoalesceObjId(roster?.byId)}:${Array.isArray(inputs) ? inputs.length : 0}:${lastInput?.seq ?? ''}`
   let bucket = turnStepCoalesceCache.get(tools)
   if (bucket !== undefined && bucket.has(subKey)) {
     return bucket.get(subKey)
@@ -974,7 +988,7 @@ function isIrrelevantStreamMutation(record) {
   const t = record?.target
   const el = t?.nodeType === 1 ? t : t?.parentElement
   if (el && typeof el.closest === 'function') {
-    if (el.closest('.bt-astack, .bt-think-text, .bt-ububble')) return true
+    if (el.closest('.bt-astack, .bt-think-text, .bt-think-time, .bt-ububble, .bt-typing-label, .bt-agent-activity')) return true
   }
   return false
 }
@@ -1007,12 +1021,15 @@ function ensureOwnChatStepObserver(rawFlow) {
   } catch {}
 }
 
+const MAX_INITIAL_EXPANDED_ACT_LINES = 150
+
 export function StepActivityFold({ lines, defaultOpen = false, viewKey }) {
   const ref = useRef(null)
   const saved = viewKey !== undefined && stepFoldViews.get(viewKey)?.defaultOpen === defaultOpen
     ? stepFoldViews.get(viewKey).open
     : undefined
   const [open, setOpen] = useState(saved ?? defaultOpen)
+  const [showAllLines, setShowAllLines] = useState(false)
   const prevFoldDeps = useRef({ viewKey, defaultOpen })
   useEffect(() => {
     const prev = prevFoldDeps.current
@@ -1070,9 +1087,18 @@ export function StepActivityFold({ lines, defaultOpen = false, viewKey }) {
       h('span', { className: 'bt-steps-chevron', 'aria-hidden': true }),
       h('span', { className: 'bt-steps-count', 'data-steps-count-label': '' }, t('Work steps · {count}', { count })),
       h('span', { className: 'bt-steps-preview', 'data-steps-preview-label': '', hidden: open || !latest ? true : undefined }, latest ? `· ${latest}` : '')),
-    open ? h('div', { className: 'bt-agent-activity' }, lines.map((line, index) => h('div', { key: index, className: 'bt-agent-act', title: line },
-      h('span', { className: 'bt-agent-act-mark', 'aria-hidden': true }),
-      h('span', { className: 'bt-agent-act-text' }, activityParts(line))))) : null)
+    open ? h('div', { className: 'bt-agent-activity' },
+      !showAllLines && count > MAX_INITIAL_EXPANDED_ACT_LINES
+        ? h('button', {
+            type: 'button',
+            className: 'bt-earlier-btn',
+            style: { marginBottom: 6, fontSize: 12 },
+            onClick: (ev) => { ev.stopPropagation(); setShowAllLines(true) },
+          }, `显示更早的 ${count - MAX_INITIAL_EXPANDED_ACT_LINES} 步…`)
+        : null,
+      (!showAllLines && count > MAX_INITIAL_EXPANDED_ACT_LINES ? lines.slice(-MAX_INITIAL_EXPANDED_ACT_LINES) : lines).map((line, index) => h('div', { key: index, className: 'bt-agent-act', title: line },
+        h('span', { className: 'bt-agent-act-mark', 'aria-hidden': true }),
+        h('span', { className: 'bt-agent-act-text' }, activityParts(line))))) : null)
 }
 
 function EventLine({ prefix, bots, joiner = t('and'), onOpen, whole = false }) {

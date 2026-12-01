@@ -19152,6 +19152,9 @@ body[data-bt-motion=quiet] .bt-mark[data-poke]{cursor:default}
 /* Idle clip: two .26s blinks (lid to 3%, then a 6% overshoot) at 1.48s and 3.46s. */
 @keyframes bt-blink-idle{0%,29.6%,35%,69.2%,74.6%,100%{transform:scaleY(1)}32.2%,71.8%{transform:scaleY(.03)}33.8%,73.4%{transform:scaleY(1.06)}}
 @keyframes bt-blink{0%,42%,50%,100%{transform:scaleY(1)}46%{transform:scaleY(.03)}48%{transform:scaleY(1.06)}}
+/* Sidebar performance guard: 20+ concurrent SVG <mask> child animations force per-frame Skia mask re-rasterization (~68% GPU + ~50% Renderer).
+   Keep sidebar marks crisp and static while running (indicated by the green working badge), and animate ONLY the single mark under pointer :hover! */
+.bt-side :is(.bt-row,.bt-tile):not(:hover) .bt-mark *,.bt-side .bt-sec-pile .bt-mark *{animation:none!important;transition:none!important}
 @media (prefers-reduced-motion:reduce){.bt-mark *{animation:none!important;transition:none!important}}
 .bt-badge{position:absolute;right:0;bottom:0;width:12px;height:12px;border-radius:50%;corner-shape:round;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 1.5px var(--bt-sidebar)}
 .bt-badge-admin{background:color-mix(in srgb,var(--bt-star) 82%,var(--bt-sidebar))}
@@ -20580,9 +20583,9 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 @keyframes bt-typing-in{from{opacity:0;transform:scale(.9)}}
 @keyframes bt-typing-out{from{opacity:1;transform:scale(1)}to{opacity:0;transform:scale(.92);filter:var(--bt-fx-blur-3,blur(3px))}}
 @keyframes bt-typing-label{from{opacity:0;filter:var(--bt-fx-blur-5,blur(5px));transform:translateY(3px)}}
-/* Shimmer: GPU-composited opacity pulse on 22 sidebar rows; stepped gradient sweep only on single active typing label. */
+/* Shimmer: static calm ink on 20+ concurrent sidebar rows (avoids 20 compositor layers pulsing every frame); stepped gradient sweep only on single active typing label. */
 .bt-shimmer{color:transparent;background:linear-gradient(90deg,var(--bt-shimmer-base) 0%,var(--bt-shimmer-base) 25%,var(--bt-ink) 60%,var(--bt-shimmer-base) 75%,var(--bt-shimmer-base) 100%);background-size:200% 100%;-webkit-background-clip:text;background-clip:text;animation:bt-shimmer 2.2s steps(24) infinite;--bt-shimmer-base:color-mix(in srgb,var(--bt-ink) 40%,transparent)}
-.bt-row-preview .bt-shimmer{background:none;color:var(--bt-ink-2);animation:bt-shimmer-pulse 1.8s ease-in-out infinite;will-change:opacity}
+.bt-row-preview .bt-shimmer{background:none;color:var(--bt-ink-2);animation:none!important}
 @keyframes bt-shimmer-pulse{0%,100%{opacity:.55}50%{opacity:1}}
 @keyframes bt-shimmer{from{background-position:200% 0}to{background-position:-200% 0}}
 /* New rows slide up; a reply that replaces the activity row grows out of its corner. */
@@ -31576,8 +31579,8 @@ var INITIAL_DELAY_MS = 800;
 var PRIORITY_INTERVAL_MS = 260;
 var NORMAL_INTERVAL_MS = 320;
 var OPEN_TIMEOUT_MS = 15e3;
-var MAX_DECK_SLOTS = 12;
-var MAX_DOM_MOUNTED_SLOTS = 6;
+var MAX_DECK_SLOTS = 6;
+var MAX_DOM_MOUNTED_SLOTS = 4;
 var USER_IDLE_WAIT_MS = 1800;
 function ensureInactiveFreezeStyle() {
   if (typeof document === "undefined" || !document.head) return;
@@ -31901,7 +31904,7 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
     dwellPrewarmTimer = setTimeout(() => {
       dwellPrewarmTimer = null;
       if (!disposed) prefetchDataOnly(id);
-    }, 110);
+    }, 140);
     return true;
   }
   function prewarm(id, options) {
@@ -32033,11 +32036,6 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
         window.dispatchEvent(new CustomEvent("dsbot-deck-switch", { detail: { sessionId: mainId } }));
       } catch {
       }
-    }
-    if (surf.mode === "bot" && roster.getSnapshot().ready && mounted.size < Math.min(6, slotCap)) {
-      const { highPriority } = prioritizedTeamSessions();
-      const hasUnmounted = [...highPriority].slice(0, Math.min(6, slotCap)).some((id) => !mounted.has(id));
-      if (hasUnmounted) schedulePump(180);
     }
   };
   const onListChange = () => {
@@ -33463,7 +33461,17 @@ function getCoalescedTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn,
   const safeSteps = Array.isArray(steps) ? steps : EMPTY_TURN_STEPS;
   const lastStep = safeSteps.at(-1);
   const lastInput = Array.isArray(inputs) ? inputs.at(-1) : void 0;
-  const subKey = `${getCoalesceObjId(safeSteps)}:${safeSteps.length}:${lastStep?.seq ?? ""}:${lastStep?.status ?? ""}:${lastStep?.blocks?.length ?? 0}:${isNonUserOwnTurn ? 1 : 0}:${turnClosed2 ? 1 : 0}:${turnFailed ? 1 : 0}:${sessionId ?? ""}:${getCoalesceObjId(roster?.byId)}:${Array.isArray(inputs) ? inputs.length : 0}:${lastInput?.seq ?? ""}`;
+  let lastVisibleSig = "";
+  if (lastStep?.blocks) {
+    let txtLen = 0;
+    let toolCnt = 0;
+    for (const b of lastStep.blocks) {
+      if (b?.kind === "text") txtLen += b.text?.length ?? 0;
+      else if (b?.kind !== "reasoning") toolCnt += 1;
+    }
+    lastVisibleSig = `${txtLen}:${toolCnt}`;
+  }
+  const subKey = `${safeSteps.length}:${lastStep?.step ?? lastStep?.seq ?? ""}:${lastStep?.status ?? ""}:${lastVisibleSig}:${tools.length}:${isNonUserOwnTurn ? 1 : 0}:${turnClosed2 ? 1 : 0}:${turnFailed ? 1 : 0}:${sessionId ?? ""}:${getCoalesceObjId(roster?.byId)}:${Array.isArray(inputs) ? inputs.length : 0}:${lastInput?.seq ?? ""}`;
   let bucket = turnStepCoalesceCache.get(tools);
   if (bucket !== void 0 && bucket.has(subKey)) {
     return bucket.get(subKey);
@@ -33905,7 +33913,7 @@ function isIrrelevantStreamMutation(record) {
   const t2 = record?.target;
   const el = t2?.nodeType === 1 ? t2 : t2?.parentElement;
   if (el && typeof el.closest === "function") {
-    if (el.closest(".bt-astack, .bt-think-text, .bt-ububble")) return true;
+    if (el.closest(".bt-astack, .bt-think-text, .bt-think-time, .bt-ububble, .bt-typing-label, .bt-agent-activity")) return true;
   }
   return false;
 }
@@ -33933,10 +33941,12 @@ function ensureOwnChatStepObserver(rawFlow) {
   } catch {
   }
 }
+var MAX_INITIAL_EXPANDED_ACT_LINES = 150;
 function StepActivityFold({ lines, defaultOpen = false, viewKey }) {
   const ref = (0, import_react35.useRef)(null);
   const saved = viewKey !== void 0 && stepFoldViews.get(viewKey)?.defaultOpen === defaultOpen ? stepFoldViews.get(viewKey).open : void 0;
   const [open, setOpen] = (0, import_react35.useState)(saved ?? defaultOpen);
+  const [showAllLines, setShowAllLines] = (0, import_react35.useState)(false);
   const prevFoldDeps = (0, import_react35.useRef)({ viewKey, defaultOpen });
   (0, import_react35.useEffect)(() => {
     const prev = prevFoldDeps.current;
@@ -33999,12 +34009,25 @@ function StepActivityFold({ lines, defaultOpen = false, viewKey }) {
       (0, import_react35.createElement)("span", { className: "bt-steps-count", "data-steps-count-label": "" }, t("Work steps · {count}", { count })),
       (0, import_react35.createElement)("span", { className: "bt-steps-preview", "data-steps-preview-label": "", hidden: open || !latest ? true : void 0 }, latest ? `· ${latest}` : "")
     ),
-    open ? (0, import_react35.createElement)("div", { className: "bt-agent-activity" }, lines.map((line, index) => (0, import_react35.createElement)(
+    open ? (0, import_react35.createElement)(
       "div",
-      { key: index, className: "bt-agent-act", title: line },
-      (0, import_react35.createElement)("span", { className: "bt-agent-act-mark", "aria-hidden": true }),
-      (0, import_react35.createElement)("span", { className: "bt-agent-act-text" }, activityParts(line))
-    ))) : null
+      { className: "bt-agent-activity" },
+      !showAllLines && count > MAX_INITIAL_EXPANDED_ACT_LINES ? (0, import_react35.createElement)("button", {
+        type: "button",
+        className: "bt-earlier-btn",
+        style: { marginBottom: 6, fontSize: 12 },
+        onClick: (ev) => {
+          ev.stopPropagation();
+          setShowAllLines(true);
+        }
+      }, `显示更早的 ${count - MAX_INITIAL_EXPANDED_ACT_LINES} 步…`) : null,
+      (!showAllLines && count > MAX_INITIAL_EXPANDED_ACT_LINES ? lines.slice(-MAX_INITIAL_EXPANDED_ACT_LINES) : lines).map((line, index) => (0, import_react35.createElement)(
+        "div",
+        { key: index, className: "bt-agent-act", title: line },
+        (0, import_react35.createElement)("span", { className: "bt-agent-act-mark", "aria-hidden": true }),
+        (0, import_react35.createElement)("span", { className: "bt-agent-act-text" }, activityParts(line))
+      ))
+    ) : null
   );
 }
 function EventLine({ prefix, bots, joiner = t("and"), onOpen, whole = false }) {

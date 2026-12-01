@@ -101,6 +101,9 @@ body[data-bt-motion=quiet] .bt-mark[data-poke]{cursor:default}
 /* Idle clip: two .26s blinks (lid to 3%, then a 6% overshoot) at 1.48s and 3.46s. */
 @keyframes bt-blink-idle{0%,29.6%,35%,69.2%,74.6%,100%{transform:scaleY(1)}32.2%,71.8%{transform:scaleY(.03)}33.8%,73.4%{transform:scaleY(1.06)}}
 @keyframes bt-blink{0%,42%,50%,100%{transform:scaleY(1)}46%{transform:scaleY(.03)}48%{transform:scaleY(1.06)}}
+/* Sidebar performance guard: 20+ concurrent SVG <mask> child animations force per-frame Skia mask re-rasterization (~68% GPU + ~50% Renderer).
+   Keep sidebar marks crisp and static while running (indicated by the green working badge), and animate ONLY the single mark under pointer :hover! */
+.bt-side :is(.bt-row,.bt-tile):not(:hover) .bt-mark *,.bt-side .bt-sec-pile .bt-mark *{animation:none!important;transition:none!important}
 @media (prefers-reduced-motion:reduce){.bt-mark *{animation:none!important;transition:none!important}}
 .bt-badge{position:absolute;right:0;bottom:0;width:12px;height:12px;border-radius:50%;corner-shape:round;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 1.5px var(--bt-sidebar)}
 .bt-badge-admin{background:color-mix(in srgb,var(--bt-star) 82%,var(--bt-sidebar))}
@@ -1530,9 +1533,9 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 @keyframes bt-typing-in{from{opacity:0;transform:scale(.9)}}
 @keyframes bt-typing-out{from{opacity:1;transform:scale(1)}to{opacity:0;transform:scale(.92);filter:var(--bt-fx-blur-3,blur(3px))}}
 @keyframes bt-typing-label{from{opacity:0;filter:var(--bt-fx-blur-5,blur(5px));transform:translateY(3px)}}
-/* Shimmer: GPU-composited opacity pulse on 22 sidebar rows; stepped gradient sweep only on single active typing label. */
+/* Shimmer: static calm ink on 20+ concurrent sidebar rows (avoids 20 compositor layers pulsing every frame); stepped gradient sweep only on single active typing label. */
 .bt-shimmer{color:transparent;background:linear-gradient(90deg,var(--bt-shimmer-base) 0%,var(--bt-shimmer-base) 25%,var(--bt-ink) 60%,var(--bt-shimmer-base) 75%,var(--bt-shimmer-base) 100%);background-size:200% 100%;-webkit-background-clip:text;background-clip:text;animation:bt-shimmer 2.2s steps(24) infinite;--bt-shimmer-base:color-mix(in srgb,var(--bt-ink) 40%,transparent)}
-.bt-row-preview .bt-shimmer{background:none;color:var(--bt-ink-2);animation:bt-shimmer-pulse 1.8s ease-in-out infinite;will-change:opacity}
+.bt-row-preview .bt-shimmer{background:none;color:var(--bt-ink-2);animation:none!important}
 @keyframes bt-shimmer-pulse{0%,100%{opacity:.55}50%{opacity:1}}
 @keyframes bt-shimmer{from{background-position:200% 0}to{background-position:-200% 0}}
 /* New rows slide up; a reply that replaces the activity row grows out of its corner. */
