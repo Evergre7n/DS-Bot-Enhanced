@@ -1608,9 +1608,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (instructions !== undefined && !freshCli && live.promptHash !== promptHash) {
       const updated = `Updated team instructions (replace earlier ones):\n\n${instructions}`
       if (live.spec.kind === 'codex') {
-        await live.engine.instruct?.(live.engineSession, updated)
-        sentInstructions = true
-      } else if (promptText !== '' || live.spec.kind === 'acp' || live.spec.kind === 'claude') {
+        if (live.state === 'idle' || promptText !== '') {
+          await live.engine.instruct?.(live.engineSession, updated)
+          sentInstructions = true
+        }
+      } else if (promptText !== '' || ((live.spec.kind === 'acp' || live.spec.kind === 'claude') && live.state === 'idle')) {
         promptText = promptText === '' ? updated : `${updated}\n\n${promptText}`
         sentInstructions = true
       }

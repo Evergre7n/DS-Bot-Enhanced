@@ -732,3 +732,11 @@ test('v17.1 Gate #13 (Orphan stale handoff works bottom-up reconciliation): prun
     rmSync(tmpHome, { recursive: true, force: true })
   }
 })
+
+test('v17.2 Gate #14 (Mid-turn bot rename / instruction update on Gemini-4-Hydrogen): defers standalone instruction-diff injection until live.state === idle so step>=2 never collides on live.handed in queueHydrogenInput', async () => {
+  const adapterSrc = readFileSync(new URL('../src/host/local-agents/adapter.js', import.meta.url), 'utf8')
+  assert.ok(
+    adapterSrc.includes("promptText !== '' || ((live.spec.kind === 'acp' || live.spec.kind === 'claude') && live.state === 'idle')"),
+    'adapter.js must defer empty-prompt mid-turn instruction updates while live.state !== idle to prevent NATIVE_CONTINUATION_UNVERIFIED!',
+  )
+})

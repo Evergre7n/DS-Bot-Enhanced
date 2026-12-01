@@ -1,3 +1,4 @@
+import { startTransition } from 'react'
 import { call } from './api.js'
 import { isHex, inkText, paintCss } from './inks.js'
 import { DEFAULT_MASK, SHAPES, markupCache, maskOf } from './characters.js'
@@ -682,7 +683,9 @@ export function apply(ctx) {
       setPlain(false)
       const target = partFor(id)
       ensureProjectionsRefreshed(target)
-      show(target)
+      startTransition(() => {
+        show(target)
+      })
     },
     // The conversation replacements withdraw for a plain Session; set the surface
     // before the navigation so the Bot skin never flashes.

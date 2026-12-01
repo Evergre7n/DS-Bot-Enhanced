@@ -17,11 +17,11 @@ const INACTIVE_DECK_SEL = '[data-dsbot-deck-inactive="true"]'
 const ACTIVE_DECK_SEL = '[data-dsbot-deck-active="true"]'
 const SOURCE_TAG = 'ds-bot:ram-warm'
 const INITIAL_DELAY_MS = 800
-const PRIORITY_INTERVAL_MS = 220
-const NORMAL_INTERVAL_MS = 280
+const PRIORITY_INTERVAL_MS = 260
+const NORMAL_INTERVAL_MS = 320
 const OPEN_TIMEOUT_MS = 15000
-export const MAX_DECK_SLOTS = 30
-export const MAX_DOM_MOUNTED_SLOTS = 8
+export const MAX_DECK_SLOTS = 12
+export const MAX_DOM_MOUNTED_SLOTS = 6
 const USER_IDLE_WAIT_MS = 1800
 
 function ensureInactiveFreezeStyle() {
@@ -77,10 +77,11 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
   const slotCap = Number.isInteger(maxSlots) && maxSlots > 0 ? maxSlots : MAX_DECK_SLOTS
   const domCap = Math.min(slotCap, Number.isInteger(maxDomSlots) && maxDomSlots > 0 ? maxDomSlots : MAX_DOM_MOUNTED_SLOTS)
   const listeners = new Set()
-  const mounted = new Map() // sessionId -> { id, ref } (up to MAX_DECK_SLOTS = 30 warm in RAM!)
+  const mounted = new Map() // sessionId -> { id, ref } (up to MAX_DECK_SLOTS = 12 warm data slots in RAM)
   const staging = new Map() // sessionId -> { id, ref } (currently opening history in background)
   const openingImmediate = new Set() // Re-entrancy guard when ctx.sessions.retain synchronously fires sync()!
-  const mruOrder = []       // sessionId[] (oldest -> newest, for 30-slot RAM eviction & 8-slot DOM MRU)
+  const mruOrder = []       // sessionId[] (oldest -> newest, for 12-slot RAM data eviction)
+  const domMruOrder = []    // sessionId[] (ONLY explicitly visited/clicked sessions mount into the 6-slot DOM!)
   let disposed = false
   let version = 0
   let lastMainId
@@ -186,9 +187,20 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     mruOrder.push(id)
   }
 
+  const touchDomMru = (id) => {
+    const idx = domMruOrder.indexOf(id)
+    if (idx !== -1) domMruOrder.splice(idx, 1)
+    domMruOrder.push(id)
+    while (domMruOrder.length > domCap * 2) {
+      domMruOrder.shift()
+    }
+  }
+
   const removeMru = (id) => {
     const idx = mruOrder.indexOf(id)
     if (idx !== -1) mruOrder.splice(idx, 1)
+    const dIdx = domMruOrder.indexOf(id)
+    if (dIdx !== -1) domMruOrder.splice(dIdx, 1)
   }
 
   const releaseLater = (ref) => {
@@ -201,11 +213,12 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
 
   const enforceSlotCap = () => {
     const mainId = readMainId()
-    const teamSet = new Set(prioritizedTeamSessions().all)
+    const domProtected = new Set(domMruOrder.slice(-domCap))
+    if (mainId) domProtected.add(mainId)
     const evictedRefs = []
     while (mounted.size > slotCap) {
-      // Prefer evicting non-active old parts first, then oldest MRU non-main slot
-      let victimId = mruOrder.find(id => id !== mainId && !teamSet.has(id) && mounted.has(id))
+      // Prefer evicting data-only prefetched slots that are NOT currently mounted in DOM
+      let victimId = mruOrder.find(id => !domProtected.has(id) && mounted.has(id))
       if (!victimId) victimId = mruOrder.find(id => id !== mainId && mounted.has(id))
       if (!victimId) break
       const item = mounted.get(victimId)
@@ -219,13 +232,9 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
   const selectDomEntries = (mainId) => {
     const keepIds = new Set()
     if (mainId && mounted.has(mainId)) keepIds.add(mainId)
-    for (let i = mruOrder.length - 1; i >= 0 && keepIds.size < domCap; i -= 1) {
-      const id = mruOrder[i]
+    for (let i = domMruOrder.length - 1; i >= 0 && keepIds.size < domCap; i -= 1) {
+      const id = domMruOrder[i]
       if (mounted.has(id)) keepIds.add(id)
-    }
-    for (const id of mounted.keys()) {
-      if (keepIds.size >= domCap) break
-      keepIds.add(id)
     }
     const out = []
     for (const id of keepIds) {
@@ -251,6 +260,7 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
       isRefValid,
       isOpen,
       ensureImmediate,
+      prewarmImmediate: ensureImmediate,
       hoverPrewarm: prewarmDeferred,
       prewarm,
     }
@@ -289,6 +299,40 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     }
   }
 
+  // Data-only prefetch (used by hover dwell & startup background pump):
+  // Retains session data in RAM so history is open in 0ms on click, WITHOUT mounting
+  // or unmounting any React ConversationPanel DOM subtree during pointer hover!
+  function prefetchDataOnly(id) {
+    if (disposed || !id) return false
+    if (openingImmediate.has(id)) return true
+    const surf = surface.getSnapshot()
+    if (surf.mode !== 'bot' || surf.plain === true) return false
+    if (!isTeamRelatedSession(id)) return false
+    const existing = mounted.get(id)
+    if (existing && isRefValid(existing.ref)) {
+      touchMru(id)
+      return true
+    }
+    openingImmediate.add(id)
+    let item = null
+    try {
+      item = retainInternal(id)
+    } finally {
+      openingImmediate.delete(id)
+    }
+    if (!item) return false
+    staging.delete(id)
+    mounted.set(id, item)
+    touchMru(id)
+    const prevDomKeys = snapshotCache?.entries?.map(([eid]) => eid).join(',') ?? ''
+    const evicted = enforceSlotCap()
+    const nextDomKeys = selectDomEntries(readMainId()).map(([eid]) => eid).join(',')
+    if (prevDomKeys !== nextDomKeys) notify()
+    else snapshotCache = buildSnapshot()
+    for (const r of evicted) releaseLater(r)
+    return true
+  }
+
   function ensureImmediate(id) {
     if (disposed || !id) return false
     if (openingImmediate.has(id)) return true
@@ -297,6 +341,7 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     if (!isTeamRelatedSession(id)) return false
     const wasInDom = snapshotCache?.entries?.some(([eid]) => eid === id) === true
     touchMru(id)
+    touchDomMru(id)
     const existing = mounted.get(id)
     if (existing && isRefValid(existing.ref)) {
       if (!wasInDom) notify()
@@ -327,8 +372,8 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     }
     dwellPrewarmTimer = setTimeout(() => {
       dwellPrewarmTimer = null
-      if (!disposed) ensureImmediate(id)
-    }, 90)
+      if (!disposed) prefetchDataOnly(id)
+    }, 110)
     return true
   }
 
@@ -407,14 +452,18 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
       }
       initialDelayDone = true
 
-      while (!disposed && surface.getSnapshot().mode === 'bot' && mounted.size < slotCap) {
+      // Only background-prefetch high-priority hub sessions (Chief, Main Bots, Group Rooms, up to 6)
+      // instead of subscribing the Renderer to 20+ concurrent background streaming sessions!
+      const warmHubCap = Math.min(6, slotCap)
+      while (!disposed && surface.getSnapshot().mode === 'bot' && mounted.size < warmHubCap) {
         while (!disposed && Date.now() - lastUserActivityAt < USER_IDLE_WAIT_MS) {
           await sleep(350)
         }
         if (disposed) break
         pruneInvalidAndRotated()
-        const { all, highPriority } = prioritizedTeamSessions()
-        const nextId = all.find((id) => {
+        const { highPriority } = prioritizedTeamSessions()
+        const hubCandidates = [...highPriority]
+        const nextId = hubCandidates.find((id) => {
           const cur = mounted.get(id)
           return !cur || !isRefValid(cur.ref)
         })
@@ -432,22 +481,21 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
           await Promise.race([Promise.resolve(item.ref.ready).catch(() => {}), sleep(OPEN_TIMEOUT_MS)])
         }
         if (disposed) break
-        // Activate chat view assembler again once history entries have landed
         activateChatTarget(item.ref, nextId)
 
         if (!mounted.has(nextId) && isRefValid(item.ref)) {
           staging.delete(nextId)
           mounted.set(nextId, item)
-          if (!mruOrder.includes(nextId)) mruOrder.unshift(nextId) // keep actively clicked sessions newer
+          if (!mruOrder.includes(nextId)) mruOrder.unshift(nextId)
           const evicted = enforceSlotCap()
-          notify()
+          snapshotCache = buildSnapshot()
           for (const r of evicted) releaseLater(r)
         } else if (!mounted.has(nextId)) {
           staging.delete(nextId)
           releaseLater(item.ref)
         }
 
-        await sleep(highPriority.has(nextId) ? PRIORITY_INTERVAL_MS : NORMAL_INTERVAL_MS)
+        await sleep(PRIORITY_INTERVAL_MS)
       }
     } finally {
       pumpRunning = false
@@ -473,10 +521,26 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     if (mainChanged && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
       try { window.dispatchEvent(new CustomEvent('dsbot-deck-switch', { detail: { sessionId: mainId } })) } catch { /* ignore */ }
     }
-    if (surf.mode === 'bot' && roster.getSnapshot().ready && mounted.size < slotCap) {
-      const targetSlice = prioritizedTeamSessions().all.slice(0, slotCap)
-      const hasUnmounted = targetSlice.some(id => !mounted.has(id))
+    if (surf.mode === 'bot' && roster.getSnapshot().ready && mounted.size < Math.min(6, slotCap)) {
+      const { highPriority } = prioritizedTeamSessions()
+      const hasUnmounted = [...highPriority].slice(0, Math.min(6, slotCap)).some(id => !mounted.has(id))
       if (hasUnmounted) schedulePump(180)
+    }
+  }
+
+  const onListChange = () => {
+    if (disposed) return
+    const mainId = readMainId()
+    if (mainId !== lastMainId) {
+      sync()
+      return
+    }
+    const byId = ctx.sessions?.list?.getSnapshot?.()?.byId ?? {}
+    for (const id of mounted.keys()) {
+      if (byId[id] === undefined) {
+        sync()
+        return
+      }
     }
   }
 
@@ -543,6 +607,7 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
       mounted.clear()
       staging.clear()
       mruOrder.length = 0
+      domMruOrder.length = 0
       if (globalThis.__DS_BOT_RAM_DECK__ === api) {
         delete globalThis.__DS_BOT_RAM_DECK__
       }
@@ -554,7 +619,7 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
   globalThis.__DS_BOT_RAM_DECK__ = api
   const initialMainSrc = globalThis.__DS_BOT_ACTIVE_MAIN_SOURCE__ ?? ctx.get?.('uiSession')?.adapter?.current
   if (initialMainSrc) bindMainSource(initialMainSrc)
-  const offList = ctx.sessions.list.subscribe(sync)
+  const offList = ctx.sessions.list.subscribe(onListChange)
   const offRoster = roster.subscribe(sync)
   const offSurface = surface.subscribe(sync)
   sync()

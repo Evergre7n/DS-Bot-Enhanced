@@ -1475,8 +1475,23 @@ window.__ModuleLoader__.load({
 			markFrameDirty() {
 				this.dirty = true;
 				this.notifyPending = true;
-				if (this.scheduled !== "none") return;
+				if (this.scheduled === "microtask" || this.scheduled === "frame") return;
+				if (this.scheduled === "throttle") this.invalidateSchedule();
 				this.schedule(typeof globalThis.requestAnimationFrame === "function" ? "frame" : "microtask");
+			}
+			/** Coalesce high-frequency background control-plane projection frames to keep UI 120fps under 20+ concurrent streams. */
+			markThrottledDirty(delayMs = 200) {
+				this.dirty = true;
+				this.notifyPending = true;
+				if (this.scheduled !== "none") return;
+				const generation = ++this.scheduleGeneration;
+				this.scheduled = "throttle";
+				this.throttleTimer = setTimeout(() => {
+					this.throttleTimer = null;
+					if (generation !== this.scheduleGeneration) return;
+					this.scheduled = "none";
+					this.flush();
+				}, delayMs);
 			}
 			/**
 			* Synchronous flush: controlled-input writes must notify in the same tick as
@@ -1509,6 +1524,10 @@ window.__ModuleLoader__.load({
 				else queueMicrotask(publish);
 			}
 			invalidateSchedule() {
+				if (this.throttleTimer) {
+					clearTimeout(this.throttleTimer);
+					this.throttleTimer = null;
+				}
 				this.scheduleGeneration++;
 				this.scheduled = "none";
 			}
@@ -3530,7 +3549,7 @@ window.__ModuleLoader__.load({
 				const store = this.projectionStore(frame.sessionId);
 				const seq = SessionSeq(frame.seq);
 				for (const change of frame.changes) store.apply(change.key, change.val, seq);
-				this.notifier.markFrameDirty();
+				this.notifier.markThrottledDirty(200);
 			}
 			replaceControlBaseline(baseline) {
 				for (const [sessionId, block] of Object.entries(baseline.projections)) {

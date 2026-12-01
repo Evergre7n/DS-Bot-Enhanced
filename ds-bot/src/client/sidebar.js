@@ -94,8 +94,10 @@ const waitingFor = (roster, waits) => {
 const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, useComputer, wide, marked, onDragStart }) {
   const id = bot.id
   const part = currentPart(bot)
-  const preview = useSessions(list => previewOf(list, part, roster.exchangeTurns?.[part], roster.userReportsBySession?.[part], actions.publicTurn))
   const running = useSessionStatus(map => map.get(part)?.running === true)
+  const doing = useActivity(map => map[id])
+  const skipPreview = running && doing !== undefined && doing !== 'alert' && roster.mainBotId !== id
+  const preview = useSessions(list => (skipPreview ? '' : previewOf(list, part, roster.exchangeTurns?.[part], roster.userReportsBySession?.[part], actions.publicTurn)))
   const active = useSessionRetainInfo(part, info => (info?.retainedBy?.mainView ?? 0) > 0)
   const unread = useSessionStatus(map => map.get(part)?.completionUnread === true || map.get(part)?.pendingInteraction !== undefined) || (marked && !active)
   useMarkedUnread(id, active, marked, actions)
@@ -114,7 +116,6 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useSess
   const nonBlockingApproval = bgApproval || pending.learning
   const approval = blockingApproval || nonBlockingApproval
   const alert = approval || pending.question
-  const doing = useActivity(map => map[id])
   // Work in a group runs in a Session of its own, so the Bot's chat stays idle meanwhile.
   const groups = useGroupWork(useWork, rooms => Object.entries(rooms).flatMap(([roomId, entries]) => entries.filter(entry => entry.botId === id).map(entry => ({ id: roomId, ...doingOf(entry) }))))
   const away = !running && groups.length > 0

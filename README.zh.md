@@ -21,7 +21,7 @@
   - 修复长程多步工具回合偶遇网关瞬态报错（`PI_AI_ERROR` 上游超时、`502/503/504`、`ECONNRESET`）直接中断整轮任务的问题，新增最多 `3` 次指数退避（`5s → 12s → 25s`）原步自救重试；针对瞬态 `429`（`RATE_LIMIT` / 无可用健康节点）新增路线级 `15s → 30s → 60s` 冷却重试。
 - **Antigravity CLI 原生 ACP 后端（`local-antigravity`）**：
   - 新增双账号槽位（Slot A / Slot B）Windows DPAPI 加密存储、一键热切换与 `429 RESOURCE_EXHAUSTED` 自动序列化故障转移（空闲进程即时轮转、在途繁忙进程待回合结案后平滑退役，跨账号无缝桥接会话，OAuth 令牌刷新保持身份 ID 稳定）。
-  - 修复确定性会话（`deterministicKey`）闲置关闭重开时重复拉取 MCP 工具目录导致超时的缺陷，支持安全复用已验证目录缓存；按唯一 `live.contextKey` 隔离 Windows 确定性命名管道并在残留句柄碰撞（`EADDRINUSE`）时自动无感降级为随机管道；修复 `danger-full-access` 下 `accept-edits` 映射与按席位隔离/共享工作目录逻辑。
+  - 修复确定性会话（`deterministicKey`）闲置关闭重开时重复拉取 MCP 工具目录导致超时的缺陷，支持安全复用已验证目录缓存；按唯一 `live.contextKey` 隔离 Windows 确定性命名管道并在残留句柄碰撞（`EADDRINUSE`）时自动无感降级为随机管道；修复 `gemini-4-hydrogen` 在多步工具回合运行中途改名/改资料触发 `NATIVE_CONTINUATION_UNVERIFIED` 断流的问题（暂缓至 `idle` 首步送达）；修复 `danger-full-access` 下 `accept-edits` 映射与按席位隔离/共享工作目录逻辑。
 - **Cursor CLI 原生 ACP 后端（`local-cursor-cli`）**：
   - 修复回合中途流式连接重置（`RetriableError: [aborted/canceled/unavailable]` / `ECONNRESET`）导致的半截断流故障，校验已结案工具状态后自动注入恢复提示续传，双重失败不落残缺回复；临时偏好目录完整保留 `authInfo` 与模型缓存并软链共享 `acp-sessions`。
 - **ZCode CLI 原生 ACP 后端（`nativeZcode`）**：
@@ -37,9 +37,9 @@
 - **真人对话保护与插话（Steer）修复**：阻止后台同事 `message_bot` 抢占插入正在进行的人类公开回合（防止发给同事的内容串入真人窗口或挤掉待答 `ask_user` 选项卡）；修复非人类回合转向时 `REPLY_KIND` 未定义异常；持久化跨重启 `openWork` 委托摘要并在 `statusOf` 中显式提示待回传欠账；在启动恢复完成后及运行期每 `5` 分钟自底向上自动对账回收既无活跃回合、无排队投递也无活跃后台任务的断链孤儿 `works`（带 `15` 分钟安全缓冲窗），消除侧边栏「等待交回」假死与 `botBusy` 误判。
 - **「已回复」状态横幅真态门控与 `soul-sync` 受众白名单补齐**：修复长工具回合运行中在中间步骤重复刷出多条假「已回复：`<Bot>`」横幅、以及回合报错失败仍显示「已回复」的界面误导，严格仅在整轮回合正常完结的最终纯文本步渲染唯一一次；补齐 `client/text.js`、`host/parts.js`、`host/peer-audience.js` 与 `host/human-reply-intent.js` 四处 `ds-bot-soul-sync` 快照受众白名单，防止带灵魂同步快照的人类私聊回合被误判为私密后台回合而隐去主回复气泡。
 
-### 三、30 槽位满帧前端与跨场双向灵魂同步
+### 三、流隔离满帧前端与跨场双向灵魂同步
 
-- **统一 30 槽位热缓存与 8 槽位活跃 DOM 视口**：全队热驻留 `30` 个会话槽位并将挂载在文档树中的活跃 DOM 严格限制在 `8` 个以内，消除 20+ 席位切换白屏与历史加载等待；修复 `sessions.retain` 同步重入栈溢出；侧边栏全行 `React.memo`、`updatedAt` `3 s` 粗分桶、GPU `::after` 悬停图层与 `90 ms` 驻留防抖；向前加载历史（`earlierPage`）单次 RPC 自动跳过纯内部同事步骤页直达真人对话；完善本地 `file:///` Markdown 链接规范化与图片灯箱预览。
+- **12 热数据槽 / 6 活跃 DOM 槽流隔离与零抖动悬停预取**：针对 20+ 席同时高速流式输出场景，按 MRU 保活 `12` 个热数据槽与 `6` 个活跃 DOM 槽（隔离未访问后台席位的流洪峰，避免撑爆 Renderer 4 GB 堆），鼠标悬停 `110 ms` 仅做纯内存数据预取而绝不触发 DOM 挂载/卸载抖动，点击经 `React.startTransition` 即时响应；全局列表控制帧合并节流至 `200 ms`（当前单聊窗口保持 `16 ms` 满帧），运行态席位跳过冗余历史摘要扫描；修复 `sessions.retain` 同步重入栈溢出。
 - **20,000 字符私聊 ↔ 群聊双向灵魂热同步（`soul-sync.js`）**：每个智能体在私聊与群聊进入新回合首步（`step === 1`）时，通过界面隐形 `snapshot` 自动增量同步另一侧最新对话（单次预算 `20,000` 字符，单条 `<=6,500` 字符无损保留，超长保头尾并附精确锚点；词边界精确识别 `@BotName` 并自动 `rt.save()` 持久化水印）。因 DSH `agent/pre-step` 的 `decision.messages` 仅承载追加在既有 `1..N-1` 轮历史最末尾的本轮新认领输入，既往轮次前缀 KV 缓存 100% 保持不变。
 
 ### 四、原版 DSH 跨平台直跑兼容、隐私安全门与 7×24 存储自维护

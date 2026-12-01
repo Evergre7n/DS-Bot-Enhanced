@@ -31573,11 +31573,11 @@ var INACTIVE_DECK_SEL = '[data-dsbot-deck-inactive="true"]';
 var ACTIVE_DECK_SEL = '[data-dsbot-deck-active="true"]';
 var SOURCE_TAG = "ds-bot:ram-warm";
 var INITIAL_DELAY_MS = 800;
-var PRIORITY_INTERVAL_MS = 220;
-var NORMAL_INTERVAL_MS = 280;
+var PRIORITY_INTERVAL_MS = 260;
+var NORMAL_INTERVAL_MS = 320;
 var OPEN_TIMEOUT_MS = 15e3;
-var MAX_DECK_SLOTS = 30;
-var MAX_DOM_MOUNTED_SLOTS = 8;
+var MAX_DECK_SLOTS = 12;
+var MAX_DOM_MOUNTED_SLOTS = 6;
 var USER_IDLE_WAIT_MS = 1800;
 function ensureInactiveFreezeStyle() {
   if (typeof document === "undefined" || !document.head) return;
@@ -31629,6 +31629,7 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
   const staging = /* @__PURE__ */ new Map();
   const openingImmediate = /* @__PURE__ */ new Set();
   const mruOrder = [];
+  const domMruOrder = [];
   let disposed = false;
   let version = 0;
   let lastMainId;
@@ -31724,9 +31725,19 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
     if (idx !== -1) mruOrder.splice(idx, 1);
     mruOrder.push(id);
   };
+  const touchDomMru = (id) => {
+    const idx = domMruOrder.indexOf(id);
+    if (idx !== -1) domMruOrder.splice(idx, 1);
+    domMruOrder.push(id);
+    while (domMruOrder.length > domCap * 2) {
+      domMruOrder.shift();
+    }
+  };
   const removeMru = (id) => {
     const idx = mruOrder.indexOf(id);
     if (idx !== -1) mruOrder.splice(idx, 1);
+    const dIdx = domMruOrder.indexOf(id);
+    if (dIdx !== -1) domMruOrder.splice(dIdx, 1);
   };
   const releaseLater = (ref) => {
     setTimeout(() => {
@@ -31738,10 +31749,11 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
   };
   const enforceSlotCap = () => {
     const mainId = readMainId();
-    const teamSet = new Set(prioritizedTeamSessions().all);
+    const domProtected = new Set(domMruOrder.slice(-domCap));
+    if (mainId) domProtected.add(mainId);
     const evictedRefs = [];
     while (mounted.size > slotCap) {
-      let victimId = mruOrder.find((id) => id !== mainId && !teamSet.has(id) && mounted.has(id));
+      let victimId = mruOrder.find((id) => !domProtected.has(id) && mounted.has(id));
       if (!victimId) victimId = mruOrder.find((id) => id !== mainId && mounted.has(id));
       if (!victimId) break;
       const item = mounted.get(victimId);
@@ -31754,13 +31766,9 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
   const selectDomEntries = (mainId) => {
     const keepIds = /* @__PURE__ */ new Set();
     if (mainId && mounted.has(mainId)) keepIds.add(mainId);
-    for (let i = mruOrder.length - 1; i >= 0 && keepIds.size < domCap; i -= 1) {
-      const id = mruOrder[i];
+    for (let i = domMruOrder.length - 1; i >= 0 && keepIds.size < domCap; i -= 1) {
+      const id = domMruOrder[i];
       if (mounted.has(id)) keepIds.add(id);
-    }
-    for (const id of mounted.keys()) {
-      if (keepIds.size >= domCap) break;
-      keepIds.add(id);
     }
     const out = [];
     for (const id of keepIds) {
@@ -31785,6 +31793,7 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
       isRefValid,
       isOpen,
       ensureImmediate,
+      prewarmImmediate: ensureImmediate,
       hoverPrewarm: prewarmDeferred,
       prewarm
     };
@@ -31823,6 +31832,36 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
       return null;
     }
   };
+  function prefetchDataOnly(id) {
+    if (disposed || !id) return false;
+    if (openingImmediate.has(id)) return true;
+    const surf = surface.getSnapshot();
+    if (surf.mode !== "bot" || surf.plain === true) return false;
+    if (!isTeamRelatedSession(id)) return false;
+    const existing = mounted.get(id);
+    if (existing && isRefValid(existing.ref)) {
+      touchMru(id);
+      return true;
+    }
+    openingImmediate.add(id);
+    let item = null;
+    try {
+      item = retainInternal(id);
+    } finally {
+      openingImmediate.delete(id);
+    }
+    if (!item) return false;
+    staging.delete(id);
+    mounted.set(id, item);
+    touchMru(id);
+    const prevDomKeys = snapshotCache?.entries?.map(([eid]) => eid).join(",") ?? "";
+    const evicted = enforceSlotCap();
+    const nextDomKeys = selectDomEntries(readMainId()).map(([eid]) => eid).join(",");
+    if (prevDomKeys !== nextDomKeys) notify();
+    else snapshotCache = buildSnapshot();
+    for (const r of evicted) releaseLater(r);
+    return true;
+  }
   function ensureImmediate(id) {
     if (disposed || !id) return false;
     if (openingImmediate.has(id)) return true;
@@ -31831,6 +31870,7 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
     if (!isTeamRelatedSession(id)) return false;
     const wasInDom = snapshotCache?.entries?.some(([eid]) => eid === id) === true;
     touchMru(id);
+    touchDomMru(id);
     const existing = mounted.get(id);
     if (existing && isRefValid(existing.ref)) {
       if (!wasInDom) notify();
@@ -31860,8 +31900,8 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
     }
     dwellPrewarmTimer = setTimeout(() => {
       dwellPrewarmTimer = null;
-      if (!disposed) ensureImmediate(id);
-    }, 90);
+      if (!disposed) prefetchDataOnly(id);
+    }, 110);
     return true;
   }
   function prewarm(id, options) {
@@ -31931,14 +31971,16 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
         await sleep(INITIAL_DELAY_MS);
       }
       initialDelayDone = true;
-      while (!disposed && surface.getSnapshot().mode === "bot" && mounted.size < slotCap) {
+      const warmHubCap = Math.min(6, slotCap);
+      while (!disposed && surface.getSnapshot().mode === "bot" && mounted.size < warmHubCap) {
         while (!disposed && Date.now() - lastUserActivityAt < USER_IDLE_WAIT_MS) {
           await sleep(350);
         }
         if (disposed) break;
         pruneInvalidAndRotated();
-        const { all, highPriority } = prioritizedTeamSessions();
-        const nextId = all.find((id) => {
+        const { highPriority } = prioritizedTeamSessions();
+        const hubCandidates = [...highPriority];
+        const nextId = hubCandidates.find((id) => {
           const cur = mounted.get(id);
           return !cur || !isRefValid(cur.ref);
         });
@@ -31960,13 +32002,13 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
           mounted.set(nextId, item);
           if (!mruOrder.includes(nextId)) mruOrder.unshift(nextId);
           const evicted = enforceSlotCap();
-          notify();
+          snapshotCache = buildSnapshot();
           for (const r of evicted) releaseLater(r);
         } else if (!mounted.has(nextId)) {
           staging.delete(nextId);
           releaseLater(item.ref);
         }
-        await sleep(highPriority.has(nextId) ? PRIORITY_INTERVAL_MS : NORMAL_INTERVAL_MS);
+        await sleep(PRIORITY_INTERVAL_MS);
       }
     } finally {
       pumpRunning = false;
@@ -31992,10 +32034,25 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
       } catch {
       }
     }
-    if (surf.mode === "bot" && roster.getSnapshot().ready && mounted.size < slotCap) {
-      const targetSlice = prioritizedTeamSessions().all.slice(0, slotCap);
-      const hasUnmounted = targetSlice.some((id) => !mounted.has(id));
+    if (surf.mode === "bot" && roster.getSnapshot().ready && mounted.size < Math.min(6, slotCap)) {
+      const { highPriority } = prioritizedTeamSessions();
+      const hasUnmounted = [...highPriority].slice(0, Math.min(6, slotCap)).some((id) => !mounted.has(id));
       if (hasUnmounted) schedulePump(180);
+    }
+  };
+  const onListChange = () => {
+    if (disposed) return;
+    const mainId = readMainId();
+    if (mainId !== lastMainId) {
+      sync();
+      return;
+    }
+    const byId = ctx.sessions?.list?.getSnapshot?.()?.byId ?? {};
+    for (const id of mounted.keys()) {
+      if (byId[id] === void 0) {
+        sync();
+        return;
+      }
     }
   };
   let offMainSource = null;
@@ -32062,6 +32119,7 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
       mounted.clear();
       staging.clear();
       mruOrder.length = 0;
+      domMruOrder.length = 0;
       if (globalThis.__DS_BOT_RAM_DECK__ === api) {
         delete globalThis.__DS_BOT_RAM_DECK__;
       }
@@ -32072,7 +32130,7 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
   globalThis.__DS_BOT_RAM_DECK__ = api;
   const initialMainSrc = globalThis.__DS_BOT_ACTIVE_MAIN_SOURCE__ ?? ctx.get?.("uiSession")?.adapter?.current;
   if (initialMainSrc) bindMainSource(initialMainSrc);
-  const offList = ctx.sessions.list.subscribe(sync);
+  const offList = ctx.sessions.list.subscribe(onListChange);
   const offRoster = roster.subscribe(sync);
   const offSurface = surface.subscribe(sync);
   sync();
@@ -36715,8 +36773,10 @@ var waitingFor = (roster, waits) => {
 var BotRow = (0, import_react38.memo)(function BotRow2({ bot, roster, actions, useSessions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, useComputer, wide, marked: marked2, onDragStart }) {
   const id = bot.id;
   const part = currentPart(bot);
-  const preview = useSessions((list) => previewOf(list, part, roster.exchangeTurns?.[part], roster.userReportsBySession?.[part], actions.publicTurn));
   const running = useSessionStatus((map) => map.get(part)?.running === true);
+  const doing = useActivity((map) => map[id]);
+  const skipPreview = running && doing !== void 0 && doing !== "alert" && roster.mainBotId !== id;
+  const preview = useSessions((list) => skipPreview ? "" : previewOf(list, part, roster.exchangeTurns?.[part], roster.userReportsBySession?.[part], actions.publicTurn));
   const active = useSessionRetainInfo(part, (info) => (info?.retainedBy?.mainView ?? 0) > 0);
   const unread = useSessionStatus((map) => map.get(part)?.completionUnread === true || map.get(part)?.pendingInteraction !== void 0) || marked2 && !active;
   useMarkedUnread(id, active, marked2, actions);
@@ -36735,7 +36795,6 @@ var BotRow = (0, import_react38.memo)(function BotRow2({ bot, roster, actions, u
   const nonBlockingApproval = bgApproval || pending.learning;
   const approval = blockingApproval || nonBlockingApproval;
   const alert = approval || pending.question;
-  const doing = useActivity((map) => map[id]);
   const groups = useGroupWork(useWork, (rooms) => Object.entries(rooms).flatMap(([roomId, entries2]) => entries2.filter((entry) => entry.botId === id).map((entry) => ({ id: roomId, ...doingOf(entry) }))));
   const away = !running && groups.length > 0;
   const blockingAlert = blockingApproval || pending.question;
@@ -57283,6 +57342,7 @@ function StopPrivateApproval({ approval, disabled, start, Button: Button2, label
 }
 
 // src/client/index.js
+var import_react85 = require("react");
 var inject = ["sessions", "uiWorkspace", "uiConversation", "slots", "theme", "layout"];
 var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || /^Win/u.test(globalThis.navigator?.platform ?? "");
 function apply(ctx) {
@@ -57872,7 +57932,9 @@ function apply(ctx) {
       setPlain(false);
       const target = partFor(id);
       ensureProjectionsRefreshed(target);
-      show2(target);
+      (0, import_react85.startTransition)(() => {
+        show2(target);
+      });
     },
     // The conversation replacements withdraw for a plain Session; set the surface
     // before the navigation so the Bot skin never flashes.
