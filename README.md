@@ -18,18 +18,18 @@ An independently maintained Apache-2.0 fork of [Fei-Craft/DS-Bot](https://github
 
 - **Custom OpenAI / Anthropic Compatible Reasoning Routes**:
   - Fixes `8,192`-token truncation in handoff notes (`parts.js`) and context-steward decisions (`steward.js`) for reasoning models without static `reasoning.efforts` metadata; raises `NOTE_MAX_TOKENS` to `16,384` (with `480k`-char input safety cap) and defaults to `reasoningEffort: 'low'`, automatically stripping unsupported parameters on fallback and salvaging completed sections on final `max-tokens`.
-  - Rescues long multi-step tool turns from transient gateway errors (`PI_AI_ERROR` upstream timeouts, `502/503/504`, `ECONNRESET`) via up to `3` exponential-backoff step retries (`5s → 12s → 25s`), plus route-level `15s → 30s → 60s` cooldowns for transient `429` rate limits.
+  - Rescues long multi-step tool turns from transient gateway errors (`PI_AI_ERROR` upstream timeouts, `502/503/504`, `ECONNRESET`) via up to `3` exponential-backoff step retries (`5s → 12s → 25s`), plus route-level `15s → 30s → 60s` cooldowns for transient `429` rate limits; guards every stream via `normalizeToolCallStream` so dropped SSE header chunks or trailing empty `id: ""` deltas never poison V4 `tool/result` persistence.
 - **Antigravity CLI Native ACP Backend (`local-antigravity`)**:
   - Dual-account slots (Slot A / Slot B) backed by Windows DPAPI encryption, 1-click hot-swap, and serialized `429 RESOURCE_EXHAUSTED` auto-failover (closing idle workers immediately while retiring busy workers gracefully after turn settlement, preserving stable account IDs across OAuth refreshes).
   - Reuses verified MCP tool catalogues across deterministic session idle re-opens (preventing `LOCAL_AGENT_TOOL_CATALOGUE_UNAVAILABLE` timeouts), isolates Windows deterministic MCP named pipes per `live.contextKey` with automatic random-pipe fallback on lingering `EADDRINUSE` collisions, defers mid-turn profile/instruction diffs on `gemini-4-hydrogen` until `idle` to avoid `NATIVE_CONTINUATION_UNVERIFIED` queue collisions, and maps `danger-full-access` cleanly to `accept-edits`.
 - **Cursor CLI Native ACP Backend (`local-cursor-cli`)**:
   - Recovers mid-turn stream disconnects (`RetriableError` / `ECONNRESET`) after checking settled tool states without emitting truncated partial replies, while preserving `authInfo` and model caches in isolated preference directories.
 - **ZCode CLI Native ACP Backend (`nativeZcode`)**:
-  - Extends Windows model/thought-level negotiation timeout to `90 s` with transient retry, skips redundant `setOption` calls idempotently, and provides an optional headless bridge that masks heavy desktop LSP plugins in memory without touching `config.json` on disk.
+  - Extends Windows model/thought-level negotiation timeout to `90 s` with transient retry, skips redundant `setOption` calls idempotently, and provides an optional headless bridge that masks heavy desktop plugins across both `config.json` and `installed_plugins.json` in memory without touching disk files (preventing dozens of child `conhost.exe` allocations from exhausting Windows Desktop Heap).
 - **MiniMax Code CLI Native ACP Backend (`nativeMiniMax`)**:
   - Unwraps generic `ACP_UPSTREAM_ERROR` envelopes to classify token-plan quota exhaustion (`2056`) as `LOCAL_AGENT_QUOTA`, halting tight retry loops immediately.
 - **Loopback MCP, Connectors & Across-Restart Turn Recovery**:
-  - Widens cold-start Loopback MCP catalogue windows, hardens `replaceFile` against Windows `EPERM`/`EBUSY` lock contention, resumes all interrupted Direct API & CLI turns across restarts (`resumeAll`), and applies `15–60 min` exponential backoff to unreachable external MCP connectors while mounting local stdio connectors first.
+  - Widens cold-start Loopback MCP catalogue windows and auto-reaps idle `mcp-stdio.js` bridges once their session pipe closes, hardens `replaceFile` against Windows `EPERM`/`EBUSY` lock contention, resumes all interrupted Direct API & CLI turns across restarts (`resumeAll`), and applies `15–60 min` exponential backoff to unreachable external MCP connectors while mounting local stdio connectors first.
 
 ### 2. Multi-Main-Bot Scheduling & Peer Routing Integrity
 

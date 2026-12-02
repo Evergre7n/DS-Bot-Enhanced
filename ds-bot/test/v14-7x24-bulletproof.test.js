@@ -740,3 +740,78 @@ test('v17.2 Gate #14 (Mid-turn bot rename / instruction update on Gemini-4-Hydro
     'adapter.js must defer empty-prompt mid-turn instruction updates while live.state !== idle to prevent NATIVE_CONTINUATION_UNVERIFIED!',
   )
 })
+
+test('v17.5 Gate #15 (Haiku1 seq 1208 empty toolCallId poison-pill guard): normalizeToolCallStream preserves first chunk id across empty-id deltas and synthesizes valid id/name when header chunk is dropped', async () => {
+  const { normalizeToolCallStream } = await import('../src/host/models.js')
+  const { BlockAssembler } = await import('@deepseek-ai/dsh-llm')
+
+  // Case A: First delta has id="toolu_real_123" & name="bash", subsequent deltas send id="" (classic OpenAI SSE proxy behavior)
+  async function* trailingEmptyIdStream() {
+    yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+    yield { type: 'tool-call-delta', index: 0, id: 'toolu_real_123', name: 'bash', argumentsDelta: '{"command":' }
+    yield { type: 'tool-call-delta', index: 0, id: '', argumentsDelta: '"echo ok"}' }
+    yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: '', name: '', arguments: '{"command":"echo ok"}' } }
+    yield { type: 'finish', reason: { kind: 'tool-calls' } }
+  }
+  const asmA = new BlockAssembler()
+  for await (const chunk of normalizeToolCallStream(trailingEmptyIdStream())) {
+    asmA.push(chunk)
+  }
+  const blocksA = asmA.blocks()
+  assert.equal(blocksA.length, 1)
+  assert.equal(blocksA[0].id, 'toolu_real_123', 'Trailing empty-id delta must NOT clobber initial toolCallId!')
+  assert.equal(blocksA[0].name, 'bash')
+
+  // Case B: Exact reproduction of Haiku1 seq 1206 stream where ALL deltas have id="" and omitted name
+  async function* haikuDroppedHeaderStream() {
+    yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+    yield { type: 'tool-call-delta', index: 0, id: '', argumentsDelta: '{"command": "python v1_anchor.py"}' }
+    yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: '', name: '', arguments: '{"command": "python v1_anchor.py"}' } }
+    yield { type: 'finish', reason: { kind: 'tool-calls' } }
+  }
+  const asmB = new BlockAssembler()
+  for await (const chunk of normalizeToolCallStream(haikuDroppedHeaderStream())) {
+    asmB.push(chunk)
+  }
+  const blocksB = asmB.blocks()
+  assert.equal(blocksB.length, 1)
+  assert.ok(blocksB[0].id.startsWith('synth_toolu_') && blocksB[0].id.length > 12, `Expected non-empty synthetic id, got: ${blocksB[0].id}`)
+  assert.equal(blocksB[0].name, '__missing_tool_name__', 'Dropped tool name must receive non-empty sentinel for V4 persistence')
+})
+
+test('v17.6 Gate #16 (Desktop Heap 0xC0000142 prevention): mcp-stdio auto-reaps on dead pipe and ZCode headless guard masks installed_plugins.json in memory', async () => {
+  const mcpStdioSrc = readFileSync(new URL('../src/host/local-agents/mcp-stdio.js', import.meta.url), 'utf8')
+  assert.ok(
+    mcpStdioSrc.includes('if (!existsSync(pipe))') && mcpStdioSrc.includes('if (deadPipeChecks >= 2) process.exit(0)'),
+    'mcp-stdio.js must self-exit when idle and its session LoopbackMcp named pipe has been closed!',
+  )
+
+  const fsMod = await import('node:fs')
+  const fspMod = await import('node:fs/promises')
+  const guardPath = new URL('../../staged-bridges/zcode-native-bridge/headless-child-guard.mjs', import.meta.url)
+  if (fsMod.existsSync(guardPath)) {
+    const guardSrc = readFileSync(guardPath, 'utf8')
+    assert.ok(
+      guardSrc.includes('/.zcode/cli/plugins/installed_plugins.json') && guardSrc.includes('{"version":1,"plugins":[]}'),
+      'headless-child-guard.mjs must mask installed_plugins.json in headless mode to prevent spawning 30+ __zcode-plugin-host workers & conhosts!',
+    )
+    const tmpPluginDir = mkdtempSync(join(tmpdir(), 'dsb-zcode-mask-'))
+    const prevFlag = process.env.DSBOT_ZCODE_HEADLESS_NO_DESKTOP_PLUGINS
+    try {
+      const fakePluginsFile = join(tmpPluginDir, '.zcode', 'cli', 'plugins', 'installed_plugins.json')
+      fsMod.mkdirSync(join(tmpPluginDir, '.zcode', 'cli', 'plugins'), { recursive: true })
+      const diskRaw = JSON.stringify({ version: 1, plugins: [{ id: 'pdf@zcode-plugins-official', name: 'pdf' }] })
+      writeFileSync(fakePluginsFile, diskRaw)
+      process.env.DSBOT_ZCODE_HEADLESS_NO_DESKTOP_PLUGINS = '1'
+      await import(`${guardPath.href}?t=${Date.now()}`)
+      const maskedSync = JSON.parse(fsMod.readFileSync(fakePluginsFile, 'utf8'))
+      const maskedAsync = JSON.parse(await fspMod.readFile(fakePluginsFile, 'utf8'))
+      assert.deepEqual(maskedSync.plugins, [])
+      assert.deepEqual(maskedAsync.plugins, [])
+    } finally {
+      if (prevFlag === undefined) delete process.env.DSBOT_ZCODE_HEADLESS_NO_DESKTOP_PLUGINS
+      else process.env.DSBOT_ZCODE_HEADLESS_NO_DESKTOP_PLUGINS = prevFlag
+      rmSync(tmpPluginDir, { recursive: true, force: true })
+    }
+  }
+})

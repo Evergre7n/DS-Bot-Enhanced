@@ -2,6 +2,7 @@
 // Models. Every Bot runs on one model of its own, fixed when it is created and changed
 // only in its settings or by a Main Bot. The team's first Main Bot has none until the
 // user picks one in its chat. The Session keeps the selection durably.
+import { randomUUID } from 'node:crypto'
 import { BlockAssembler, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import { normalize, splitRef } from './text.js'
 import { serviceOf } from './services.js'
@@ -130,8 +131,99 @@ export async function assembleLlmStream(ctx, options, { signal, backoff, random 
   }
 }
 
+export async function* normalizeToolCallStream(stream) {
+  const idsByIndex = new Map()
+  const namesByIndex = new Map()
+  const usedIds = new Set()
+  const allocId = (index) => {
+    let candidate
+    do {
+      candidate = `synth_toolu_${randomUUID().replace(/-/g, '').slice(0, 20)}_${index}`
+    } while (usedIds.has(candidate))
+    usedIds.add(candidate)
+    return candidate
+  }
+
+  for await (const chunk of stream) {
+    if (!chunk || typeof chunk !== 'object') {
+      yield chunk
+      continue
+    }
+    if (chunk.type === 'block-start' && chunk.blockType === 'tool-call') {
+      idsByIndex.delete(chunk.index)
+      namesByIndex.delete(chunk.index)
+      yield chunk
+      continue
+    }
+    if (chunk.type === 'tool-call-delta') {
+      const idx = chunk.index ?? 0
+      const rawId = typeof chunk.id === 'string' && chunk.id.trim() !== '' ? chunk.id : undefined
+      if (rawId !== undefined && !idsByIndex.has(idx) && !usedIds.has(rawId)) {
+        usedIds.add(rawId)
+        idsByIndex.set(idx, rawId)
+      }
+      let safeId = idsByIndex.get(idx)
+      if (safeId === undefined) {
+        safeId = allocId(idx)
+        idsByIndex.set(idx, safeId)
+      }
+      const rawName = typeof chunk.name === 'string' && chunk.name.trim() !== '' ? chunk.name : undefined
+      if (rawName !== undefined && !namesByIndex.has(idx)) {
+        namesByIndex.set(idx, rawName)
+      }
+      const normalized = {
+        ...chunk,
+        id: safeId,
+      }
+      if (rawName !== undefined) normalized.name = rawName
+      else delete normalized.name
+      yield normalized
+      continue
+    }
+    if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') {
+      const idx = chunk.index ?? 0
+      const blockId = typeof chunk.block.id === 'string' && chunk.block.id.trim() !== '' ? chunk.block.id : undefined
+      if (blockId !== undefined && !idsByIndex.has(idx) && !usedIds.has(blockId)) {
+        usedIds.add(blockId)
+        idsByIndex.set(idx, blockId)
+      }
+      let safeId = idsByIndex.get(idx)
+      if (safeId === undefined) {
+        safeId = allocId(idx)
+        idsByIndex.set(idx, safeId)
+      }
+      const rawBlockName = typeof chunk.block.name === 'string' && chunk.block.name.trim() !== '' ? chunk.block.name : undefined
+      const safeName = namesByIndex.get(idx) ?? rawBlockName ?? '__missing_tool_name__'
+      if (!namesByIndex.has(idx)) {
+        namesByIndex.set(idx, safeName)
+        yield {
+          type: 'tool-call-delta',
+          index: idx,
+          id: safeId,
+          name: safeName,
+          argumentsDelta: '',
+        }
+      }
+      yield {
+        ...chunk,
+        block: {
+          ...chunk.block,
+          id: safeId,
+          name: safeName,
+        },
+      }
+      continue
+    }
+    yield chunk
+  }
+}
+
 export function install(rt) {
   const { ctx, state } = rt
+
+  // Guard every model stream against OpenAI-compatible SSE converters emitting empty tool_call `id: ""` or omitted `name`:
+  // prevents `dsh-llm` BlockAssembler from overwriting/retaining `id: ""` and poisoning V4 session persistence at `tool/result`.
+  ctx.on?.('llm/stream', (_options, next) => normalizeToolCallStream(next()))
 
   const malformedRetries = new WeakMap()
   const rateLimitRetries = new WeakMap()

@@ -1,8 +1,10 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Bridges an ACP agent's or MCP client's stdio MCP transport to DS Bot's loopback
 // Streamable HTTP MCP server (and on Windows, optional per-session current-user named
 // pipes). Keep zero relative imports so packaged builds can copy this single file out
 // of app.asar for native CLIs, while `bin/ds-bot-mcp.mjs` can import it directly.
 import { request as httpRequest } from 'node:http'
+import { existsSync } from 'node:fs'
 import { Readable } from 'node:stream'
 import { createHash } from 'node:crypto'
 import { userInfo } from 'node:os'
@@ -37,7 +39,28 @@ if (pipe !== undefined) {
 let sessionId
 let transport = pipe === undefined ? 'tcp' : 'pipe'
 let controlRecovered = false
+let lastActivityAt = Date.now()
+let deadPipeChecks = 0
 const inFlight = new Set()
+
+// Prevent orphan `mcp-stdio` zombie accumulation under long-lived CLI daemons (e.g. `agy.exe`)
+// that never close child stdin after DS Bot tears down a turn's LoopbackMcp named pipe:
+// once idle with 0 in-flight requests and the session's named pipe no longer exists twice in a row, exit cleanly.
+if (pipe !== undefined && process.platform === 'win32') {
+  const orphanWatch = setInterval(() => {
+    if (inFlight.size > 0 || Date.now() - lastActivityAt < 30_000) {
+      deadPipeChecks = 0
+      return
+    }
+    if (!existsSync(pipe)) {
+      deadPipeChecks += 1
+      if (deadPipeChecks >= 2) process.exit(0)
+    } else {
+      deadPipeChecks = 0
+    }
+  }, 25_000)
+  orphanWatch.unref?.()
+}
 
 const send = (message) => {
   process.stdout.write(`${JSON.stringify(message)}\n`)
@@ -234,7 +257,11 @@ async function forward(raw) {
 function enqueueLine(line) {
   const trimmed = line.trim()
   if (trimmed === '') return
-  const task = forward(trimmed).finally(() => inFlight.delete(task))
+  lastActivityAt = Date.now()
+  const task = forward(trimmed).finally(() => {
+    lastActivityAt = Date.now()
+    inFlight.delete(task)
+  })
   inFlight.add(task)
 }
 

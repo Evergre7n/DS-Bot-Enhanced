@@ -18,18 +18,18 @@
 
 - **第三方 OpenAI / Anthropic 兼容推理路由**：
   - 修复未声明静态 `reasoning.efforts` 的推理模型在分段交接（`parts.js`）与上下文管家决策（`steward.js`）中默认深度思考耗尽 `8,192` 输出上限导致截断的缺陷；交接上限提升至 `16,384` tokens（输入预算按 `480k` 字符安全截断）并默认请求 `low` 思考强度，遇不支持该参数的非思考模型自动剥离参数无感回退；支持末次截断完整章节抢救与双通道 JSON 决策提取。
-  - 修复长程多步工具回合偶遇网关瞬态报错（`PI_AI_ERROR` 上游超时、`502/503/504`、`ECONNRESET`）直接中断整轮任务的问题，新增最多 `3` 次指数退避（`5s → 12s → 25s`）原步自救重试；针对瞬态 `429`（`RATE_LIMIT` / 无可用健康节点）新增路线级 `15s → 30s → 60s` 冷却重试。
+  - 修复长程多步工具回合偶遇网关瞬态报错（`PI_AI_ERROR` 上游超时、`502/503/504`、`ECONNRESET`）直接中断整轮任务的问题，新增最多 `3` 次指数退避（`5s → 12s → 25s`）原步自救重试；针对瞬态 `429`（`RATE_LIMIT` / 无可用健康节点）新增路线级 `15s → 30s → 60s` 冷却重试；新增全局 `normalizeToolCallStream` 归一化守卫，防止 OpenAI SSE 转换器漏发首帧或发送空 `id: ""` 冲掉工具调用 ID 引发 V4 落盘 `SessionFormatError` 毒丸死锁。
 - **Antigravity CLI 原生 ACP 后端（`local-antigravity`）**：
   - 新增双账号槽位（Slot A / Slot B）Windows DPAPI 加密存储、一键热切换与 `429 RESOURCE_EXHAUSTED` 自动序列化故障转移（空闲进程即时轮转、在途繁忙进程待回合结案后平滑退役，跨账号无缝桥接会话，OAuth 令牌刷新保持身份 ID 稳定）。
   - 修复确定性会话（`deterministicKey`）闲置关闭重开时重复拉取 MCP 工具目录导致超时的缺陷，支持安全复用已验证目录缓存；按唯一 `live.contextKey` 隔离 Windows 确定性命名管道并在残留句柄碰撞（`EADDRINUSE`）时自动无感降级为随机管道；修复 `gemini-4-hydrogen` 在多步工具回合运行中途改名/改资料触发 `NATIVE_CONTINUATION_UNVERIFIED` 断流的问题（暂缓至 `idle` 首步送达）；修复 `danger-full-access` 下 `accept-edits` 映射与按席位隔离/共享工作目录逻辑。
 - **Cursor CLI 原生 ACP 后端（`local-cursor-cli`）**：
   - 修复回合中途流式连接重置（`RetriableError: [aborted/canceled/unavailable]` / `ECONNRESET`）导致的半截断流故障，校验已结案工具状态后自动注入恢复提示续传，双重失败不落残缺回复；临时偏好目录完整保留 `authInfo` 与模型缓存并软链共享 `acp-sessions`。
 - **ZCode CLI 原生 ACP 后端（`nativeZcode`）**：
-  - 放宽 Windows 模型切换与思考档位协商超时至 `90 s` 并支持瞬态超时重试；当前思考档位已匹配时幂等跳过冗余 `setOption`；提供可选无头桥接器，支持仅在内存态屏蔽重型桌面 LSP 插件而不改动磁盘原 `config.json`。
+  - 放宽 Windows 模型切换与思考档位协商超时至 `90 s` 并支持瞬态超时重试；当前思考档位已匹配时幂等跳过冗余 `setOption`；提供可选无头桥接器，在内存态同时屏蔽 `config.json` 与 `installed_plugins.json` 重型桌面插件而不改动磁盘原文件，消除数十个冗余插件子进程与 `conhost.exe` 对 Windows 桌面堆的消耗。
 - **MiniMax Code CLI 原生 ACP 后端（`nativeMiniMax`）**：
   - 穿透通用 `ACP_UPSTREAM_ERROR` 壳码精准识别套餐额度触顶（`2056`）并归入 `LOCAL_AGENT_QUOTA` 立即挂起止损，消除多轮无效紧循环重试；补齐受管单选问卷表单回读校验。
 - **Loopback MCP、连接器与跨后端重启续接**：
-  - 放宽慢冷启动下 Loopback MCP 工具目录等待窗口；`replaceFile` 与门闩快照读取支持 Windows `EPERM` / `EBUSY` 并发文件锁退避重试；宿主重启后自动分层并行认领恢复未结案回合（`resumeAll`）；外部 MCP 连接器握手超时按 `15–60` 分钟指数退避并优先挂载本地 stdio 连接器。
+  - 放宽慢冷启动下 Loopback MCP 工具目录等待窗口，并为 `mcp-stdio.js` 增加空闲死管道自检退出以防止常驻守护进程下累积孤儿桥进程；`replaceFile` 与门闩快照读取支持 Windows `EPERM` / `EBUSY` 并发文件锁退避重试；宿主重启后自动分层并行认领恢复未结案回合（`resumeAll`）；外部 MCP 连接器握手超时按 `15–60` 分钟指数退避并优先挂载本地 stdio 连接器。
 
 ### 二、多主帅调度与同事消息防串台修复
 
