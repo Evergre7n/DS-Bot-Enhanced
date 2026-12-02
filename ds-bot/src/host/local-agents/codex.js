@@ -1,12 +1,135 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // The Codex app-server engine: `codex app-server --listen stdio://`, one
 // JSON-RPC process per route that multiplexes threads. DS Bot Sessions map to
 // threads; turns stream item notifications back.
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import { existsSync, readdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
+import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { cleanEnv, findEngineExecutable, spawnAgent } from './discover.js'
+
+const EFFORT_LABELS = Object.freeze({
+  off: 'Off',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra high',
+  max: 'Max',
+  ultra: 'Ultra',
+})
+
+const LOOPBACK_NO_PROXY = ['127.0.0.1', 'localhost', '::1']
+
+function mergeNoProxy(existing) {
+  const items = String(existing ?? '').split(',').map(s => s.trim()).filter(Boolean)
+  const lower = new Set(items.map(s => s.toLowerCase()))
+  for (const host of LOOPBACK_NO_PROXY) {
+    if (!lower.has(host.toLowerCase())) items.push(host)
+  }
+  return items.join(',')
+}
+
+let cachedSystemProxyAt = 0
+let cachedSystemProxyUrl
+
+function probeTcpPort(host, port, timeoutMs = 150) {
+  return new Promise((resolvePort) => {
+    const socket = createConnection({ host, port })
+    let settled = false
+    const done = (ok) => {
+      if (settled) return
+      settled = true
+      try { socket.destroy() } catch {}
+      resolvePort(ok)
+    }
+    socket.setTimeout(timeoutMs)
+    socket.once('connect', () => done(true))
+    socket.once('timeout', () => done(false))
+    socket.once('error', () => done(false))
+  })
+}
+
+async function resolveCodexProxyEnv(baseEnv) {
+  const env = { ...baseEnv }
+  const noProxyVal = mergeNoProxy(env.NO_PROXY ?? env.no_proxy)
+  env.NO_PROXY = noProxyVal
+  delete env.no_proxy
+  const hasExplicit = Boolean(env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy)
+  if (hasExplicit || process.platform !== 'win32') return env
+
+  if (Date.now() - cachedSystemProxyAt >= 60_000) {
+    cachedSystemProxyAt = Date.now()
+    let candidate
+    try {
+      const regOut = execFileSync(
+        'reg.exe',
+        ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', '/v', 'ProxyServer'],
+        { encoding: 'utf8', timeout: 1_500, windowsHide: true },
+      )
+      const match = /ProxyServer\s+REG_SZ\s+(\S+)/i.exec(regOut)
+      if (match?.[1]) {
+        const raw = match[1].trim().split(';')[0]
+        const addr = raw.includes('=') ? raw.split('=').pop() : raw
+        candidate = /^https?:\/\//i.test(addr) ? addr : `http://${addr}`
+      }
+    } catch {}
+    const candidates = [...new Set([candidate, 'http://127.0.0.1:7890'].filter(Boolean))]
+    cachedSystemProxyUrl = undefined
+    for (const urlText of candidates) {
+      try {
+        const parsed = new URL(urlText)
+        const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80))
+        if (parsed.hostname && port > 0 && await probeTcpPort(parsed.hostname, port)) {
+          cachedSystemProxyUrl = urlText
+          break
+        }
+      } catch {}
+    }
+  }
+  if (cachedSystemProxyUrl) {
+    env.HTTPS_PROXY = cachedSystemProxyUrl
+    env.HTTP_PROXY = cachedSystemProxyUrl
+  }
+  return env
+}
+
+function resolveWindowsVendorCodex(binPath, args, env) {
+  if (process.platform !== 'win32' || typeof binPath !== 'string') return { bin: binPath, args, env, nativeVendor: false }
+  const norm = binPath.replace(/\//g, '\\')
+  if (!/\\codex(?:\.cmd|\.bat|\.js)$/i.test(norm)) return { bin: binPath, args, env, nativeVendor: false }
+  const dir = dirname(norm)
+  const archCandidates = process.arch === 'arm64'
+    ? [
+        join(dir, 'node_modules', '@openai', 'codex', 'node_modules', '@openai', 'codex-win32-arm64', 'vendor', 'aarch64-pc-windows-msvc', 'bin', 'codex.exe'),
+        join(dir, '..', 'node_modules', '@openai', 'codex-win32-arm64', 'vendor', 'aarch64-pc-windows-msvc', 'bin', 'codex.exe'),
+      ]
+    : [
+        join(dir, 'node_modules', '@openai', 'codex', 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe'),
+        join(dir, '..', 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe'),
+      ]
+  const vendorExe = archCandidates.find(candidate => existsSync(candidate))
+  if (!vendorExe) return { bin: binPath, args, env, nativeVendor: false }
+
+  const nextArgs = [...args]
+  const nextEnv = { ...env }
+  try {
+    const winApps = 'C:\\Program Files\\WindowsApps'
+    if (existsSync(winApps)) {
+      const hasCodexPkg = readdirSync(winApps).some(name => /^OpenAI\.Codex_/i.test(name))
+      if (hasCodexPkg) {
+        if (!nextArgs.some(arg => /windows_sandbox_service/.test(String(arg)))) {
+          nextArgs.push('-c', 'features.windows_sandbox_service=true')
+        }
+        nextEnv.CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY ??= 'OpenAI.Codex_2p2nqsd0c76g0'
+      }
+    }
+  } catch {}
+  return { bin: resolve(vendorExe), args: nextArgs, env: nextEnv, nativeVendor: true }
+}
 
 // The name the loopback MCP server is registered under in each thread's config.
 const MCP_SERVER = 'dsbot'
@@ -145,14 +268,42 @@ export class CodexEngine {
   }
 
   async startConnection() {
-    const bin = findEngineExecutable(this.engine, name => this.findExecutable(name))
-    if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
-    this.bin = bin
-    const child = spawnAgent(bin, this.engine.args ?? [], {
-      env: cleanEnv(this.engine.env ?? {}),
-      stdio: ['pipe', 'pipe', 'inherit'],
+    const rawBin = findEngineExecutable(this.engine, name => this.findExecutable(name))
+    if (rawBin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
+    this.bin = rawBin
+    const baseEnv = await resolveCodexProxyEnv(cleanEnv(this.engine.env ?? {}))
+    const resolved = resolveWindowsVendorCodex(rawBin, this.engine.args ?? [], baseEnv)
+    const child = spawnAgent(resolved.bin, resolved.args, {
+      env: resolved.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      directSpawn: true,
     })
+    if (child.stderr) {
+      let errBuf = ''
+      let skipDeprecatedDetail = false
+      child.stderr.setEncoding('utf8')
+      child.stderr.on('data', (chunk) => {
+        errBuf += chunk
+        let nl
+        while ((nl = errBuf.indexOf('\n')) !== -1) {
+          const line = errBuf.slice(0, nl)
+          errBuf = errBuf.slice(nl + 1)
+          const plain = line.replace(/\x1b\[[0-9;]*m/g, '').trim()
+          if (/Codex is ignoring \d+ unrecognized configuration setting/i.test(plain)) {
+            skipDeprecatedDetail = true
+            continue
+          }
+          if (skipDeprecatedDetail && /always_allowed_app_ids` is ignored/i.test(plain)) {
+            skipDeprecatedDetail = false
+            continue
+          }
+          skipDeprecatedDetail = false
+          if (plain !== '') process.stderr.write(`${line}\n`)
+        }
+      })
+      child.stderr.on('error', () => {})
+    }
     let ended = false
     let stopping = false
     let stopPromise
@@ -478,39 +629,118 @@ export class CodexEngine {
     return Promise.reject({ code: -32601, message: `method not found: ${method}` })
   }
 
+  async readServerModelCatalog(peer) {
+    if (this.cachedCatalog && this.cachedCatalog.peer === peer && Date.now() - this.cachedCatalog.at < 60_000) {
+      return this.cachedCatalog
+    }
+    let entries
+    try {
+      const reply = await peer.request('model/list', { includeHidden: true, limit: 100 }, { timeout: 15_000 })
+      entries = reply?.data ?? reply?.models ?? []
+    } catch {
+      try {
+        const reply = await peer.request('model/list', {}, { timeout: 15_000 })
+        entries = reply?.data ?? reply?.models ?? []
+      } catch {
+        return undefined
+      }
+    }
+    if (!Array.isArray(entries) || entries.length === 0) return undefined
+    const byId = new Map()
+    let defaultModelId
+    for (const entry of entries) {
+      const id = String(entry.id ?? entry.model ?? '').trim()
+      if (!id) continue
+      const efforts = (entry.supportedReasoningEfforts ?? [])
+        .map(opt => String(opt?.reasoningEffort ?? opt ?? '').trim())
+        .filter(Boolean)
+      const defaultEffort = typeof entry.defaultReasoningEffort === 'string' && entry.defaultReasoningEffort
+        ? entry.defaultReasoningEffort
+        : undefined
+      byId.set(id, { id, hidden: entry.hidden === true, isDefault: entry.isDefault === true, efforts: new Set(efforts), defaultEffort })
+      if (defaultModelId === undefined && entry.isDefault === true && entry.hidden !== true) defaultModelId = id
+    }
+    if (defaultModelId === undefined) {
+      defaultModelId = [...byId.values()].find(item => !item.hidden)?.id ?? [...byId.keys()][0]
+    }
+    const snapshot = { peer, at: Date.now(), byId, defaultModelId }
+    this.cachedCatalog = snapshot
+    return snapshot
+  }
+
+  async resolveEffectiveModel(peer, requestedModel, cwd) {
+    if (requestedModel && requestedModel !== 'default') return requestedModel
+    try {
+      const cfgReply = await peer.request('config/read', cwd ? { cwd } : {}, { timeout: 8_000 })
+      const cfgModel = cfgReply?.config?.model
+      if (typeof cfgModel !== 'string' || cfgModel.trim() === '') return undefined
+      const catalog = await this.readServerModelCatalog(peer)
+      if (!catalog || catalog.byId.size === 0 || catalog.byId.has(cfgModel)) return undefined
+      return catalog.defaultModelId
+    } catch {
+      return undefined
+    }
+  }
+
+  async resolveCompatibleEffort(peer, thread, requestedEffort, cwd) {
+    if (requestedEffort !== undefined) return requestedEffort
+    const modelId = thread?.resolvedModel
+    if (!modelId) return undefined
+    try {
+      const cfgReply = await peer.request('config/read', cwd ? { cwd } : {}, { timeout: 8_000 })
+      const cfgEffort = cfgReply?.config?.model_reasoning_effort
+      if (typeof cfgEffort !== 'string' || cfgEffort.trim() === '') return undefined
+      const catalog = await this.readServerModelCatalog(peer)
+      const info = catalog?.byId.get(modelId)
+      if (!info || info.efforts.size === 0 || info.efforts.has(cfgEffort)) return undefined
+      return info.defaultEffort ?? [...info.efforts][0]
+    } catch {
+      return undefined
+    }
+  }
+
   async open(dshSessionId, { cwd, mcp, resumeId, mode, permission, instructions, model, ephemeral }) {
     const peer = await this.ensure()
-    const projectStop = await this.engine.nativeProjectBinding?.verifyNative(peer)
-    const thread = this.threadFor(dshSessionId)
-    thread.projectStop = projectStop
-    thread.peer = peer
-    thread.cwd = cwd
-    if (resumeId !== undefined) thread.threadId = resumeId
-    const effectivePermission = permission ?? (mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' ? 'never' : 'on-request' } : undefined)
-    validateCodexPermission(effectivePermission)
-    const params = {
-      cwd,
-      ...(model && model !== 'default' ? { model } : {}),
-      sandbox: effectivePermission.sandbox,
-      approvalPolicy: effectivePermission.approvalPolicy,
-      ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { required: true, url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
-    }
-    if (thread.threadId !== undefined) {
-      await peer.request('thread/unsubscribe', { threadId: thread.threadId }, { timeout: 30_000 })
-      const reply = await peer.request('thread/resume', { threadId: thread.threadId, ...params }, { timeout: 30_000 })
-      thread.threadId = reply?.thread?.id ?? thread.threadId
+    try {
+      const projectStop = await this.engine.nativeProjectBinding?.verifyNative(peer)
+      const thread = this.threadFor(dshSessionId)
+      thread.projectStop = projectStop
+      thread.peer = peer
+      thread.cwd = cwd
+      if (resumeId !== undefined) thread.threadId = resumeId
+      const effectivePermission = permission ?? (mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' ? 'never' : 'on-request' } : undefined)
+      validateCodexPermission(effectivePermission)
+      const effectiveModel = await this.resolveEffectiveModel(peer, model, cwd)
+      const params = {
+        cwd,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        sandbox: effectivePermission.sandbox,
+        approvalPolicy: effectivePermission.approvalPolicy,
+        ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { required: true, url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
+      }
+      if (thread.threadId !== undefined) {
+        await peer.request('thread/unsubscribe', { threadId: thread.threadId }, { timeout: 30_000 }).catch(() => {})
+        const reply = await peer.request('thread/resume', { threadId: thread.threadId, ...params }, { timeout: 30_000 })
+        thread.threadId = reply?.thread?.id ?? thread.threadId
+        thread.resolvedModel = effectiveModel ?? reply?.model ?? reply?.thread?.model
+        rememberNativePermission(thread, reply, effectivePermission)
+        return thread
+      }
+      const reply = await peer.request('thread/start', {
+        ...params,
+        ...(instructions ? { developerInstructions: instructions } : {}),
+        ...(ephemeral ? { ephemeral: true } : {}),
+      }, { timeout: 60_000 })
+      thread.threadId = reply?.thread?.id ?? reply?.threadId
+      thread.resolvedModel = effectiveModel ?? reply?.model ?? reply?.thread?.model
       rememberNativePermission(thread, reply, effectivePermission)
+      if (!thread.threadId) throw new Error('thread/start returned no thread id')
       return thread
+    } catch (error) {
+      const anyBoundAlive = [...this.threads.values()].some(entry => !entry.dead && entry.threadId !== undefined)
+      if (!anyBoundAlive) await this.close().catch(() => {})
+      throw error
     }
-    const reply = await peer.request('thread/start', {
-      ...params,
-      ...(instructions ? { developerInstructions: instructions } : {}),
-      ...(ephemeral ? { ephemeral: true } : {}),
-    }, { timeout: 60_000 })
-    thread.threadId = reply?.thread?.id ?? reply?.threadId
-    rememberNativePermission(thread, reply, effectivePermission)
-    if (!thread.threadId) throw new Error('thread/start returned no thread id')
-    return thread
   }
 
   // 注入原生 Responses developer message，不启动额外回合。
@@ -551,6 +781,7 @@ export class CodexEngine {
     thread.turnStatus = 'starting'
     const starting = (async () => {
       const sandboxPolicy = await sandboxForTurn(peer, thread, effectivePermission, effectiveCwd)
+      const effectiveEffort = await this.resolveCompatibleEffort(peer, thread, effort, effectiveCwd)
       if (signal?.aborted) throw signal.reason ?? new Error('aborted')
       if (thread.cancelRequested) throw new Error('Codex turn was cancelled before start')
       if (thread.dead || thread.peer !== peer) throw new Error('Codex thread connection is closed')
@@ -560,7 +791,7 @@ export class CodexEngine {
         sandboxPolicy,
         ...(recovery ? { ...recovery, turnTrigger: 'dsbot-native-recovery', environments: [] } : {}),
         approvalPolicy: effectivePermission.approvalPolicy,
-        ...(effort === undefined ? {} : { effort }),
+        ...(effectiveEffort === undefined ? {} : { effort: effectiveEffort }),
       }, { timeout: 60_000 })
       const startedId = reply?.turn?.id ?? reply?.id
       if (startedId) {
@@ -822,13 +1053,25 @@ export class CodexEngine {
         id: String(entry.id ?? entry.model),
         name: String(entry.displayName ?? entry.name ?? entry.id ?? entry.model),
       }
-      const efforts = (entry.supportedReasoningEfforts ?? []).map(option => ({
-        id: String(option.reasoningEffort ?? option),
-        name: String(option.reasoningEffort ?? option),
-        ...(option.description ? { description: String(option.description) } : {}),
-      }))
+      const efforts = (entry.supportedReasoningEfforts ?? []).map((option) => {
+        const effortId = String(option.reasoningEffort ?? option)
+        return {
+          id: effortId,
+          name: EFFORT_LABELS[effortId] ?? effortId,
+          ...(option.description ? { description: String(option.description) } : {}),
+        }
+      })
       if (efforts.length === 0) return model
-      return { ...model, reasoning: { efforts } }
+      const defaultEffort = typeof entry.defaultReasoningEffort === 'string' && entry.defaultReasoningEffort
+        ? entry.defaultReasoningEffort
+        : undefined
+      return {
+        ...model,
+        reasoning: {
+          efforts,
+          ...(defaultEffort ? { defaultEffort } : {}),
+        },
+      }
     })
   }
 

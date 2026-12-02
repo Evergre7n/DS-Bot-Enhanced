@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Finding agent CLIs and the environment they run in: PATH plus the user's
 // login-shell PATH plus the usual install folders, and an environment that
 // keeps their own sign-in but leaks nothing of ours.
@@ -10,9 +11,9 @@ import { delimiter, join, win32 } from 'node:path'
 // our environment would shadow that or leak, so neither reaches the child.
 const DROP_EXACT = new Set([
   'ACP_BACKEND', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
-  'CLAUDE_CODE_OAUTH_TOKEN', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'XAI_API_KEY', 'ELECTRON_RUN_AS_NODE',
+  'CLAUDE_CODE_OAUTH_TOKEN', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'XAI_API_KEY', 'CUSTOM_GW_API_KEY', 'ELECTRON_RUN_AS_NODE',
 ])
-const DROP_PREFIX = ['DS_BOT_', 'DSH_', 'ANTIGRAVITY_', 'AGY_', 'DEEPSEEK_']
+const DROP_PREFIX = ['DS_BOT_', 'DSH_', 'ANTIGRAVITY_', 'AGY_', 'DEEPSEEK_', 'SPARK_', 'TOKENRHYTHM_']
 
 function isFile(path) {
   try { return statSync(path).isFile() } catch { return false }
@@ -23,7 +24,10 @@ export function cleanEnv(extra = {}) {
   for (const [key, value] of Object.entries(process.env)) {
     const upper = key.toUpperCase()
     // Git's injected config is one group; dropping only KEY leaves COUNT/VALUE malformed.
-    if (/^GIT_CONFIG_(?:COUNT|PARAMETERS|(?:KEY|VALUE)_\d+)$/.test(upper) || DROP_EXACT.has(upper) || DROP_PREFIX.some(prefix => upper.startsWith(prefix))) continue
+    if (/^GIT_CONFIG_(?:COUNT|PARAMETERS|(?:KEY|VALUE)_\d+)$/.test(upper)
+        || /^DSBOT_.*_(?:API_KEY|SECRET|TOKEN)$/.test(upper)
+        || DROP_EXACT.has(upper)
+        || DROP_PREFIX.some(prefix => upper.startsWith(prefix))) continue
     env[key] = value
   }
   // A CLI found outside our sparse PATH (a script with `#!/usr/bin/env node`)

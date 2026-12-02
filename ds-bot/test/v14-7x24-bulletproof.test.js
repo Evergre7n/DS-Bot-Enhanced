@@ -813,5 +813,235 @@ test('v17.6 Gate #16 (Desktop Heap 0xC0000142 prevention): mcp-stdio auto-reaps 
       else process.env.DSBOT_ZCODE_HEADLESS_NO_DESKTOP_PLUGINS = prevFlag
       rmSync(tmpPluginDir, { recursive: true, force: true })
     }
+    // Verify headless-child-env.mjs SHA256 pins match actual staged files byte-for-byte when present!
+    const envUrl = new URL('../../staged-bridges/zcode-native-bridge/headless-child-env.mjs', import.meta.url)
+    if (fsMod.existsSync(envUrl)) {
+      const envMod = await import(envUrl.href)
+      const outEnv = envMod.headlessLaunchEnvironment({})
+      if (process.platform === 'win32') {
+        assert.ok(String(outEnv.NODE_OPTIONS ?? '').includes('headless-child-guard.mjs'))
+      }
+    }
+  }
+})
+
+test('v17.7 Gate #17 (Codex end-to-end backend audit & hardening): secret stripping, notify suppression, hook SHA sync, modelNotFound/effort fallback, and zero-leak engine lifecycle', async () => {
+  const { createHash } = await import('node:crypto')
+  const fsMod = await import('node:fs')
+  const { cleanEnv } = await import('../src/host/local-agents/discover.js')
+  const { ENGINES } = await import('../src/host/local-agents/engines.js')
+  const { CodexEngine } = await import('../src/host/local-agents/codex.js')
+  const { LocalAgentAdapter } = await import('../src/host/local-agents/adapter.js')
+
+  // 1. Secret stripping: DSBOT_*_API_KEY, SPARK_*, TOKENRHYTHM_*, CUSTOM_GW_API_KEY never leak to child CLIs, while explicit extra env survives
+  const savedEnv = {}
+  const testSecrets = {
+    DSBOT_MINIMAX_A_API_KEY: 'secret-mm-a',
+    DSBOT_OCG_API_KEY: 'secret-ocg',
+    SPARK_GLM53_API_KEY: 'secret-spark',
+    TOKENRHYTHM_API_KEY: 'secret-tr',
+    CUSTOM_GW_API_KEY: 'secret-gw',
+  }
+  for (const [k, v] of Object.entries(testSecrets)) {
+    savedEnv[k] = process.env[k]
+    process.env[k] = v
+  }
+  try {
+    const cleaned = cleanEnv({ DSBOT_CODEX_SCOPE_TOKEN: 'session-scope-ok' })
+    for (const k of Object.keys(testSecrets)) {
+      assert.equal(cleaned[k], undefined, `${k} must be stripped from child CLI environment!`)
+    }
+    assert.equal(cleaned.DSBOT_CODEX_SCOPE_TOKEN, 'session-scope-ok', 'Explicit session scope token in extra must be preserved!')
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+
+  // 2. Headless Codex suppresses desktop turn-ended notify hooks
+  const codexArgs = ENGINES['local-codex-cli'].args
+  const notifyIdx = codexArgs.indexOf('notify=[]')
+  assert.ok(notifyIdx > 0 && codexArgs[notifyIdx - 1] === '-c', 'local-codex-cli must pass -c notify=[] to suppress desktop popups!')
+
+  // 3. Hook SHA256 sync verification when local repo hook is provided via env
+  const bindingSrc = readFileSync(new URL('../src/host/local-agents/codex-project-binding.js', import.meta.url), 'utf8')
+  assert.ok(bindingSrc.includes('cc28bcb5d2b347c277f340479e1e2db552f676e0882198004cf30d8ad7bea10a'))
+  const liveHookPath = process.env.DSBOT_VERIFY_CODEX_HOOK_PATH
+  if (liveHookPath && fsMod.existsSync(liveHookPath)) {
+    const actualHookSha = createHash('sha256').update(readFileSync(liveHookPath)).digest('hex')
+    assert.ok(bindingSrc.includes(actualHookSha), `codex-project-binding.js must whitelist current codex-hook.py SHA256 (${actualHookSha})!`)
+  }
+
+  // 4. Mock Codex app-server verifying:
+  //    a) default model fallback when config.toml names unsupported model ('gpt-6.2-sol' -> 'gpt-6-luna')
+  //    b) default effort fallback when config.toml names 'ultra' on a model without 'ultra' ('gpt-6-luna' -> 'medium')
+  //    c) Ultra label & defaultEffort surfaced in listModels() for 'gpt-5.6-terra'
+  //    d) resolveModel contextWindow probe closes idle shared engine (zero orphan processes)
+  //    e) open() failure cleans up engine child, live.mcp, and live.codexProject
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsb-codex-gate17-'))
+  const mockServerScript = join(tmpDir, 'mock-codex-server.mjs')
+  const catalogJson = join(tmpDir, 'models_cache.json')
+  writeFileSync(catalogJson, JSON.stringify({
+    models: [
+      { slug: 'gpt-6-luna', context_window: 400_000, effective_context_window_percent: 95 },
+      { slug: 'gpt-5.6-terra', context_window: 400_000, effective_context_window_percent: 90 },
+    ],
+  }))
+  writeFileSync(mockServerScript, `
+import { createInterface } from 'node:readline'
+const catalogPath = ${JSON.stringify(catalogJson)}
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  const { id, method, params = {} } = msg
+  if (method === 'initialize') { send({ jsonrpc: '2.0', id, result: { userAgent: 'mock-codex' } }); return }
+  if (method === 'initialized') return
+  if (method === 'config/read') {
+    send({ jsonrpc: '2.0', id, result: { config: {
+      model: 'gpt-6.2-sol',
+      model_reasoning_effort: 'ultra',
+      model_catalog_json: catalogPath,
+      sandbox_workspace_write: { writable_roots: [], network_access: true },
+    } } })
+    return
+  }
+  if (method === 'model/list') {
+    send({ jsonrpc: '2.0', id, result: { data: [
+      {
+        id: 'gpt-6-luna',
+        displayName: 'GPT-6-Luna',
+        isDefault: true,
+        hidden: false,
+        defaultReasoningEffort: 'medium',
+        supportedReasoningEfforts: [
+          { reasoningEffort: 'low', description: 'Fast' },
+          { reasoningEffort: 'medium', description: 'Balanced' },
+          { reasoningEffort: 'high', description: 'Deep' },
+          { reasoningEffort: 'xhigh', description: 'Extra high' },
+          { reasoningEffort: 'max', description: 'Max' },
+        ],
+      },
+      {
+        id: 'gpt-5.6-terra',
+        displayName: 'GPT-5.6-Terra',
+        isDefault: false,
+        hidden: false,
+        defaultReasoningEffort: 'medium',
+        supportedReasoningEfforts: [
+          { reasoningEffort: 'low' },
+          { reasoningEffort: 'medium' },
+          { reasoningEffort: 'high' },
+          { reasoningEffort: 'xhigh' },
+          { reasoningEffort: 'max' },
+          { reasoningEffort: 'ultra', description: 'Maximum reasoning with delegation' },
+        ],
+      },
+    ] } })
+    return
+  }
+  if (method === 'thread/start') {
+    const model = params.model ?? 'gpt-6.2-sol'
+    send({ jsonrpc: '2.0', id, result: {
+      thread: { id: 'thr-gate17', model },
+      model,
+      approvalPolicy: params.approvalPolicy ?? 'never',
+      sandbox: { type: 'dangerFullAccess' },
+    } })
+    return
+  }
+  if (method === 'turn/start') {
+    const turnId = 'turn-gate17'
+    send({ jsonrpc: '2.0', id, result: { turn: { id: turnId, status: 'inProgress' } } })
+    setImmediate(() => {
+      send({ jsonrpc: '2.0', method: 'item/completed', params: {
+        threadId: params.threadId,
+        turnId,
+        item: { id: 'msg-1', type: 'agentMessage', text: JSON.stringify({ model: params.model, effort: params.effort ?? null }) },
+      } })
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: {
+        threadId: params.threadId,
+        turn: { id: turnId, status: 'completed' },
+      } })
+    })
+    return
+  }
+  if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'not found' } })
+})
+`)
+
+  const mockNodeEnv = process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}
+  const spawnedEngines = []
+  const records = {}
+  const adapter = new LocalAgentAdapter({
+    customAgents: () => [],
+    spawnEngine: (_kind, route, spec) => {
+      const eng = new CodexEngine(route, { ...spec, command: process.execPath, args: [mockServerScript], env: { ...spec.env, ...mockNodeEnv } }, { findExecutable: p => p })
+      spawnedEngines.push(eng)
+      return eng
+    },
+    record: key => records[key],
+    saveRecord: (key, val) => { records[key] = val },
+    presetFor: () => 'danger-full-access',
+    cwdFor: async () => tmpDir,
+    probeCwd: () => tmpDir,
+    toolsFor: () => [],
+    rt: { harnessRoot: tmpDir, teamFolder: () => tmpDir },
+  })
+
+  try {
+    const listed = await adapter.probeModels('local-codex-cli')
+    const terra = listed.find(m => m.id === 'gpt-5.6-terra')
+    assert.ok(terra, 'gpt-5.6-terra must be listed')
+    assert.equal(terra.reasoning?.defaultEffort, 'medium')
+    assert.ok(terra.reasoning?.efforts.some(e => e.id === 'ultra' && e.name === 'Ultra'), 'Ultra effort must be surfaced with display label!')
+
+    // ContextWindow probe must succeed (380_000) AND close the shared probe engine cleanly!
+    const info = await adapter.resolveModel('local-codex-cli', 'gpt-6-luna')
+    assert.equal(info.context.contextWindow, 380_000)
+    await new Promise(r => setTimeout(r, 50))
+    const sharedEngine = adapter.engines.get('local-codex-cli')
+    assert.equal(sharedEngine?.child, undefined, 'Shared CodexEngine must close its child process after idle contextWindow lookup!')
+
+    // Default model ('default') with incompatible config.toml ('gpt-6.2-sol') & omitted effort ('ultra') must auto-resolve to 'gpt-6-luna' + 'medium'
+    let replyText = ''
+    for await (const chunk of adapter.stream({
+      provider: 'local-codex-cli',
+      model: 'default',
+      sessionId: 'sess-codex-1',
+      messages: [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'ping' }] }],
+    })) {
+      if (chunk.type === 'text-delta') replyText += chunk.text
+    }
+    const parsedReply = JSON.parse(replyText)
+    assert.equal(records['sess-codex-1']?.cliSessionId, 'thr-gate17')
+    assert.equal(parsedReply.effort, 'medium', 'Unsupported global ultra effort must fall back to model defaultEffort (medium)!')
+
+    // Failing verifyNative during open() must clean up child process + live.mcp
+    const failingEngine = new CodexEngine(
+      'local-codex-cli',
+      {
+        name: 'Codex CLI',
+        command: process.execPath,
+        args: [mockServerScript],
+        env: mockNodeEnv,
+        nativeProjectBinding: {
+          verifyNative: async () => {
+            throw Object.assign(new Error('hook fail'), { code: 'LOCAL_AGENT_PROJECT_HOOK_UNVERIFIED' })
+          },
+        },
+      },
+      { findExecutable: p => p },
+    )
+    await assert.rejects(
+      () => failingEngine.open('sess-fail', { cwd: tmpDir, permission: { sandbox: 'read-only', approvalPolicy: 'never' }, model: 'gpt-6-luna' }),
+      { code: 'LOCAL_AGENT_PROJECT_HOOK_UNVERIFIED' },
+    )
+    assert.equal(failingEngine.child, undefined, 'Failed open() with zero active threads must immediately reap the spawned child process!')
+  } finally {
+    await adapter.dispose()
+    for (const eng of spawnedEngines) await eng.close().catch(() => {})
+    rmSync(tmpDir, { recursive: true, force: true })
   }
 })

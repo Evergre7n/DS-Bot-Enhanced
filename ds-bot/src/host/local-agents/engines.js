@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { minimaxSpec } from './native-project-registration.js'
 // The engines a local agent can run on. Each entry names its route, its display
 // name, how it starts, and which driver speaks its protocol: 'acp' (Agent
@@ -62,7 +63,7 @@ export const zcodeSpec = spec => /(?:^|[\\/])node(?:\.exe)?$/i.test(spec.command
 const CLIS = {
   'devin-cli': { name: 'Devin CLI', kind: 'acp', command: 'devin', args: ['acp'], version: ['--version'], signIn: 'devin auth login', signedIn: { args: ['auth', 'status'] } },
   'claude-code': { name: 'Claude Code', kind: 'claude', command: 'claude', args: [], version: ['--version'], signIn: 'claude auth login', signedIn: { args: ['auth', 'status'], jsonField: 'loggedIn', fallback: { file: ['.claude', '.credentials.json'] } } },
-  'codex-cli': { name: 'Codex CLI', kind: 'codex', command: 'codex', args: ['app-server', '--listen', 'stdio://', ...(process.platform === 'win32' ? ['-c', 'features.prefer_mxc=true'] : [])], version: ['--version'], signIn: 'codex login', signedIn: { args: ['login', 'status'] } },
+  'codex-cli': { name: 'Codex CLI', kind: 'codex', command: 'codex', args: ['app-server', '--listen', 'stdio://', '-c', 'notify=[]', ...(process.platform === 'win32' ? ['-c', 'features.prefer_mxc=true'] : [])], version: ['--version'], signIn: 'codex login', signedIn: { args: ['login', 'status'] } },
   'cursor-cli': { name: 'Cursor CLI', kind: 'acp', command: 'cursor-agent', args: ['acp'], version: ['--version'], signIn: 'cursor-agent login', signedIn: { args: ['status'] } },
   'copilot-cli': { name: 'GitHub Copilot', kind: 'acp', command: 'copilot', args: ['--acp'], version: ['--version'], signIn: 'copilot' },
   'gemini-cli': { name: 'Gemini CLI（个人登录不可用）', kind: 'acp', command: 'gemini', args: ['--acp'], version: ['--version'], signIn: 'gemini', signedIn: { file: ['.gemini', 'oauth_creds.json'] } },

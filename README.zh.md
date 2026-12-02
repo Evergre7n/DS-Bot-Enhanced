@@ -28,6 +28,8 @@
   - 放宽 Windows 模型切换与思考档位协商超时至 `90 s` 并支持瞬态超时重试；当前思考档位已匹配时幂等跳过冗余 `setOption`；提供可选无头桥接器，在内存态同时屏蔽 `config.json` 与 `installed_plugins.json` 重型桌面插件而不改动磁盘原文件，消除数十个冗余插件子进程与 `conhost.exe` 对 Windows 桌面堆的消耗。
 - **MiniMax Code CLI 原生 ACP 后端（`nativeMiniMax`）**：
   - 穿透通用 `ACP_UPSTREAM_ERROR` 壳码精准识别套餐额度触顶（`2056`）并归入 `LOCAL_AGENT_QUOTA` 立即挂起止损，消除多轮无效紧循环重试；补齐受管单选问卷表单回读校验。
+- **Codex CLI 原生 app-server 后端（`local-codex-cli`）**：
+  - 直连原生二进制并启用 `directSpawn` 与 Windows Sandbox Service 兼容，传入 `-c notify=[]` 抑制桌面回合结束通知弹窗；自动探测系统/本地代理并强制将回环地址纳入 `NO_PROXY` 以保证本地 `LoopbackMcp` 与门闩服务直连；当全局 `config.toml` 配置的模型或 `ultra` 思考档位与当前账号/模型目录不兼容时自动回退至服务端默认可用模型与 `defaultEffort`，补齐 `Ultra` 思考档位与默认档位元数据，并在探测与异常分支立即回收闲置子进程，同时剥离宿主供应商密钥环境变量防泄漏。
 - **Loopback MCP、连接器与跨后端重启续接**：
   - 放宽慢冷启动下 Loopback MCP 工具目录等待窗口，并为 `mcp-stdio.js` 增加空闲死管道自检退出以防止常驻守护进程下累积孤儿桥进程；`replaceFile` 与门闩快照读取支持 Windows `EPERM` / `EBUSY` 并发文件锁退避重试；宿主重启后自动分层并行认领恢复未结案回合（`resumeAll`）；外部 MCP 连接器握手超时按 `15–60` 分钟指数退避并优先挂载本地 stdio 连接器。
 

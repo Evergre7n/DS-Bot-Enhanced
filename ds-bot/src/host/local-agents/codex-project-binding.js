@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -7,7 +8,12 @@ import { bindConversationScope } from './native-conversation-scope.js'
 
 const digest = value => createHash('sha256').update(value).digest('hex')
 
-const hookSHAs = new Set(['93defa5d3808304a4ea05da79d95f40824c25fb2c78a9d9b23ffff70f5e876ff', '426171bdef9233a892d6398f5a3b51de27112eac16a3829b414686222d2f60b9'])
+const hookSHAs = new Set([
+  '93defa5d3808304a4ea05da79d95f40824c25fb2c78a9d9b23ffff70f5e876ff',
+  '426171bdef9233a892d6398f5a3b51de27112eac16a3829b414686222d2f60b9',
+  '0b538aff5abea5f202b11a623b020c2d0c492325703e2d097a362aaaafb5696a',
+  'cc28bcb5d2b347c277f340479e1e2db552f676e0882198004cf30d8ad7bea10a',
+])
 // Approved Windows hook launcher images for the current installation and rollback.
 const headlessSHAs = new Set([
   'b4e4dc1632755282ad7d96c13f92834d644497d94da96d8f1a22df2179ddba80',

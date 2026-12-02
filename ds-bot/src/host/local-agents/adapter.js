@@ -278,7 +278,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       const cacheKey = JSON.stringify([model, cwd])
       let cachedWin = this.codexContexts.get(cacheKey)
       if (!cachedWin || cachedWin.until <= Date.now()) {
-        cachedWin = { until: Date.now() + 60_000, value: this.engine(route).contextWindow(model, cwd).catch(() => undefined) }
+        const engine = this.engine(route)
+        const value = engine.contextWindow(model, cwd)
+          .catch(() => undefined)
+          .finally(async () => {
+            if (!this.engineInUse(engine, route)) await engine.close?.().catch(() => {})
+          })
+        cachedWin = { until: Date.now() + 60_000, value }
         this.codexContexts.set(cacheKey, cachedWin)
       }
       contextWindow = await cachedWin.value ?? contextWindow
@@ -1394,7 +1400,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options))
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
-    if (live.route === 'local-codex-cli' && !live.checkedProjectBinding) {
+    if (live.route === 'local-codex-cli' && !live.checkedProjectBinding && this.deps.rt?.isBotSession) {
       const binding = await bindCodexProject(this.deps.rt, live, cwd)
       if (binding) {
         live.codexProject = binding
@@ -1502,6 +1508,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (await this.tryAgyFailover(live, options, openError)) {
           yield* this.stream({ ...options, [AGY_FAILOVER_RETRIED]: true })
           return
+        }
+        if (live.engineSession === undefined && !live.started) {
+          await this.closeLive(live, { idle: true }).catch(() => {})
         }
         throw openError
       }
@@ -3480,7 +3489,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   async openFor(live, sessionId) {
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
-    if (live.route === 'local-codex-cli' && !live.checkedProjectBinding) {
+    if (live.route === 'local-codex-cli' && !live.checkedProjectBinding && this.deps.rt?.isBotSession) {
       const binding = await bindCodexProject(this.deps.rt, live, cwd)
       if (binding) {
         live.codexProject = binding
