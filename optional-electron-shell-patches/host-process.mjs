@@ -163,9 +163,10 @@ export class HostProcess {
             statSync(unpackedPnpm, { throwIfNoEntry: false })?.isFile() ? unpackedPnpm : pnpm,
           ]
         : ['--expose-internals', entry, pnpm]
+      const baseHeadlessEnv = this.#platform === 'win32' ? { DSBOT_HEADLESS_SUBPROCESS: '1' } : {}
       const spawnEnv = useNativeNode
-        ? { ...env, DS_BOT_APP_EXEC: process.execPath }
-        : { ...env, ELECTRON_RUN_AS_NODE: '1' }
+        ? { ...baseHeadlessEnv, ...env, DS_BOT_APP_EXEC: process.execPath }
+        : { ...baseHeadlessEnv, ...env, ELECTRON_RUN_AS_NODE: '1' }
       if (useNativeNode) delete spawnEnv.ELECTRON_RUN_AS_NODE
       const child = spawn(spawnExe, spawnArgs, {
         cwd, env: spawnEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: this.#platform === 'win32',

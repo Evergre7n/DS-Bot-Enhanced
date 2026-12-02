@@ -9,6 +9,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import * as dshLlm from '@deepseek-ai/dsh-llm'
 import { createSystemMessage, isAgentLoopRequest, markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import { installDSBotGate } from './gate/dsbot-host.js'
+import { evaluateWindowsHeadlessCommandPolicy } from './headless-window-policy.js'
 import { readAvatar } from './avatar.js'
 import { COLORS, EXTRA_COLORS, MESSAGE_INLINE_MAX, REPLY_KIND, ROOM_MODES, SOURCE_KIND, TEXT_KEPT } from './constants.js'
 import { within } from './folders.js'
@@ -1708,6 +1709,11 @@ export function install(rt) {
   // the guard refuses the question and delegation tools in any Bot Session, and a
   // goal made there is blocked.
   ctx.tools.guard((exec) => {
+    if (!rt.isBotSession(exec.agent?.id) && !rt.taskOwners?.has(exec.agent?.id) && !rt.pendingTaskSessions?.has?.(exec.agent?.id)) return undefined
+    const headlessRefusal = evaluateWindowsHeadlessCommandPolicy(exec.name, exec.arguments, {
+      cwd: rt.sessionFolder?.(exec.agent?.session ?? exec.agent) ?? exec.agent?.session?.header?.cwd,
+    })
+    if (headlessRefusal !== undefined) return headlessRefusal
     if (!rt.isBotSession(exec.agent?.id)) return undefined
     if (exec.name === BLOCKING_QUESTION_TOOL) return `Bots cannot use ${BLOCKING_QUESTION_TOOL}. Ask with ask_user in your own chat, or ask in your reply.`
     if (rt.taskOwners?.has(exec.agent?.id)) {

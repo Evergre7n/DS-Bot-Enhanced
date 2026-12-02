@@ -143,7 +143,10 @@ function projectStopRefusal(text) {
   )
 }
 function isScanGuardPreToolRedirect(entries) {
-  return Array.isArray(entries) && entries.some(entry => typeof entry?.text === 'string' && entry.text.includes('RESEARCHHUB_MEMORY_INDEX_REQUIRED'))
+  return Array.isArray(entries) && entries.some(entry => typeof entry?.text === 'string' && (
+    entry.text.includes('RESEARCHHUB_MEMORY_INDEX_REQUIRED') ||
+    entry.text.includes('HEADLESS_WINDOW_POLICY_REQUIRED')
+  ))
 }
 function isChecklistDeliveryPreToolBlock(entries) {
   return Array.isArray(entries) && entries.some(entry => typeof entry?.text === 'string' && entry.text.startsWith('本次工具已拦截；先阅读所附完整清单'))

@@ -14,6 +14,7 @@ const hookSHAs = new Set([
   '0b538aff5abea5f202b11a623b020c2d0c492325703e2d097a362aaaafb5696a',
   'cc28bcb5d2b347c277f340479e1e2db552f676e0882198004cf30d8ad7bea10a',
   'd85d99d3f9f5b81f33b24d21278e6172e093e57577b2f4ddc14fcf619fce2301',
+  'e7af914c02287fdd8976306c8fae41d67c841ee409c1c73df7e6ff47762a4594',
 ])
 // Approved Windows hook launcher images for the current installation and rollback.
 const headlessSHAs = new Set([

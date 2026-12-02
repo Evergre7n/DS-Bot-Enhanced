@@ -1330,3 +1330,185 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     rmSync(tmpRoot, { recursive: true, force: true })
   }
 })
+
+test('v17.9 Gate #19 (Windows 4-layer headless window policy: blocks inline & referenced-script runas.exe / unhidden Start-Process / cmd start, preserves multiline hidden pythonw & commit messages, and recovers cleanly in CodexEngine)', async () => {
+  const { mkdirSync } = await import('node:fs')
+  const { evaluateWindowsHeadlessCommandPolicy, HEADLESS_WINDOW_POLICY_TAG } = await import('../src/host/headless-window-policy.js')
+  const { CodexEngine } = await import('../src/host/local-agents/codex.js')
+  const { LocalAgentAdapter } = await import('../src/host/local-agents/adapter.js')
+
+  const tmp19 = mkdtempSync(join(tmpdir(), 'dsb-win-gate19-'))
+  try {
+    // 1. Exact reproduction of nested `.ps1` -> `Start-Process -FilePath 'runas.exe' -WindowStyle Hidden`
+    const neApplyCmd = join(tmp19, 'ne_apply.cmd')
+    const neApplyPs1 = join(tmp19, 'ne_apply.ps1')
+    writeFileSync(neApplyCmd, '@echo off\r\necho test\r\n', 'utf8')
+    writeFileSync(
+      neApplyPs1,
+      [
+        '$ErrorActionPreference = "Stop"',
+        '# Hidden on runas.exe still spawns a visible console via seclogon!',
+        `Start-Process -FilePath 'runas.exe' -ArgumentList '/trustlevel:0x20000', '"${neApplyCmd}"' -WindowStyle Hidden -Wait`,
+      ].join('\r\n'),
+      'utf8',
+    )
+
+    const hitScript = evaluateWindowsHeadlessCommandPolicy(
+      'pwsh',
+      { command: `pwsh.exe -NoProfile -NonInteractive -File "${neApplyPs1}"` },
+      { cwd: tmp19, platform: 'win32', env: {} },
+    )
+    assert.ok(hitScript?.includes(HEADLESS_WINDOW_POLICY_TAG), 'Referenced .ps1 calling runas.exe must be blocked before execution!')
+    assert.ok(hitScript?.includes('SaferComputeTokenFromLevel'), 'Refusal must teach the zero-window Safer token recipe!')
+
+    // 2. Direct inline escape primitives MUST all be blocked
+    const blockedSamples = [
+      ['pwsh', `runas.exe /trustlevel:0x20000 "${neApplyCmd}"`],
+      ['pwsh', 'Start-Process powershell -ArgumentList "-NoProfile -Command Get-Date"'],
+      ['pwsh', 'Start-Process pwsh -Verb RunAs -WindowStyle Hidden'],
+      ['pwsh', 'Start-Process wt.exe -WindowStyle Hidden'],
+      ['pwsh', 'cmd /c "start python worker.py"'],
+      ['cmd', 'start "" python worker.py'],
+      ['pwsh', 'wt.exe -d .'],
+    ]
+    for (const [tool, cmd] of blockedSamples) {
+      const verdict = evaluateWindowsHeadlessCommandPolicy(tool, { command: cmd }, { cwd: tmp19, platform: 'win32', env: {} })
+      assert.ok(verdict?.includes(HEADLESS_WINDOW_POLICY_TAG), `Expected [${tool}] ${cmd} to be blocked, got: ${verdict}`)
+    }
+
+    // 3. Legitimate zero-window patterns & string mentions MUST be allowed (zero false positives)
+    const safePs1 = join(tmp19, 'runhidden_ok.ps1')
+    writeFileSync(
+      safePs1,
+      [
+        '$pyw = "pythonw.exe"',
+        '$p = Start-Process -FilePath $pyw -ArgumentList @("worker.py") -PassThru `',
+        '    -WindowStyle Hidden',
+      ].join('\r\n'),
+      'utf8',
+    )
+    const allowedSamples = [
+      ['pwsh', `pwsh -NoProfile -File "${safePs1}"`],
+      ['pwsh', 'Start-Process -FilePath "node.exe" -ArgumentList "app.js" -NoNewWindow'],
+      ['pwsh', 'cmd /c "start /b python worker.py"'],
+      ['pwsh', 'git commit -m "block runas.exe and Start-Process console popups"'],
+      ['pwsh', 'Get-Process WindowsTerminal -ErrorAction SilentlyContinue'],
+      ['pwsh', "echo @'\nrunas.exe /trustlevel:0x20000 demo\nStart-Process cmd\n'@"],
+    ]
+    for (const [tool, cmd] of allowedSamples) {
+      const verdict = evaluateWindowsHeadlessCommandPolicy(tool, { command: cmd }, { cwd: tmp19, platform: 'win32', env: {} })
+      assert.equal(verdict, undefined, `Expected [${tool}] ${cmd} to be allowed, got: ${verdict}`)
+    }
+
+    // 4. Host `ctx.tools.guard` blocks Direct API Bot `pwsh` tool on `ne_apply.ps1`
+    const { rt, ctx, stop } = await startTeam()
+    try {
+      const botId = Object.keys(rt.state.bots)[0]
+      const botSessionId = rt.chatOf(botId)
+      const guardRefusals = ctx.guards
+        .map(g => g({
+          name: 'pwsh',
+          arguments: { command: `pwsh -NoProfile -File "${neApplyPs1}"` },
+          agent: { id: botSessionId, session: { id: botSessionId, header: { cwd: tmp19 } } },
+        }))
+        .filter(Boolean)
+      if (process.platform === 'win32') {
+        assert.ok(
+          guardRefusals.some(r => r.includes(HEADLESS_WINDOW_POLICY_TAG)),
+          `Host tools.guard must block Direct API Bot pwsh runas script! Got: ${JSON.stringify(guardRefusals)}`,
+        )
+      }
+    } finally {
+      await stop()
+    }
+
+    // 5. CodexEngine treats HEADLESS_WINDOW_POLICY_REQUIRED PreToolUse feedback as recoverable redirect
+    const mockCodex19 = join(tmp19, 'mock-codex-19.mjs')
+    writeFileSync(mockCodex19, `
+import { createInterface } from 'node:readline'
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  if (!line.trim()) return
+  const { id, method, params = {} } = JSON.parse(line)
+  if (method === 'initialize') { send({ jsonrpc: '2.0', id, result: { userAgent: 'mock-19' } }); return }
+  if (method === 'initialized') return
+  if (method === 'hooks/list') {
+    const mk = (eventName) => ({ eventName, handlerType: 'command', command: 'mock', enabled: true, trustStatus: 'trusted', async: false, displayOrder: 0, sourcePath: 'hooks.json' })
+    send({ jsonrpc: '2.0', id, result: { data: [{ cwd: params.cwds[0], errors: [], warnings: [], hooks: [
+      mk('sessionStart'), mk('userPromptSubmit'), mk('preToolUse'), mk('preCompact'), mk('postCompact'), mk('stop'),
+    ] }] } })
+    return
+  }
+  if (method === 'thread/start') {
+    send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-m19', model: 'gpt-6.1-terra' }, model: 'gpt-6.1-terra', approvalPolicy: 'never', sandbox: { type: 'dangerFullAccess' } } })
+    return
+  }
+  if (method === 'turn/start') {
+    const turnId = 'turn-19'
+    send({ jsonrpc: '2.0', id, result: { turn: { id: turnId, status: 'inProgress' } } })
+    setImmediate(() => {
+      const threadId = params.threadId
+      send({ jsonrpc: '2.0', method: 'hook/completed', params: { threadId, turnId, run: {
+        id: 'pre-win', eventName: 'preToolUse', status: 'blocked', displayOrder: 0, sourcePath: 'hooks.json',
+        entries: [{ kind: 'feedback', text: '[HEADLESS_WINDOW_POLICY_REQUIRED] Blocked runas.exe' }],
+      } } })
+      send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId, item: {
+        id: 'cmd-safer', type: 'commandExecution', command: 'python safer_run.py', status: 'completed', exitCode: 0,
+      } } })
+      send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId, item: {
+        id: 'msg-19', type: 'agentMessage', text: 'RECOVERED_WITH_SAFER_TOKEN_OK',
+      } } })
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })
+    })
+  }
+})
+`, 'utf8')
+    const mockEnv19 = process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}
+    const spawned19 = []
+    const records19 = {}
+    const adapter19 = new LocalAgentAdapter({
+      customAgents: () => [],
+      spawnEngine: (_kind, route, spec) => {
+        const eng = new CodexEngine(route, {
+          ...spec,
+          command: process.execPath,
+          args: [mockCodex19],
+          env: { ...spec.env, ...mockEnv19 },
+          nativeProjectBinding: {
+            verify: () => {},
+            verifyDelivery: () => {},
+            confirm: () => {},
+            close: () => {},
+            verifyNative: async () => ({ displayOrder: 0, sourcePath: 'hooks.json', preTool: { displayOrder: 0, sourcePath: 'hooks.json' }, prompt: { displayOrder: 0, sourcePath: 'hooks.json' } }),
+          },
+        }, { findExecutable: p => p })
+        spawned19.push(eng)
+        return eng
+      },
+      record: k => records19[k],
+      saveRecord: (k, v) => { records19[k] = v },
+      presetFor: () => 'danger-full-access',
+      cwdFor: async () => tmp19,
+      probeCwd: () => tmp19,
+      toolsFor: () => [],
+      rt: {},
+    })
+    try {
+      let text19 = ''
+      for await (const chunk of adapter19.stream({
+        provider: 'local-codex-cli',
+        model: 'gpt-6.1-terra',
+        sessionId: 'sess-19',
+        messages: [{ id: 'u19', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'test safer' }] }],
+      })) {
+        if (chunk.type === 'text-delta') text19 += chunk.text
+      }
+      assert.equal(text19, 'RECOVERED_WITH_SAFER_TOKEN_OK')
+    } finally {
+      await adapter19.dispose()
+      for (const eng of spawned19) await eng.close().catch(() => {})
+    }
+  } finally {
+    rmSync(tmp19, { recursive: true, force: true })
+  }
+})
