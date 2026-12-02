@@ -1403,10 +1403,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (live.route === 'local-codex-cli' && !live.checkedProjectBinding && this.deps.rt?.isBotSession) {
       const binding = await bindCodexProject(this.deps.rt, live, cwd)
       if (binding) {
+        const prevEngine = live.engine
         live.codexProject = binding
         live.engine = this.deps.spawnEngine(live.spec.kind, live.route, {
           ...live.spec, env: { ...live.spec.env, ...binding.env }, nativeProjectBinding: binding,
         })
+        if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
+          await prevEngine.close?.().catch(() => {})
+        }
       }
       live.checkedProjectBinding = true
     }
@@ -2460,8 +2464,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (!live.checkedProjectBinding) {
       const binding = await bindCodexProject(this.deps.rt, live, cwd)
       if (binding) {
+        const prevEngine = live.engine
         live.codexProject = binding
         live.engine = this.deps.spawnEngine(live.spec.kind, live.route, { ...live.spec, env: { ...live.spec.env, ...binding.env }, nativeProjectBinding: binding })
+        if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
+          await prevEngine.close?.().catch(() => {})
+        }
       }
       live.checkedProjectBinding = true
     }
@@ -3150,7 +3158,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (['text', 'thought', 'activity', 'usage', 'done'].includes(event.type)) receiptEvents.push(structuredClone(event))
         if (['text', 'thought', 'activity', 'call', 'permission', 'done'].includes(event.type)) {
           try {
-            live.codexProject?.verifyDelivery()
+            live.codexProject?.verifyDelivery({ final: event.type === 'text' || event.type === 'done' })
             live.cursorProject?.verify()
           } catch (error) { throw toLlmError(error, live) }
         }
@@ -3316,6 +3324,7 @@ export class LocalAgentAdapter extends LlmAdapter {
             live.continuation = undefined
             yield* closeBlocks()
             if (event.usage !== undefined) yield addUsage(event.usage)
+            if (event.nativeToolCompleted === true) live.nativeProgress = true
             live.state = 'idle'
             if ((cancellable || live.spec.nativeMiniMax === true) && ['aborted', 'cancelled'].includes(event.reason)) {
               if (live.steeredPreempt === true && live.queue.length > 0 && !options.signal?.aborted) {
@@ -3492,10 +3501,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (live.route === 'local-codex-cli' && !live.checkedProjectBinding && this.deps.rt?.isBotSession) {
       const binding = await bindCodexProject(this.deps.rt, live, cwd)
       if (binding) {
+        const prevEngine = live.engine
         live.codexProject = binding
         live.engine = this.deps.spawnEngine(live.spec.kind, live.route, {
           ...live.spec, env: { ...live.spec.env, ...binding.env }, nativeProjectBinding: binding,
         })
+        if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
+          await prevEngine.close?.().catch(() => {})
+        }
       }
       live.checkedProjectBinding = true
     }

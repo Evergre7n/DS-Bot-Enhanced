@@ -1045,3 +1045,288 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('v17.8 Gate #18 (Codex subdirectory workdir, off-main-thread Worker scope server, recoverable PreToolUse blocks, commentary fallback, MCP 180s timeout, and headless subprocess guard)', async () => {
+  const { spawn } = await import('node:child_process')
+  const { mkdirSync } = await import('node:fs')
+  const { bindCodexProject } = await import('../src/host/local-agents/codex-project-binding.js')
+  const { CodexEngine } = await import('../src/host/local-agents/codex.js')
+  const { LocalAgentAdapter } = await import('../src/host/local-agents/adapter.js')
+  const { cleanEnv } = await import('../src/host/local-agents/discover.js')
+
+  if (process.platform === 'win32') {
+    assert.equal(cleanEnv().DSBOT_HEADLESS_SUBPROCESS, '1', 'cleanEnv() on Windows must set DSBOT_HEADLESS_SUBPROCESS=1!')
+  }
+
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'dsb-codex-gate18-'))
+  const harnessDir = join(tmpRoot, 'harness')
+  const wsDir = join(tmpRoot, 'workspace')
+  const subDir = join(wsDir, '_tmp', 'gpt1-l4-sub')
+  const repoRoot = join(tmpRoot, 'bound-repo')
+  const repoSubDir = join(repoRoot, 'scripts', 'harness-gate')
+  const outsideDir = join(tmpRoot, 'unrelated-outside')
+  for (const d of [join(harnessDir, 'config'), subDir, repoSubDir, outsideDir]) {
+    mkdirSync(d, { recursive: true })
+  }
+  const contractPath = join(repoRoot, 'contract.json')
+  writeFileSync(contractPath, JSON.stringify({ version: 1 }), 'utf8')
+  writeFileSync(join(harnessDir, 'config', 'policy-gate.json'), JSON.stringify({
+    version: 1,
+    repositoryRoot: repoRoot,
+    contractPath,
+    boundWorkspaceRoots: [wsDir],
+    boundBotIds: ['bot-gpt1'],
+  }), 'utf8')
+
+  const rt = {
+    harnessRoot: harnessDir,
+    isBotSession: id => id === 'sess-gpt1',
+    state: {
+      bots: { 'bot-gpt1': { id: 'bot-gpt1', name: 'GPT1', sessionId: 'sess-gpt1', tasks: [] } },
+      rooms: {},
+    },
+  }
+  const live = { sessionId: 'sess-gpt1', contextKey: 'sess-gpt1', cliSessionId: undefined }
+  const binding = await bindCodexProject(rt, live, wsDir)
+  assert.ok(binding, 'bindCodexProject must return a live binding')
+
+  try {
+    const port = Number(binding.env.DSBOT_CODEX_SCOPE_PORT)
+    const token = binding.env.DSBOT_CODEX_SCOPE_TOKEN
+    const postScope = async (body) => {
+      const resp = await fetch(`http://127.0.0.1:${port}/`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      })
+      return { status: resp.status, json: await resp.json().catch(() => ({})) }
+    }
+
+    // 1a. Pre-confirm SessionStart returns defer
+    const deferRes = await postScope({ event: 'SessionStart', nativeId: 'thr-18', cwd: wsDir })
+    assert.equal(deferRes.status, 200)
+    assert.equal(deferRes.json.kind, 'defer')
+
+    binding.confirm('thr-18')
+
+    // 1b. Subdirectory workdir, non-existent child workdir, and bound repositoryRoot subdirectory ALL return 200 bound!
+    for (const candidateCwd of [
+      wsDir,
+      subDir,
+      join(wsDir, '_tmp', 'missing-parent', 'leaf'),
+      repoSubDir,
+    ]) {
+      const res = await postScope({ event: 'PreToolUse', nativeId: 'thr-18', cwd: candidateCwd })
+      assert.equal(res.status, 200, `Expected 200 for allowed cwd ${candidateCwd}, got ${res.status}`)
+      assert.equal(res.json.kind, 'bound')
+    }
+
+    // 1c. Unrelated outside directory MUST still be rejected with 409!
+    const badRes = await postScope({ event: 'PreToolUse', nativeId: 'thr-18', cwd: outsideDir })
+    assert.equal(badRes.status, 409, 'Unbound external directory must fail closed with 409!')
+
+    // 1d. Off-main-thread Worker immunity: freeze main thread synchronously for 900ms while child probes HTTP scope server!
+    const probeChild = spawn(
+      process.execPath,
+      [
+        '-e',
+        `
+        const start = Date.now();
+        setTimeout(async () => {
+          const t0 = Date.now();
+          const r = await fetch('http://127.0.0.1:${port}/', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ${token}' },
+            body: JSON.stringify({ event: 'UserPromptSubmit', nativeId: 'thr-18', cwd: ${JSON.stringify(subDir)} }),
+          });
+          const elapsed = Date.now() - t0;
+          const data = await r.json();
+          process.stdout.write(JSON.stringify({ status: r.status, kind: data.kind, elapsed, sinceStart: Date.now() - start }));
+        }, 80);
+        `,
+      ],
+      { env: { ...process.env, ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) }, windowsHide: true },
+    )
+    let childOut = ''
+    probeChild.stdout.on('data', d => { childOut += d.toString('utf8') })
+    const exitPromise = new Promise(resolve => probeChild.once('close', resolve))
+    // Freeze the main JS event loop for 900ms!
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 900)
+    await exitPromise
+    const parsedProbe = JSON.parse(childOut)
+    assert.equal(parsedProbe.status, 200)
+    assert.equal(parsedProbe.kind, 'bound')
+    assert.ok(parsedProbe.elapsed < 500, `Worker scope server must answer while main thread is frozen (elapsed=${parsedProbe.elapsed}ms)!`)
+
+    // 2. Mid-turn compaction preserves non-final thought delivery while requiring re-delivery before final text/done
+    const validPacket = 'a'.repeat(64)
+    assert.equal((await postScope({ event: 'openingDelivered', nativeId: 'thr-18', cwd: wsDir, packet: validPacket })).status, 200)
+    binding.verifyDelivery({ final: true })
+    assert.equal((await postScope({ event: 'PostCompact', nativeId: 'thr-18', cwd: wsDir })).status, 200)
+    binding.verifyDelivery({ final: false }) // Mid-turn thought/activity allowed
+    assert.throws(() => binding.verifyDelivery({ final: true }), { code: 'LOCAL_AGENT_PROJECT_HOOK_UNVERIFIED' })
+    assert.equal((await postScope({ event: 'openingDelivered', nativeId: 'thr-18', cwd: wsDir, packet: validPacket })).status, 200)
+    binding.verifyDelivery({ final: true })
+  } finally {
+    binding.close()
+  }
+
+  // 3 & 4. Recoverable PreToolUse checklist/scan-guard blocks vs fatal gate refusal + commentary fallback + MCP 180s timeout
+  const mockCodex18 = join(tmpRoot, 'mock-codex-18.mjs')
+  writeFileSync(mockCodex18, `
+import { createInterface } from 'node:readline'
+let lastStartParams = null
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  if (!line.trim()) return
+  const { id, method, params = {} } = JSON.parse(line)
+  if (method === 'initialize') { send({ jsonrpc: '2.0', id, result: { userAgent: 'mock-18' } }); return }
+  if (method === 'initialized') return
+  if (method === 'hooks/list') {
+    const mk = (eventName, displayOrder) => ({
+      eventName, handlerType: 'command', command: 'mock', enabled: true, trustStatus: 'trusted', async: false, displayOrder, sourcePath: 'hooks.json',
+    })
+    send({ jsonrpc: '2.0', id, result: { data: [{ cwd: params.cwds[0], errors: [], warnings: [], hooks: [
+      mk('sessionStart', 0), mk('userPromptSubmit', 0), mk('preToolUse', 0), mk('preCompact', 0), mk('postCompact', 0), mk('stop', 0),
+    ] }] } })
+    return
+  }
+  if (method === 'thread/start') {
+    lastStartParams = params
+    send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-m18', model: 'gpt-6.1-terra' }, model: 'gpt-6.1-terra', approvalPolicy: 'never', sandbox: { type: 'dangerFullAccess' } } })
+    return
+  }
+  if (method === 'turn/start') {
+    const mode = params.input?.[0]?.text ?? ''
+    const turnId = 'turn-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6)
+    send({ jsonrpc: '2.0', id, result: { turn: { id: turnId, status: 'inProgress' } } })
+    setImmediate(() => {
+      const threadId = params.threadId
+      if (mode.includes('CASE_RECOVERABLE_CHECKLIST')) {
+        send({ jsonrpc: '2.0', method: 'hook/completed', params: { threadId, turnId, run: {
+          id: 'pre-1', eventName: 'preToolUse', status: 'blocked', displayOrder: 0, sourcePath: 'hooks.json',
+          entries: [{ kind: 'feedback', text: '本次工具已拦截；先阅读所附完整清单，再发起下一次工具。' }],
+        } } })
+        send({ jsonrpc: '2.0', method: 'hook/completed', params: { threadId, turnId, run: {
+          id: 'pre-2', eventName: 'preToolUse', status: 'completed', displayOrder: 0, sourcePath: 'hooks.json', entries: [],
+        } } })
+        send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId, item: {
+          id: 'cmd-ok', type: 'commandExecution', command: 'pwsh -Command Get-ChildItem', status: 'completed', exitCode: 0,
+        } } })
+        send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId, item: {
+          id: 'msg-commentary-only', type: 'agentMessage', phase: 'commentary', text: 'RETRY_AND_COMMENTARY_OK:' + String(lastStartParams?.config?.mcp_servers?.dsbot?.tool_timeout_sec),
+        } } })
+        send({ jsonrpc: '2.0', method: 'hook/completed', params: { threadId, turnId, run: {
+          id: 'stop-1', eventName: 'stop', status: 'completed', displayOrder: 0, sourcePath: 'hooks.json', entries: [],
+        } } })
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })
+        return
+      }
+      if (mode.includes('CASE_SCAN_REDIRECT')) {
+        send({ jsonrpc: '2.0', method: 'hook/completed', params: { threadId, turnId, run: {
+          id: 'pre-scan', eventName: 'preToolUse', status: 'blocked', displayOrder: 0, sourcePath: 'hooks.json',
+          entries: [{ kind: 'feedback', text: '【本机防扫硬门闩 RESEARCHHUB_MEMORY_INDEX_REQUIRED】已拦截盘根扫描' }],
+        } } })
+        send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId, item: {
+          id: 'msg-scan-ok', type: 'agentMessage', text: 'SWITCHED_TO_RESEARCHHUB_IDX_OK',
+        } } })
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })
+        return
+      }
+      if (mode.includes('CASE_FATAL_GATE_REFUSAL')) {
+        send({ jsonrpc: '2.0', method: 'hook/completed', params: { threadId, turnId, run: {
+          id: 'pre-fatal', eventName: 'preToolUse', status: 'blocked', displayOrder: 0, sourcePath: 'hooks.json',
+          entries: [{ kind: 'feedback', text: '宪法门闩校验失败，保持关闭；检查配置、完整文件与状态后重试。' }],
+        } } })
+        send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId, item: {
+          id: 'cmd-other', type: 'commandExecution', command: 'echo other', status: 'completed', exitCode: 0,
+        } } })
+        send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId, item: {
+          id: 'msg-fatal', type: 'agentMessage', text: 'should not publish',
+        } } })
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })
+      }
+    })
+  }
+})
+`, 'utf8')
+
+  const mockEnv = process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}
+  const fakeBinding = {
+    verify: () => {},
+    verifyDelivery: () => {},
+    confirm: () => {},
+    close: () => {},
+    verifyNative: async () => ({
+      displayOrder: 0,
+      sourcePath: 'hooks.json',
+      preTool: { displayOrder: 0, sourcePath: 'hooks.json' },
+      prompt: { displayOrder: 0, sourcePath: 'hooks.json' },
+    }),
+  }
+  const spawned18 = []
+  const records18 = {}
+  const adapter18 = new LocalAgentAdapter({
+    customAgents: () => [],
+    spawnEngine: (_kind, route, spec) => {
+      const eng = new CodexEngine(route, { ...spec, command: process.execPath, args: [mockCodex18], env: { ...spec.env, ...mockEnv }, nativeProjectBinding: fakeBinding }, { findExecutable: p => p })
+      spawned18.push(eng)
+      return eng
+    },
+    record: k => records18[k],
+    saveRecord: (k, v) => { records18[k] = v },
+    presetFor: () => 'danger-full-access',
+    cwdFor: async () => wsDir,
+    probeCwd: () => wsDir,
+    toolsFor: () => [{ name: 'glob', description: 'glob', parameters: { type: 'object', properties: {} } }],
+    rt: {},
+  })
+
+  try {
+    let out1 = ''
+    for await (const chunk of adapter18.stream({
+      provider: 'local-codex-cli',
+      model: 'gpt-6.1-terra',
+      sessionId: 's-18-ok',
+      messages: [{ id: 'm1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CASE_RECOVERABLE_CHECKLIST' }] }],
+    })) {
+      if (chunk.type === 'text-delta') out1 += chunk.text
+    }
+    assert.equal(out1, 'RETRY_AND_COMMENTARY_OK:180', 'Recoverable checklist block + commentary fallback + 180s MCP timeout must all succeed!')
+
+    let out2 = ''
+    for await (const chunk of adapter18.stream({
+      provider: 'local-codex-cli',
+      model: 'gpt-6.1-terra',
+      sessionId: 's-18-ok',
+      messages: [
+        { id: 'm1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CASE_RECOVERABLE_CHECKLIST' }] },
+        { id: 'm2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CASE_SCAN_REDIRECT' }] },
+      ],
+    })) {
+      if (chunk.type === 'text-delta') out2 += chunk.text
+    }
+    assert.equal(out2, 'SWITCHED_TO_RESEARCHHUB_IDX_OK', 'Scan-guard PreToolUse redirect must allow model recovery without failing the turn!')
+
+    await assert.rejects(
+      async () => {
+        for await (const _chunk of adapter18.stream({
+          provider: 'local-codex-cli',
+          model: 'gpt-6.1-terra',
+          sessionId: 's-18-ok',
+          messages: [
+            { id: 'm1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CASE_RECOVERABLE_CHECKLIST' }] },
+            { id: 'm2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CASE_SCAN_REDIRECT' }] },
+            { id: 'm3', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CASE_FATAL_GATE_REFUSAL' }] },
+          ],
+        })) { /* drain */ }
+      },
+      err => err?.code === 'LOCAL_AGENT_PROJECT_TOOL_RECOVERY_UNVERIFIED',
+      'Fatal gate refusal (宪法门闩校验失败) must continue to fail closed with LOCAL_AGENT_PROJECT_TOOL_RECOVERY_UNVERIFIED!',
+    )
+  } finally {
+    await adapter18.dispose()
+    for (const eng of spawned18) await eng.close().catch(() => {})
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})

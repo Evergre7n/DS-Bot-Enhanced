@@ -34,7 +34,7 @@ export function cleanEnv(extra = {}) {
   // needs the same folders to find its interpreter. Windows spells it `Path`.
   const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
   env[pathKey] = searchDirs().join(delimiter)
-  return { ...env, ...extra }
+  return { ...env, ...(process.platform === 'win32' ? { DSBOT_HEADLESS_SUBPROCESS: '1' } : {}), ...extra }
 }
 
 export function agentEnv(executable, env, { platform = process.platform, find = name => findExecutable(name, { platform, env }) } = {}) {

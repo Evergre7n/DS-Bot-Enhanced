@@ -29,7 +29,7 @@
 - **MiniMax Code CLI 原生 ACP 后端（`nativeMiniMax`）**：
   - 穿透通用 `ACP_UPSTREAM_ERROR` 壳码精准识别套餐额度触顶（`2056`）并归入 `LOCAL_AGENT_QUOTA` 立即挂起止损，消除多轮无效紧循环重试；补齐受管单选问卷表单回读校验。
 - **Codex CLI 原生 app-server 后端（`local-codex-cli`）**：
-  - 直连原生二进制并启用 `directSpawn` 与 Windows Sandbox Service 兼容，传入 `-c notify=[]` 抑制桌面回合结束通知弹窗；自动探测系统/本地代理并强制将回环地址纳入 `NO_PROXY` 以保证本地 `LoopbackMcp` 与门闩服务直连；当全局 `config.toml` 配置的模型或 `ultra` 思考档位与当前账号/模型目录不兼容时自动回退至服务端默认可用模型与 `defaultEffort`，补齐 `Ultra` 思考档位与默认档位元数据，并在探测与异常分支立即回收闲置子进程，同时剥离宿主供应商密钥环境变量防泄漏。
+  - 直连原生二进制并启用 `directSpawn` 与 Windows Sandbox Service 兼容，传入 `-c notify=[]` 抑制桌面回合结束通知弹窗，自动注入 `DSBOT_HEADLESS_SUBPROCESS=1` 抑制后台子进程窗口；自动探测系统/本地代理并强制将回环地址纳入 `NO_PROXY` 以保证本地 `LoopbackMcp` 与门闩服务直连；将项目范围回环校验服务移入独立 `worker_threads` 线程并经 `SharedArrayBuffer` 原子同步，消除高并发状态落盘时的主线程事件循环阻塞超时，同时支持工作区子目录、未创建目标子路径与显式绑定根目录 `workdir` 校验；精准区分可恢复的 `PreToolUse` 清单下发/防扫重定向与致命策略拒绝，支持纯 `commentary` 阶段回复兜底与 `180 s` MCP 工具超时；当全局 `config.toml` 配置的模型或 `ultra` 思考档位不兼容时自动回退至服务端默认可用模型与 `defaultEffort`，并在探测与恢复异常分支立即回收闲置子进程，剥离宿主供应商密钥环境变量防泄漏。
 - **Loopback MCP、连接器与跨后端重启续接**：
   - 放宽慢冷启动下 Loopback MCP 工具目录等待窗口，并为 `mcp-stdio.js` 增加空闲死管道自检退出以防止常驻守护进程下累积孤儿桥进程；`replaceFile` 与门闩快照读取支持 Windows `EPERM` / `EBUSY` 并发文件锁退避重试；宿主重启后自动分层并行认领恢复未结案回合（`resumeAll`）；外部 MCP 连接器握手超时按 `15–60` 分钟指数退避并优先挂载本地 stdio 连接器。
 

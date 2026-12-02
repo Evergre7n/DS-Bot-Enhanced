@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -15,8 +16,29 @@ export function canonicalDirectory(value) {
   if (!fs.statSync(name).isDirectory()) fail();
   return process.platform === 'win32' ? name.toLowerCase() : name;
 }
+export function resolveScopeDirectory(value) {
+  if (typeof value !== 'string' || !value || value.includes('\0') || !path.isAbsolute(value)) fail();
+  const normalized = path.resolve(value);
+  try {
+    return canonicalDirectory(normalized);
+  } catch {
+    let cursor = path.dirname(normalized);
+    const tail = [path.basename(normalized)];
+    while (cursor && cursor !== path.dirname(cursor)) {
+      try {
+        const base = canonicalDirectory(cursor);
+        const joined = path.join(base, ...tail.reverse());
+        return process.platform === 'win32' ? joined.toLowerCase() : joined;
+      } catch {
+        tail.push(path.basename(cursor));
+        cursor = path.dirname(cursor);
+      }
+    }
+    fail();
+  }
+}
 const directory = canonicalDirectory;
-function inside(root, cwd) {
+export function inside(root, cwd) {
   const relative = path.relative(root, cwd);
   return !relative || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep));
 }
@@ -55,6 +77,10 @@ export function classifyHostProjectScope(config, state, meta, cwd) {
   const roots = [config.repositoryRoot, ...config.boundWorkspaceRoots].map(directory);
   const bound = config.boundBotIds.includes(owner) || config.boundBotIds.includes(meta.hostSessionId) || roots.some(base => inside(base, dir));
   const scope = { kind: bound ? 'bound' : 'outside', owner, hostSessionId: meta.hostSessionId, contextKey: meta.contextKey, dir };
+  Object.defineProperty(scope, 'allowedDirs', {
+    value: bound ? [...new Set([dir, ...roots])] : [dir],
+    enumerable: false,
+  });
   if (bound) {
     if (typeof config.contractPath !== 'string' || !path.isAbsolute(config.contractPath)) fail();
     const contract = fs.realpathSync.native(config.contractPath);

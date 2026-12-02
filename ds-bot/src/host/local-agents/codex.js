@@ -135,12 +135,18 @@ function resolveWindowsVendorCodex(binPath, args, env) {
 const MCP_SERVER = 'dsbot'
 const NON_ACTIVITY_ITEMS = new Set(['userMessage', 'user_message', 'developerMessage', 'developer_message', 'contextCompaction', 'context_compaction'])
 
-// These diagnostics originate in the registered policy hook's native Stop record.
+// These diagnostics originate in the registered policy hook's native Stop/PreToolUse record.
 function projectStopRefusal(text) {
   return typeof text === 'string' && (
     text.startsWith('宪法门闩校验失败，保持关闭') ||
     text.startsWith('宪法输出尚未得到后续模型行为确认')
   )
+}
+function isScanGuardPreToolRedirect(entries) {
+  return Array.isArray(entries) && entries.some(entry => typeof entry?.text === 'string' && entry.text.includes('RESEARCHHUB_MEMORY_INDEX_REQUIRED'))
+}
+function isChecklistDeliveryPreToolBlock(entries) {
+  return Array.isArray(entries) && entries.some(entry => typeof entry?.text === 'string' && entry.text.startsWith('本次工具已拦截；先阅读所附完整清单'))
 }
 
 // Only actual native tool receipts describe side effects. A successful unrelated
@@ -400,7 +406,10 @@ export class CodexEngine {
     if (thread === undefined || this.onCompactionNotice(thread, method, params)) return
     if (method === 'turn/started') {
       const startedId = params?.turn?.id
-      if (thread.turnId !== startedId) thread.items.clear()
+      if (thread.turnId !== startedId) {
+        thread.items.clear()
+        thread.lastCommentaryItem = undefined
+      }
       this.activateTurn(thread, startedId)
       thread.turnStatus = 'inProgress'
       if (thread.cancelRequested) this.cancel(thread)
@@ -424,11 +433,20 @@ export class CodexEngine {
         const preTool = thread.projectStop?.preTool
         if (run?.eventName === 'preToolUse' && params.turnId === thread.turnId && preTool
             && run.sourcePath === preTool.sourcePath && run.displayOrder === preTool.displayOrder) {
+          const preEntries = run.entries ?? []
           if (run.status === 'blocked') {
-            thread.projectToolRefusals ??= []
-            if (!run.id || !thread.projectToolRefusals.some(entry => entry.id === run.id)) {
-              thread.projectToolRefusals.push({ id: run.id, order: nativeOrder })
+            if (!isScanGuardPreToolRedirect(preEntries)) {
+              thread.projectToolRefusals ??= []
+              if (!run.id || !thread.projectToolRefusals.some(entry => entry.id === run.id)) {
+                thread.projectToolRefusals.push({
+                  id: run.id,
+                  order: nativeOrder,
+                  recoverableChecklist: isChecklistDeliveryPreToolBlock(preEntries),
+                })
+              }
             }
+          } else if (run.status === 'completed' && !preEntries.some(entry => projectStopRefusal(entry.text)) && thread.projectToolRefusals?.length) {
+            thread.projectToolRefusals = thread.projectToolRefusals.filter(entry => !entry.recoverableChecklist || entry.order >= nativeOrder)
           }
           break
         }
@@ -442,6 +460,14 @@ export class CodexEngine {
             thread.finalItem = undefined
             this.cancel(thread)
           }
+        } else if (thread.projectToolRefusals?.length) {
+          const receipts = [...(thread.projectToolReceipts?.values() ?? [])]
+          const hasReply = Boolean(thread.finalItem?.text?.trim() || thread.lastCommentaryItem?.text?.trim())
+          thread.projectToolRefusals = thread.projectToolRefusals.filter((entry) => {
+            if (!entry.recoverableChecklist) return true
+            const recoveredByTool = receipts.some(receipt => receipt.order === undefined || receipt.order > entry.order)
+            return !(recoveredByTool || hasReply)
+          })
         }
         break
       }
@@ -490,7 +516,10 @@ export class CodexEngine {
           if (item.type === 'agentMessage' || item.type === 'agent_message') {
             const text = item.text ?? state.text
             if (state.phase === 'commentary') {
-              if (text) thread.push({ type: 'activity', text, turnId })
+              if (text) {
+                thread.lastCommentaryItem = { id: item.id, text }
+                thread.push({ type: 'activity', text, turnId })
+              }
             } else {
               // Hold the candidate until the same native turn reaches its terminal state.
               thread.finalItem = { id: item.id, text }
@@ -519,8 +548,12 @@ export class CodexEngine {
               if (item.fragments.some(f => projectStopRefusal(f.text))) thread.failedStop = true
               thread.finalItem = undefined
               thread.awaitingRevisedFinal = true
-            } else if ((item.type === 'agentMessage' || item.type === 'agent_message') && item.phase !== 'commentary' && typeof item.text === 'string') {
-              thread.finalItem = { id: item.id, text: item.text }
+            } else if ((item.type === 'agentMessage' || item.type === 'agent_message') && typeof item.text === 'string') {
+              if (item.phase === 'commentary') {
+                if (item.text) thread.lastCommentaryItem = { id: item.id, text: item.text }
+              } else {
+                thread.finalItem = { id: item.id, text: item.text }
+              }
             }
           }
         }
@@ -549,13 +582,21 @@ export class CodexEngine {
             break
           }
         }
-        if (thread.turnStatus === 'completed' && thread.finalItem?.text) {
-          thread.push({ type: 'text', text: thread.finalItem.text, turnId: completedId })
+        const resolvedFinal = thread.finalItem?.text
+          ? thread.finalItem
+          : (!thread.awaitingRevisedFinal && thread.lastCommentaryItem?.text?.trim() ? thread.lastCommentaryItem : undefined)
+        if (thread.turnStatus === 'completed' && resolvedFinal?.text) {
+          thread.push({ type: 'text', text: resolvedFinal.text, turnId: completedId })
         }
         if (thread.turnStatus === 'failed') {
           thread.push({ type: 'error', turnId: completedId, error: Object.assign(new Error(turn.error?.message ?? 'the turn failed'), { data: turn.error }) })
         } else {
-          thread.push({ type: 'done', reason: thread.turnStatus === 'interrupted' ? 'aborted' : 'stop', turnId: completedId })
+          thread.push({
+            type: 'done',
+            reason: thread.turnStatus === 'interrupted' ? 'aborted' : 'stop',
+            turnId: completedId,
+            ...((thread.projectToolReceipts?.size ?? 0) > 0 ? { nativeToolCompleted: true } : {}),
+          })
         }
         break
       }
@@ -716,7 +757,7 @@ export class CodexEngine {
         ...(effectiveModel ? { model: effectiveModel } : {}),
         sandbox: effectivePermission.sandbox,
         approvalPolicy: effectivePermission.approvalPolicy,
-        ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { required: true, url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
+        ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { required: true, url: mcp.url, tool_timeout_sec: 180, startup_timeout_sec: 30, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
       }
       if (thread.threadId !== undefined) {
         await peer.request('thread/unsubscribe', { threadId: thread.threadId }, { timeout: 30_000 }).catch(() => {})
@@ -768,6 +809,7 @@ export class CodexEngine {
     thread.recoveryReadOnly = recovery !== undefined
     thread.items.clear()
     thread.finalItem = undefined
+    thread.lastCommentaryItem = undefined
     thread.stopPrompts = undefined
     thread.failedStop = false
     thread.failedPrompt = false
