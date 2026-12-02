@@ -1895,7 +1895,15 @@ export class LocalAgentAdapter extends LlmAdapter {
           } : {}),
           ...(live.spec.kind === 'codex' ? { permission: live.nativePermission, cwd: live.cwd } : {}),
         },
-      )).catch((error) => { if (!signal?.aborted) live.push({ type: 'error', turnId, error }) })
+      )).then(() => {
+        const reloadedId = live.engineSession?.reloadedAcpSessionId
+        if (reloadedId !== undefined && reloadedId !== live.cliSessionId && !live.dead) {
+          live.engineSession.reloadedAcpSessionId = undefined
+          live.cliSessionId = reloadedId
+          live.antigravityProject?.confirm(reloadedId)
+          this.deps.saveRecord(live.contextKey ?? live.sessionId, this.recordOf(live, { cliSessionId: reloadedId, cwd: live.cwd, promptHash: live.promptHash, model: live.model }))
+        }
+      }).catch((error) => { if (!signal?.aborted) live.push({ type: 'error', turnId, error }) })
       if (live.spec.nativeAntigravity === true) live.promptCompletion = { turnId, finished: completion }
     } catch (error) {
       live.push({ type: 'error', turnId, error })

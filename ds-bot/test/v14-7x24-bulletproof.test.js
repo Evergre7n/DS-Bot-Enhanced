@@ -1512,3 +1512,237 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     rmSync(tmp19, { recursive: true, force: true })
   }
 })
+
+test('v18.0 Gate #20 (6h platform audit fixes: Antigravity worker recycle marks shared lanes dead + -32602 Session not found auto-reload, 400 body_read_timeout retry, peerReceiptRouted de-noise, and Codex dodopayments OAuth suppression)', async () => {
+  const { AntigravityEngine } = await import('../src/host/local-agents/antigravity.js')
+  const { LocalAgentAdapter } = await import('../src/host/local-agents/adapter.js')
+  const { ENGINES } = await import('../src/host/local-agents/engines.js')
+  const { isTransientUpstreamTimeout } = await import('../src/host/models.js')
+
+  // 1. 400 INVALID_REQUEST body_read_timeout must be classified as retryable transient upstream timeout, while real 400 stays non-retryable
+  assert.equal(
+    isTransientUpstreamTimeout({
+      code: 'INVALID_REQUEST',
+      status: 400,
+      message: '400: {"type":"invalid_request_error","code":"body_read_timeout","message":"请求体与 Content-Length 不符（body_read_timeout:944349）"}',
+    }),
+    true,
+    'HTTP 400 body_read_timeout must be retried as transient upload timeout!',
+  )
+  assert.equal(
+    isTransientUpstreamTimeout({
+      code: 'INVALID_REQUEST',
+      status: 400,
+      message: '400: {"type":"invalid_request_error","code":"invalid_parameter","message":"messages[0].content cannot be empty"}',
+    }),
+    false,
+    'Genuine HTTP 400 invalid_parameter must NOT be retried!',
+  )
+
+  // 2. Codex headless args suppress unauthenticated dodopayments OAuth MCP worker error
+  const codexArgs = ENGINES['local-codex-cli'].args
+  assert.ok(
+    codexArgs.includes('plugins."dodopayments@dodopayments".enabled=false'),
+    'local-codex-cli must disable unauthenticated dodopayments OAuth MCP plugin in headless mode!',
+  )
+
+  // 3. Antigravity multi-lane worker recycle (OpsBot1 / AGY0 exact reproduction) + -32602 in-place reload & orphan fallback
+  const tmp20 = mkdtempSync(join(tmpdir(), 'dsb-agy-gate20-'))
+  const mockAgyScript = join(tmp20, 'mock-agy-20.mjs')
+  writeFileSync(
+    mockAgyScript,
+    `
+import { createInterface } from 'node:readline'
+// Track sessions loaded in THIS worker process memory (just like real agy.exe!)
+const inMemorySessions = new Set()
+// Simulate disk-persisted sessions across workers except 'evicted-from-disk-id'
+let seq = 0
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n')
+const configOptions = [
+  { id: 'mode', category: 'mode', currentValue: 'accept-edits', options: [{ value: 'accept-edits', name: 'Accept edits' }, { value: 'plan', name: 'Plan' }] },
+  { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
+  { id: 'thought_level', category: 'thought_level', currentValue: 'high', options: [{ value: 'high', name: 'High' }, { value: 'xhigh', name: 'Extra high' }] },
+]
+createInterface({ input: process.stdin }).on('line', (line) => {
+  if (!line.trim()) return
+  const { id, method, params = {} } = JSON.parse(line)
+  if (method === 'initialize') {
+    send({ jsonrpc: '2.0', id, result: {
+      agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, mcpCapabilities: { http: false }, sessionCapabilities: { close: {} } },
+    } })
+    return
+  }
+  if (method === 'session/new') {
+    const sid = 'agy-sess-' + (++seq) + '-' + process.pid
+    inMemorySessions.add(sid)
+    send({ jsonrpc: '2.0', id, result: { sessionId: sid, configOptions, modes: { availableModes: [{ id: 'accept-edits' }, { id: 'plan' }] } } })
+    return
+  }
+  if (method === 'session/load') {
+    const sid = params.sessionId
+    if (sid === 'deleted-on-disk-session') {
+      send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Session not found: ' + sid } })
+      return
+    }
+    inMemorySessions.add(sid)
+    send({ jsonrpc: '2.0', id, result: { sessionId: sid, configOptions, modes: { availableModes: [{ id: 'accept-edits' }, { id: 'plan' }] } } })
+    return
+  }
+  if (method === 'session/set_config_option' || method === 'session/set_mode' || method === 'session/set_model') {
+    if (!inMemorySessions.has(params.sessionId)) {
+      send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Session not found: ' + params.sessionId } })
+      return
+    }
+    send({ jsonrpc: '2.0', id, result: { configOptions } })
+    return
+  }
+  if (method === 'session/prompt') {
+    const text = params.prompt?.[0]?.text ?? ''
+    if (text.includes('EVICT_IN_MEMORY_ONCE') && !globalThis.__evictedOnce) {
+      globalThis.__evictedOnce = true
+      inMemorySessions.delete(params.sessionId)
+    }
+    if (!inMemorySessions.has(params.sessionId)) {
+      send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Session not found: ' + params.sessionId } })
+      return
+    }
+    setImmediate(() => {
+      send({ jsonrpc: '2.0', method: 'session/update', params: {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK:' + process.pid + ':' + params.sessionId } },
+      } })
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+    })
+    return
+  }
+  if (method === 'session/close') {
+    inMemorySessions.delete(params.sessionId)
+    send({ jsonrpc: '2.0', id, result: {} })
+    return
+  }
+})
+`,
+    'utf8',
+  )
+
+  const prevMaxMcpOpens = process.env.DSBOT_AGY_MAX_MCP_OPENS
+  process.env.DSBOT_AGY_MAX_MCP_OPENS = '3'
+  const mockEnv20 = process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}
+  const records20 = {}
+  const spawned20 = []
+  const agyBaseSpec = {
+    ...ENGINES['local-antigravity'],
+    command: process.execPath,
+    args: [mockAgyScript],
+    env: { ...ENGINES['local-antigravity'].env, ...mockEnv20 },
+  }
+  const adapter20 = new LocalAgentAdapter({
+    customAgents: () => [],
+    spawnEngine: (_kind, route) => {
+      const eng = new AntigravityEngine(route, agyBaseSpec, { findExecutable: p => p, antigravityPreflight: { skip: true } })
+      spawned20.push(eng)
+      return eng
+    },
+    record: k => records20[k],
+    saveRecord: (k, v) => { records20[k] = v },
+    presetFor: () => 'danger-full-access',
+    cwdFor: async () => tmp20,
+    probeCwd: () => tmp20,
+    toolsFor: () => [],
+    ownerBotFor: () => 'bot-alpha',
+    rt: {},
+  })
+
+  const runTurn = async (lane, id, text, history = []) => {
+    let out = ''
+    for await (const chunk of adapter20.stream({
+      provider: 'local-antigravity',
+      model: 'gemini-4-neon',
+      sessionId: 'sess-alpha',
+      schedulerLane: lane,
+      schedulerAudience: lane === 'public' ? 'human' : lane,
+      messages: [...history, { id, role: 'user', source: { kind: lane === 'public' ? 'user' : 'bot' }, content: [{ type: 'text', text }] }],
+    })) {
+      if (chunk.type === 'text-delta') out += chunk.text
+    }
+    return out
+  }
+
+  try {
+    // Open lane 1 (human) and lane 2 (exchange:peerA) on the SAME pooled worker!
+    const r1 = await runTurn('public', 'h1', 'hello from user')
+    assert.match(r1, /^OK:\d+:agy-sess-1-/)
+    const r2 = await runTurn('exchange:peerA', 'p1', 'hello from peerA')
+    assert.match(r2, /^OK:\d+:agy-sess-2-/)
+
+    const poolEngine = adapter20.engines.get('local-antigravity')
+    const firstWorker = [...poolEngine.workers.values()][0]
+    assert.ok(firstWorker, 'Expected shared worker in pool after 2 opens (cap=3)')
+    const firstPid = firstWorker.child?.pid
+    firstWorker.mcpOpens = 3
+
+    // 3rd lane hits mcpOpens === 3 and triggers automatic worker recycle in finally()!
+    const r3 = await runTurn('exchange:peerB', 'p2', 'trigger worker recycle')
+    assert.match(r3, /^OK:\d+:agy-sess-3-/)
+    await new Promise(r => setTimeout(r, 60))
+    assert.equal(firstWorker.deadWorker, true, 'Recycled worker must be marked deadWorker=true!')
+
+    // CRITICAL REPRODUCTION: Now user replies "1C2B3A" on lane 1 (human) AND peerA replies on lane 2!
+    // Before v18.0, BOTH threw `LOCAL_AGENT_ERROR: Session not found (JSON-RPC -32602)`!
+    const r1AfterRecycle = await runTurn(
+      'public',
+      'h2',
+      '1C2B3A',
+      [{ id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello from user' }] }],
+    )
+    assert.match(r1AfterRecycle, /^OK:\d+:agy-sess-1-/, 'Human lane must transparently session/load onto new worker without Session not found!')
+    const newPid = Number(r1AfterRecycle.split(':')[1])
+    assert.notEqual(newPid, firstPid, 'Prompt after recycle must run on a newly spawned worker process!')
+
+    const r2AfterRecycle = await runTurn(
+      'exchange:peerA',
+      'p1-next',
+      'peer follow-up',
+      [{ id: 'p1', role: 'user', source: { kind: 'bot' }, content: [{ type: 'text', text: 'hello from peerA' }] }],
+    )
+    assert.match(r2AfterRecycle, /^OK:\d+:agy-sess-2-/, 'Second shared lane (exchange:peerA) must also reload cleanly without Session not found!')
+
+    // Test in-memory eviction auto-reload during prompt() (`EVICT_IN_MEMORY_ONCE`)
+    const rEvict = await runTurn(
+      'public',
+      'h3',
+      'EVICT_IN_MEMORY_ONCE',
+      [
+        { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello from user' }] },
+        { id: 'h2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '1C2B3A' }] },
+      ],
+    )
+    assert.match(rEvict, /^OK:\d+:agy-sess-1-/, 'In-process -32602 Session not found must auto-reload and succeed transparently!')
+
+    // Test deleted-on-disk session fallback (`deleted-on-disk-session` -> fresh session with bridged history)
+    records20['sess-orphan'] = {
+      hostSessionId: 'sess-orphan',
+      route: 'local-antigravity',
+      cliSessionId: 'deleted-on-disk-session',
+      cwd: tmp20,
+      model: 'gemini-4-neon',
+    }
+    let rOrphan = ''
+    for await (const chunk of adapter20.stream({
+      provider: 'local-antigravity',
+      model: 'gemini-4-neon',
+      sessionId: 'sess-orphan',
+      messages: [{ id: 'o1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'recover from missing disk session' }] }],
+    })) {
+      if (chunk.type === 'text-delta') rOrphan += chunk.text
+    }
+    assert.match(rOrphan, /^OK:\d+:agy-sess-/, 'Deleted native session must cleanly fall back to a fresh bridged session!')
+    assert.notEqual(records20['sess-orphan']?.cliSessionId, 'deleted-on-disk-session')
+  } finally {
+    if (prevMaxMcpOpens === undefined) delete process.env.DSBOT_AGY_MAX_MCP_OPENS
+    else process.env.DSBOT_AGY_MAX_MCP_OPENS = prevMaxMcpOpens
+    await adapter20.dispose()
+    for (const eng of spawned20) await eng.close().catch(() => {})
+    rmSync(tmp20, { recursive: true, force: true })
+  }
+})

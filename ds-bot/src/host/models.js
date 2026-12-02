@@ -22,6 +22,7 @@ const RATE_LIMIT_COOLDOWN_STEPS_MS = [15_000, 30_000, 60_000]
 const UPSTREAM_TIMEOUT_STEPS_MS = [5_000, 12_000, 25_000]
 const TRANSIENT_429_TEXT = /rate[_\s-]?limit|too many requests|no healthy upstream|\b429\b/i
 const TRANSIENT_TIMEOUT_TEXT = /上游超时|upstream timeout|gateway timeout|bad gateway|service unavailable|timed?\s*out|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed|unexpected eof|\b(?:502|503|504|520|522|524)\b/i
+const TRANSIENT_BODY_READ_TIMEOUT_TEXT = /body_read_timeout|request_timeout|read timeout/i
 
 function isTransient429Failure(failure) {
   if (!failure || failure.code === 'LOCAL_AGENT_QUOTA' || failure.code === 'ACCOUNT_QUOTA') return false
@@ -34,8 +35,10 @@ export function isTransientUpstreamTimeout(failure) {
   const code = String(failure.code ?? '')
   if (['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'CONTEXT_WINDOW_EXCEEDED', 'LOCAL_AGENT_QUOTA', 'ACCOUNT_QUOTA'].includes(code)) return false
   if (code === 'TIMEOUT' || code === 'TRANSPORT') return true
-  if ([502, 503, 504, 520, 522, 524].includes(failure.status)) return true
-  if (['PI_AI_ERROR', 'SERVER', 'UNKNOWN', ''].includes(code) && TRANSIENT_TIMEOUT_TEXT.test(String(failure.message ?? ''))) return true
+  if ([408, 502, 503, 504, 520, 522, 524].includes(failure.status)) return true
+  const msg = String(failure.message ?? '')
+  if ((code === 'INVALID_REQUEST' || failure.status === 400) && TRANSIENT_BODY_READ_TIMEOUT_TEXT.test(msg)) return true
+  if (['PI_AI_ERROR', 'SERVER', 'UNKNOWN', ''].includes(code) && TRANSIENT_TIMEOUT_TEXT.test(msg)) return true
   return false
 }
 
@@ -109,10 +112,11 @@ export async function assembleLlmStream(ctx, options, { signal, backoff, random 
     }
     if (thrown !== undefined) {
       const code = thrown?.failure?.code ?? thrown?.code
-      const failure = thrown?.failure ?? { code, message: thrown?.message || String(thrown) }
-      if (fused?.aborted || !TRANSIENT_LLM_CODES.has(code)) throw thrown
+      const failure = thrown?.failure ?? { code, message: thrown?.message || String(thrown), status: thrown?.status }
+      if (fused?.aborted || (!TRANSIENT_LLM_CODES.has(code) && !isTransientUpstreamTimeout(failure))) throw thrown
       const policy = retryPolicyOf(ctx, options.provider)
-      if (!canRetryPolicy(policy, code, retry)) throw thrown
+      const effectiveCode = TRANSIENT_LLM_CODES.has(code) ? code : 'TIMEOUT'
+      if (!canRetryPolicy(policy, effectiveCode, retry)) throw thrown
       const delayMs = retryDelayMs(policy, failure, retry, backoff, random)
       if (delayMs === undefined) throw thrown
       if (!await waitRetryDelay(delayMs, fused)) throw fused?.reason ?? thrown
@@ -122,9 +126,10 @@ export async function assembleLlmStream(ctx, options, { signal, backoff, random 
     if (finish.kind !== 'error' || fused?.aborted) return assembler
     const failure = finish.failure
     const code = failure?.code
-    if (!TRANSIENT_LLM_CODES.has(code)) return assembler
+    if (!TRANSIENT_LLM_CODES.has(code) && !isTransientUpstreamTimeout(failure)) return assembler
     const policy = retryPolicyOf(ctx, options.provider)
-    if (!canRetryPolicy(policy, code, retry)) return assembler
+    const effectiveCode = TRANSIENT_LLM_CODES.has(code) ? code : 'TIMEOUT'
+    if (!canRetryPolicy(policy, effectiveCode, retry)) return assembler
     const delayMs = retryDelayMs(policy, failure, retry, backoff, random)
     if (delayMs === undefined) return assembler
     if (!await waitRetryDelay(delayMs, fused)) return abortedAssembler({ code: 'ABORTED', message: failure?.message ?? 'aborted' })

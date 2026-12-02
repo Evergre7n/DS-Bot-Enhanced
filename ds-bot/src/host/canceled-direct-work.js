@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // 显式取消已让出执行权的推理时，只向原派单方结算。取消没有撤销已经发生的外部动作。
 import { threadCurrentOfPart } from './threads.js'
 const cancellation = 'The recipient stopped this request before a final answer. Earlier actions, if any, may already have happened. Do not repeat the original work automatically.'
@@ -132,7 +133,8 @@ export function installCanceledDirectWorks(rt) {
       const expected = byOwner.get(owner)
       if (!expected?.size) continue
       const unseen = new Set(expected.keys()), canceled = new Map(), witnessed = []
-      await logOf(sessionId, { visit(event) {
+      const isActiveOwnerSession = rt.chatOf?.(owner) === sessionId || rt.groupOwners.has(sessionId)
+      await logOf(sessionId, { quietMissing: !isActiveOwnerSession, visit(event) {
         if (event.type === 'agent/inbox/spliced') {
           for (const message of event.data?.inserted ?? []) {
             for (const info of canceledSources(message, sessionId)) {

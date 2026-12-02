@@ -1394,7 +1394,7 @@ export function install(rt) {
       if (ownQuestion || ownView) return next()
     }
     const fields = ['since', 'info', 'joined', 'later', 'texts', 'shown', 'answers', 'opened', 'toolCount',
-      'patrolQuiet', 'peerReceiptQuiet', 'peerReceiptPublic', 'peerReceiptEscalated', 'peerReceiptQuestionAtStart', 'peerReceiptViewAtStart']
+      'patrolQuiet', 'peerReceiptQuiet', 'peerReceiptPublic', 'peerReceiptEscalated', 'peerReceiptRouted', 'peerReceiptQuestionAtStart', 'peerReceiptViewAtStart']
     const routing = { originTurn: entry.originTurn ?? entry.turn }
     for (const key of fields) if (entry[key] !== undefined) routing[key] = entry[key]
     routing.peerReceiptCards = [...(entry.peerReceiptCards ?? [])]
@@ -1436,6 +1436,9 @@ export function install(rt) {
           try { args = typeof event.data?.arguments === 'string' ? JSON.parse(event.data.arguments) : event.data?.arguments } catch {}
           ;(entry.peerReceiptSendCalls ??= new Map()).set(event.data?.callId, typeof args?.to === 'string' ? args.to : event.data?.callId)
         }
+        if (entry.peerReceiptQuiet === true && (name === 'report_to_user' || name === 'post_to_group')) {
+          ;(entry.peerReceiptRouteActions ??= new Map()).set(event.data?.callId, name)
+        }
         if (entry.peerReceiptQuiet === true && (name === 'ask_user' || name === 'show_view')) {
           let args
           try { args = typeof event.data?.arguments === 'string' ? JSON.parse(event.data.arguments) : event.data?.arguments } catch {}
@@ -1469,7 +1472,16 @@ export function install(rt) {
           const failed = entry.peerReceiptSendFailures ??= new Set()
           const receipt = textOf(message?.content).trim()
           if (message?.isError === true || event.data?.isError === true || !/^(?:Delivered to |Queued for )/u.test(receipt)) failed.add(target)
-          else failed.delete(target)
+          else {
+            failed.delete(target)
+            entry.peerReceiptRouted = true
+          }
+        }
+        if (entry.peerReceiptRouteActions?.has(callId)) {
+          entry.peerReceiptRouteActions.delete(callId)
+          if (message?.isError !== true && event.data?.isError !== true) {
+            entry.peerReceiptRouted = true
+          }
         }
         const card = entry.peerReceiptCards?.get(callId)
         entry.peerReceiptCards?.delete(callId)
@@ -1495,9 +1507,11 @@ export function install(rt) {
         entry.peerReceiptPublic = entry.peerReceiptPendingPublic === true
         entry.peerReceiptPendingPublic = false
         entry.peerReceiptEscalated = false
+        entry.peerReceiptRouted = false
         entry.peerReceiptCards = undefined
         entry.peerReceiptSendCalls = undefined
         entry.peerReceiptSendFailures = undefined
+        entry.peerReceiptRouteActions = undefined
         entry.peerReceiptQuestionAtStart = state.questions?.[id]
         entry.peerReceiptViewAtStart = state.views?.[id]
         entry.toolCount = 0
@@ -1582,7 +1596,7 @@ export function install(rt) {
           entry.peerReceiptPublic = routing.peerReceiptPublic === true
           if (routing.info !== undefined) claimTrigger(id, entry, routing.info)
           for (const key of ['originTurn', 'joined', 'later', 'texts', 'shown', 'answers', 'opened', 'toolCount',
-            'patrolQuiet', 'peerReceiptQuiet', 'peerReceiptPublic', 'peerReceiptEscalated', 'peerReceiptQuestionAtStart', 'peerReceiptViewAtStart']) {
+            'patrolQuiet', 'peerReceiptQuiet', 'peerReceiptPublic', 'peerReceiptEscalated', 'peerReceiptRouted', 'peerReceiptQuestionAtStart', 'peerReceiptViewAtStart']) {
             if (routing[key] !== undefined) entry[key] = routing[key]
           }
           const restoredSince = typeof routing.since === 'number' && Number.isFinite(routing.since)
@@ -1876,6 +1890,7 @@ export function install(rt) {
           || (state.questions?.[id] !== undefined && state.questions[id] !== entry.peerReceiptQuestionAtStart)
           || (state.views?.[id] !== undefined && state.views[id] !== entry.peerReceiptViewAtStart)
         const peerReceiptSendUnresolved = (entry.peerReceiptSendCalls?.size ?? 0) > 0 || (entry.peerReceiptSendFailures?.size ?? 0) > 0
+        const peerReceiptRouted = entry.peerReceiptRouted === true && !peerReceiptSendUnresolved
         const usage = entry.usage
         const toolCount = entry.toolCount ?? 0
         const suppressedSubagent = entry.suppressedSubagent === true
@@ -1987,8 +2002,10 @@ export function install(rt) {
         entry.retrying = retry && !peerReceiptQuiet
         // 隐式同事终回执只在本物理回合真实落终态后结算；正文收据本身不放行。
         if (watched && nativePeerReply) void rt.finalizeNativePeerReply(session, event, nativePeerReply.id, { retry: retry && !peerReceiptQuiet }).catch(() => {})
+        const normalizedReceiptReply = texts.join('\n').trim().replace(/^[`*\s]+|[`*\s.。!！]+$/gu, '')
+        const isPassReply = /^\[PASS\]$/i.test(normalizedReceiptReply)
         const peerReplyUnrouted = peerReceiptQuiet && !isCanceledDirectReceipt(info) && reason?.kind === 'completed'
-          && !peerReceiptEscalated && (texts.join('\n').trim() !== '[PASS]' || peerReceiptSendUnresolved)
+          && !peerReceiptEscalated && !peerReceiptRouted && (!isPassReply || peerReceiptSendUnresolved)
         // 每个真实回合至多处理一次终结；重复 turn/end 不能重投校正。
         if (watched && peerReplyUnrouted) {
           rt.noteFailure?.({ source: 'turn', level: 'warn', code: 'PEER_REPLY_UNROUTED',

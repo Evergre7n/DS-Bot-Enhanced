@@ -223,7 +223,10 @@ export class AntigravityEngine {
   }
 
   workerOf(session, dshSessionId = session?.dshSessionId) {
-    return session?._worker ?? (dshSessionId !== undefined ? this.sessionWorkers.get(dshSessionId) : undefined)
+    const direct = session?._worker
+    if (direct !== undefined && !direct.deadWorker) return direct
+    const mapped = dshSessionId !== undefined ? this.sessionWorkers.get(dshSessionId) : undefined
+    return mapped !== undefined && !mapped.deadWorker ? mapped : undefined
   }
 
   supportsImages(session) {
@@ -546,8 +549,9 @@ export class AntigravityEngine {
       } catch (error) {
         const text = String(error?.message ?? error)
         if (AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text)) throw error
+        const missingNativeSession = error?.code === -32602 && /session not found/i.test(text)
         if (i === modes.length - 1) {
-          if (allowFreshFallback) {
+          if (allowFreshFallback || missingNativeSession) {
             const reply = await this.newSession(peer, { cwd, mcp })
             return { reply, loaded: false, replacedSessionOfOtherAccount: true }
           }
@@ -582,6 +586,8 @@ export class AntigravityEngine {
         ? await this.loadSession(peer, { cwd, mcp, resumeId, allowFreshFallback: allowFreshFallback || accountSwitched })
         : { reply: await this.newSession(peer, { cwd, mcp }), loaded: false, replacedSessionOfOtherAccount: false }
       currentSession.acpSessionId = openedReply?.sessionId ?? resumeId
+      currentSession.openCwd = cwd
+      currentSession.openMcp = mcp
       currentSession.replacedSessionOfOtherAccount = replacedSessionOfOtherAccount === true
       currentSession.accountSwitched = accountSwitched === true
       currentSession.nativeStatusFresh = !loaded
@@ -654,13 +660,52 @@ export class AntigravityEngine {
     return session
   }
 
-  async setOption(session, category, value) {
+  async reloadEvictedSession(peer, session) {
+    if (session?.acpSessionId === undefined) return false
+    const cwd = session.openCwd ?? this.engine.spawnCwd ?? process.cwd()
+    const mcp = session.openMcp
+    const { reply, loaded } = await this.loadSession(peer, { cwd, mcp, resumeId: session.acpSessionId, allowFreshFallback: true })
+    const nextId = reply?.sessionId ?? session.acpSessionId
+    if (nextId !== session.acpSessionId) {
+      this.commands.delete(session.acpSessionId)
+      this.sessionEfforts.delete(session.acpSessionId)
+      session.acpSessionId = nextId
+      session.reloadedAcpSessionId = nextId
+    }
+    session.nativeClosed = false
+    session.nativeStatusFresh = !loaded
+    const listed = this.remember(reply)
+    session.configOptions = listed.configOptions
+    session.modes = listed.modes
+    session.models = listed.models
+    if (session.preset !== undefined) {
+      const mode = acpMode(session.preset, session.modes, this.engine.modes)
+      if (mode !== undefined) await this.setOption(session, 'mode', mode, { _reloaded: true })
+    }
+    if (session.modelKey) {
+      await this.setOption(session, 'model', session.modelKey, { _reloaded: true })
+    }
+    if (session.effort !== undefined && session.modelKey !== HYDROGEN) {
+      await this.setOption(session, 'thought_level', session.effort, { _reloaded: true }).catch(() => {})
+    }
+    return true
+  }
+
+  async setOption(session, category, value, { _reloaded = false } = {}) {
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.setOption(session, category, value)
+    if (worker !== undefined && worker !== this) return worker.setOption(session, category, value, { _reloaded })
     const peer = await this.ensure()
     const option = configOptionsOf(session.configOptions ?? [], category)
     if (category === 'model' && option === undefined && !this.hasModelConfig && (session.models?.length ?? 0) > 0) {
-      await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
+      try {
+        await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
+      } catch (err) {
+        if (!_reloaded && err?.code === -32602 && /session not found/i.test(String(err?.message ?? err))) {
+          await this.reloadEvictedSession(peer, session)
+          return this.setOption(session, category, value, { _reloaded: true })
+        }
+        throw err
+      }
       return
     }
     try {
@@ -672,6 +717,10 @@ export class AntigravityEngine {
       }
       return reply
     } catch (error) {
+      if (!_reloaded && error?.code === -32602 && /session not found/i.test(String(error?.message ?? error))) {
+        await this.reloadEvictedSession(peer, session)
+        return this.setOption(session, category, value, { _reloaded: true })
+      }
       if (category === 'model' && option === undefined && !this.hasModelConfig) {
         await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
         return
@@ -706,6 +755,31 @@ export class AntigravityEngine {
   }
 
   async prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress } = {}) {
+    if (this.engine.cwdPerProcess) {
+      const worker = this.workerOf(session)
+      if (worker !== undefined && worker !== this) {
+        return worker.prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress })
+      }
+      if (session?.dshSessionId !== undefined && session?.openCwd !== undefined) {
+        const reopened = await this.openInWorker(session.dshSessionId, {
+          cwd: session.openCwd,
+          mcp: session.openMcp,
+          resumeId: session.acpSessionId,
+          preset: session.preset ?? 'danger-full-access',
+          model: session.modelKey || undefined,
+          effort: effort ?? session.effort,
+          defaultEffort: session.defaultEffort,
+        })
+        session.acpSessionId = reopened.acpSessionId
+        if (reopened.acpSessionId !== session.acpSessionId || reopened.replacedSessionOfOtherAccount) {
+          session.reloadedAcpSessionId = reopened.acpSessionId
+        }
+        session._worker = reopened._worker
+        session.dead = false
+        reopened._worker.sessions.set(session.dshSessionId, session)
+        return reopened._worker.prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress })
+      }
+    }
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) {
       return worker.prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress })
@@ -787,8 +861,19 @@ export class AntigravityEngine {
     session.promptPending = true
     const cancel = () => this.cancel(session)
     signal?.addEventListener('abort', cancel, { once: true })
-    return peer.request('session/prompt', { sessionId: session.acpSessionId, prompt }, {
+    const sendNativePrompt = () => peer.request('session/prompt', { sessionId: session.acpSessionId, prompt }, {
       timeout: 0, onWritten: onPromptWritten, onReply: onPromptReply,
+    })
+    return sendNativePrompt().catch(async (error) => {
+      const noActivityYet = !visibleText && audit.hostCalls === 0 && audit.calls.size === 0 && audit.nativeCalls.size === 0 && !signal?.aborted
+      if (noActivityYet && error?.code === -32602 && /session not found/i.test(String(error?.message ?? error))) {
+        await this.reloadEvictedSession(peer, session)
+        if (session.modelKey === HYDROGEN && resolvedEffort === 'xhigh') {
+          await this.selectHydrogenXhigh(peer, session, signal).catch(() => {})
+        }
+        return sendNativePrompt()
+      }
+      throw error
     }).then(
       async (result) => {
         const noHostTools = audit.hostCalls === 0 && audit.calls.size === 0
@@ -907,6 +992,7 @@ export class AntigravityEngine {
   }
 
   async close() {
+    if (this.ownedByPool) this.deadWorker = true
     for (const worker of this.workers.values()) await worker.close()
     for (const worker of this.retiredWorkers.values()) await worker.close().catch(() => {})
     this.workers.clear()
@@ -916,11 +1002,18 @@ export class AntigravityEngine {
     this.cachedModels = undefined
     this.modelsInFlight = undefined
     const child = this.child
+    const closingPeer = this.peer
     const cleanupTmp = this.peerTmpCleanup
+    for (const session of this.sessions.values()) {
+      session.dead = true
+      if (session._worker === this) session._worker = undefined
+    }
+    this.sessions.clear()
     this.child = undefined
     this.peer = undefined
     this.peerTmpCleanup = undefined
     this.starting = undefined
+    closingPeer?.close(new Error(`${this.engine.name} closed`))
     terminateChild(child)
     cleanupTmp?.()
   }

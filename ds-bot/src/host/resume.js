@@ -25,7 +25,8 @@ import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 
 // Long enough for DSH to finish opening its workspaces after a start.
 export const RESUME_DELAY_MS = 3000
-const RESUME_LOG_TIMEOUT_MS = 4000
+const RESUME_LOG_TIMEOUT_MS = HISTORY_TIMEOUT_MS
+const RESUME_HISTORY_PAGES_MAX = Math.max(HISTORY_PAGES_MAX, 250)
 
 export const resumeText = record => [
   'DeepSeek Harness restarted while you were working on this, so your last turn stopped before it finished.',
@@ -502,8 +503,11 @@ export function install(rt) {
         return await deliver(noted)
       } catch (error) {
         // A delivery that never reached the inbox stays noted: the next start sends
-        // it again. One whose Bot is gone is dropped, since it can never be sent.
-        if (rt.botOf(noted.toId) === undefined) forgetQueued(noted.exchangeId)
+        // it again. One whose Bot is gone or whose private receipt payload is permanently
+        // unrecoverable is dropped so it cannot loop across restarts.
+        if (rt.botOf(noted.toId) === undefined || error?.code === 'PEER_RECEIPT_PAYLOAD_UNVERIFIED') {
+          forgetQueued(noted.exchangeId)
+        }
         throw error
       }
     })()
@@ -1238,6 +1242,11 @@ export function install(rt) {
           recordExchange: false, receiptOnly, text })
       } catch (error) {
         if (error?.code !== 'PEER_RECEIPT_PAYLOAD_UNVERIFIED') throw error
+        const retiredSegment = rt.chatOf(bot.id) !== undefined && rt.chatOf(bot.id) !== sessionId
+        if (retiredSegment) {
+          rt.warn('ds-bot: retiring unverified private receipt recovery on superseded part %s (%s)', sessionId, trigger.exchangeId)
+          return true
+        }
         rt.noteFailure?.({ level: 'warn', source: 'turn', code: error.code, sessionId,
           text: 'The original private receipt could not be verified. Recovery was retained for review.' })
       }
@@ -1397,7 +1406,7 @@ export function install(rt) {
     return active
   }
 
-  async function logOf(sessionId, { latestStop = false, exchangeId, replyTo, visit } = {}) {
+  async function logOf(sessionId, { latestStop = false, exchangeId, replyTo, visit, quietMissing = false, maxPages = RESUME_HISTORY_PAGES_MAX } = {}) {
     const liveSession = ctx.get('sessions')?.get?.(sessionId) ?? ctx.get('agents')?.get?.(sessionId)?.session
     if (typeof liveSession?.snapshotEvents === 'function') {
       const memEvents = liveSession.snapshotEvents()
@@ -1441,7 +1450,7 @@ export function install(rt) {
       return chronological
     }
     try {
-      for (let pageNumber = 0; pageNumber < HISTORY_PAGES_MAX; pageNumber += 1) {
+      for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
         signal.throwIfAborted()
         const page = await read.call(controller, {
           address: { kind: 'session', sessionId }, maxMessages: latestStop ? 4 : HISTORY_PAGE,
@@ -1466,7 +1475,7 @@ export function install(rt) {
             continue
           }
           newest.push(event)
-          if (newest.length > 100_000) throw new Error('Session history event budget reached')
+          if (newest.length > 200_000) return finish('budget_exhausted')
           if (latestStop && event.type === 'turn/end') return finish('found')
           if (replyTo !== undefined && event.type === 'user/message' && event.data?.source?.replyTo === replyTo) return finish('found')
           if (exchangeId !== undefined && event.type === 'user/message' && event.data?.source?.exchangeId === exchangeId) foundExchange = true
@@ -1476,8 +1485,11 @@ export function install(rt) {
         if (events.length === 0) throw new Error('empty unfinished Session history page')
         beforeSeq = events[0].seq
       }
-      throw new Error('Session history page budget reached')
-    } catch {
+      return finish('budget_exhausted')
+    } catch (error) {
+      if (quietMissing && (error?.name === 'SessionPersistenceNotFoundError' || /not found|ENOENT/i.test(String(error?.message ?? error)))) {
+        return undefined
+      }
       rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'RESUME_HISTORY_UNKNOWN',
         text: 'Session history recovery stopped before finding its target or exhausting the frozen history cut.', sessionId })
       return undefined
@@ -1591,7 +1603,7 @@ export function install(rt) {
       : (rt.roomOf(roomId)?.segments?.[sender] ?? [])
     for (const segment of [...segments].reverse()) {
       if (segment?.sessionId === undefined || segment.sessionId === where) continue
-      const earlier = await logOf(segment.sessionId, { replyTo: workId })
+      const earlier = await logOf(segment.sessionId, { replyTo: workId, quietMissing: true })
       if (earlier !== undefined && answeredIn(earlier, workId)) return { answered: true }
     }
     return { answered: false }
