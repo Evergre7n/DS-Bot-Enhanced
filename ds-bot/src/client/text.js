@@ -605,30 +605,118 @@ export function isBotOwnChat(roster, sessionId) {
   return Boolean(sessionId && roster?.byId?.[sessionId] && !roster?.roomsById?.[sessionId])
 }
 
+// 显式直通前台正文的纯文本前缀标记（用于 MCP 断连或工具不可用时的直报兜底）
+const EXPLICIT_USER_REPORT_RE = /^\s*(?:\[TO_USER\]|【向用户汇报】)(?:\s*[:：—–-]\s*|\s*\r?\n|\s+)/u
+
+export function extractExplicitUserReport(text) {
+  if (typeof text !== 'string') return null
+  const match = EXPLICIT_USER_REPORT_RE.exec(text)
+  if (!match) return null
+  const body = text.slice(match[0].length).trim()
+  return body === '' || body === '[PASS]' ? null : body
+}
+
+export function isPeerRequestInputs(inputs) {
+  return (inputs ?? []).some((input) => {
+    const src = input?.source
+    if (!src) return false
+    if (src.kind === 'bot' && src.role === 'request' && src.audience !== 'user' && src.roomId === undefined) return true
+    if (src.kind === 'dsbot-continuation' && src.routing?.info?.kind === 'bot'
+      && src.routing.info.role === 'request' && src.routing.info.audience !== 'user' && src.routing.info.roomId === undefined) return true
+    return false
+  })
+}
+
+// 群回执回合（Bot 在私聊向群发帖后收回的群汇总，且未绑定其他同事委托 work、未混入同事请求/巡检）
+export function isOwnGroupReportInputs(inputs, sessionId) {
+  let hasReport = false
+  for (const input of inputs ?? []) {
+    const src = input?.source
+    if (!src || audienceContextSource(src)) continue
+    if (src.kind === 'bot' && src.role === 'report' && src.work === undefined && src.roomId !== sessionId) {
+      hasReport = true
+      continue
+    }
+    if (src.kind === 'schedule') return false
+    if (src.kind === 'bot' && ['request', 'reply', 'stopped'].includes(src.role)) return false
+  }
+  return hasReport
+}
+
+export function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false }) {
+  if (!isNonUserOwnTurn) return { visibleTexts: rawTexts, bgTexts: [] }
+  if (!ownBotChat) return { visibleTexts: [], bgTexts: rawTexts }
+  const nonPass = (rawTexts ?? []).filter(text => text.trim() !== '[PASS]')
+  if (isPeerRequestReply) return { visibleTexts: [], bgTexts: nonPass }
+  const peerReq = isPeerRequestInputs(inputs)
+  const isGroupReport = !peerReq && isOwnGroupReportInputs(inputs, sessionId)
+  const visibleTexts = []
+  const bgTexts = []
+  for (const text of nonPass) {
+    const explicit = !peerReq ? extractExplicitUserReport(text) : null
+    if (explicit !== null) {
+      visibleTexts.push(explicit)
+    } else if (isGroupReport && !turnHasUserReport && !running) {
+      visibleTexts.push(text)
+    } else {
+      bgTexts.push(text)
+    }
+  }
+  return { visibleTexts, bgTexts }
+}
+
+function flatToolNodes(nodes) {
+  const out = []
+  const stack = Array.isArray(nodes) ? [...nodes] : []
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    if (!cur || typeof cur !== 'object') continue
+    const root = cur.root ?? cur.data?.root ?? cur
+    out.push(root)
+    if (Array.isArray(root.children)) stack.push(...root.children)
+    if (Array.isArray(root.subCalls)) stack.push(...root.subCalls)
+  }
+  return out
+}
+
 export function publicTurnContent(chat, turn, roster, sessionId) {
   const cache = getChatAudienceCache(chat)
   const inputs = cachedChatPatrolInputs(chat, turn, cache)
   if (!inputs.length) return null
   const steps = chatTurnData(chat, turn, 'assistant-step')
   const memo = cache?.audienceMemo ?? new Map()
-  const visible = steps.filter((step) => {
+  const ownBotChat = isBotOwnChat(roster, sessionId)
+  const hiddenTurn = isHiddenTurn(roster, sessionId, turn)
+  const turnHasUserReport = ownBotChat && userReports(flatToolNodes(chatTurnData(chat, turn, 'tool-call'))).length > 0
+  const visible = []
+  for (const step of steps) {
     const stepSeq = patrolSeq(step)
     const effThrough = inputs.every(item => !Number.isFinite(item?.seq) || item.seq <= stepSeq) ? Infinity : stepSeq
-    return (
-      !privatePatrol(roster, sessionId, inputs, stepSeq)
+    const isPublic = !privatePatrol(roster, sessionId, inputs, stepSeq)
       && sourceAudienceForTurn(turn, n => cachedChatPatrolInputs(chat, n, cache), sessionId, effThrough, undefined, memo) === 'public'
-      && !isHiddenTurn(roster, sessionId, turn)
-    ) && !quietPeerPass(inputs, step, roster, sessionId)
-  })
-    .map(step => ({
-      seq: patrolSeq(step),
-      text: (step.blocks ?? [])
-        .filter(block => block.kind === 'text')
-        .map(block => stripToolCallTags(block.text))
-        .filter(piece => piece.trim() !== '' && piece.trim() !== HANDOFF_ACK_TEXT)
-        .join('\n\n'),
-    }))
-    .filter(step => step.text)
+      && !hiddenTurn
+    if (quietPeerPass(inputs, step, roster, sessionId)) continue
+    const pieces = (step.blocks ?? [])
+      .filter(block => block.kind === 'text')
+      .map(block => stripToolCallTags(block.text))
+      .filter(piece => piece.trim() !== '' && piece.trim() !== HANDOFF_ACK_TEXT)
+    if (pieces.length === 0) continue
+    if (isPublic) {
+      visible.push({ seq: stepSeq, text: pieces.join('\n\n') })
+    } else if (ownBotChat && !hiddenTurn) {
+      const { visibleTexts } = promoteOwnTurnTexts({
+        rawTexts: pieces,
+        isNonUserOwnTurn: true,
+        ownBotChat,
+        inputs,
+        sessionId,
+        isPeerRequestReply: false,
+        turnHasUserReport,
+        running: step.status === 'running',
+      })
+      if (visibleTexts.length > 0) visible.push({ seq: stepSeq, text: visibleTexts.join('\n\n') })
+    }
+  }
   const human = inputs.find(input => input.source?.kind === 'user')
   return { response: visible.at(-1)?.text ?? '', seq: visible.at(-1)?.seq ?? human?.seq ?? 0, prompt: human ? contentText(human.content) : '' }
 }

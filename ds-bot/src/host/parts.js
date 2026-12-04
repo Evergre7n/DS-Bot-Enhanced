@@ -343,6 +343,42 @@ function audienceContextSource(source) {
     || (source?.kind === SOURCE_KIND && source.role === 'task-handoff')
 }
 
+const EXPLICIT_USER_REPORT_RE = /^\s*(?:\[TO_USER\]|【向用户汇报】)(?:\s*[:：—–-]\s*|\s*\r?\n|\s+)/u
+
+function extractExplicitUserReport(text) {
+  if (typeof text !== 'string') return null
+  const match = EXPLICIT_USER_REPORT_RE.exec(text)
+  if (!match) return null
+  const body = text.slice(match[0].length).trim()
+  return body === '' || body === '[PASS]' ? null : body
+}
+
+function isPeerRequestInputsHost(inputs) {
+  return (inputs ?? []).some((input) => {
+    const src = input?.source
+    if (!src) return false
+    if (src.kind === 'bot' && src.role === 'request' && src.audience !== 'user' && src.roomId === undefined) return true
+    if (src.kind === 'dsbot-continuation' && src.routing?.info?.kind === 'bot'
+      && src.routing.info.role === 'request' && src.routing.info.audience !== 'user' && src.routing.info.roomId === undefined) return true
+    return false
+  })
+}
+
+function isOwnGroupReportInputsHost(inputs, partId) {
+  let hasReport = false
+  for (const input of inputs ?? []) {
+    const src = input?.source
+    if (!src || audienceContextSource(src)) continue
+    if (src.kind === 'bot' && src.role === 'report' && src.work === undefined && src.roomId !== partId) {
+      hasReport = true
+      continue
+    }
+    if (src.kind === 'schedule') return false
+    if (src.kind === 'bot' && ['request', 'reply', 'stopped'].includes(src.role)) return false
+  }
+  return hasReport
+}
+
 function sourceAudienceForTurn(turn, readInputs, sessionId, through = Infinity, seen = new Set(), memo = new Map()) {
   if (!Number.isSafeInteger(turn) || turn < 1 || seen.has(turn) || seen.size >= 32) return 'private'
   const memoKey = through === Infinity ? `${turn}:${seen.size}` : null
@@ -3607,6 +3643,37 @@ export function install(rt) {
       if (turn !== undefined) item.turn = turn
       items.push(item)
     }
+    const isOwnChatPart = !isTaskView && !unbound && ownApprovalPart(partId)
+    let turnsWithUserReportSet
+    const turnHasUserReport = (t) => {
+      if (!Number.isInteger(t)) return false
+      if (turnsWithUserReportSet === undefined) {
+        turnsWithUserReportSet = new Set()
+        const sourceEvents = session?.snapshotEvents?.() ?? events
+        for (const ev of sourceEvents) {
+          if (ev?.type === 'tool/result' && ev.data?.message?.isError === false) {
+            const rep = ev.data?.meta?.dsbotUserReport
+            if (rep?.version === 1 && rep.audience === 'user' && typeof rep.message === 'string' && rep.message.trim() !== '' && Number.isInteger(ev.data?.turn)) {
+              turnsWithUserReportSet.add(ev.data.turn)
+            }
+          }
+        }
+      }
+      return turnsWithUserReportSet.has(t)
+    }
+    const classifyOwnNonUserBlock = (evTurn, rawText) => {
+      if (!isOwnChatPart || typeof rawText !== 'string') return { promote: false, text: rawText }
+      const trimmed = rawText.trim()
+      if (trimmed === '' || trimmed === '[PASS]') return { promote: false, text: '' }
+      const tInputs = readAudienceInputs(evTurn) ?? []
+      if (isPeerRequestInputsHost(tInputs)) return { promote: false, text: rawText }
+      const explicit = extractExplicitUserReport(rawText)
+      if (explicit !== null) return { promote: true, text: explicit }
+      if (!hidden.has(evTurn) && isOwnGroupReportInputsHost(tInputs, partId) && !turnHasUserReport(evTurn)) {
+        return { promote: true, text: rawText }
+      }
+      return { promote: false, text: rawText }
+    }
     let replyHistory, failureHistory, providerAudience, providerAudienceMemo, previousSeq, lastBoundary
     for (const event of events) {
       const pageBoundary = Number.isInteger(previousSeq) && event.seq === previousSeq + 1 ? lastBoundary : undefined
@@ -3738,18 +3805,39 @@ export function install(rt) {
         }
       }
       if (event.type === 'assistant/message') {
+        const evTurn = event.data?.turn ?? turn
+        const content = Array.isArray(event.data?.message?.content) ? event.data.message.content : []
         if (!isTaskView && !showAllOwnChat) {
           if (unbound && readAudience !== 'public') continue
-          if (jobHidden.has(event.data?.turn ?? turn)) continue
-          const inheritedAudience = turnAudience(event.data?.turn ?? turn, event.seq)
-          const range = patrol.get(event.data?.turn ?? turn)
+          if (jobHidden.has(evTurn)) continue
+          const inheritedAudience = turnAudience(evTurn, event.seq)
+          const range = patrol.get(evTurn)
           if (patrolOnly(event)) {
             if (inheritedAudience !== 'quiet') continue
-            const text = (event.data?.message?.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n\n')
+            let promotedAny = false
+            for (const block of content) {
+              if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
+                const res = classifyOwnNonUserBlock(evTurn, block.text)
+                if (res.promote) {
+                  stamp(event, { kind: 'bot', text: res.text, time: event.time })
+                  promotedAny = true
+                }
+              }
+            }
+            if (promotedAny) continue
+            const text = content.filter(block => block?.type === 'text').map(block => block.text).join('\n\n')
             if (text.trim() !== '') stamp(event, { kind: 'patrol', text, time: event.time })
             continue
           }
-          if (!unbound && inheritedAudience !== 'public') continue
+          if (!unbound && inheritedAudience !== 'public') {
+            for (const block of content) {
+              if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
+                const res = classifyOwnNonUserBlock(evTurn, block.text)
+                if (res.promote) stamp(event, { kind: 'bot', text: res.text, time: event.time })
+              }
+            }
+            continue
+          }
           if (hidden.has(event.data?.turn) && !(range?.publicAfter !== undefined && event.seq > range.publicAfter)) continue
           if (rt.chatOwners?.has(partId) && !rt.groupOwners?.has(partId)
               && repeatedToolAnswer(event, seq => pageBoundary ??
@@ -3759,10 +3847,8 @@ export function install(rt) {
                 && (!hidden.has(prior.data.turn) || (range?.publicAfter !== undefined && prior.seq > range.publicAfter))
               ))) continue
         }
-        const content = Array.isArray(event.data?.message?.content) ? event.data.message.content : []
         let userFacingOwnChat = true
         if (showAllOwnChat) {
-          const evTurn = event.data?.turn ?? turn
           const range = patrol.get(evTurn)
           const inheritedAudience = turnAudience(evTurn, event.seq)
           userFacingOwnChat = !jobHidden.has(evTurn)
@@ -3784,7 +3870,12 @@ export function install(rt) {
           if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
             if (showAllOwnChat && block.text.trim() === '[PASS]') continue
             if (showAllOwnChat && !userFacingOwnChat) {
-              bgBlocks.push(block.text.trim())
+              const res = classifyOwnNonUserBlock(evTurn, block.text)
+              if (res.promote) {
+                stamp(event, { kind: 'bot', text: res.text, time: event.time })
+              } else if (res.text) {
+                bgBlocks.push(res.text.trim())
+              }
               continue
             }
             stamp(event, { kind: 'bot', text: block.text, time: event.time })

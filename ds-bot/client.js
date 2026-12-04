@@ -18477,20 +18477,104 @@ function quietPeerPass(inputs, data, roster, sessionId) {
 function isBotOwnChat(roster, sessionId) {
   return Boolean(sessionId && roster?.byId?.[sessionId] && !roster?.roomsById?.[sessionId]);
 }
+var EXPLICIT_USER_REPORT_RE = /^\s*(?:\[TO_USER\]|【向用户汇报】)(?:\s*[:：—–-]\s*|\s*\r?\n|\s+)/u;
+function extractExplicitUserReport(text) {
+  if (typeof text !== "string") return null;
+  const match = EXPLICIT_USER_REPORT_RE.exec(text);
+  if (!match) return null;
+  const body = text.slice(match[0].length).trim();
+  return body === "" || body === "[PASS]" ? null : body;
+}
+function isPeerRequestInputs(inputs) {
+  return (inputs ?? []).some((input) => {
+    const src = input?.source;
+    if (!src) return false;
+    if (src.kind === "bot" && src.role === "request" && src.audience !== "user" && src.roomId === void 0) return true;
+    if (src.kind === "dsbot-continuation" && src.routing?.info?.kind === "bot" && src.routing.info.role === "request" && src.routing.info.audience !== "user" && src.routing.info.roomId === void 0) return true;
+    return false;
+  });
+}
+function isOwnGroupReportInputs(inputs, sessionId) {
+  let hasReport = false;
+  for (const input of inputs ?? []) {
+    const src = input?.source;
+    if (!src || audienceContextSource(src)) continue;
+    if (src.kind === "bot" && src.role === "report" && src.work === void 0 && src.roomId !== sessionId) {
+      hasReport = true;
+      continue;
+    }
+    if (src.kind === "schedule") return false;
+    if (src.kind === "bot" && ["request", "reply", "stopped"].includes(src.role)) return false;
+  }
+  return hasReport;
+}
+function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false }) {
+  if (!isNonUserOwnTurn) return { visibleTexts: rawTexts, bgTexts: [] };
+  if (!ownBotChat) return { visibleTexts: [], bgTexts: rawTexts };
+  const nonPass = (rawTexts ?? []).filter((text) => text.trim() !== "[PASS]");
+  if (isPeerRequestReply) return { visibleTexts: [], bgTexts: nonPass };
+  const peerReq = isPeerRequestInputs(inputs);
+  const isGroupReport = !peerReq && isOwnGroupReportInputs(inputs, sessionId);
+  const visibleTexts = [];
+  const bgTexts = [];
+  for (const text of nonPass) {
+    const explicit = !peerReq ? extractExplicitUserReport(text) : null;
+    if (explicit !== null) {
+      visibleTexts.push(explicit);
+    } else if (isGroupReport && !turnHasUserReport && !running) {
+      visibleTexts.push(text);
+    } else {
+      bgTexts.push(text);
+    }
+  }
+  return { visibleTexts, bgTexts };
+}
+function flatToolNodes(nodes) {
+  const out = [];
+  const stack = Array.isArray(nodes) ? [...nodes] : [];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object") continue;
+    const root = cur.root ?? cur.data?.root ?? cur;
+    out.push(root);
+    if (Array.isArray(root.children)) stack.push(...root.children);
+    if (Array.isArray(root.subCalls)) stack.push(...root.subCalls);
+  }
+  return out;
+}
 function publicTurnContent(chat, turn, roster, sessionId) {
   const cache = getChatAudienceCache(chat);
   const inputs = cachedChatPatrolInputs(chat, turn, cache);
   if (!inputs.length) return null;
   const steps = chatTurnData(chat, turn, "assistant-step");
   const memo2 = cache?.audienceMemo ?? /* @__PURE__ */ new Map();
-  const visible = steps.filter((step) => {
+  const ownBotChat = isBotOwnChat(roster, sessionId);
+  const hiddenTurn = isHiddenTurn(roster, sessionId, turn);
+  const turnHasUserReport = ownBotChat && userReports(flatToolNodes(chatTurnData(chat, turn, "tool-call"))).length > 0;
+  const visible = [];
+  for (const step of steps) {
     const stepSeq = patrolSeq(step);
     const effThrough = inputs.every((item) => !Number.isFinite(item?.seq) || item.seq <= stepSeq) ? Infinity : stepSeq;
-    return !privatePatrol(roster, sessionId, inputs, stepSeq) && sourceAudienceForTurn(turn, (n) => cachedChatPatrolInputs(chat, n, cache), sessionId, effThrough, void 0, memo2) === "public" && !isHiddenTurn(roster, sessionId, turn) && !quietPeerPass(inputs, step, roster, sessionId);
-  }).map((step) => ({
-    seq: patrolSeq(step),
-    text: (step.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((piece) => piece.trim() !== "" && piece.trim() !== HANDOFF_ACK_TEXT).join("\n\n")
-  })).filter((step) => step.text);
+    const isPublic = !privatePatrol(roster, sessionId, inputs, stepSeq) && sourceAudienceForTurn(turn, (n) => cachedChatPatrolInputs(chat, n, cache), sessionId, effThrough, void 0, memo2) === "public" && !hiddenTurn;
+    if (quietPeerPass(inputs, step, roster, sessionId)) continue;
+    const pieces = (step.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((piece) => piece.trim() !== "" && piece.trim() !== HANDOFF_ACK_TEXT);
+    if (pieces.length === 0) continue;
+    if (isPublic) {
+      visible.push({ seq: stepSeq, text: pieces.join("\n\n") });
+    } else if (ownBotChat && !hiddenTurn) {
+      const { visibleTexts } = promoteOwnTurnTexts({
+        rawTexts: pieces,
+        isNonUserOwnTurn: true,
+        ownBotChat,
+        inputs,
+        sessionId,
+        isPeerRequestReply: false,
+        turnHasUserReport,
+        running: step.status === "running"
+      });
+      if (visibleTexts.length > 0) visible.push({ seq: stepSeq, text: visibleTexts.join("\n\n") });
+    }
+  }
   const human = inputs.find((input) => input.source?.kind === "user");
   return { response: visible.at(-1)?.text ?? "", seq: visible.at(-1)?.seq ?? human?.seq ?? 0, prompt: human ? contentText(human.content) : "" };
 }
@@ -33507,6 +33591,10 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
   if (!ownBotChat || !Array.isArray(tools)) return null;
   const safeSteps = Array.isArray(steps) ? steps : [];
   const hasCliStepActivity = safeSteps.some((step) => stepActivity(step).length > 0);
+  const turnHasUserReport = tools.some((toolData) => {
+    const root = toolData?.root ?? toolData?.data?.root ?? toolData;
+    return root ? userReports(callTree(root)).length > 0 : false;
+  });
   const items = [];
   let finalTextStepIdx = -1;
   for (let i = safeSteps.length - 1; i >= 0; i -= 1) {
@@ -33524,15 +33612,12 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
     const key = stepNodeKey(step, idx);
     const seq = Number.isSafeInteger(step?.seq) ? step.seq : Number.isSafeInteger(step?.finalNode?.seq) ? step.finalNode.seq : Number.MAX_SAFE_INTEGER - 2e3 + idx;
     const peerPass = quietPeerPass(inputs, step, roster, sessionId);
-    const rawStepTexts = peerPass ? [] : (step?.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((text) => text.trim() !== "" && text.trim() !== HANDOFF_ACK_TEXT);
-    const visibleTexts = isNonUserOwnTurn ? [] : rawStepTexts;
+    const rawStepTexts = peerPass ? [] : (step?.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((text) => text.trim() !== "" && text.trim() !== HANDOFF_ACK_TEXT && !(isNonUserOwnTurn && text.trim() === "[PASS]"));
     const stepRunning = step?.status === "running";
     const stepHasToolCall = (step?.blocks ?? []).some((block) => block.kind === "tool_use" || block.kind === "tool-call" || block.type === "tool-call");
     const isDeliveredFinalReply = turnClosed2 && !turnFailed && idx === finalTextStepIdx && !stepHasToolCall;
-    let bgLines = [];
-    let bgNotes = [];
-    if (isNonUserOwnTurn && rawStepTexts.length > 0 && !stepRunning) {
-      let peerSrc;
+    let peerSrc;
+    if (isNonUserOwnTurn && rawStepTexts.length > 0) {
       for (let i = inputs.length - 1; i >= 0; i -= 1) {
         const src = inputs[i]?.source;
         if (!src) continue;
@@ -33545,8 +33630,22 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
           break;
         }
       }
-      const replyBot = isDeliveredFinalReply && peerSrc?.role === "request" ? roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t("a Bot"), color: "gray" } : void 0;
-      const fullText = rawStepTexts.join("\n\n").trim();
+    }
+    const replyBot = isDeliveredFinalReply && peerSrc?.role === "request" ? roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t("a Bot"), color: "gray" } : void 0;
+    const { visibleTexts, bgTexts } = promoteOwnTurnTexts({
+      rawTexts: rawStepTexts,
+      isNonUserOwnTurn,
+      ownBotChat,
+      inputs,
+      sessionId,
+      isPeerRequestReply: Boolean(replyBot),
+      turnHasUserReport,
+      running: stepRunning
+    });
+    let bgLines = [];
+    let bgNotes = [];
+    if (isNonUserOwnTurn && bgTexts.length > 0 && !stepRunning) {
+      const fullText = bgTexts.join("\n\n").trim();
       const firstLine = fullText.split(/\r?\n/u).find((line) => line.trim() !== "")?.trim() ?? "";
       if (firstLine) {
         const clipped = firstLine.length > 96 ? `${firstLine.slice(0, 93)}…` : firstLine;
@@ -33657,8 +33756,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
   const currentMessage = projectedAssistantMessage(data);
   const priorMessage = projectedAssistantMessage(prior);
   const repeated = !hidden && currentMessage !== void 0 && priorMessage !== void 0 && repeatedToolAnswer(currentMessage, [priorMessage], () => !isNonUserOwnTurn && !privatePatrol(roster, sessionId, inputs, patrolSeq(prior)) && contentSourceAudience(sessionId, inputs, data.turn, patrolSeq(prior), actions) === "public" && !quietPeerPass(inputs, prior, roster, sessionId) && !inputs.some((input) => patrolSeq(input) > priorMessage.seq && patrolSeq(input) < currentMessage.seq));
-  const rawTexts = groupPart === "reasoning" || repeated || ownBotChat && peerPass ? [] : data.blocks.filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((text) => text.trim() !== "" && text.trim() !== HANDOFF_ACK_TEXT);
-  const texts2 = isNonUserOwnTurn ? [] : rawTexts;
+  const rawTexts = groupPart === "reasoning" || repeated || ownBotChat && peerPass ? [] : data.blocks.filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((text) => text.trim() !== "" && text.trim() !== HANDOFF_ACK_TEXT && !(isNonUserOwnTurn && text.trim() === "[PASS]"));
   const running = data.status === "running";
   const members = steps.length ? steps : [data];
   const shown = thinkingShown(roster.prefs);
@@ -33699,8 +33797,22 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     return void 0;
   })() : void 0;
   const peerReplyBot = turnClosed2 && !turnFailed && isFinalTextCell && groupPart !== "reasoning" && peerInputSource?.role === "request" ? roster.byId[peerInputSource.senderSessionId] ?? { id: peerInputSource.senderSessionId, name: peerInputSource.senderName ?? t("a Bot"), color: "gray" } : void 0;
-  const bgSummaryData = isNonUserOwnTurn && rawTexts.length > 0 && !running ? (() => {
-    const fullText = rawTexts.join("\n\n").trim();
+  const turnHasUserReport = Array.isArray(rawTurnTools) && rawTurnTools.some((toolData) => {
+    const root = toolData?.root ?? toolData?.data?.root ?? toolData;
+    return root ? userReports(callTree(root)).length > 0 : false;
+  });
+  const { visibleTexts: texts2, bgTexts } = promoteOwnTurnTexts({
+    rawTexts,
+    isNonUserOwnTurn,
+    ownBotChat,
+    inputs,
+    sessionId,
+    isPeerRequestReply: Boolean(peerReplyBot),
+    turnHasUserReport,
+    running
+  });
+  const bgSummaryData = isNonUserOwnTurn && bgTexts.length > 0 && !running ? (() => {
+    const fullText = bgTexts.join("\n\n").trim();
     const firstLine = fullText.split(/\r?\n/u).find((line) => line.trim() !== "")?.trim() ?? "";
     if (!firstLine) return { lines: [], notes: [] };
     const clipped = firstLine.length > 96 ? `${firstLine.slice(0, 93)}…` : firstLine;
@@ -58426,10 +58538,11 @@ function apply(ctx) {
       const reports = indexed.length ? indexed : userReports(chatTurnData(chat, turn, "tool-call").flatMap((data) => callTree(data.root ?? data)));
       if (reports.length) return reports.map((report) => report.message).join("\n\n");
       const inputs = chatPatrolInputs(chat, turn);
-      if (isHiddenTurn(snapshot, sessionId, turn) || privatePatrol(snapshot, sessionId, inputs) || privateSourceContent(snapshot, sessionId, inputs, turn, Infinity, actions)) return void 0;
-      if (!chat) return null;
+      const isPrivateOrPatrol = isHiddenTurn(snapshot, sessionId, turn) || privatePatrol(snapshot, sessionId, inputs) || privateSourceContent(snapshot, sessionId, inputs, turn, Infinity, actions);
+      if (!chat) return isPrivateOrPatrol ? void 0 : null;
       const visible = publicTurnContent(chat, turn, snapshot, sessionId);
       if (visible !== null) return visible.response || void 0;
+      if (isPrivateOrPatrol) return void 0;
       return closingReplyText(chat, turn);
     } catch {
       return null;

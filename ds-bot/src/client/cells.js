@@ -5,7 +5,7 @@ import * as dshUi from '@deepseek-ai/dsh-client-ui-primitives'
 import { writeClipboard } from './dsh-primitives.js'
 import { BotMarkdown, IMAGE_FILE_EXT, buildLocalMediaUrl } from './bot-markdown.js'
 import { inkText } from './inks.js'
-import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, currentPart, isBotOwnChat, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock, patrolSeq, patrolInputs, privatePatrol, userReports, contentSourceAudience, privateSourceContent, quietPeerPass, HANDOFF_ACK_TEXT } from './text.js'
+import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, currentPart, isBotOwnChat, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock, patrolSeq, patrolInputs, privatePatrol, userReports, contentSourceAudience, privateSourceContent, quietPeerPass, promoteOwnTurnTexts, HANDOFF_ACK_TEXT } from './text.js'
 import { SmileIcon, ReplyIcon, DotsIcon, CheckIcon, DownloadIcon, CopyIcon, GoalIcon, MemoryIcon } from './icons.js'
 import { ChangesCard } from './changes-card.js'
 import { goalEventText } from './goal.js'
@@ -513,6 +513,10 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
   if (!ownBotChat || !Array.isArray(tools)) return null
   const safeSteps = Array.isArray(steps) ? steps : []
   const hasCliStepActivity = safeSteps.some(step => stepActivity(step).length > 0)
+  const turnHasUserReport = tools.some((toolData) => {
+    const root = toolData?.root ?? toolData?.data?.root ?? toolData
+    return root ? userReports(callTree(root)).length > 0 : false
+  })
   const items = []
 
   // Identify the single final text-bearing step so intermediate tool steps NEVER falsely claim "Replied to <Bot>"
@@ -540,15 +544,12 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
     const rawStepTexts = peerPass ? [] : (step?.blocks ?? [])
       .filter(block => block.kind === 'text')
       .map(block => stripToolCallTags(block.text))
-      .filter(text => text.trim() !== '' && text.trim() !== HANDOFF_ACK_TEXT)
-    const visibleTexts = isNonUserOwnTurn ? [] : rawStepTexts
+      .filter(text => text.trim() !== '' && text.trim() !== HANDOFF_ACK_TEXT && !(isNonUserOwnTurn && text.trim() === '[PASS]'))
     const stepRunning = step?.status === 'running'
     const stepHasToolCall = (step?.blocks ?? []).some(block => block.kind === 'tool_use' || block.kind === 'tool-call' || block.type === 'tool-call')
     const isDeliveredFinalReply = turnClosed && !turnFailed && idx === finalTextStepIdx && !stepHasToolCall
-    let bgLines = []
-    let bgNotes = []
-    if (isNonUserOwnTurn && rawStepTexts.length > 0 && !stepRunning) {
-      let peerSrc
+    let peerSrc
+    if (isNonUserOwnTurn && rawStepTexts.length > 0) {
       for (let i = inputs.length - 1; i >= 0; i -= 1) {
         const src = inputs[i]?.source
         if (!src) continue
@@ -557,10 +558,24 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
           && typeof src.routing.info.senderSessionId === 'string' && src.routing.info.audience !== 'user'
           && src.routing.info.roomId === undefined) { peerSrc = src.routing.info; break }
       }
-      const replyBot = isDeliveredFinalReply && peerSrc?.role === 'request'
-        ? (roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t('a Bot'), color: 'gray' })
-        : undefined
-      const fullText = rawStepTexts.join('\n\n').trim()
+    }
+    const replyBot = isDeliveredFinalReply && peerSrc?.role === 'request'
+      ? (roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t('a Bot'), color: 'gray' })
+      : undefined
+    const { visibleTexts, bgTexts } = promoteOwnTurnTexts({
+      rawTexts: rawStepTexts,
+      isNonUserOwnTurn,
+      ownBotChat,
+      inputs,
+      sessionId,
+      isPeerRequestReply: Boolean(replyBot),
+      turnHasUserReport,
+      running: stepRunning,
+    })
+    let bgLines = []
+    let bgNotes = []
+    if (isNonUserOwnTurn && bgTexts.length > 0 && !stepRunning) {
+      const fullText = bgTexts.join('\n\n').trim()
       const firstLine = fullText.split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''
       if (firstLine) {
         const clipped = firstLine.length > 96 ? `${firstLine.slice(0, 93)}…` : firstLine
@@ -696,8 +711,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   const rawTexts = groupPart === 'reasoning' || repeated || (ownBotChat && peerPass) ? [] : data.blocks
     .filter(block => block.kind === 'text')
     .map(block => stripToolCallTags(block.text))
-    .filter(text => text.trim() !== '' && text.trim() !== HANDOFF_ACK_TEXT)
-  const texts = isNonUserOwnTurn ? [] : rawTexts
+    .filter(text => text.trim() !== '' && text.trim() !== HANDOFF_ACK_TEXT && !(isNonUserOwnTurn && text.trim() === '[PASS]'))
   const running = data.status === 'running'
   const members = steps.length ? steps : [data]
   const shown = thinkingShown(roster.prefs)
@@ -746,9 +760,23 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   const peerReplyBot = turnClosed && !turnFailed && isFinalTextCell && groupPart !== 'reasoning' && peerInputSource?.role === 'request'
     ? (roster.byId[peerInputSource.senderSessionId] ?? { id: peerInputSource.senderSessionId, name: peerInputSource.senderName ?? t('a Bot'), color: 'gray' })
     : undefined
-  const bgSummaryData = isNonUserOwnTurn && rawTexts.length > 0 && !running
+  const turnHasUserReport = Array.isArray(rawTurnTools) && rawTurnTools.some((toolData) => {
+    const root = toolData?.root ?? toolData?.data?.root ?? toolData
+    return root ? userReports(callTree(root)).length > 0 : false
+  })
+  const { visibleTexts: texts, bgTexts } = promoteOwnTurnTexts({
+    rawTexts,
+    isNonUserOwnTurn,
+    ownBotChat,
+    inputs,
+    sessionId,
+    isPeerRequestReply: Boolean(peerReplyBot),
+    turnHasUserReport,
+    running,
+  })
+  const bgSummaryData = isNonUserOwnTurn && bgTexts.length > 0 && !running
     ? (() => {
-        const fullText = rawTexts.join('\n\n').trim()
+        const fullText = bgTexts.join('\n\n').trim()
         const firstLine = fullText.split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''
         if (!firstLine) return { lines: [], notes: [] }
         const clipped = firstLine.length > 96 ? `${firstLine.slice(0, 93)}…` : firstLine

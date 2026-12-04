@@ -379,4 +379,176 @@ test('方案 A: styles.js & parts.js preserve CSS hidden override, card rules, a
   const partsSrc = readFileSync(fileURLToPath(new URL('../src/host/parts.js', import.meta.url)), 'utf8')
   assert.ok(partsSrc.includes("notes: [{ text: fullText, preview, time: event.time }]"), 'parts.js keeps full background note text for earlier history')
   assert.ok(partsSrc.includes("const PREVIEWABLE = new Set(['bot', 'user', 'answer', 'post', 'view'])"), 'steps/notes remain excluded from sidebar preview')
+  assert.ok(partsSrc.includes('extractExplicitUserReport'), 'parts.js mirrors explicit [TO_USER] promotion')
+  assert.ok(partsSrc.includes('isOwnGroupReportInputsHost'), 'parts.js mirrors group-report auto-promotion')
+})
+
+test('v18.5: group-report (role=report without work/report_to_user) auto-promotes to foreground Bubbles + sidebar preview, suppresses [PASS] & avoids duplicate when report_to_user ran', async () => {
+  const env = await loadCellsEnv()
+  const { AssistantCell, ToolCell } = env.cells
+  const textBundle = await build({
+    entryPoints: [fileURLToPath(new URL('../src/client/text.js', import.meta.url))],
+    bundle: true, format: 'cjs', platform: 'node', write: false,
+    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+  })
+  const textMod = { exports: {} }
+  runInNewContext(textBundle.outputFiles[0].text, { module: textMod, exports: textMod.exports, Intl, Date, TextEncoder })
+  const { publicTurnContent, extractExplicitUserReport } = textMod.exports
+
+  assert.equal(extractExplicitUserReport('[TO_USER]\n平台异常告警'), '平台异常告警')
+  assert.equal(extractExplicitUserReport('【向用户汇报】：请拍板 A 或 B'), '请拍板 A 或 B')
+  assert.equal(extractExplicitUserReport('普通文本提及 [TO_USER] 不会触发'), null)
+  assert.equal(extractExplicitUserReport('[TO_USER] [PASS]'), null)
+
+  const roster = {
+    byId: { m1: { id: 'm1', name: 'LeadBot', color: 'orange' }, m2: { id: 'm2', name: 'PeerBot', color: 'blue' } },
+    bots: [{ id: 'm1', name: 'LeadBot' }, { id: 'm2', name: 'PeerBot' }],
+    roomsById: { room1: { id: 'room1', name: 'Ops Room' } },
+    exchangeTurns: {},
+    prefs: {},
+  }
+  const reportText = '公开价目接口已审完，整理好清理方案请你拍板（直接回 A 或 B）。'
+  const toolRoot = {
+    kind: 'tool-result', callId: 'c1', name: 'read_file',
+    argsRaw: JSON.stringify({ path: '/workspace/audit.md' }), callSeq: 12, seq: 13, turn: 134,
+  }
+  const finalStep = {
+    turn: 134, step: 2, seq: 20, time: 1733311320000, status: 'settled',
+    finalNode: { seq: 20, time: 1733311320000 },
+    blocks: [{ kind: 'text', text: reportText }],
+  }
+  const reportTrigger = [{ seq: 10, source: { kind: 'bot', role: 'report', roomId: 'room1', senderName: 'You' } }]
+  const turnLoc = { turn: { turn: 134, status: 'closed' } }
+  const hooks = {
+    sessionId: 'm1',
+    useRoster: pick => pick(roster),
+    useUi: pick => pick({}),
+    useWork: pick => pick({}),
+    useTurnSteps: () => [finalStep],
+    useTurnTools: () => [{ root: toolRoot }],
+    useTurnContext: () => [],
+    useTurnTrigger: () => reportTrigger,
+    useTurnUser: () => undefined,
+    useTurnSteering: () => [],
+    actions: { noteLive() {}, openExchange() {}, openSession() {} },
+  }
+
+  // 1) Without report_to_user: ToolCell keeps tool steps only (0 bgNotes), AssistantCell renders foreground Bubbles!
+  const toolOut = env.renderIn('v185-tool', () => ToolCell({ ...hooks, node: { key: 't1', data: { root: toolRoot }, location: turnLoc } }))
+  const tFolds = findAll(toolOut.tree, n => n.type?.name === 'StepActivityFold')
+  assert.equal(tFolds.length, 1)
+  assert.equal(tFolds[0].props.notes.length, 0, 'Promoted group report must NOT duplicate in bgNotes')
+
+  const astOut = env.renderIn('v185-ast', () => AssistantCell({ ...hooks, openFile() {}, node: { key: 'a1', data: finalStep, location: turnLoc } }))
+  const bubbles = findAll(astOut.tree, n => n.type?.name === 'Bubbles')
+  assert.equal(bubbles.length, 1, 'Group report without report_to_user promotes directly to foreground Bubbles!')
+  assert.deepEqual([...bubbles[0].props.texts], [reportText])
+
+  // Sidebar live preview (publicTurnContent) immediately surfaces the promoted report!
+  const fakeChat = {
+    nodes: {
+      turnDataSource: (_t, kind) => ({
+        getSnapshot: () => (kind === 'turn-trigger' ? reportTrigger : kind === 'assistant-step' ? [finalStep] : kind === 'tool-call' ? [{ root: toolRoot }] : []),
+      }),
+    },
+  }
+  const pub = publicTurnContent(fakeChat, 134, roster, 'm1')
+  assert.equal(pub.response, reportText, 'publicTurnContent surfaces promoted group report to sidebar preview')
+
+  // 2) If report_to_user ALREADY ran in this turn, trailing meta-note stays in bgNotes (zero double bubble)
+  const reportToolRoot = {
+    kind: 'tool-result', callId: 'rep-1', name: 'report_to_user', callSeq: 15, seq: 16, turn: 134,
+    isError: false, meta: { dsbotUserReport: { version: 1, audience: 'user', message: '正式汇报' } },
+  }
+  const astWithRep = env.renderIn('v185-ast-rep', () => AssistantCell({
+    ...hooks,
+    useTurnTools: () => [{ root: toolRoot }, { root: reportToolRoot }],
+    openFile() {},
+    node: { key: 'a2', data: finalStep, location: turnLoc },
+  }))
+  assert.equal(findAll(astWithRep.tree, n => n.type?.name === 'Bubbles').length, 0, 'Trailing note stays out of foreground when report_to_user already published')
+
+  // 3) Bare [PASS] on group report renders neither foreground bubble nor bgNotes
+  const passStep = { ...finalStep, blocks: [{ kind: 'text', text: '[PASS]' }] }
+  const astPass = env.renderIn('v185-pass', () => AssistantCell({
+    ...hooks,
+    useTurnSteps: () => [passStep],
+    useTurnTools: () => [],
+    openFile() {},
+    node: { key: 'a3', data: passStep, location: turnLoc },
+  }))
+  assert.equal(findAll(astPass.tree, n => n.type?.name === 'Bubbles').length, 0)
+  assert.equal(findAll(astPass.tree, n => n.type?.name === 'StepActivityFold').length, 0)
+})
+
+test('v18.5: explicit [TO_USER] promotes colleague-reply outage alert to foreground while normal ledger notes stay in bgNotes and colleague requests stay isolated', async () => {
+  const env = await loadCellsEnv()
+  const { AssistantCell } = env.cells
+
+  const roster = {
+    byId: { m1: { id: 'm1', name: 'Chief', color: 'blue' }, m2: { id: 'm2', name: 'PeerBot', color: 'orange' } },
+    bots: [{ id: 'm1', name: 'Chief' }, { id: 'm2', name: 'PeerBot' }],
+    roomsById: {},
+    exchangeTurns: {},
+    prefs: {},
+  }
+  const replyTrigger = [{ seq: 10, source: { kind: 'bot', role: 'reply', senderSessionId: 'm2', senderName: 'PeerBot' } }]
+  const requestTrigger = [{ seq: 10, source: { kind: 'bot', role: 'request', senderSessionId: 'm2', senderName: 'PeerBot' } }]
+  const mkStep = (text) => ({
+    turn: 111, step: 1, seq: 20, time: 1733312000000, status: 'settled',
+    finalNode: { seq: 20, time: 1733312000000 },
+    blocks: [{ kind: 'text', text }],
+  })
+  const baseHooks = {
+    sessionId: 'm1',
+    useRoster: pick => pick(roster),
+    useUi: pick => pick({}),
+    useTurnTools: () => [],
+    useTurnContext: () => [],
+    useTurnUser: () => undefined,
+    useTurnSteering: () => [],
+    openFile() {},
+    actions: { noteLive() {}, openExchange() {}, openSession() {} },
+  }
+
+  // 1) [TO_USER] on colleague-reply turn -> stripped & promoted to foreground Bubbles!
+  const alertStep = mkStep('[TO_USER]\n**平台异常告警**：MCP 工具桥断连，请核查。')
+  const rAlert = env.renderIn('v185-alert', () => AssistantCell({
+    ...baseHooks,
+    useTurnSteps: () => [alertStep],
+    useTurnTrigger: () => replyTrigger,
+    node: { key: 'al', data: alertStep, location: { turn: { turn: 111, status: 'closed' } } },
+  }))
+  const alertBubbles = findAll(rAlert.tree, n => n.type?.name === 'Bubbles')
+  assert.equal(alertBubbles.length, 1, '[TO_USER] promotes colleague-reply alert directly to foreground')
+  assert.deepEqual([...alertBubbles[0].props.texts], ['**平台异常告警**：MCP 工具桥断连，请核查。'])
+
+  // 2) Normal internal ledger note on colleague-reply turn -> stays in bgNotes, ZERO foreground Bubbles!
+  const ledgerStep = mkStep('已收讫 PeerBot 对常规巡检的执行回执，台账已记。')
+  const rLedger = env.renderIn('v185-ledger', () => AssistantCell({
+    ...baseHooks,
+    useTurnSteps: () => [ledgerStep],
+    useTurnTrigger: () => replyTrigger,
+    node: { key: 'lg', data: ledgerStep, location: { turn: { turn: 111, status: 'closed' } } },
+  }))
+  assert.equal(findAll(rLedger.tree, n => n.type?.name === 'Bubbles').length, 0, 'Internal ledger note must NOT spam foreground')
+  const ledgerFolds = findAll(rLedger.tree, n => n.type?.name === 'StepActivityFold')
+  assert.equal(ledgerFolds.length, 1)
+  assert.equal(ledgerFolds[0].props.notes.length, 1)
+
+  // 3) Colleague request turn MUST NEVER promote even if text begins with [TO_USER]
+  const rReq = env.renderIn('v185-req', () => AssistantCell({
+    ...baseHooks,
+    useTurnSteps: () => [alertStep],
+    useTurnTrigger: () => requestTrigger,
+    node: { key: 'rq', data: alertStep, location: { turn: { turn: 111, status: 'closed' } } },
+  }))
+  assert.equal(findAll(rReq.tree, n => n.type?.name === 'Bubbles').length, 0, 'Colleague request reply MUST stay isolated')
+
+  // 4) delivery.js & prompt.js envelopes verified
+  const deliverySrc = readFileSync(fileURLToPath(new URL('../src/host/delivery.js', import.meta.url)), 'utf8')
+  assert.ok(deliverySrc.includes('userReportFooter'), 'delivery.js injects own-chat userReportFooter')
+  assert.ok(deliverySrc.includes('prefer report_to_user (or ask_user)'), 'group-report footer guides report_to_user')
+  const promptSrc = readFileSync(fileURLToPath(new URL('../src/host/prompt.js', import.meta.url)), 'utf8')
+  assert.ok(promptSrc.includes('[TO_USER]'), 'prompt.js documents [TO_USER] outage fallback')
 })

@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { startTransition } from 'react'
 import { call } from './api.js'
 import { isHex, inkText, paintCss } from './inks.js'
@@ -988,10 +989,11 @@ export function apply(ctx) {
       const reports = indexed.length ? indexed : userReports(chatTurnData(chat, turn, 'tool-call').flatMap(data => callTree(data.root ?? data)))
       if (reports.length) return reports.map(report => report.message).join('\n\n')
       const inputs = chatPatrolInputs(chat, turn)
-      if (isHiddenTurn(snapshot, sessionId, turn) || privatePatrol(snapshot, sessionId, inputs) || privateSourceContent(snapshot, sessionId, inputs, turn, Infinity, actions)) return undefined
-      if (!chat) return null
+      const isPrivateOrPatrol = isHiddenTurn(snapshot, sessionId, turn) || privatePatrol(snapshot, sessionId, inputs) || privateSourceContent(snapshot, sessionId, inputs, turn, Infinity, actions)
+      if (!chat) return isPrivateOrPatrol ? undefined : null
       const visible = publicTurnContent(chat, turn, snapshot, sessionId)
       if (visible !== null) return visible.response || undefined
+      if (isPrivateOrPatrol) return undefined
       return closingReplyText(chat, turn)
     } catch {
       return null

@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { absoluteLinks } from './links.js'
 import { privateReplyAttachmentTarget, privateReplyActorFromStage, stagedPrivateReplyAttachments, stagedReplyCanceled, stagedReplyTerminal } from './peer-audience.js'
 import { peerOriginContext, peerOriginForReply } from './peer-origin.js'
@@ -307,11 +308,21 @@ export function install(rt) {
     const result = replay?.text ?? text
     const resultPrefix = control ? `\n[Host instruction] ${control}\n` : '\n'
     const originPrefix = origin ? `${origin.text}\n` : replay ? '[Original peer result follows.]\n' : ''
+    const isOwnChatTarget = targetSessionId === rt.chatOf(toId) && !rt.groupOwners.has(targetSessionId)
+    const userReportFooter = !isOwnChatTarget || replay || progressOnAssignment
+      ? ''
+      : internalReceipt
+        ? '\n[Host note: Plain text in this turn stays in background notes; to report directly to the user or ask for a decision in the main chat, call report_to_user (or ask_user), or start your user-facing message with [TO_USER] if tools are unavailable.]'
+        : (role === 'report' && work === undefined)
+          ? '\n[Host note: To send a user-facing update or ask for a decision in the main chat, prefer report_to_user (or ask_user); return [PASS] if nothing needs user attention.]'
+          : (role === 'reply' && work === undefined && audience !== 'user')
+            ? '\n[Host note: Plain text in this turn stays in background notes; call report_to_user (or ask_user) to message the user directly, or prefix with [TO_USER] if tools are unavailable.]'
+            : ''
     // A steered message cuts into a running turn at its next step; a follow-up
     // queues for the next turn (see turns.js for how each is routed).
     const message = createUserMessage({
       content: [
-        { type: 'text', text: `${originHeading}${independentRequest && role === 'request' && audience !== 'user' && roomId === undefined ? ' [Your final response is delivered to the sender on this assignment. Finish by returning the result once in your final response. Use message_bot to that sender only for a question needed to proceed or an interim update while work remains.]' : ''}${resultPrefix}${originPrefix}${result}` },
+        { type: 'text', text: `${originHeading}${independentRequest && role === 'request' && audience !== 'user' && roomId === undefined ? ' [Your final response is delivered to the sender on this assignment. Finish by returning the result once in your final response. Use message_bot to that sender only for a question needed to proceed or an interim update while work remains.]' : ''}${resultPrefix}${originPrefix}${result}${userReportFooter}` },
         ...(replay?.attachments ?? [
           ...images.map(attachment => ({ type: 'image', attachment })),
           ...files.map(attachment => ({ type: 'file', attachment })),
