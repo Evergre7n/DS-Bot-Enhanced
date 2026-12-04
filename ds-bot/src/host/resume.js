@@ -648,6 +648,16 @@ export function install(rt) {
     }
   }
 
+  const isActiveRecoverySession = (sid, botId) => {
+    if (typeof sid !== 'string' || sid === '') return false
+    if (turns[sid] !== undefined || (queued[sid]?.length ?? 0) > 0) return true
+    if (rt.groupOwners.has(sid) || rt.taskOwners?.has(sid)) return true
+    if (botId !== undefined && rt.chatOf?.(botId) === sid) return true
+    const liveAgent = ctx?.get?.('agents')?.get?.(sid)
+    if (liveAgent && (liveAgent.status === 'running' || liveAgent.inbox?.hasPending === true)) return true
+    return false
+  }
+
   rt.referencedInflightWorkIds = () => {
     if (!startupResumeSettled) return null
     const ids = new Set()
@@ -656,7 +666,22 @@ export function install(rt) {
       if (!Array.isArray(list)) continue
       for (const item of list) collectRefIds(ids, item?.args)
     }
-    for (const [, row] of pendingRecoveryTurns) collectRefIds(ids, row?.record?.trigger)
+    let prunedSuperseded = false
+    for (const [key, row] of pendingRecoveryTurns) {
+      const sid = row?.sessionId
+      const botId = row?.record?.botId
+      if (!isActiveRecoverySession(sid, botId)) {
+        // A superseded historical part with no running turn, no queued delivery, and no inbox
+        // items must never keep stale work IDs immortal in `protectedIds` (e.g. ZCode1 part 103).
+        if (row?.record?.scheduleOrigin && Object.keys(scheduleRecoveries[sid] ?? {}).length === 0) {
+          pendingRecoveryTurns.delete(key)
+          prunedSuperseded = true
+        }
+        continue
+      }
+      collectRefIds(ids, row?.record?.trigger)
+    }
+    if (prunedSuperseded) persist()
     for (const row of unknownRecoveryTurns) collectRefIds(ids, row?.record?.trigger)
     for (const key of sending.keys()) {
       const idx = key.indexOf('\u0000')
@@ -683,8 +708,21 @@ export function install(rt) {
       firstTurn.set(id, { type: event.type, turn: event.data?.turn, reason: event.data?.reason })
     }
     if (event.type === 'user/message' && event.data?.source?.kind === SOURCE_KIND && event.data.source.exchangeId) {
-      taken?.add(event.data.source.exchangeId)
-      forgetQueued(event.data.source.exchangeId)
+      const consumedExId = event.data.source.exchangeId
+      taken?.add(consumedExId)
+      forgetQueued(consumedExId)
+      if (event.data.source.resumed === true) {
+        let retiredConsumed = false
+        for (const [key, row] of pendingRecoveryTurns) {
+          const rec = row?.record
+          const recoveryId = `resume:${row?.sessionId}:${rec?.turn ?? rec?.since}`
+          if (rec?.trigger?.exchangeId === consumedExId || recoveryId === consumedExId) {
+            pendingRecoveryTurns.delete(key)
+            retiredConsumed = true
+          }
+        }
+        if (retiredConsumed) persist()
+      }
     }
     if (!rt.isBotSession(id)) return
     const retained = scheduleRecoveries[id]
@@ -2176,7 +2214,17 @@ export function install(rt) {
           }
         }
         if (stopped) return
-        await recoverMemberInbox(sessionId, upgrade)
+        const inboxRecovered = await recoverMemberInbox(sessionId, upgrade)
+        if (inboxRecovered !== false && Object.keys(scheduleRecoveries[sessionId] ?? {}).length === 0) {
+          let retiredSched = false
+          for (const [key, { record }] of recordsOf(sessionId)) {
+            if (record?.scheduleOrigin) {
+              pendingRecoveryTurns.delete(key)
+              retiredSched = true
+            }
+          }
+          if (retiredSched) persist()
+        }
       } catch (error) {
         rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'QUEUE_RECOVERY_CHECK_FAILED', sessionId,
           text: 'Could not reconcile this session at startup: ' + String(error?.message ?? error) })

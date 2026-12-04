@@ -1254,7 +1254,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       messages = messages.filter(item => item.role === 'system' || item === agyAnswer)
     }
-    const independentDsh = live.dshIndependent?.inputId === control?.id ? live.dshIndependent : undefined
+    const independentDsh = live.dshIndependent !== undefined && control?.id !== undefined && live.dshIndependent.inputId === control.id
+      ? live.dshIndependent
+      : undefined
     if (independentDsh) messages = messages.filter(message => message.role === 'system' || message === control)
     if (control?.source?.kind === 'user' && control.source.coldHumanRecovery?.inputId === control.id) {
       messages = messages.filter(message => message.id !== control.id || message === control)
@@ -1603,7 +1605,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const replaySystem = live.spec.kind === 'codex' ? '' : nativeSystem
     const recoveryContext = independentDsh && hasBusinessInput ? DSH_INDEPENDENT_CONTEXT
-      : live.openCodePublicRecovery?.inputId === control?.id && hasBusinessInput ? publicRecoveryContext(live.openCodePublicRecovery) : ''
+      : (live.openCodePublicRecovery !== undefined && control?.id !== undefined && live.openCodePublicRecovery.inputId === control.id && hasBusinessInput)
+        ? publicRecoveryContext(live.openCodePublicRecovery)
+        : ''
     let promptText = fresh ? renderReplayText(messages, replaySystem, replayed, replayInputIds, { bridged: live.agyAccountSwitched === true })
       : [contextText, ...remaining.map(message => textOf(message.content))].filter(text => text !== '').join('\n\n')
     if (miniMaxReplacement) {
@@ -1614,7 +1618,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       ].filter(Boolean).join('\n\n')
     }
     if (recoveryContext) promptText = recoveryContext + promptText
-    if (live.approvalIsolation?.forInput === control?.id) {
+    if (live.approvalIsolation !== undefined && control?.id !== undefined && live.approvalIsolation.forInput === control.id) {
       promptText = `${live.approvalIsolation.reason} No earlier approval or action is inherited. Use read_own_chat if past facts are required.\n\n${promptText}`
     }
     let sentInstructions = live.spec.kind !== 'acp' && freshCli && instructions !== undefined

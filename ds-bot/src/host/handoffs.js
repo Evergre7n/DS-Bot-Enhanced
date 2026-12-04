@@ -10,9 +10,9 @@ import { replaceFileSync } from './files.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { LATE_ANSWER, TEXT_KEPT } from './constants.js'
+import { LATE_ANSWER, MESSAGE_INLINE_MAX, TEXT_KEPT } from './constants.js'
 import { headOf } from './text.js'
-import { ownChatSessions, threadCurrentOfPart } from './threads.js'
+import { ownChatSessions, threadCurrentOfPart, threadOfPart } from './threads.js'
 
 const minutes = since => {
   const count = Math.floor((Date.now() - since) / 60_000)
@@ -415,16 +415,21 @@ export function install(rt) {
       const now = Date.now()
       const protectedIds = new Set(inflightIds)
       const liveSessionIds = new Set()
+      const liveWorkIds = new Set()
       for (const [sessionId, entry] of rt.live.entries()) {
         if (entry?.turn === undefined) continue
         liveSessionIds.add(sessionId)
         const activeWork = workOf(entry.info)
-        if (activeWork) protectedIds.add(activeWork)
+        if (activeWork) {
+          protectedIds.add(activeWork)
+          liveWorkIds.add(activeWork)
+        }
         for (const key of ['exchangeId', 'work', 'replyTo']) {
           const val = entry.info?.[key]
           if (typeof val === 'string' && val !== '') protectedIds.add(val)
         }
       }
+      const taskWaitingSenderBots = new Set()
       for (const bot of Object.values(state.bots ?? {})) {
         for (const task of bot?.tasks ?? []) {
           if (!task || !ACTIVE_BG_TASK_STATUSES.has(task.status)) continue
@@ -432,11 +437,23 @@ export function install(rt) {
           const taskAlive = (sid && liveSessionIds.has(sid))
             || (sid && rt.waitsForApproval?.(sid) === true)
             || (sid && (rt.unreadOf?.(sid)?.length ?? 0) > 0)
+            || task.status === 'waiting_work'
             || (now - (task.updatedAt ?? task.startedAt ?? 0) < graceMs)
           if (!taskAlive) continue
+          if (task.status === 'waiting_work' && bot?.id) taskWaitingSenderBots.add(bot.id)
           for (const key of ['exchangeId', 'workId', 'id']) {
             const val = task[key]
             if (typeof val === 'string' && val !== '') protectedIds.add(val)
+          }
+        }
+      }
+      // Protect works directly originated from an active waiting_work background task thread
+      for (const [id, work] of Object.entries(works())) {
+        if (work?.from && work.fromPart && taskWaitingSenderBots.has(work.from)) {
+          const bot = rt.botOf(work.from)
+          const thread = bot ? threadOfPart(bot, work.fromPart) : undefined
+          if (thread?.thread === 'task' && bot.tasks?.[thread.index]?.status === 'waiting_work') {
+            protectedIds.add(id)
           }
         }
       }
@@ -450,6 +467,22 @@ export function install(rt) {
         }
       }
 
+      const hasAliveAncestorOrSelf = (startId) => {
+        const seen = new Set()
+        for (let cur = startId; cur !== undefined && !seen.has(cur); cur = works()[cur]?.parent) {
+          seen.add(cur)
+          const w = works()[cur]
+          if (!w) break
+          if (protectedIds.has(cur)
+            || (typeof w.held === 'string' && w.held.trim() !== '')
+            || (typeof w.at === 'number' && now - w.at < graceMs)) {
+            return true
+          }
+        }
+        return false
+      }
+
+      const parentsWithPrunedChild = new Set()
       for (let pass = 0; pass < 16; pass += 1) {
         let passChanged = false
         for (const [id, work] of Object.entries(works())) {
@@ -459,7 +492,9 @@ export function install(rt) {
             dirty = true
             passChanged = true
           }
+          const hasHeld = typeof work.held === 'string' && work.held.trim() !== ''
           const aliveSelf = protectedIds.has(id)
+            || hasHeld
             || (typeof work.at === 'number' && now - work.at < graceMs)
           if (Array.isArray(work.open) && work.open.length > 0) {
             const settledIds = new Set((work.results ?? []).map(item => item?.id).filter(Boolean))
@@ -473,10 +508,36 @@ export function install(rt) {
           const openLen = Array.isArray(work.open) ? work.open.length : 0
           if (openLen === 0 && !aliveSelf) {
             const parentId = work.parent
-            delete works()[id]
-            if (parentId !== undefined && works()[parentId] !== undefined && Array.isArray(works()[parentId].open)) {
-              works()[parentId].open = works()[parentId].open.filter(other => other !== id)
+            const parentWork = parentId !== undefined ? works()[parentId] : undefined
+            if (parentWork !== undefined && Array.isArray(parentWork.open) && parentWork.open.includes(id)) {
+              const parentHasHeld = typeof parentWork.held === 'string' && parentWork.held.trim() !== ''
+              const upstreamWaiting = parentHasHeld || hasAliveAncestorOrSelf(parentId)
+              if (upstreamWaiting) {
+                if (!parentHasHeld && parentWork.to !== undefined && rt.botOf(parentWork.to) !== undefined) {
+                  // Parent has no held reply yet and an upstream caller is actively waiting:
+                  // settle via abandonWork so the parent Bot receives the timeout notice and can finish.
+                  if (abandonWork(id, 'stale-timeout')) {
+                    dirty = true
+                    passChanged = true
+                    pruned += 1
+                    continue
+                  }
+                }
+                const childTarget = labelOfWork(work)
+                const childName = rt.botOf(work.to)?.name ?? work.name ?? 'the other Bot'
+                ;(parentWork.results ??= []).push({
+                  id,
+                  name: childName,
+                  text: `No reply came back from ${childTarget} before the hand-off timeout; settled automatically.`,
+                  abandoned: true,
+                  abandonedReason: 'stale-timeout',
+                  at: now,
+                })
+                parentsWithPrunedChild.add(parentId)
+              }
+              parentWork.open = parentWork.open.filter(other => other !== id)
             }
+            delete works()[id]
             for (const result of work.results ?? []) {
               whole.delete(result.id)
               if (result.file) droppedResultFiles.push(result.file)
@@ -487,6 +548,56 @@ export function install(rt) {
           }
         }
         if (!passChanged) break
+      }
+
+      // 3. Release any parent work stuck with `open: []` and non-empty `held` once no live
+      //    turn or unread inbound message is running for that work (bottom-up across chains).
+      for (let settlePass = 0; settlePass < 8; settlePass += 1) {
+        let settledAny = false
+        for (const [id, work] of Object.entries(works())) {
+          if (work === undefined) continue
+          const openLen = Array.isArray(work.open) ? work.open.length : 0
+          const hasHeld = typeof work.held === 'string' && work.held.trim() !== ''
+          if (openLen !== 0 || !hasHeld || liveWorkIds.has(id)) continue
+          // If the recipient still has a queued/inbox message for this work (e.g. a normal reply
+          // not yet consumed), wait for that turn unless we just pruned its last orphan child.
+          if (inflightIds.has(id) && !parentsWithPrunedChild.has(id)) continue
+          if (work.from === undefined || rt.botOf(work.from) === undefined || work.to === undefined || rt.botOf(work.to) === undefined) {
+            delete works()[id]
+            dirty = true
+            pruned += 1
+            settledAny = true
+            continue
+          }
+          const senderName = nameOf(work.to) ?? 'The other Bot'
+          const text = answerText(id, '', senderName)
+          const targetSession = work.fromRoom !== undefined
+            ? rt.roomOf(work.fromRoom)?.sessions?.[work.from]
+            : (work.fromPart === undefined ? undefined : threadCurrentOfPart(rt.botOf(work.from), work.fromPart))
+          const peerOrigin = work.peerOrigin?.ownerBotId === work.from ? work.peerOrigin : undefined
+          const upstreamParent = closeWork(id, senderName, text)
+          const deliverReply = (long) => rt.deliver({
+            fromId: work.to,
+            toId: work.from,
+            ...(targetSession ? { sessionId: targetSession } : {}),
+            text: long?.text ?? text,
+            ...(long?.length === undefined ? {} : { files: long.files, length: long.length }),
+            role: 'reply',
+            replyTo: id,
+            ...(peerOrigin ? { peerOrigin } : {}),
+            exchangeId: randomUUID(),
+            ...(upstreamParent ? { work: upstreamParent } : {}),
+          }).catch(error => rt.warn('ds-bot: releasing held reply for %s failed: %s', id, error))
+          if (text.length > MESSAGE_INLINE_MAX && typeof rt.attachLong === 'function') {
+            void rt.attachLong(text, `Answer from ${senderName}.txt`).then(deliverReply, () => deliverReply(undefined))
+          } else {
+            void deliverReply(undefined)
+          }
+          dirty = true
+          pruned += 1
+          settledAny = true
+        }
+        if (!settledAny) break
       }
     } else {
       for (const work of Object.values(works())) {

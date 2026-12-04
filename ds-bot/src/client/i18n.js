@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Interface copy follows the DSH language. Keys are the English text; `zh`, `zh-TW`,
 // `ja`, `ko`, `es`, `fr` and `de` map them. Copy is looked up at render time and every
 // slot outlet re-renders on a language switch, so nothing caches a translated string.
@@ -1958,7 +1959,10 @@ const ZH = {
   "Call arguments": "调用参数",
   "Visible result text": "当前可见的结果文本",
   "No visible result text": "无可见结果文本",
+  "Background note": "后台小结",
   "Background note · {text}": "后台小结 · {text}",
+  "Has summary": "含小结",
+  "{count} summaries": "含 {count} 条小结",
   "Approval was interrupted; the requested action did not run.": "审批已中断，所请求的操作未执行。",
   "Review original request #{seq}": "复核原请求 #{seq}",
   "Completed patrols": "已完成巡检",

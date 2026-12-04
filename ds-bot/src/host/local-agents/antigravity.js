@@ -592,6 +592,7 @@ export class AntigravityEngine {
       currentSession.accountSwitched = accountSwitched === true
       currentSession.nativeStatusFresh = !loaded
       currentSession.nativeClosed = false
+      currentSession.loadedFreshMcp = Boolean(loaded && mcp !== undefined && !alreadyVerifiedOnPeer)
       if (catalogue) {
         if (await catalogue()) {
           const activeMode = this.caps.mcpMode ?? plannedModes[0]
@@ -674,6 +675,7 @@ export class AntigravityEngine {
     }
     session.nativeClosed = false
     session.nativeStatusFresh = !loaded
+    session.loadedFreshMcp = Boolean(loaded && mcp !== undefined)
     const listed = this.remember(reply)
     session.configOptions = listed.configOptions
     session.modes = listed.modes
@@ -770,10 +772,12 @@ export class AntigravityEngine {
           effort: effort ?? session.effort,
           defaultEffort: session.defaultEffort,
         })
+        const previousAcpSessionId = session.acpSessionId
         session.acpSessionId = reopened.acpSessionId
-        if (reopened.acpSessionId !== session.acpSessionId || reopened.replacedSessionOfOtherAccount) {
+        if (reopened.acpSessionId !== previousAcpSessionId || reopened.replacedSessionOfOtherAccount) {
           session.reloadedAcpSessionId = reopened.acpSessionId
         }
+        session.loadedFreshMcp = reopened.loadedFreshMcp === true
         session._worker = reopened._worker
         session.dead = false
         reopened._worker.sessions.set(session.dshSessionId, session)
@@ -838,6 +842,16 @@ export class AntigravityEngine {
       }
     }
     const prompt = blocks.map(block => acpInputOf(block, this.caps.image))
+    const command = prompt.length === 1 && prompt[0]?.type === 'text' && prompt[0]?.text === '/compact'
+    if (session.loadedFreshMcp === true) {
+      session.loadedFreshMcp = false
+      if (!command && prompt.length > 0 && prompt[0]?.type === 'text' && typeof prompt[0].text === 'string') {
+        prompt[0] = {
+          ...prompt[0],
+          text: `[Runtime notice: This Antigravity session was reloaded after a worker refresh. Use ONLY the exact DS Bot MCP tool names currently declared in your active tool list (their mcp_dsbot_* prefix may have changed since earlier turns; never call old tool names from history).]\n\n${prompt[0].text}`,
+        }
+      }
+    }
     if (signal?.aborted) throw signal.reason ?? new Error('aborted')
     beforePrompt?.()
     session.activePrompt = turnId
@@ -846,7 +860,6 @@ export class AntigravityEngine {
     }
     const nativeFiles = { nativeSessionId: session.acpSessionId, args: this.engine.args ?? [], env: antigravityEnv(this.engine.env ?? {}) }
     const nativeStatusWitness = beginNativeStatusWitness({ ...nativeFiles, turnId, blocks: prompt, freshSession: session.nativeStatusFresh === true })
-    const command = prompt.length === 1 && prompt[0]?.type === 'text' && prompt[0]?.text === '/compact'
     const confirmCompaction = command ? beginNativeCompactionWitness(nativeFiles) : undefined
     session.nativeStatusWitness = nativeStatusWitness
     let visibleText = false

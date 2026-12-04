@@ -1361,9 +1361,25 @@ test('v17.9 Gate #19 (Windows 4-layer headless window policy: blocks inline & re
     assert.ok(hitScript?.includes(HEADLESS_WINDOW_POLICY_TAG), 'Referenced .ps1 calling runas.exe must be blocked before execution!')
     assert.ok(hitScript?.includes('SaferComputeTokenFromLevel'), 'Refusal must teach the zero-window Safer token recipe!')
 
-    // 2. Direct inline escape primitives MUST all be blocked
+    // 2. Direct inline & WMI/CIM/WSH escape primitives MUST all be blocked
+    const wmiPs1 = join(tmp19, 'wmi_escape.ps1')
+    writeFileSync(
+      wmiPs1,
+      [
+        '$ErrorActionPreference = "Stop"',
+        '$p = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{',
+        '    CommandLine = "cmd.exe /c run.bat"',
+        '}',
+      ].join('\r\n'),
+      'utf8',
+    )
     const blockedSamples = [
       ['pwsh', `runas.exe /trustlevel:0x20000 "${neApplyCmd}"`],
+      ['pwsh', `pwsh -NoProfile -ExecutionPolicy Bypass -File "${wmiPs1}"`],
+      ['pwsh', 'Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine="cmd.exe /c echo hi"}'],
+      ['pwsh', '([wmiclass]"Win32_Process").Create("notepad.exe")'],
+      ['pwsh', 'wmic process call create "cmd.exe /c dir"'],
+      ['pwsh', '$sh = New-Object -ComObject WScript.Shell; $sh.Run("cmd.exe /c echo hi", 1)'],
       ['pwsh', 'Start-Process powershell -ArgumentList "-NoProfile -Command Get-Date"'],
       ['pwsh', 'Start-Process pwsh -Verb RunAs -WindowStyle Hidden'],
       ['pwsh', 'Start-Process wt.exe -WindowStyle Hidden'],
@@ -1376,7 +1392,7 @@ test('v17.9 Gate #19 (Windows 4-layer headless window policy: blocks inline & re
       assert.ok(verdict?.includes(HEADLESS_WINDOW_POLICY_TAG), `Expected [${tool}] ${cmd} to be blocked, got: ${verdict}`)
     }
 
-    // 3. Legitimate zero-window patterns & string mentions MUST be allowed (zero false positives)
+    // 3. Legitimate zero-window patterns, read-only WMI queries & string mentions MUST be allowed (zero false positives)
     const safePs1 = join(tmp19, 'runhidden_ok.ps1')
     writeFileSync(
       safePs1,
@@ -1389,11 +1405,12 @@ test('v17.9 Gate #19 (Windows 4-layer headless window policy: blocks inline & re
     )
     const allowedSamples = [
       ['pwsh', `pwsh -NoProfile -File "${safePs1}"`],
+      ['pwsh', 'Get-CimInstance Win32_Process | Select-Object ProcessId, Name, CommandLine'],
       ['pwsh', 'Start-Process -FilePath "node.exe" -ArgumentList "app.js" -NoNewWindow'],
       ['pwsh', 'cmd /c "start /b python worker.py"'],
       ['pwsh', 'git commit -m "block runas.exe and Start-Process console popups"'],
       ['pwsh', 'Get-Process WindowsTerminal -ErrorAction SilentlyContinue'],
-      ['pwsh', "echo @'\nrunas.exe /trustlevel:0x20000 demo\nStart-Process cmd\n'@"],
+      ['pwsh', "echo @'\nrunas.exe /trustlevel:0x20000 demo\nInvoke-CimMethod -ClassName Win32_Process -MethodName Create\nStart-Process cmd\n'@"],
     ]
     for (const [tool, cmd] of allowedSamples) {
       const verdict = evaluateWindowsHeadlessCommandPolicy(tool, { command: cmd }, { cwd: tmp19, platform: 'win32', env: {} })
@@ -1743,6 +1760,425 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     else process.env.DSBOT_AGY_MAX_MCP_OPENS = prevMaxMcpOpens
     await adapter20.dispose()
     for (const eng of spawned20) await eng.close().catch(() => {})
-    rmSync(tmp20, { recursive: true, force: true })
+    rmSync(tmp20, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 })
+  }
+})
+
+test('v18.1 Gate #21 (Ghost-wait state machine & recoveryTurns lifecycle): reconcileLostWorks auto-releases parent.held to waiting_work background task when orphan child times out, wakes non-held parent via abandonWork, and retires superseded/consumed recoveryTurns', async () => {
+  const { install: installHandoffs } = await import('../src/host/handoffs.js')
+  const { install: installResume } = await import('../src/host/resume.js')
+
+  // Case A & B: 3-tier chain (`bot-step -> bot-hy [waiting_work bg task] -> bot-zc [held] -> bot-ds [stale orphan]`)
+  // plus active waiting_work ancestor where parent has NO held yet (`work-p2 -> work-c2`).
+  const tmpHomeA = mkdtempSync(join(tmpdir(), 'dsb-v181-handoff-'))
+  try {
+    const oldAt = Date.now() - 2 * 3_600_000
+    const delivered = []
+    const state = {
+      bots: {
+        'bot-step': { id: 'bot-step', name: 'StepLead', sessionId: 'sid-step', tasks: [] },
+        'bot-hy': {
+          id: 'bot-hy',
+          name: 'HyWorker',
+          sessionId: 'sid-hy-fg',
+          tasks: [
+            { id: 'task-k1', sessionId: 'session-bg-3e38', status: 'waiting_work', startedAt: oldAt, updatedAt: oldAt, segments: [] },
+          ],
+        },
+        'bot-zc': { id: 'bot-zc', name: 'ZCodePeer', sessionId: 'sid-zc-cur', segments: [{ sessionId: 'sid-zc-old-103' }], tasks: [] },
+        'bot-ds': { id: 'bot-ds', name: 'DSLeaf', sessionId: 'sid-ds', tasks: [] },
+        'bot-zc2': { id: 'bot-zc2', name: 'ZCodeNoHeld', sessionId: 'sid-zc2', tasks: [] },
+      },
+      rooms: {},
+      works: {
+        // Tier 1: StepLead -> HyWorker (background task session-bg-3e38)
+        'work-a229': {
+          from: 'bot-step',
+          to: 'bot-hy',
+          fromPart: 'sid-step',
+          open: ['work-5cb0'],
+          results: [],
+          at: oldAt,
+        },
+        // Tier 2: HyWorker bg task -> ZCodePeer, already wrote final summary into `held`, waiting on orphan `work-d7af`
+        'work-5cb0': {
+          from: 'bot-hy',
+          to: 'bot-zc',
+          fromPart: 'session-bg-3e38',
+          parent: 'work-a229',
+          held: 'Final T4 summary ready for review.',
+          open: ['work-d7af'],
+          results: [{ id: 'done-child', name: 'AGYPeer', text: 'Sub-audit passed.' }],
+          at: oldAt,
+        },
+        // Tier 3: ZCodePeer -> DSLeaf (stale orphan child >15m, no live turn, no queued message)
+        'work-d7af': {
+          from: 'bot-zc',
+          to: 'bot-ds',
+          fromPart: 'sid-zc-cur',
+          parent: 'work-5cb0',
+          open: [],
+          results: [],
+          at: oldAt,
+        },
+        // Case B: HyWorker bg task -> ZCodeNoHeld (NO `held` yet) -> DSLeaf (stale orphan child)
+        'work-noheld-parent': {
+          from: 'bot-hy',
+          to: 'bot-zc2',
+          fromPart: 'session-bg-3e38',
+          open: ['work-noheld-child'],
+          results: [],
+          at: oldAt,
+        },
+        'work-noheld-child': {
+          from: 'bot-zc2',
+          to: 'bot-ds',
+          fromPart: 'sid-zc2',
+          parent: 'work-noheld-parent',
+          open: [],
+          results: [],
+          at: oldAt,
+        },
+        // Unrelated dead foreground work on `bot-hy` (must still prune silently even though `bot-hy` has a waiting_work bg task!)
+        'work-dead-fg': {
+          from: 'bot-hy',
+          to: 'bot-ds',
+          fromPart: 'sid-hy-fg',
+          open: [],
+          results: [],
+          at: oldAt,
+        },
+      },
+    }
+
+    const rt = {
+      home: tmpHomeA,
+      state,
+      live: new Map(),
+      save: async () => {},
+      load: async () => {},
+      warn: () => {},
+      botOf: id => state.bots[id],
+      roomOf: id => state.rooms[id],
+      deliver: async msg => { delivered.push(msg) },
+      referencedInflightWorkIds: () => new Set(),
+    }
+    installHandoffs(rt)
+
+    const pruned = rt.reconcileLostWorks()
+    assert.ok(pruned >= 4, `Expected orphan leaf + held parent + noheld leaf + dead fg work to reconcile, got pruned=${pruned}`)
+
+    // Case A assertions: `work-d7af` pruned AND `work-5cb0` settled + closed + delivered to HyWorker's waiting_work bg task session!
+    assert.equal(state.works['work-d7af'], undefined, 'Orphan child work-d7af must be pruned')
+    assert.equal(state.works['work-5cb0'], undefined, 'Parent work-5cb0 with held reply must auto-close once its last orphan child is pruned!')
+    assert.deepEqual(state.works['work-a229']?.open, ['work-5cb0'], 'Grandparent work-a229 keeps work-5cb0 in open[] until HyWorker consumes the reply (taken)')
+    assert.equal(state.works['work-a229']?.results?.length, 1, 'Grandparent work-a229 must record work-5cb0 final answer + timeout note')
+
+    const hyDelivery = delivered.find(m => m.toId === 'bot-hy' && m.replyTo === 'work-5cb0')
+    assert.ok(hyDelivery, 'Must deliver ZCodePeer held answer back to HyWorker!')
+    assert.equal(hyDelivery.sessionId, 'session-bg-3e38', 'Must route held reply directly into HyWorker waiting_work background task session!')
+    assert.equal(hyDelivery.work, 'work-a229', 'Must preserve upstream parent work-a229 on the reply delivery!')
+    assert.match(hyDelivery.text, /Final T4 summary ready for review\./)
+    assert.match(hyDelivery.text, /Sub-audit passed\./)
+    assert.match(hyDelivery.text, /No reply came back from DSLeaf before the hand-off timeout/)
+
+    // Sidebar waitingView() must immediately stop showing HyWorker waiting on ZCodePeer, and `taken()` clears open[]!
+    const waiting = rt.waitingView()
+    assert.equal(waiting['bot-zc'], undefined, 'ZCodePeer must not appear stuck in waitingView')
+    assert.equal(waiting['bot-hy']?.bots?.includes('bot-zc') ?? false, false, 'Ghost wait (HyWorker -> ZCodePeer) must be completely cleared!')
+    rt.takenWork('work-a229', 'work-5cb0')
+    assert.deepEqual(state.works['work-a229']?.open, [], 'Once HyWorker consumes the reply (taken), grandparent open[] becomes empty!')
+
+    // Case B assertions: `work-noheld-child` settled via abandonWork, waking `bot-zc2` while keeping `work-noheld-parent` alive!
+    assert.equal(state.works['work-noheld-child'], undefined)
+    assert.ok(state.works['work-noheld-parent'], 'Active waiting_work parent without held must stay alive while waking its recipient')
+    const wakeZc2 = delivered.find(m => m.toId === 'bot-zc2' && m.replyTo === 'work-noheld-child')
+    assert.ok(wakeZc2, 'Parent Bot without held reply must receive timeout notice via abandonWork so it can finish!')
+    assert.equal(wakeZc2.work, 'work-noheld-parent')
+
+    // Unrelated foreground dead work on `bot-hy` must still prune silently without spam!
+    assert.equal(state.works['work-dead-fg'], undefined, 'Foreground dead work must not be falsely protected by a background waiting_work task')
+    assert.equal(delivered.some(m => m.replyTo === 'work-dead-fg'), false)
+  } finally {
+    rmSync(tmpHomeA, { recursive: true, force: true })
+  }
+
+  // Case C: `resume.js` superseded part `recoveryTurns` must NOT lock `protectedIds`,
+  // cold settled `scheduleOrigin` retires automatically, and consuming a `resumed: true` message retires its `recoveryTurns` entry!
+  const tmpHomeC = mkdtempSync(join(tmpdir(), 'dsb-v181-resume-'))
+  const disposers = []
+  try {
+    const initialInflight = {
+      turns: {},
+      queued: {},
+      scheduleRecoveries: {},
+      recoveryTurns: [
+        // 1. Superseded historical part 103 carrying stale `work: 'work-5cb0'` (already answered in log or superseded)
+        {
+          sessionId: 'sid-zc-old-103',
+          record: {
+            botId: 'bot-zc',
+            turn: 12,
+            startSeq: 1,
+            since: Date.now() - 7_200_000,
+            trigger: { kind: 'bot', senderSessionId: 'bot-ds', role: 'reply', replyTo: 'child-old', work: 'work-5cb0', exchangeId: 'ex-old-103' },
+          },
+        },
+        // 2. Stale scheduleOrigin entry on superseded session with empty scheduleRecoveries
+        {
+          sessionId: 'sid-sched-old',
+          record: {
+            botId: 'bot-zc',
+            turn: 4,
+            startSeq: 1,
+            since: Date.now() - 7_200_000,
+            scheduleOrigin: true,
+          },
+        },
+        // 3. Active current session interrupted reply turn -> `resumeTurn` re-delivers with `resumed: true` and keeps entry until consumed!
+        {
+          sessionId: 'sid-zc-cur',
+          record: {
+            botId: 'bot-zc',
+            turn: 20,
+            startSeq: 1,
+            since: Date.now() - 60_000,
+            trigger: { kind: 'bot', senderSessionId: 'bot-ds', role: 'reply', replyTo: 'child-live', work: 'work-live-active', exchangeId: 'ex-live-20' },
+          },
+        },
+      ],
+    }
+    writeFileSync(join(tmpHomeC, 'inflight.json'), JSON.stringify(initialInflight), 'utf8')
+
+    const sessionLogs = {
+      'sid-zc-old-103': [
+        { seq: 1, type: 'turn/start', data: { turn: 12 } },
+        { seq: 2, type: 'user/message', data: { id: 'm1', source: { kind: 'bot', role: 'reply', exchangeId: 'ex-old-103' }, content: [{ type: 'text', text: 'old reply' }] } },
+        // Interrupted before turn/end on superseded part 103
+      ],
+      'sid-sched-old': [
+        { seq: 1, type: 'turn/start', data: { turn: 4 } },
+        { seq: 2, type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } },
+      ],
+      'sid-zc-cur': [
+        { seq: 1, type: 'turn/start', data: { turn: 20 } },
+        { seq: 2, type: 'user/message', data: { id: 'm20', source: { kind: 'bot', role: 'reply', exchangeId: 'ex-live-20' }, content: [{ type: 'text', text: 'live reply payload' }] } },
+      ],
+    }
+
+    const sessionEventListeners = []
+    const agentsMap = new Map()
+    const mockCtx = {
+      on(name, fn) {
+        if (name === 'session/event') sessionEventListeners.push(fn)
+        return () => {}
+      },
+      effect(fn) {
+        const d = fn()
+        if (typeof d === 'function') disposers.push(d)
+      },
+      get(serviceName) {
+        if (serviceName === 'agents') return agentsMap
+        if (serviceName === 'sessions') return { flush: async () => true }
+        if (serviceName === 'sessionQuery') {
+          return {
+            observeSession: async (sid) => ({
+              events: sessionLogs[sid] ?? [],
+              projections: { values: { inbox: { 'next-turn': [], 'next-step': [] } } },
+              [Symbol.dispose]() {},
+            }),
+          }
+        }
+        return undefined
+      },
+    }
+
+    const resumedDeliveries = []
+    const stateC = {
+      bots: {
+        'bot-zc': { id: 'bot-zc', name: 'ZCodePeer', sessionId: 'sid-zc-cur', segments: [{ sessionId: 'sid-zc-old-103' }], tasks: [] },
+        'bot-ds': { id: 'bot-ds', name: 'DSLeaf', sessionId: 'sid-ds', tasks: [] },
+      },
+      rooms: {},
+      works: {},
+    }
+    const rtC = {
+      ctx: mockCtx,
+      home: tmpHomeC,
+      state: stateC,
+      live: new Map(),
+      chatOwners: new Map([['sid-zc-cur', 'bot-zc'], ['sid-zc-old-103', 'bot-zc'], ['sid-sched-old', 'bot-zc']]),
+      groupOwners: new Map(),
+      taskOwners: new Map(),
+      readOnly: () => undefined,
+      load: async () => {},
+      save: async () => {},
+      warn: () => {},
+      noteFailure: () => {},
+      botOf: id => stateC.bots[id],
+      roomOf: id => stateC.rooms[id],
+      chatOf: id => stateC.bots[id]?.sessionId,
+      selfOf: sid => rtC.chatOwners.get(sid),
+      isBotSession: sid => rtC.chatOwners.has(sid),
+      isLegacyGroupContext: () => false,
+      resolveAgent: async sid => {
+        let ag = agentsMap.get(sid)
+        if (!ag) {
+          ag = {
+            id: sid,
+            status: 'idle',
+            phase: { kind: 'idle' },
+            inbox: { nextTurn: [], nextStep: [], hasPending: false, locate: () => undefined, append() {} },
+            session: { id: sid, snapshotEvents: () => sessionLogs[sid] ?? [] },
+            wakeDriver() {},
+          }
+          agentsMap.set(sid, ag)
+        }
+        return ag
+      },
+      deliver: async args => { resumedDeliveries.push(args) },
+    }
+
+    installResume(rtC)
+    // Wait for RESUME_DELAY_MS (3000ms) + async resumeAll() settlement
+    const deadline = Date.now() + 5_000
+    while (rtC.referencedInflightWorkIds() === null && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 40))
+    }
+    const activeIdsBeforeConsume = rtC.referencedInflightWorkIds()
+    assert.ok(activeIdsBeforeConsume instanceof Set, 'startupResumeSettled must become true after resumeAll()')
+
+    // Superseded historical part `sid-zc-old-103` (when no queued delivery targets it, or once its redirected delivery is consumed)
+    // Wait: during resumeAll, `sid-zc-old-103` redirected its resumed delivery to current `sid-zc-cur`!
+    // Let's also verify that if a superseded part record sits in `recoveryTurns` with NO queued delivery, it NEVER locks `work-5cb0`!
+    for (const fn of sessionEventListeners) {
+      fn({ id: 'sid-zc-cur' }, { type: 'user/message', data: { source: { kind: 'bot', exchangeId: 'ex-old-103', resumed: true } } })
+    }
+    const idsAfterOldConsumed = rtC.referencedInflightWorkIds()
+    assert.equal(idsAfterOldConsumed.has('work-5cb0'), false, 'Consumed/superseded historical part 103 must NOT keep work-5cb0 in protectedIds!')
+    assert.equal(idsAfterOldConsumed.has('work-live-active'), true, 'Unconsumed active session recovery work-live-active must remain protected until consumed')
+
+    // Now consume `ex-live-20` on `sid-zc-cur` and verify `work-live-active` is immediately retired from both memory AND inflight.json!
+    for (const fn of sessionEventListeners) {
+      fn({ id: 'sid-zc-cur' }, { type: 'user/message', data: { source: { kind: 'bot', exchangeId: 'ex-live-20', resumed: true } } })
+    }
+    const idsAfterAllConsumed = rtC.referencedInflightWorkIds()
+    assert.equal(idsAfterAllConsumed.has('work-live-active'), false, 'Consuming resumed user/message must retire work-live-active from protectedIds!')
+
+    await new Promise(r => setTimeout(r, 80))
+    const persistedInflight = JSON.parse(readFileSync(join(tmpHomeC, 'inflight.json'), 'utf8'))
+    assert.deepEqual(
+      persistedInflight.recoveryTurns,
+      [],
+      `All settled scheduleOrigin and consumed resumed:true entries must be purged from inflight.json, got: ${JSON.stringify(persistedInflight.recoveryTurns)}`,
+    )
+  } finally {
+    for (const d of disposers) await Promise.resolve(d()).catch(() => {})
+    rmSync(tmpHomeC, { recursive: true, force: true })
+  }
+})
+
+test('v18.2 Gate #22 (GPT2 post-reboot failedApi TypeError fix): control===undefined turns (task/handoff result or scheduler resume without user control) never trigger undefined===undefined optional-chaining trap on openCodePublicRecovery or approvalIsolation', async () => {
+  const { publicRecoveryContext } = await import('../src/host/local-agents/opencode-public-recovery.js')
+  const { CodexEngine } = await import('../src/host/local-agents/codex.js')
+  const { LocalAgentAdapter } = await import('../src/host/local-agents/adapter.js')
+
+  // 1. Direct guard on publicRecoveryContext(undefined)
+  assert.equal(publicRecoveryContext(undefined), '')
+
+  // 2. End-to-end adapter.stream reproduction where `control === undefined` (e.g. background task summary / runtime-context + assistant tool result / schedulerResume without user control)
+  const tmp22 = mkdtempSync(join(tmpdir(), 'dsb-codex-gate22-'))
+  const mockCodex22 = join(tmp22, 'mock-codex-22.mjs')
+  writeFileSync(
+    mockCodex22,
+    `
+import { createInterface } from 'node:readline'
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  if (!line.trim()) return
+  const { id, method, params = {} } = JSON.parse(line)
+  if (method === 'initialize') { send({ jsonrpc: '2.0', id, result: { userAgent: 'mock-22' } }); return }
+  if (method === 'initialized') return
+  if (method === 'hooks/list') {
+    const mk = (eventName) => ({ eventName, handlerType: 'command', command: 'mock', enabled: true, trustStatus: 'trusted', async: false, displayOrder: 0, sourcePath: 'hooks.json' })
+    send({ jsonrpc: '2.0', id, result: { data: [{ cwd: params.cwds[0], errors: [], warnings: [], hooks: [
+      mk('sessionStart'), mk('userPromptSubmit'), mk('preToolUse'), mk('preCompact'), mk('postCompact'), mk('stop'),
+    ] }] } })
+    return
+  }
+  if (method === 'thread/start' || method === 'thread/resume') {
+    send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-m22', model: 'gpt-6.1-terra' }, model: 'gpt-6.1-terra', approvalPolicy: 'never', sandbox: { type: 'dangerFullAccess' } } })
+    return
+  }
+  if (method === 'turn/start') {
+    const turnId = 'turn-22'
+    send({ jsonrpc: '2.0', id, result: { turn: { id: turnId, status: 'inProgress' } } })
+    setImmediate(() => {
+      send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: params.threadId, turnId, item: {
+        id: 'msg-22', type: 'agentMessage', text: 'CONTROL_UNDEFINED_TURN_OK',
+      } } })
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: params.threadId, turn: { id: turnId, status: 'completed' } } })
+    })
+  }
+})
+`,
+    'utf8',
+  )
+
+  const mockEnv22 = process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}
+  const spawned22 = []
+  const records22 = {}
+  const adapter22 = new LocalAgentAdapter({
+    customAgents: () => [],
+    spawnEngine: (_kind, route, spec) => {
+      const eng = new CodexEngine(route, {
+        ...spec,
+        command: process.execPath,
+        args: [mockCodex22],
+        env: { ...spec.env, ...mockEnv22 },
+        nativeProjectBinding: {
+          verify: () => {},
+          verifyDelivery: () => {},
+          confirm: () => {},
+          close: () => {},
+          verifyNative: async () => ({ displayOrder: 0, sourcePath: 'hooks.json', preTool: { displayOrder: 0, sourcePath: 'hooks.json' }, prompt: { displayOrder: 0, sourcePath: 'hooks.json' } }),
+        },
+      }, { findExecutable: p => p })
+      spawned22.push(eng)
+      return eng
+    },
+    record: k => records22[k],
+    saveRecord: (k, v) => { records22[k] = v },
+    presetFor: () => 'danger-full-access',
+    cwdFor: async () => tmp22,
+    probeCwd: () => tmp22,
+    toolsFor: () => [],
+    rt: {},
+  })
+
+  try {
+    // Message with source.kind = 'bot-task-result' (not in control's businessInput filter, yet nativeUserInput is true!) -> `control === undefined` && `hasBusinessInput === true`!
+    // Before v18.2, this threw `TypeError: Cannot read properties of undefined (reading 'failedApi')`!
+    let out22 = ''
+    for await (const chunk of adapter22.stream({
+      provider: 'local-codex-cli',
+      model: 'gpt-6.1-terra',
+      sessionId: 'sess-gpt2-22',
+      messages: [
+        {
+          id: 'task-note-1',
+          role: 'user',
+          source: { kind: 'ds-bot-task-summary' },
+          content: [{ type: 'text', text: '[Background task k_1 finished]: PASS.' }],
+        },
+      ],
+    })) {
+      if (chunk.type === 'text-delta') out22 += chunk.text
+    }
+    assert.equal(out22, 'CONTROL_UNDEFINED_TURN_OK')
+  } finally {
+    await adapter22.dispose()
+    for (const eng of spawned22) await eng.close().catch(() => {})
+    rmSync(tmp22, { recursive: true, force: true })
   }
 })

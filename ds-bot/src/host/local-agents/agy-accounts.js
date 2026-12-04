@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Dual-account vault, zero-window CredMan hot-swap, external login sentinel, and
 // serialized 429 quota auto-failover for native Antigravity (`local-antigravity`).
 //
@@ -13,8 +14,9 @@
 //    routine OAuth token refreshes on the same account never trigger false swaps,
 //    while refreshing the encrypted slot snapshot silently in the background.
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { rm, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { replaceFile } from '../files.js'
@@ -301,6 +303,7 @@ export class AgyAccountManager {
     home,
     backend = createWin32CredBackend(),
     onAccountChanged,
+    onError,
     quotaCooldownMs = DEFAULT_QUOTA_COOLDOWN_MS,
     watchIntervalMs = WATCH_INTERVAL_MS,
     now = () => Date.now(),
@@ -308,6 +311,7 @@ export class AgyAccountManager {
     this.vaultPath = typeof home === 'string' && home ? join(home, VAULT_FILE) : undefined
     this.backend = backend
     this.onAccountChanged = onAccountChanged
+    this.onError = onError
     this.quotaCooldownMs = quotaCooldownMs
     this.watchIntervalMs = watchIntervalMs
     this.now = now
@@ -318,6 +322,7 @@ export class AgyAccountManager {
     this.activeSlot = null
     this.signedIn = null
     this.initialized = false
+    this.disposed = false
     this.opChain = Promise.resolve()
     this.savingVault = Promise.resolve()
     this.timer = undefined
@@ -358,15 +363,28 @@ export class AgyAccountManager {
   }
 
   persistVault() {
-    if (!this.vaultPath) return Promise.resolve()
+    if (!this.vaultPath || this.disposed) return Promise.resolve()
     const snapshot = JSON.stringify({
       version: 1,
       updatedAt: this.now(),
       slots: this.slots,
     }, null, 2)
     const write = async () => {
+      if (this.disposed) return
       mkdirSync(dirname(this.vaultPath), { recursive: true, mode: 0o700 })
-      await replaceFile(this.vaultPath, snapshot, { mode: 0o600 })
+      const temp = `${this.vaultPath}.${process.pid}.${randomUUID()}.tmp`
+      try {
+        await writeFile(temp, snapshot, { encoding: 'utf8', mode: 0o600 })
+        if (this.disposed) {
+          await rm(temp, { force: true }).catch(() => {})
+          return
+        }
+        await replaceFile(temp, this.vaultPath)
+      } catch (error) {
+        await rm(temp, { force: true }).catch(() => {})
+        if (!this.disposed) this.onError?.('persistVault', error)
+        throw error
+      }
     }
     const next = this.savingVault.then(write, write).catch(() => {})
     this.savingVault = next
@@ -419,13 +437,14 @@ export class AgyAccountManager {
   }
 
   async syncFromSystemInternal({ notify = true } = {}) {
-    if (!this.supported()) return this.statusView()
+    if (!this.supported() || this.disposed) return this.statusView()
     let cred = null
     try {
       cred = await this.backend.readCred()
     } catch {
       cred = null
     }
+    if (this.disposed) return this.statusView()
     const prevAccountId = this.activeAccountId
     const wasInitialized = this.initialized
     this.initialized = true
@@ -456,7 +475,9 @@ export class AgyAccountManager {
         try {
           this.slots[matchedSlot] = { slot: matchedSlot, ...(await this.encryptCredSnapshot(cred, identity)) }
           dirty = true
-        } catch {}
+        } catch (error) {
+          this.onError?.('encryptCredSnapshot', error)
+        }
       }
     } else {
       const emptySlot = SLOTS.find(slot => this.slots[slot] === null)
@@ -465,7 +486,9 @@ export class AgyAccountManager {
           this.slots[emptySlot] = { slot: emptySlot, ...(await this.encryptCredSnapshot(cred, identity)) }
           matchedSlot = emptySlot
           dirty = true
-        } catch {}
+        } catch (error) {
+          this.onError?.('encryptCredSnapshot', error)
+        }
       }
     }
     this.activeSlot = matchedSlot
@@ -635,6 +658,7 @@ export class AgyAccountManager {
   }
 
   dispose() {
+    this.disposed = true
     if (this.timer !== undefined) {
       clearInterval(this.timer)
       this.timer = undefined

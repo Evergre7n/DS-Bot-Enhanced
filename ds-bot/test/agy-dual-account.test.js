@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -149,6 +149,106 @@ test('AgyAccountManager auto-enrolls Slot A/B, ignores token refresh churn, swit
   const f4 = await mgr.failoverFromAccount(acctBId, 'LOCAL_AGENT_QUOTA')
   assert.equal(f4.switched, true)
   assert.equal(f4.slot, 'A')
+
+  // 8. Vault MUST be durably written to `<home>/agy-accounts.dpapi.json` and survive host restart!
+  await mgr.savingVault
+  const vaultFile = join(home, 'agy-accounts.dpapi.json')
+  assert.equal(existsSync(vaultFile), true, 'agy-accounts.dpapi.json must exist on disk after enroll/switch')
+  const rawVault = readFileSync(vaultFile, 'utf8')
+  assert.ok(!rawVault.includes('tok_a2_refreshed') && !rawVault.includes('tok_b1'), 'Vault file must not leak plaintext tokens')
+  const parsedVault = JSON.parse(rawVault)
+  assert.equal(parsedVault.slots.A.accountId, acctAId)
+  assert.equal(parsedVault.slots.B.accountId, acctBId)
+
+  // Simulate full DS Bot restart: fresh manager loads both slots from disk and switches cleanly
+  const restarted = new AgyAccountManager({
+    home,
+    backend,
+    quotaCooldownMs: 60_000,
+    now: () => fakeNow,
+  })
+  t.after(() => restarted.dispose())
+  const viewAfterRestart = restarted.statusView()
+  assert.equal(viewAfterRestart.slots[0].saved, true, 'Slot A must survive restart')
+  assert.equal(viewAfterRestart.slots[1].saved, true, 'Slot B must survive restart')
+  const switchedAfterRestart = await restarted.switchToSlot('B')
+  assert.equal(switchedAfterRestart.activeSlot, 'B')
+  assert.equal(JSON.parse(backend.getSystemBlob().toString('utf8')).token.access_token, 'tok_b1')
+})
+
+test('AgyAccountManager invokes onError when vault persistence fails instead of swallowing silently', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-agy-vault-err-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  // Create a directory at the vault file path so rename into it fails cleanly on Windows & POSIX
+  const blocker = join(home, 'agy-accounts.dpapi.json')
+  writeFileSync(join(home, 'dummy'), 'x')
+  const { mkdirSync } = await import('node:fs')
+  mkdirSync(blocker)
+
+  const seenErrors = []
+  const backend = makeFakeBackend(makeCredBlob('err.user@gmail.com', 'tok_err'))
+  const mgr = new AgyAccountManager({
+    home,
+    backend,
+    onError: (op, err) => seenErrors.push({ op, msg: String(err?.message ?? err) }),
+  })
+  t.after(() => mgr.dispose())
+  await mgr.syncFromSystem({ notify: false })
+  await mgr.savingVault
+  assert.ok(seenErrors.some(item => item.op === 'persistVault'), 'persistVault failure must notify onError')
+})
+
+test('AntigravityEngine tracks reloadedAcpSessionId on worker reopen and injects one-shot MCP tool-name reminder only after session/load', async () => {
+  const sentPrompts = []
+  const fakeWorker = new AntigravityEngine('local-antigravity', { name: 'Antigravity', cwdPerProcess: false }, { findExecutable: () => undefined })
+  fakeWorker.peer = {
+    async request(method, params) {
+      if (method === 'session/prompt') {
+        sentPrompts.push(params.prompt)
+        return { stopReason: 'end_turn' }
+      }
+      return {}
+    },
+  }
+  fakeWorker.ensure = async () => fakeWorker.peer
+
+  const parent = new AntigravityEngine('local-antigravity', { name: 'Antigravity', cwdPerProcess: true }, { findExecutable: () => undefined })
+  parent.openInWorker = async (dshSessionId) => ({
+    dshSessionId,
+    acpSessionId: 'new-acp-id-after-reopen',
+    _worker: fakeWorker,
+    loadedFreshMcp: true,
+    replacedSessionOfOtherAccount: false,
+  })
+
+  const session = {
+    dshSessionId: 'dsh-1',
+    acpSessionId: 'old-acp-id-before-reopen',
+    openCwd: process.cwd(),
+    openMcp: { tools: () => [{ name: 'list_bots' }] },
+    preset: 'danger-full-access',
+    dead: true,
+    toolCalls: new Map(),
+    reportedToolCalls: new Set(),
+    push: () => {},
+  }
+
+  await parent.prompt(session, [{ type: 'text', text: 'Resume suspended task' }], { turnId: 1 })
+  assert.equal(session.acpSessionId, 'new-acp-id-after-reopen')
+  assert.equal(session.reloadedAcpSessionId, 'new-acp-id-after-reopen', 'reloadedAcpSessionId must record changed session ID')
+  assert.equal(sentPrompts.length, 1)
+  assert.match(sentPrompts[0][0].text, /mcp_dsbot_\* prefix may have changed/)
+  assert.match(sentPrompts[0][0].text, /Resume suspended task/)
+
+  // Second prompt on the same session must NOT repeat the one-shot reminder
+  await parent.prompt(session, [{ type: 'text', text: 'Follow-up turn' }], { turnId: 2 })
+  assert.equal(sentPrompts.length, 2)
+  assert.equal(sentPrompts[1][0].text, 'Follow-up turn')
+
+  // /compact command must never be altered even if loadedFreshMcp is true
+  session.loadedFreshMcp = true
+  await parent.prompt(session, [{ type: 'text', text: '/compact' }], { turnId: 3 })
+  assert.equal(sentPrompts[2][0].text, '/compact')
 })
 
 test('Real Win32 DPAPI protect/unprotect roundtrips binary payload cleanly without console windows', async (t) => {

@@ -11,7 +11,7 @@ const SHELL_TOOL_NAMES = new Set([
   'terminal_open', 'terminal_send', 'run_command', 'run_terminal_cmd', 'exec_command', 'execute_command',
 ])
 
-const SCRIPT_EXTENSIONS = new Set(['.ps1', '.cmd', '.bat'])
+const SCRIPT_EXTENSIONS = new Set(['.ps1', '.cmd', '.bat', '.vbs', '.py'])
 const MAX_INSPECT_SCRIPT_BYTES = 131_072
 const MAX_SCRIPT_DEPTH = 2
 
@@ -21,8 +21,11 @@ const HEADLESS_RECIPE_GUIDE = [
   `[${HEADLESS_WINDOW_POLICY_TAG}] Windows background commands must never spawn a visible console or terminal window:`,
   '1. Never invoke `runas` / `runas.exe` (Windows Secondary Logon `seclogon` always opens a visible console on `WinSta0\\Default`, even with `-WindowStyle Hidden`).',
   '   - To test a non-elevated standard-user token (`/trustlevel:0x20000`) with zero windows, call Win32 `advapi32.dll` `SaferCreateLevel(2, 0x20000, 1, ...)` + `SaferComputeTokenFromLevel` + `CreateProcessAsUserW` with `CREATE_NO_WINDOW (0x08000000)` and `STARTF_USESHOWWINDOW | SW_HIDE`.',
-  '2. Never invoke `Start-Process` / `saps` without `-NoNewWindow` or `-WindowStyle Hidden`, never pass `-Verb RunAs`, and never launch terminal hosts (`wt.exe`, `WindowsTerminal.exe`, `OpenConsole.exe`, `conhost.exe`). Prefer direct command execution, `System.Diagnostics.ProcessStartInfo` (`UseShellExecute = $false; CreateNoWindow = $true`), or Python `subprocess` with `creationflags=0x08000000` (`CREATE_NO_WINDOW`).',
+  '2. Never invoke `Start-Process` / `saps` without `-NoNewWindow` or `-WindowStyle Hidden`, never pass `-Verb RunAs`, and never launch terminal/GUI shell hosts (`wt.exe`, `WindowsTerminal.exe`, `OpenConsole.exe`, `conhost.exe`, `wscript.exe`, `cscript.exe`, `explorer.exe`). Prefer direct command execution, `System.Diagnostics.ProcessStartInfo` (`UseShellExecute = $false; CreateNoWindow = $true`), or Python `subprocess` with `creationflags=0x08000000` (`CREATE_NO_WINDOW`).',
   '3. Never invoke `cmd` `start` without `/b`.',
+  '4. Never invoke WMI/CIM process creation (`Invoke-CimMethod` / `Invoke-WmiMethod` on `Win32_Process`, `[wmiclass]\'Win32_Process\'`, `wmic process call create`), COM shell launchers (`WScript.Shell` `.Run`/`.Exec`, `Shell.Application` `.ShellExecute`), or Win32 `AllocConsole()`: `WmiPrvSE.exe` and Explorer escape `backgroundDesktop` and pop up focus-stealing windows on `WinSta0\\Default`.',
+  '   - Read-only `Get-CimInstance Win32_Process` / `Get-WmiObject Win32_Process` queries remain allowed.',
+  '   - To simulate Task Scheduler `pythonw.exe` with no console and `sys.stdout is None` (no stream redirection), run Python `subprocess.run([pythonw_exe, ...], close_fds=True, creationflags=0x08000000)` (`CREATE_NO_WINDOW`, without `stdout`/`stderr` pipes).',
 ].join('\n')
 
 function extractCommandString(input) {
@@ -74,15 +77,67 @@ function normalizeScriptBody(raw, isBatch = false) {
     .join('\n')
 }
 
-function findDirectViolation(rawText, { isBatch = false, depth = 0 } = {}) {
+function hasUnsafeWmiCreate(cleaned) {
+  if (/\bwmic(?:\.exe)?\b[^\r\n;|&]*\bprocess\b[^\r\n;|&]*\bcall\b[^\r\n;|&]*\bcreate\b/iu.test(cleaned)
+    || /\[wmiclass\]\s*['"][^'"]*Win32_Process['"]/iu.test(cleaned)) {
+    return true
+  }
+  const hasCim = /(?:Invoke-CimMethod|Invoke-WmiMethod)\b[^\r\n;|&}]*\bWin32_Process\b/iu.test(cleaned)
+    || /\bWin32_Process\b[^\r\n;|&]*\.Create\s*\(/iu.test(cleaned)
+  if (!hasCim) return false
+  const hasHiddenStartup = /\bWin32_ProcessStartup\b/iu.test(cleaned)
+    && /\bShowWindow\s*=\s*(?:\[uint16\])?\s*0\b/iu.test(cleaned)
+    && /\bProcessStartupInformation\b/iu.test(cleaned)
+  const targetsPythonwOnly = /\bpythonw(?:\.exe)?\b/iu.test(cleaned)
+    && !/\b(?:cmd|powershell|pwsh|wscript|cscript|wt|conhost)(?:\.exe)?\b/iu.test(cleaned)
+  return !(hasHiddenStartup && targetsPythonwOnly)
+}
+
+function findPythonViolation(rawText) {
+  const lines = rawText
+    .split(/\r?\n/)
+    .filter(line => {
+      const t = line.trim()
+      return t !== '' && !t.startsWith('#')
+    })
+    .join('\n')
+  if (!lines) return null
+  if (/(?<![~\w.])CREATE_NEW_CONSOLE\b/u.test(lines)) {
+    return 'Blocked explicit `CREATE_NEW_CONSOLE` flag inside Python script.'
+  }
+  if (/(?:\bwindll\.kernel32\.AllocConsole|\bAllocConsole\s*\()/u.test(lines)) {
+    return 'Blocked Win32 `AllocConsole()` call inside Python script.'
+  }
+  if (hasUnsafeWmiCreate(lines)) {
+    return 'Blocked WMI/CIM `Win32_Process.Create` launch inside Python script (escapes backgroundDesktop via WmiPrvSE.exe).'
+  }
+  if (/\b(?:WScript\.Shell|Shell\.Application)\b[\s\S]{0,300}?\.(?:Run|Exec|ShellExecute)\s*\(/iu.test(lines)) {
+    return 'Blocked COM `WScript.Shell` / `Shell.Application` process launch inside Python script.'
+  }
+  return null
+}
+
+function findDirectViolation(rawText, { isBatch = false, isPython = false, depth = 0 } = {}) {
+  if (isPython) return findPythonViolation(rawText)
   const cleaned = normalizeScriptBody(rawText, isBatch)
   if (!cleaned) return null
 
-  // 1. Direct statement-head invocation of `runas` / `wt` / `WindowsTerminal` / `OpenConsole`.
-  const directHeadRe = /(?:^|[;|&(\r\n]\s*|&\s+)(?:['"]?(?:[a-z]:[\\/][^'"]*?[\\/])?)?(runas|wt|windowsterminal|openconsole)(?:\.exe)?['"]?(?=\s|$|[;|&)])/iu
+  // 1. Direct statement-head invocation of `runas` / `wt` / `WindowsTerminal` / `OpenConsole` / `wscript` / `cscript` / `explorer`.
+  const directHeadRe = /(?:^|[;|&(\r\n]\s*|&\s+)(?:['"]?(?:[a-z]:[\\/][^'"]*?[\\/])?)?(runas|wt|windowsterminal|openconsole|wscript|cscript|explorer)(?:\.exe)?['"]?(?=\s|$|[;|&)])/iu
   const headMatch = directHeadRe.exec(cleaned)
   if (headMatch) {
-    return `Blocked direct console-spawning executable "${headMatch[1]}".`
+    return `Blocked direct console/GUI-spawning executable "${headMatch[1]}".`
+  }
+
+  // 1b. WMI / CIM `Win32_Process.Create` & `wmic process call create` & COM `WScript.Shell` / `Shell.Application` & `AllocConsole()`.
+  if (hasUnsafeWmiCreate(cleaned)) {
+    return 'Blocked WMI/CIM `Win32_Process` creation (`WmiPrvSE.exe` escapes `backgroundDesktop` and spawns visible foreground-stealing windows).'
+  }
+  if (/\b(?:WScript\.Shell|Shell\.Application)\b[\s\S]{0,400}?\.(?:Run|Exec|ShellExecute)\s*\(/iu.test(cleaned)) {
+    return 'Blocked COM `WScript.Shell` / `Shell.Application` process launch (spawns visible windows on `WinSta0\\Default`).'
+  }
+  if (/\bAllocConsole\s*\(/u.test(cleaned)) {
+    return 'Blocked Win32 `AllocConsole()` call.'
   }
 
   // 2. `Start-Process` / `saps` checks (statement head, pipeline, or `$p = Start-Process ...`).
@@ -93,8 +148,8 @@ function findDirectViolation(rawText, { isBatch = false, depth = 0 } = {}) {
     if (/-Verb\s+['"]?RunAs\b/iu.test(seg)) {
       return 'Blocked `Start-Process -Verb RunAs` (interactive UAC / visible console launch).'
     }
-    if (/(?:^|[\s"'\\/])(runas|wt|windowsterminal|openconsole|conhost)(?:\.exe)?(?=$|[\s"'])/iu.test(seg)) {
-      return 'Blocked `Start-Process` targeting a console-escaping binary (`runas` / terminal host).'
+    if (/(?:^|[\s"'\\/])(runas|wt|windowsterminal|openconsole|conhost|wscript|cscript|explorer)(?:\.exe)?(?=$|[\s"'])/iu.test(seg)) {
+      return 'Blocked `Start-Process` targeting a console-escaping binary (`runas` / terminal / shell host).'
     }
     const hasNoNewWindow = /-(?:NoNewWindow|NoNewWin|nnw)\b/iu.test(seg)
     const hasHiddenStyle = /-(?:WindowStyle|WindowS|ws)\s+['"]?Hidden\b/iu.test(seg)
@@ -164,23 +219,23 @@ function extractReferencedScriptPaths(rawText, baseCwd) {
     }
   }
 
-  // Quoted paths ending in .ps1 / .cmd / .bat
-  for (const match of rawText.matchAll(/(['"])([^'"\r\n]+?\.(?:ps1|cmd|bat))\1/giu)) {
+  // Quoted paths ending in .ps1 / .cmd / .bat / .vbs / .py
+  for (const match of rawText.matchAll(/(['"])([^'"\r\n]+?\.(?:ps1|cmd|bat|vbs|py))\1/giu)) {
     addCandidate(match[2])
   }
-  // Unquoted tokens ending in .ps1 / .cmd / .bat
-  for (const match of rawText.matchAll(/(?:^|[\s;|&(])([^\s'"`|;&()]+\.(?:ps1|cmd|bat))(?=$|[\s;|&)])/giu)) {
+  // Unquoted tokens ending in .ps1 / .cmd / .bat / .vbs / .py
+  for (const match of rawText.matchAll(/(?:^|[\s;|&(])([^\s'"`|;&()]+\.(?:ps1|cmd|bat|vbs|py))(?=$|[\s;|&)])/giu)) {
     addCandidate(match[1])
   }
   return results
 }
 
-function inspectCommandOrScript(rawText, baseCwd, { isBatch = false, scriptDepth = 0, visited = new Set() } = {}) {
-  const direct = findDirectViolation(rawText, { isBatch })
+function inspectCommandOrScript(rawText, baseCwd, { isBatch = false, isPython = false, scriptDepth = 0, visited = new Set() } = {}) {
+  const direct = findDirectViolation(rawText, { isBatch, isPython })
   if (direct) return direct
   if (scriptDepth >= MAX_SCRIPT_DEPTH) return null
 
-  const candidates = extractReferencedScriptPaths(rawText, baseCwd)
+  const candidates = isPython ? [] : extractReferencedScriptPaths(rawText, baseCwd)
   for (const { path: scriptPath, ext } of candidates) {
     const key = scriptPath.toLowerCase()
     if (visited.has(key)) continue
@@ -200,6 +255,7 @@ function inspectCommandOrScript(rawText, baseCwd, { isBatch = false, scriptDepth
     }
     const childViolation = inspectCommandOrScript(body, resolve(scriptPath, '..'), {
       isBatch: ext === '.cmd' || ext === '.bat',
+      isPython: ext === '.py',
       scriptDepth: scriptDepth + 1,
       visited,
     })

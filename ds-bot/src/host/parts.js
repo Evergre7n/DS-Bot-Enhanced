@@ -3779,18 +3779,28 @@ export function install(rt) {
             stamp(event, { kind: 'steps', tools: actLines.map(line => ({ name: 'step', line })), time: event.time })
           }
         }
+        const bgBlocks = []
         for (const block of content) {
           if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
             if (showAllOwnChat && block.text.trim() === '[PASS]') continue
             if (showAllOwnChat && !userFacingOwnChat) {
-              const firstLine = block.text.trim().split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''
-              if (firstLine !== '') {
-                const summary = firstLine.length > 100 ? `${firstLine.slice(0, 97)}…` : firstLine
-                stamp(event, { kind: 'steps', tools: [{ name: 'step', line: `后台输出 · ${summary}` }], time: event.time })
-              }
+              bgBlocks.push(block.text.trim())
               continue
             }
             stamp(event, { kind: 'bot', text: block.text, time: event.time })
+          }
+        }
+        if (bgBlocks.length > 0) {
+          const fullText = bgBlocks.join('\n\n')
+          const firstLine = fullText.split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''
+          if (firstLine !== '') {
+            const preview = firstLine.length > 96 ? `${firstLine.slice(0, 93)}…` : firstLine
+            stamp(event, {
+              kind: 'steps',
+              tools: [],
+              notes: [{ text: fullText, preview, time: event.time }],
+              time: event.time,
+            })
           }
         }
         continue

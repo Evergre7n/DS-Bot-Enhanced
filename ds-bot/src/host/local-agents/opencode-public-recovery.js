@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createHash } from 'node:crypto'
 
 const human = source => ['user','user-question-reply'].includes(source?.kind)
@@ -52,6 +53,7 @@ export function independentPublicRecovery({ events, records, sessionId, owner, m
 }
 
 export function publicRecoveryContext(plan) {
+  if (!plan) return ''
   const earlier=plan.failedApi ? 'The earlier native request ended with a provider error; intermediate actions may already have taken effect.' : 'The earlier native request remains unconfirmed and must not be resumed, repeated or treated as completed.'
   return 'This is a new independent human request in the same public conversation. ' + earlier + ' The host conversation history is retained. If prior public facts are needed, call read_own_chat for this same conversation; its normal host projection determines which records are visible. No earlier request or unfiltered history is included in this input. Only the newly admitted request below is active.\n\n'
 }

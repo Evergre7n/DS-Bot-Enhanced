@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Local agents: ordinary Bots whose model route is a local agent CLI (Devin
 // CLI, Claude Code, Codex, ACP agents). install() scans for the CLIs, registers
 // one DSH LLM adapter for the routes it found, keeps the custom agents and the
@@ -189,6 +190,9 @@ export function install(rt) {
   const mcpSecret = loadOrCreateMcpSecret(hostHome)
   const agyAccounts = new AgyAccountManager({
     home: hostHome,
+    onError: (op, error) => {
+      rt.warn?.('ds-bot: agy account vault %s failed: %s', op, String(error?.message ?? error).slice(0, 200))
+    },
     onAccountChanged: async (info) => {
       if (disposed) return
       const agyFound = found.get('local-antigravity')

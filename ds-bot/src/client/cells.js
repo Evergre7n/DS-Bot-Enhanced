@@ -546,6 +546,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
     const stepHasToolCall = (step?.blocks ?? []).some(block => block.kind === 'tool_use' || block.kind === 'tool-call' || block.type === 'tool-call')
     const isDeliveredFinalReply = turnClosed && !turnFailed && idx === finalTextStepIdx && !stepHasToolCall
     let bgLines = []
+    let bgNotes = []
     if (isNonUserOwnTurn && rawStepTexts.length > 0 && !stepRunning) {
       let peerSrc
       for (let i = inputs.length - 1; i >= 0; i -= 1) {
@@ -559,10 +560,16 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
       const replyBot = isDeliveredFinalReply && peerSrc?.role === 'request'
         ? (roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t('a Bot'), color: 'gray' })
         : undefined
-      const firstLine = rawStepTexts[0].trim().split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''
+      const fullText = rawStepTexts.join('\n\n').trim()
+      const firstLine = fullText.split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''
       if (firstLine) {
         const clipped = firstLine.length > 96 ? `${firstLine.slice(0, 93)}…` : firstLine
-        bgLines = [replyBot ? `${t('Replied to')} ${replyBot.name} · ${clipped}` : t('Background note · {text}', { text: clipped })]
+        if (replyBot) {
+          bgLines = [`${t('Replied to')} ${replyBot.name} · ${clipped}`]
+        } else {
+          const noteTime = Number.isFinite(step?.time) ? step.time : (Number.isFinite(step?.finalNode?.time) ? step.finalNode.time : undefined)
+          bgNotes = [{ text: fullText, preview: clipped, time: noteTime }]
+        }
       }
     }
     const baseAct = stepActivity(step)
@@ -574,6 +581,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
       order: idx * 2,
       breaksBefore: hasRelayBefore,
       lines,
+      notes: bgNotes,
       breaksAfter: visibleTexts.length > 0,
     })
   })
@@ -598,6 +606,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
       order: idx * 2 + 1,
       breaksBefore: reports.length > 0,
       lines,
+      notes: [],
       breaksAfter: drawn.length > 0,
     })
   })
@@ -606,22 +615,27 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
   const byKey = new Map()
   let runOwnerKey = null
   let runLines = []
+  let runNotes = []
   const flush = () => {
     if (runOwnerKey !== null) {
-      byKey.set(runOwnerKey, { owner: true, lines: runLines })
+      byKey.set(runOwnerKey, { owner: true, lines: runLines, notes: runNotes })
       runOwnerKey = null
       runLines = []
+      runNotes = []
     }
   }
   for (const item of items) {
     if (item.breaksBefore) flush()
-    if (item.lines.length > 0) {
+    const hasContent = item.lines.length > 0 || (item.notes?.length ?? 0) > 0
+    if (hasContent) {
       if (runOwnerKey === null) {
         runOwnerKey = item.key
         runLines = [...item.lines]
+        runNotes = [...(item.notes ?? [])]
       } else {
-        runLines.push(...item.lines)
-        byKey.set(item.key, { owner: false, lines: [] })
+        if (item.lines.length > 0) runLines.push(...item.lines)
+        if (item.notes?.length > 0) runNotes.push(...item.notes)
+        byKey.set(item.key, { owner: false, lines: [], notes: [] })
       }
     }
     if (item.breaksAfter) flush()
@@ -732,14 +746,21 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   const peerReplyBot = turnClosed && !turnFailed && isFinalTextCell && groupPart !== 'reasoning' && peerInputSource?.role === 'request'
     ? (roster.byId[peerInputSource.senderSessionId] ?? { id: peerInputSource.senderSessionId, name: peerInputSource.senderName ?? t('a Bot'), color: 'gray' })
     : undefined
-  const bgSummaryLines = isNonUserOwnTurn && rawTexts.length > 0 && !running
+  const bgSummaryData = isNonUserOwnTurn && rawTexts.length > 0 && !running
     ? (() => {
-        const firstLine = rawTexts[0].trim().split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''
-        if (!firstLine) return []
+        const fullText = rawTexts.join('\n\n').trim()
+        const firstLine = fullText.split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''
+        if (!firstLine) return { lines: [], notes: [] }
         const clipped = firstLine.length > 96 ? `${firstLine.slice(0, 93)}…` : firstLine
-        return [peerReplyBot ? `${t('Replied to')} ${peerReplyBot.name} · ${clipped}` : t('Background note · {text}', { text: clipped })]
+        if (peerReplyBot) {
+          return { lines: [`${t('Replied to')} ${peerReplyBot.name} · ${clipped}`], notes: [] }
+        }
+        const noteTime = Number.isFinite(data?.time) ? data.time : (Number.isFinite(data?.finalNode?.time) ? data.finalNode.time : undefined)
+        return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime }] }
       })()
-    : []
+    : { lines: [], notes: [] }
+  const bgSummaryLines = bgSummaryData.lines
+  const rawBgNotes = bgSummaryData.notes
   const textInteractionSource = data.status === 'settled' && data.finalNode?.messageId !== undefined && texts.length > 0
   const liveThink = groupPart !== 'response' && shown && turnStillOpen && texts.length === 0
   const liveAnchorTime = thinking?.time ?? members.findLast(step => typeof step.time === 'number')?.time
@@ -767,7 +788,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
     ensureOwnChatStepObserver(flow)
     scheduleOwnChatStepFolds(flow)
     return undefined
-  }, [ownBotChat, texts.length, hasReasoning, liveThink])
+  }, [ownBotChat, texts.length, hasReasoning, liveThink, rawBgNotes.length])
   useLayoutEffect(() => {
     if (!ownBotChat) return undefined
     const el = flowProbeRef.current
@@ -784,11 +805,15 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   const stepFallbackIdx = data?.step != null || data?.seq != null || data?.finalNode?.seq != null
     ? 0
     : Math.max(0, members.indexOf(data))
-  const stepEntry = groupPart === 'response' || coalescedMap === null
+  const isStepOwnerPart = relayPart(data, groupPart)
+  const stepEntry = coalescedMap === null
     ? null
-    : coalescedMap.get(stepNodeKey(data, stepFallbackIdx))
+    : (isStepOwnerPart
+        ? coalescedMap.get(stepNodeKey(data, stepFallbackIdx))
+        : { owner: false, lines: [], notes: [] })
   const activity = stepEntry ? stepEntry.lines : rawActivity
-  if (texts.length === 0 && !reasoning && relays.length === 0 && activity.length === 0 && !peerReplyBot) return h(CellEmpty)
+  const bgNotes = stepEntry ? (stepEntry.notes ?? []) : rawBgNotes
+  if (texts.length === 0 && !reasoning && relays.length === 0 && activity.length === 0 && bgNotes.length === 0 && !peerReplyBot) return h(CellEmpty)
   const selfId = roster.byId[sessionId]?.id ?? sessionId
   // The flat layout heads a reply with who speaks, once per Turn: in the step that opens
   // it, in that step's reasoning part when the reasoning shows there.
@@ -809,7 +834,17 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
       })
     }),
     head ? h(SpeakerHead, { bot: speaker, time: data.time }) : null,
-    activity.length ? h(StepActivityFold, { lines: activity, defaultOpen: stepsExpanded(roster.prefs), viewKey: `${sessionId}:act:${data.turn}:${node.key ?? data.seq ?? ''}` }) : null,
+    (activity.length || bgNotes.length) ? h(StepActivityFold, {
+      lines: activity,
+      notes: bgNotes,
+      defaultOpen: stepsExpanded(roster.prefs),
+      viewKey: `${sessionId}:act:${data.turn}:${node.key ?? data.seq ?? ''}`,
+      roster,
+      selfId,
+      sessionId,
+      actions,
+      mentions,
+    }) : null,
     peerReplyBot ? h(EventLine, {
       prefix: t('Replied to'),
       bots: [peerReplyBot],
@@ -845,6 +880,7 @@ const STEP_ANCHOR_SEL = '.bt-astack, .bt-ububble, .bt-urow, [data-chat-flow-kind
 const STEP_FLOW_SCAN_SEL = `${STEP_ANCHOR_SEL}, details[data-steps-fold], details.bt-think, .bt-event`
 const observedStepFlows = new WeakSet()
 const pendingStepFlows = new WeakSet()
+const stepFollowerControllers = new WeakMap()
 let syncingStepFlow = false
 
 export function resolveRootChatFlow(el) {
@@ -860,7 +896,14 @@ export function resolveRootChatFlow(el) {
 function isSelfStepLabelMutation(record) {
   const target = record?.target
   if (!target || typeof target.hasAttribute !== 'function') return false
-  return target.hasAttribute('data-steps-count-label') || target.hasAttribute('data-steps-preview-label')
+  return target.hasAttribute('data-steps-count-label')
+    || target.hasAttribute('data-steps-preview-label')
+    || target.hasAttribute('data-steps-note-badge')
+}
+
+function noteBadgeLabel(noteCount) {
+  if (noteCount <= 0) return ''
+  return noteCount === 1 ? t('Has summary') : t('{count} summaries', { count: noteCount })
 }
 
 export function syncOwnChatStepFolds(rawFlow) {
@@ -872,14 +915,35 @@ export function syncOwnChatStepFolds(rawFlow) {
   try {
     const hasEarlier = Boolean(flow.querySelector?.('.bt-earlier'))
     const hasPatrolDetails = Boolean(flow.querySelector?.('.bt-patrol-details'))
+    const hasBgNotes = Boolean(flow.querySelector?.('.bt-bg-notes'))
     const rawNodes = [...flow.querySelectorAll(STEP_FLOW_SCAN_SEL)]
-    const nodes = (!hasEarlier && !hasPatrolDetails)
+    const nodes = (!hasEarlier && !hasPatrolDetails && !hasBgNotes)
       ? rawNodes
       : rawNodes.filter((el) => {
           if (hasEarlier && el.closest?.('.bt-earlier')) return false
           if (hasPatrolDetails && el.closest?.('.bt-patrol-details')) return false
+          if (hasBgNotes && el.closest?.('.bt-bg-notes')) return false
           return true
         })
+    const syncHeader = (leader, totalSteps, totalNotes, previewText) => {
+      const countEl = leader.querySelector?.('[data-steps-count-label]')
+      const badgeEl = leader.querySelector?.('[data-steps-note-badge]')
+      const prevEl = leader.querySelector?.('[data-steps-preview-label]')
+      const nextCountText = t('Work steps · {count}', { count: totalSteps })
+      if (countEl && countEl.textContent !== nextCountText) countEl.textContent = nextCountText
+      if (badgeEl) {
+        const nextBadge = noteBadgeLabel(totalNotes)
+        if (badgeEl.textContent !== nextBadge) badgeEl.textContent = nextBadge
+        const hideBadge = totalNotes <= 0
+        if (badgeEl.hidden !== hideBadge) badgeEl.hidden = hideBadge
+      }
+      if (prevEl) {
+        const nextPrev = previewText ? `· ${previewText}` : ''
+        if (prevEl.textContent !== nextPrev) prevEl.textContent = nextPrev
+        const shouldHide = Boolean(leader.open || !previewText)
+        if (prevEl.hidden !== shouldHide) prevEl.hidden = shouldHide
+      }
+    }
     const flushRun = (run) => {
       if (run.length === 0) return
       const folds = run.filter(el => el.hasAttribute?.('data-steps-fold'))
@@ -893,44 +957,34 @@ export function syncOwnChatStepFolds(rawFlow) {
       if (run.length === 1) {
         if (leader.hasAttribute?.('data-step-coalesced-hidden')) leader.removeAttribute?.('data-step-coalesced-hidden')
         if (leader.hasAttribute?.('data-step-follower-open')) leader.removeAttribute?.('data-step-follower-open')
+        stepFollowerControllers.get(leader)?.(false)
         const ownCount = Number(leader.dataset?.ownSteps || 1)
+        const ownNotes = Math.max(0, Number(leader.dataset?.ownNotes || 0))
         const ownLatest = leader.dataset?.ownLatest ?? ''
-        const countEl = leader.querySelector?.('[data-steps-count-label]')
-        const prevEl = leader.querySelector?.('[data-steps-preview-label]')
-        const nextCountText = t('Work steps · {count}', { count: ownCount })
-        if (countEl && countEl.textContent !== nextCountText) countEl.textContent = nextCountText
-        if (prevEl) {
-          const nextPrev = ownLatest ? `· ${ownLatest}` : ''
-          if (prevEl.textContent !== nextPrev) prevEl.textContent = nextPrev
-          const shouldHide = Boolean(leader.open || !ownLatest)
-          if (prevEl.hidden !== shouldHide) prevEl.hidden = shouldHide
-        }
+        const ownNotePreview = leader.dataset?.ownNotePreview ?? ''
+        syncHeader(leader, ownCount, ownNotes, ownNotePreview || ownLatest)
         return
       }
       let totalSteps = 0
-      let latestPreview = ''
+      let totalNotes = 0
+      let latestStepPreview = ''
+      let latestNotePreview = ''
       for (const el of run) {
         if (el.hasAttribute?.('data-steps-fold')) {
           totalSteps += Math.max(1, Number(el.dataset?.ownSteps || 1))
-          if (el.dataset?.ownLatest) latestPreview = el.dataset.ownLatest
+          totalNotes += Math.max(0, Number(el.dataset?.ownNotes || 0))
+          if (el.dataset?.ownLatest) latestStepPreview = el.dataset.ownLatest
+          if (el.dataset?.ownNotePreview) latestNotePreview = el.dataset.ownNotePreview
         } else if (el.classList?.contains('bt-event')) {
           totalSteps += 1
           const evText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim()
-          if (evText) latestPreview = evText
+          if (evText) latestStepPreview = evText
         }
       }
       if (leader.hasAttribute?.('data-step-coalesced-hidden')) leader.removeAttribute?.('data-step-coalesced-hidden')
       if (leader.hasAttribute?.('data-step-follower-open')) leader.removeAttribute?.('data-step-follower-open')
-      const countEl = leader.querySelector?.('[data-steps-count-label]')
-      const prevEl = leader.querySelector?.('[data-steps-preview-label]')
-      const nextCountText = t('Work steps · {count}', { count: totalSteps })
-      if (countEl && countEl.textContent !== nextCountText) countEl.textContent = nextCountText
-      if (prevEl) {
-        const nextPrev = latestPreview ? `· ${latestPreview}` : ''
-        if (prevEl.textContent !== nextPrev) prevEl.textContent = nextPrev
-        const shouldHide = Boolean(leader.open || !latestPreview)
-        if (prevEl.hidden !== shouldHide) prevEl.hidden = shouldHide
-      }
+      stepFollowerControllers.get(leader)?.(false)
+      syncHeader(leader, totalSteps, totalNotes, latestNotePreview || latestStepPreview)
       const expanded = Boolean(leader.open)
       for (const el of run) {
         if (el === leader) continue
@@ -939,13 +993,15 @@ export function syncOwnChatStepFolds(rawFlow) {
           if (el.hasAttribute?.('data-steps-fold')) {
             el.setAttribute?.('data-step-follower-open', '')
             if (!el.open) el.open = true
+            stepFollowerControllers.get(el)?.(true)
           }
         } else {
           if (el.hasAttribute?.('data-step-follower-open')) el.removeAttribute?.('data-step-follower-open')
-          if (el.hasAttribute?.('data-steps-fold') && el.open) {
-            el.setAttribute?.('data-step-coalesced-hidden', '')
-            el.open = false
-          } else if (!el.hasAttribute?.('data-step-coalesced-hidden')) {
+          if (el.hasAttribute?.('data-steps-fold')) {
+            if (el.open) el.open = false
+            stepFollowerControllers.get(el)?.(false)
+          }
+          if (!el.hasAttribute?.('data-step-coalesced-hidden')) {
             el.setAttribute?.('data-step-coalesced-hidden', '')
           }
         }
@@ -988,7 +1044,7 @@ function isIrrelevantStreamMutation(record) {
   const t = record?.target
   const el = t?.nodeType === 1 ? t : t?.parentElement
   if (el && typeof el.closest === 'function') {
-    if (el.closest('.bt-astack, .bt-think-text, .bt-think-time, .bt-ububble, .bt-typing-label, .bt-agent-activity')) return true
+    if (el.closest('.bt-astack, .bt-think-text, .bt-think-time, .bt-ububble, .bt-typing-label, .bt-agent-activity, .bt-bg-notes')) return true
   }
   return false
 }
@@ -1023,18 +1079,70 @@ function ensureOwnChatStepObserver(rawFlow) {
 
 const MAX_INITIAL_EXPANDED_ACT_LINES = 150
 
-export function StepActivityFold({ lines, defaultOpen = false, viewKey }) {
+// 后台小结独立 Markdown 卡片：不使用 .bt-astack，避免被 STEP_ANCHOR_SEL 误识别为正文气泡锚点
+function BackgroundNoteCard({ note, roster, selfId, sessionId, actions, mentions }) {
+  const [copied, setCopied] = useState(false)
+  const text = String(note?.text ?? '').trim()
+  const { shown, control, code, codeHead } = useFold(text, { limit: FOLD_HUGE })
+  const onClickMention = (event) => {
+    const target = mentionTarget(event)
+    if (target === null) return
+    event.preventDefault()
+    event.stopPropagation()
+    actions?.openSession?.(target)
+  }
+  const copy = async (event) => {
+    event.stopPropagation()
+    try {
+      if (!await writeClipboard(text)) throw new Error('Could not copy background note')
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1000)
+    } catch (error) {
+      actions?.reportError?.(error, 'copy')
+    }
+  }
+  const mdBody = shown === '' ? null : h(BotMarkdown, {
+    text: linkMentions(normalizeFileLinks(shown), roster?.bots ?? [], selfId),
+    streaming: false,
+    labels: mdLabels(),
+    variant: 'compact',
+    fileMentions: mentions,
+    actions,
+    sessionId,
+  })
+  const area = foldArea(mdBody, code, codeHead, actions)
+  return h('div', { className: 'bt-bg-note', 'data-bg-note': '', onClickCapture: onClickMention },
+    h('div', { className: 'bt-bg-note-head' },
+      h('span', { className: 'bt-bg-note-meta' },
+        h('span', { className: 'bt-bg-note-tag' }, t('Background note')),
+        Number.isFinite(note?.time) ? h('span', { className: 'bt-bg-note-time', title: clockLabel(note.time) }, messageClock(note.time)) : null),
+      h('button', {
+        type: 'button',
+        className: 'bt-bg-note-copy',
+        'aria-label': copied ? t('Copied') : t('Copy'),
+        title: copied ? t('Copied') : t('Copy'),
+        onClick: copy,
+      }, copied ? h(CheckIcon) : h(CopyIcon), h('span', null, copied ? t('Copied') : t('Copy')))),
+    h('div', { className: 'bt-bg-note-body' },
+      control ? h('div', { className: 'bt-fold-body' }, area) : area,
+      control))
+}
+
+export function StepActivityFold({ lines = [], notes = [], defaultOpen = false, viewKey, roster, selfId, sessionId, actions, mentions }) {
   const ref = useRef(null)
   const saved = viewKey !== undefined && stepFoldViews.get(viewKey)?.defaultOpen === defaultOpen
     ? stepFoldViews.get(viewKey).open
     : undefined
   const [open, setOpen] = useState(saved ?? defaultOpen)
+  // 跟随父折叠栏同步展开的临时态，绝不写入 stepFoldViews，避免污染单条折叠记忆
+  const [followerOpen, setFollowerOpen] = useState(false)
   const [showAllLines, setShowAllLines] = useState(false)
   const prevFoldDeps = useRef({ viewKey, defaultOpen })
   useEffect(() => {
     const prev = prevFoldDeps.current
     if (prev.viewKey === viewKey && prev.defaultOpen === defaultOpen) return
     prevFoldDeps.current = { viewKey, defaultOpen }
+    setFollowerOpen(false)
     if (prev.defaultOpen !== defaultOpen) {
       if (viewKey !== undefined) stepFoldViews.delete(viewKey)
       setOpen(defaultOpen)
@@ -1045,8 +1153,22 @@ export function StepActivityFold({ lines, defaultOpen = false, viewKey }) {
       setOpen(remembered ?? defaultOpen)
     }
   }, [defaultOpen, viewKey])
-  const count = Array.isArray(lines) ? lines.length : 0
-  const latest = count > 0 ? String(lines.at(-1) ?? '').replace(/`/g, '').trim() : ''
+  const safeLines = Array.isArray(lines) ? lines : []
+  const safeNotes = Array.isArray(notes) ? notes.filter(note => typeof note?.text === 'string' && note.text.trim() !== '') : []
+  const count = safeLines.length
+  const noteCount = safeNotes.length
+  const totalCount = count + noteCount
+  const latestStep = count > 0 ? String(safeLines.at(-1) ?? '').replace(/`/g, '').trim() : ''
+  const latestNote = noteCount > 0
+    ? String(safeNotes.at(-1)?.preview || safeNotes.at(-1).text.trim().split(/\r?\n/u).find(line => line.trim() !== '') || '').replace(/`/g, '').trim()
+    : ''
+  const latestPreview = latestNote || latestStep
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el) return undefined
+    stepFollowerControllers.set(el, setFollowerOpen)
+    return () => { stepFollowerControllers.delete(el) }
+  }, [])
   useLayoutEffect(() => {
     const el = ref.current
     if (el?.closest?.('.bt-earlier')) return undefined
@@ -1055,14 +1177,15 @@ export function StepActivityFold({ lines, defaultOpen = false, viewKey }) {
     ensureOwnChatStepObserver(flow)
     scheduleOwnChatStepFolds(flow)
     return undefined
-  }, [count, latest, open])
+  }, [totalCount, noteCount, latestStep, latestNote, open])
   useLayoutEffect(() => {
     const el = ref.current
     if (el?.closest?.('.bt-earlier')) return undefined
     const flow = resolveRootChatFlow(el)
     return () => { if (flow) scheduleOwnChatStepFolds(flow) }
   }, [])
-  if (count === 0) return null
+  if (totalCount === 0) return null
+  const showBody = open || followerOpen
   const onToggle = (event) => {
     const target = event.currentTarget
     if (syncingStepFlow || target?.hasAttribute?.('data-step-follower-open') || target?.hasAttribute?.('data-step-coalesced-hidden')) {
@@ -1078,16 +1201,27 @@ export function StepActivityFold({ lines, defaultOpen = false, viewKey }) {
     ref,
     className: 'bt-steps-fold',
     'data-steps-fold': '',
-    'data-own-steps': String(count),
-    'data-own-latest': latest,
-    open: open || undefined,
+    'data-own-steps': String(totalCount),
+    'data-own-latest': latestStep,
+    'data-own-notes': String(noteCount),
+    'data-own-note-preview': latestNote,
+    open: showBody || undefined,
     onToggle,
   },
     h('summary', { className: 'bt-steps-summary' },
       h('span', { className: 'bt-steps-chevron', 'aria-hidden': true }),
-      h('span', { className: 'bt-steps-count', 'data-steps-count-label': '' }, t('Work steps · {count}', { count })),
-      h('span', { className: 'bt-steps-preview', 'data-steps-preview-label': '', hidden: open || !latest ? true : undefined }, latest ? `· ${latest}` : '')),
-    open ? h('div', { className: 'bt-agent-activity' },
+      h('span', { className: 'bt-steps-count', 'data-steps-count-label': '' }, t('Work steps · {count}', { count: totalCount })),
+      h('span', {
+        className: 'bt-steps-note-badge',
+        'data-steps-note-badge': '',
+        hidden: noteCount === 0 ? true : undefined,
+      }, noteBadgeLabel(noteCount)),
+      h('span', {
+        className: 'bt-steps-preview',
+        'data-steps-preview-label': '',
+        hidden: showBody || !latestPreview ? true : undefined,
+      }, latestPreview ? `· ${latestPreview}` : '')),
+    showBody && count > 0 ? h('div', { className: 'bt-agent-activity' },
       !showAllLines && count > MAX_INITIAL_EXPANDED_ACT_LINES
         ? h('button', {
             type: 'button',
@@ -1096,9 +1230,19 @@ export function StepActivityFold({ lines, defaultOpen = false, viewKey }) {
             onClick: (ev) => { ev.stopPropagation(); setShowAllLines(true) },
           }, `显示更早的 ${count - MAX_INITIAL_EXPANDED_ACT_LINES} 步…`)
         : null,
-      (!showAllLines && count > MAX_INITIAL_EXPANDED_ACT_LINES ? lines.slice(-MAX_INITIAL_EXPANDED_ACT_LINES) : lines).map((line, index) => h('div', { key: index, className: 'bt-agent-act', title: line },
+      (!showAllLines && count > MAX_INITIAL_EXPANDED_ACT_LINES ? safeLines.slice(-MAX_INITIAL_EXPANDED_ACT_LINES) : safeLines).map((line, index) => h('div', { key: index, className: 'bt-agent-act', title: line },
         h('span', { className: 'bt-agent-act-mark', 'aria-hidden': true }),
-        h('span', { className: 'bt-agent-act-text' }, activityParts(line))))) : null)
+        h('span', { className: 'bt-agent-act-text' }, activityParts(line))))) : null,
+    showBody && noteCount > 0 ? h('div', { className: 'bt-bg-notes', 'data-bg-notes': '' },
+      safeNotes.map((note, index) => h(BackgroundNoteCard, {
+        key: `${note.time ?? index}:${index}`,
+        note,
+        roster,
+        selfId,
+        sessionId,
+        actions,
+        mentions,
+      }))) : null)
 }
 
 function EventLine({ prefix, bots, joiner = t('and'), onOpen, whole = false }) {
@@ -1589,6 +1733,9 @@ export function ChatRows({ items, sessionId, roster, actions, useUi, clock = fal
       continue
     } else if (item.kind === 'steps' && last?.kind === 'steps') {
       last.tools.push(...(item.tools ?? []))
+      if (Array.isArray(item.notes) && item.notes.length > 0) {
+        last.notes = [...(last.notes ?? []), ...item.notes]
+      }
       last.end = item.time
     } else if (item.kind === 'event' && last?.kind === 'steps' && selfId && !roster.roomsById?.[sessionId]) {
       const otherName = item.role === 'report'
@@ -1607,7 +1754,7 @@ export function ChatRows({ items, sessionId, roster, actions, useUi, clock = fal
       rows.push(item.kind === 'bot'
         ? { kind: 'bot', texts: [item.text], imageOccurrences: item.imageOccurrences ?? (item.images ?? []).map(attachment => ({ attachment, sessionId: item.imageSessionId })), time: item.time, end: item.time }
         : item.kind === 'steps'
-          ? { ...item, tools: [...(item.tools ?? [])], end: item.time }
+          ? { ...item, tools: [...(item.tools ?? [])], notes: [...(item.notes ?? [])], end: item.time }
           : item)
     }
   }
@@ -1652,8 +1799,9 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDel
       return h(PatrolDetails, { key, text: row.text ?? row.texts?.join('\n\n') ?? '', sessionId, turn: row.turn, roster, actions })
     case 'steps': {
       const lines = (row.tools ?? []).map(tool => tool?.line ?? (tool?.label ? `${tool.label} · ${tool.name}` : tool?.name ? `Run ${tool.name}` : '')).filter(Boolean)
-      if (lines.length === 0) return null
-      return h(StepActivityFold, { key, lines, defaultOpen: stepsExpanded(roster.prefs), viewKey: `${sessionId}:hist:${key}` })
+      const notes = Array.isArray(row.notes) ? row.notes.filter(note => typeof note?.text === 'string' && note.text.trim() !== '') : []
+      if (lines.length === 0 && notes.length === 0) return null
+      return h(StepActivityFold, { key, lines, notes, defaultOpen: stepsExpanded(roster.prefs), viewKey: `${sessionId}:hist:${key}`, roster, selfId, sessionId, actions })
     }
     case 'bot': {
       const bubbles = h(Bubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : undefined, msgKey: useUi ? `${sessionId}:${row.time}` : undefined, useUi, fold: FOLD_HUGE, textInteractionSource: true })
@@ -2549,7 +2697,14 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
     : allCalls
   const steps = ownBotChat ? (rawTurnSteps ?? EMPTY_TURN_STEPS) : EMPTY_TURN_STEPS
   const drawn = calls.filter(call => DRAWN.has(toolName(call)) || isComputerCall(toolName(call)))
-  const coalescedMap = getCoalescedTurnStepItems({ steps, tools: rawTurnTools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, actions })
+  const turnStillOpen = node.location?.turn?.status !== undefined
+    ? node.location.turn.status !== 'closed'
+    : steps.some(step => step?.status === 'running')
+  const turnEndReason = node.location?.turn?.endReason ?? node.location?.turn?.reason
+  const turnFailed = ['error', 'aborted', 'cancelled', 'canceled', 'blocked'].includes(turnEndReason?.kind)
+    || steps.some(step => step?.error !== undefined || step?.status === 'error' || step?.status === 'failed')
+  const turnClosed = !turnStillOpen
+  const coalescedMap = getCoalescedTurnStepItems({ steps, tools: rawTurnTools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, actions, turnClosed, turnFailed })
   const toolFallbackIdx = root?.callId != null || root?.callSeq != null || root?.seq != null
     ? 0
     : (Array.isArray(rawTurnTools)
@@ -2559,6 +2714,7 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
     ? null
     : coalescedMap.get(toolRootKey(root, toolFallbackIdx))
   let stepLines
+  const stepNotes = coalescedEntry?.notes ?? []
   if (coalescedEntry) {
     stepLines = coalescedEntry.lines.map((line, index) => ({ key: `${root.callId ?? 'run'}:${index}`, line }))
   } else if (ownBotChat) {
@@ -2588,22 +2744,28 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
     ensureOwnChatStepObserver(flow)
     scheduleOwnChatStepFolds(flow)
     return undefined
-  }, [ownBotChat, stepLines.length, drawn.length, reports.length])
+  }, [ownBotChat, stepLines.length, stepNotes.length, drawn.length, reports.length])
   useLayoutEffect(() => {
     if (!ownBotChat) return undefined
     const el = toolFlowRef.current
     const flow = resolveRootChatFlow(el)
     return () => { if (flow) scheduleOwnChatStepFolds(flow) }
   }, [ownBotChat])
-  if (drawn.length === 0 && stepLines.length === 0 && reports.length === 0) return h(CellEmpty)
+  if (drawn.length === 0 && stepLines.length === 0 && stepNotes.length === 0 && reports.length === 0) return h(CellEmpty)
+  const selfId = roster.byId[sessionId]?.id ?? sessionId
   const env = { sessionId, roster, actions, useUi, useWork, findBot, heldCards, inlineSuppressed, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } }
   return h(Fragment, null,
     ownBotChat ? h('span', { ref: toolFlowRef, 'data-own-chat-step-anchor': '', 'data-bt-empty': true, hidden: true }) : null,
     reportBubbles(reports, sessionId, roster, actions, useUi),
-    stepLines.length > 0 ? h(StepActivityFold, {
+    (stepLines.length > 0 || stepNotes.length > 0) ? h(StepActivityFold, {
       lines: stepLines.map(entry => entry.line),
+      notes: stepNotes,
       defaultOpen: stepsExpanded(roster.prefs),
       viewKey: `${sessionId}:tool:${root.callId ?? node.key ?? ''}`,
+      roster,
+      selfId,
+      sessionId,
+      actions,
     }) : null,
     drawn.map((call, index) => h(Fragment, { key: call.callId ?? index }, renderCall(call, env))))
 }
