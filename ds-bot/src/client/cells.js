@@ -905,7 +905,7 @@ function rememberStepFoldView(key, value) {
   stepFoldViews.set(key, value)
 }
 const STEP_ANCHOR_SEL = '.bt-astack, .bt-ububble, .bt-urow, [data-chat-flow-kind=user], [data-chat-flow-kind=command-input], .bt-q-inline, .bt-btw, .bt-fail, .bt-new-sep, .bt-part-line'
-const STEP_FLOW_SCAN_SEL = `${STEP_ANCHOR_SEL}, details[data-steps-fold], details.bt-think, .bt-event`
+const STEP_FLOW_SCAN_SEL = `${STEP_ANCHOR_SEL}, details[data-steps-fold], details.bt-think, .bt-event, .bt-time-sep`
 const observedStepFlows = new WeakSet()
 const pendingStepFlows = new WeakSet()
 const stepFollowerControllers = new WeakMap()
@@ -1036,31 +1036,57 @@ export function syncOwnChatStepFolds(rawFlow) {
       }
     }
     let currentRun = []
+    let pendingTimeSeps = []
+    const releasePendingTimeSeps = () => {
+      for (const sep of pendingTimeSeps) {
+        if (sep.hasAttribute?.('data-step-coalesced-hidden')) sep.removeAttribute?.('data-step-coalesced-hidden')
+      }
+      pendingTimeSeps = []
+    }
+    const absorbPendingTimeSeps = () => {
+      if (pendingTimeSeps.length > 0) {
+        currentRun.push(...pendingTimeSeps)
+        pendingTimeSeps = []
+      }
+    }
     for (const el of nodes) {
       const isFold = el.hasAttribute?.('data-steps-fold')
       const isThink = el.classList?.contains('bt-think')
       const isEvent = el.classList?.contains('bt-event')
-      if (isFold) {
+      const isTimeSep = el.classList?.contains('bt-time-sep')
+      if (isTimeSep) {
+        if (currentRun.length > 0 && !el.closest?.('.bt-open-new')) {
+          pendingTimeSeps.push(el)
+        } else if (el.hasAttribute?.('data-step-coalesced-hidden')) {
+          el.removeAttribute?.('data-step-coalesced-hidden')
+        }
+      } else if (isFold) {
+        absorbPendingTimeSeps()
         currentRun.push(el)
       } else if (isThink) {
         if (el.hasAttribute?.('data-live-think')) {
           // Keep live ticking thinking visible while running without breaking surrounding step fold
           el.removeAttribute?.('data-step-coalesced-hidden')
         } else {
+          absorbPendingTimeSeps()
           currentRun.push(el)
         }
       } else if (isEvent) {
         if (el.hasAttribute?.('data-private-user-stop')) {
+          releasePendingTimeSeps()
           flushRun(currentRun)
           currentRun = []
         } else {
+          absorbPendingTimeSeps()
           currentRun.push(el)
         }
       } else {
+        releasePendingTimeSeps()
         flushRun(currentRun)
         currentRun = []
       }
     }
+    releasePendingTimeSeps()
     flushRun(currentRun)
   } finally {
     syncingStepFlow = false

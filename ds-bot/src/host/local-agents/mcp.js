@@ -12,40 +12,83 @@ import { setTimeout as wait } from 'node:timers/promises'
 const PROTOCOL_VERSION = '2025-03-26'
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26'])
 const KEEPALIVE_MS = 20_000
-const MAX_ANTIGRAVITY_TOOLS_JSON_BYTES = 34_000
+const MAX_ANTIGRAVITY_TOOLS_JSON_BYTES = 19_000
 
 const COMPACT_TOP_DESCRIPTIONS = Object.freeze({
-  message_bot: 'Send a message to another Bot (idle starts now; busy reads at next step with when="now" or after current task with when="queue"). Default reply_to="me" returns privately to you; use reply_to="user" only when expressly required (check get_peer_reply_intent first). Main Bots may pass priority=true to jump the queue when enabled in Settings. Pass request_id to deduplicate retries.',
-  show_view: 'Render an interactive view card in your own chat or IM group (metric, table, chart, progress, callout, sources, html, or inputs/options/confirm/form/submit). Put summary text first; never invent data or collect secrets; keep view JSON under 8 KB. A view with options, confirm, form or submit ends the turn and delivers the user reply next turn.',
+  message_bot: 'Message another Bot (when="now"|"queue"; reply_to="me"|"user"; Main Bot priority=true; request_id dedupes).',
+  post_to_group: 'Post to a group chat (report_back=true returns replies; Main Bot priority=true jumps queue).',
+  report_to_user: 'Publish a direct user-facing report or alert to your own chat (required from background/patrol/receipt turns).',
+  show_view: 'Render interactive view card (metric/table/chart/progress/callout/sources/html/inputs/confirm/form; <8KB).',
+  ask_user: 'Show user a multiple-choice card (allowCustom in own chat only; ends turn until user replies).',
+  read_bot_chats: 'Read/search another Bot chat (pass bot, query, last, chars, max_chars).',
+  bot_remember: 'Save/update memory entry (scope="own"|"group"|"team"; replace existing; pin/always only if user asked).',
+  schedule_edit: 'Update, pause, resume, or delete a scheduled task by id.',
+  update_bot: 'Change Bot name, role, color, avatar, model, effort, workdir, or instructions (Main Bot may edit others).',
+  update_group: 'Rename group, set notice, add/remove members, change admin or mode ("admin"|"everyone").',
+  create_bot: 'Main Bot only: create a new Bot on the team with name, role, model, and brief.',
+  group_goal: 'Manage a group goal/deliverables/plan/status/checkpoint in a group chat.',
 })
+
+const CORE_ANTIGRAVITY_TOOL_PRIORITY = new Set([
+  'list_bots',
+  'message_bot',
+  'post_to_group',
+  'report_to_user',
+  'ask_user',
+  'show_view',
+  'read_own_chat',
+  'read_group_chat',
+  'read_bot_chats',
+  'bot_recall',
+  'bot_remember',
+  'bot_forget',
+  'schedule_list',
+  'schedule_edit',
+  'schedule_create',
+  'schedule_view',
+  'update_bot',
+  'update_group',
+  'create_bot',
+  'create_group',
+  'group_goal',
+  'stop_bot',
+  'get_peer_reply_intent',
+])
 
 function trimText(value, limit) {
   if (typeof value !== 'string' || value.length <= limit) return value
   return `${value.slice(0, limit - 1).trimEnd()}…`
 }
 
-function compactSchemaNode(node, propLimit = 180) {
+// 剥离嵌套参数冗余 description 与 additionalProperties:false，完整保留全部参数名/type/enum/required，
+// 将全量 44 个工具声明压至 ~15 KB（远低于 Antigravity CLI ~20 KB 单服溢出淘汰线，双服叠加仍零淘汰）。
+function compactSchemaNode(node) {
   if (node === null || typeof node !== 'object') return node
-  if (Array.isArray(node)) return node.map(item => compactSchemaNode(item, propLimit))
+  if (Array.isArray(node)) return node.map(item => compactSchemaNode(item))
   const out = {}
   for (const [key, value] of Object.entries(node)) {
-    if (key === 'description' && typeof value === 'string') out[key] = trimText(value, propLimit)
-    else out[key] = compactSchemaNode(value, propLimit)
+    if (key === 'description') continue
+    if (key === 'additionalProperties' && value === false) continue
+    out[key] = compactSchemaNode(value)
   }
   return out
 }
 
 export function compactToolsForAntigravity(entries) {
-  const compacted = entries.map(entry => ({
+  const ordered = [
+    ...entries.filter(entry => CORE_ANTIGRAVITY_TOOL_PRIORITY.has(entry?.name)),
+    ...entries.filter(entry => !CORE_ANTIGRAVITY_TOOL_PRIORITY.has(entry?.name)),
+  ]
+  const compacted = ordered.map(entry => ({
     ...entry,
-    description: COMPACT_TOP_DESCRIPTIONS[entry.name] ?? trimText(entry.description ?? '', 220),
-    inputSchema: compactSchemaNode(entry.inputSchema, 120),
+    description: COMPACT_TOP_DESCRIPTIONS[entry.name] ?? trimText(entry.description ?? '', 96),
+    inputSchema: compactSchemaNode(entry.inputSchema),
   }))
   const kept = []
   let usedBytes = 2
   for (const entry of compacted) {
     const encoded = Buffer.byteLength(JSON.stringify(entry), 'utf8') + (kept.length > 0 ? 1 : 0)
-    if (kept.length >= 20 && usedBytes + encoded > MAX_ANTIGRAVITY_TOOLS_JSON_BYTES) break
+    if (kept.length >= 24 && usedBytes + encoded > MAX_ANTIGRAVITY_TOOLS_JSON_BYTES) break
     kept.push(entry)
     usedBytes += encoded
   }

@@ -552,3 +552,61 @@ test('v18.5: explicit [TO_USER] promotes colleague-reply outage alert to foregro
   const promptSrc = readFileSync(fileURLToPath(new URL('../src/host/prompt.js', import.meta.url)), 'utf8')
   assert.ok(promptSrc.includes('[TO_USER]'), 'prompt.js documents [TO_USER] outage fallback')
 })
+
+test('v18.6: syncOwnChatStepFolds collapses orphan .bt-time-sep between coalesced folds while preserving leading/trailing separators and styles.js zero-gap rule', async () => {
+  const env = await loadCellsEnv()
+  const { syncOwnChatStepFolds } = env.cells
+
+  const mkSimpleEl = (cls, extraAttrs = []) => {
+    const attrs = new Map(extraAttrs)
+    return {
+      classList: { contains: c => c === cls },
+      hasAttribute: k => attrs.has(k),
+      setAttribute: (k, v) => attrs.set(k, v),
+      removeAttribute: k => attrs.delete(k),
+      closest: () => null,
+      textContent: cls,
+      _attrs: attrs,
+    }
+  }
+
+  const sepBeforeRun = mkSimpleEl('bt-time-sep')     // e.g. 今天 4:32 (before leader) -> MUST STAY VISIBLE
+  const leader = mkDomFold({ ownSteps: 50, ownLatest: 'Read a.md', open: false })
+  const sepBetween1 = mkSimpleEl('bt-time-sep')      // e.g. 今天 7:45 (inside collapsed run) -> MUST HIDE WHEN COLLAPSED
+  const follower1 = mkDomFold({ ownSteps: 120, ownLatest: 'Read b.md', open: false })
+  const sepBetween2 = mkSimpleEl('bt-time-sep')      // e.g. 今天 9:21 (inside collapsed run) -> MUST HIDE WHEN COLLAPSED
+  const follower2 = mkDomFold({ ownSteps: 80, ownLatest: 'Read c.md', open: false })
+  const sepBeforeAnchor = mkSimpleEl('bt-time-sep')  // e.g. 今天 20:12 (before error card) -> MUST STAY VISIBLE
+  const anchorFail = mkSimpleEl('bt-fail')
+
+  const nodes = [sepBeforeRun, leader, sepBetween1, follower1, sepBetween2, follower2, sepBeforeAnchor, anchorFail]
+  const flow = {
+    closest: () => null,
+    querySelector: sel => (sel === '[data-own-chat-step-anchor]' ? {} : null),
+    querySelectorAll: () => nodes,
+  }
+
+  // 1) Collapsed state: inner time separators hide alongside followers, outer separators remain visible, step count unaffected
+  syncOwnChatStepFolds(flow)
+  assert.equal(sepBeforeRun.hasAttribute('data-step-coalesced-hidden'), false, 'Leading time separator stays visible')
+  assert.equal(leader.hasAttribute('data-step-coalesced-hidden'), false)
+  assert.equal(sepBetween1.hasAttribute('data-step-coalesced-hidden'), true, 'Inner orphan time separator #1 collapses')
+  assert.equal(follower1.hasAttribute('data-step-coalesced-hidden'), true)
+  assert.equal(sepBetween2.hasAttribute('data-step-coalesced-hidden'), true, 'Inner orphan time separator #2 collapses')
+  assert.equal(follower2.hasAttribute('data-step-coalesced-hidden'), true)
+  assert.equal(sepBeforeAnchor.hasAttribute('data-step-coalesced-hidden'), false, 'Trailing time separator before visible card stays visible')
+  assert.equal(leader._countEl.textContent, 'Work steps · 250', 'Time separators must NOT inflate step count')
+
+  // 2) Expanded state: inner time separators reappear cleanly alongside followers
+  leader.open = true
+  syncOwnChatStepFolds(flow)
+  assert.equal(sepBetween1.hasAttribute('data-step-coalesced-hidden'), false, 'Inner time separator #1 reappears on expand')
+  assert.equal(sepBetween2.hasAttribute('data-step-coalesced-hidden'), false, 'Inner time separator #2 reappears on expand')
+  assert.equal(follower1.hasAttribute('data-step-coalesced-hidden'), false)
+  assert.equal(follower2.hasAttribute('data-step-coalesced-hidden'), false)
+
+  // 3) styles.js hides empty group wrappers containing coalesced-hidden nodes (eliminating flex gap void)
+  const stylesSrc = readFileSync(fileURLToPath(new URL('../src/client/styles.js', import.meta.url)), 'utf8')
+  assert.ok(stylesSrc.includes('.bt-time-sep:not([data-step-coalesced-hidden])'))
+  assert.ok(stylesSrc.includes('[data-chat-group-key]:has([data-step-coalesced-hidden]):not(:has('))
+})

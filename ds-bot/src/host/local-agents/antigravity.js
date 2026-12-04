@@ -3,8 +3,8 @@
 // process per workspace folder (`cwdPerProcess`), ACP over stdio, with preflight
 // workspace verification, Hydrogen XHigh selection witness, and transcript status witness.
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir, userInfo } from 'node:os'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join, resolve, relative, isAbsolute, sep } from 'node:path'
 import { spawn } from 'node:child_process'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -28,6 +28,91 @@ const hydrogenSelectionError = () => Object.assign(
 const MCP_SERVER = 'dsbot'
 const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|authentication/i
 const TIMEOUT_ERROR = /timed out|timeout/i
+const ANTIGRAVITY_NETWORK_RETRY_DELAYS_MS = [2_500, 6_000]
+const ANTIGRAVITY_NON_RETRIABLE_RE = /(?:AUTH_ERROR|not signed in|not logged in|login required|unauthorized|authentication|RESOURCE_EXHAUSTED|\b429\b|\b401\b|\b403\b|quota|billing|rate\s+limit|permission\s+denied|invalid\s+argument|session\s+not\s+found)/i
+const ANTIGRAVITY_TRANSIENT_NETWORK_RE = /(?:network\s+issue\s+connecting\s+to\s+the\s+server|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|fetch\s+failed|socket\s+hang\s+up|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[234]\b|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
+const STALE_MCP_DIR_RE = /^dsbot_[0-9a-f]{8}$/i
+const STALE_MCP_MAX_AGE_MS = 86_400_000
+const STALE_MCP_PRUNE_INTERVAL_MS = 6 * 3_600_000
+let lastAntigravityMcpPruneAt = 0
+
+// 判断 Antigravity CLI 零进展阶段的网络抖动是否可安全退避重试（严格排除鉴权、429/额度与 -32602 会话失效）
+export function isRetriableAntigravityNetworkError(error) {
+  if (!error || error?.code === -32602) return false
+  const parts = [
+    error?.code !== undefined ? String(error.code) : undefined,
+    error?.message,
+    error?.data?.message,
+    error?.data?.details,
+    typeof error?.data === 'string' ? error.data : undefined,
+  ].filter(v => typeof v === 'string' && v.trim() !== '')
+  if (parts.length === 0) return false
+  const detail = parts.join('\n')
+  if (AUTH_ERROR.test(detail) || ANTIGRAVITY_NON_RETRIABLE_RE.test(detail)) return false
+  return ANTIGRAVITY_TRANSIENT_NETWORK_RE.test(detail)
+}
+
+function waitAntigravityRetry(ms, signal) {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return }
+    const onAbort = () => { clearTimeout(timer); resolve() }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+// 定期回收超过 24h 的孤儿 dsbot_<8hex> MCP 缓存目录，绝不触碰基础 dsbot 或近期活跃目录
+export function pruneStaleAntigravityMcpDirs(
+  mcpRoot = join(homedir(), '.gemini', 'antigravity-cli', 'mcp'),
+  { maxAgeMs = STALE_MCP_MAX_AGE_MS, maxDelete = 200, now = Date.now() } = {},
+) {
+  if (!mcpRoot || !existsSync(mcpRoot)) {
+    return { removed: 0, keptRecent: 0, keptOther: 0, errors: 0, skipped: true }
+  }
+  let removed = 0
+  let keptRecent = 0
+  let keptOther = 0
+  let errors = 0
+  let entries
+  try {
+    entries = readdirSync(mcpRoot, { withFileTypes: true })
+  } catch {
+    return { removed: 0, keptRecent: 0, keptOther: 0, errors: 1 }
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !STALE_MCP_DIR_RE.test(entry.name)) {
+      keptOther += 1
+      continue
+    }
+    const target = join(mcpRoot, entry.name)
+    try {
+      const st = statSync(target)
+      if (now - st.mtimeMs >= maxAgeMs) {
+        if (removed < maxDelete) {
+          rmSync(target, { recursive: true, force: true })
+          removed += 1
+        }
+      } else {
+        keptRecent += 1
+      }
+    } catch {
+      errors += 1
+    }
+  }
+  return { removed, keptRecent, keptOther, errors }
+}
+
+function scheduleAntigravityMcpPrune() {
+  const now = Date.now()
+  if (now - lastAntigravityMcpPruneAt < STALE_MCP_PRUNE_INTERVAL_MS) return
+  lastAntigravityMcpPruneAt = now
+  setTimeout(() => { try { pruneStaleAntigravityMcpDirs() } catch {} }, 500).unref?.()
+}
 const BUNDLED_MCP_STDIO = join(dirname(fileURLToPath(import.meta.url)), 'mcp-stdio.js')
 
 const resolveDefaultPython = () => {
@@ -255,6 +340,7 @@ export class AntigravityEngine {
     this.bin = bin
     const spawnCwd = this.engine.spawnCwd && existsSync(this.engine.spawnCwd) ? this.engine.spawnCwd : undefined
     await prepareAntigravityWorkspace(resolve(spawnCwd ?? process.cwd()), this.antigravityPreflight)
+    scheduleAntigravityMcpPrune()
     const peerTmpDir = mkdtempSync(join(tmpdir(), 'dsb-agy-tmp-'))
     let tmpCleaned = false
     const cleanupTmp = () => {
@@ -877,17 +963,44 @@ export class AntigravityEngine {
     const sendNativePrompt = () => peer.request('session/prompt', { sessionId: session.acpSessionId, prompt }, {
       timeout: 0, onWritten: onPromptWritten, onReply: onPromptReply,
     })
-    return sendNativePrompt().catch(async (error) => {
-      const noActivityYet = !visibleText && audit.hostCalls === 0 && audit.calls.size === 0 && audit.nativeCalls.size === 0 && !signal?.aborted
-      if (noActivityYet && error?.code === -32602 && /session not found/i.test(String(error?.message ?? error))) {
-        await this.reloadEvictedSession(peer, session)
-        if (session.modelKey === HYDROGEN && resolvedEffort === 'xhigh') {
-          await this.selectHydrogenXhigh(peer, session, signal).catch(() => {})
+    const runNativePrompt = async () => {
+      let sessionReloaded = false
+      let networkAttempt = 0
+      const networkDelays = Array.isArray(this.antigravityRetryDelaysMs)
+        ? this.antigravityRetryDelaysMs
+        : ANTIGRAVITY_NETWORK_RETRY_DELAYS_MS
+      for (;;) {
+        try {
+          return await sendNativePrompt()
+        } catch (error) {
+          const noActivityYet = !visibleText && audit.hostCalls === 0 && audit.calls.size === 0 && audit.nativeCalls.size === 0 && !signal?.aborted
+          if (noActivityYet && !sessionReloaded && error?.code === -32602 && /session not found/i.test(String(error?.message ?? error))) {
+            sessionReloaded = true
+            await this.reloadEvictedSession(peer, session)
+            if (session.modelKey === HYDROGEN && resolvedEffort === 'xhigh') {
+              await this.selectHydrogenXhigh(peer, session, signal).catch(() => {})
+            }
+            continue
+          }
+          if (noActivityYet
+              && networkAttempt < networkDelays.length
+              && isRetriableAntigravityNetworkError(error)
+              && !session.dead
+              && this.peer === peer
+              && (!this.child || this.child.exitCode === null)) {
+            const delayMs = networkDelays[networkAttempt]
+            networkAttempt += 1
+            await waitAntigravityRetry(delayMs, signal)
+            if (signal?.aborted || session.dead || this.peer !== peer || (this.child && this.child.exitCode !== null)) {
+              throw error
+            }
+            continue
+          }
+          throw error
         }
-        return sendNativePrompt()
       }
-      throw error
-    }).then(
+    }
+    return runNativePrompt().then(
       async (result) => {
         const noHostTools = audit.hostCalls === 0 && audit.calls.size === 0
         const nativeReads = noHostTools ? [...audit.nativeCalls.values()].map(call =>

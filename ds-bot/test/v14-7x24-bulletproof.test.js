@@ -2182,3 +2182,487 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     rmSync(tmp22, { recursive: true, force: true })
   }
 })
+
+test('v18.6 Gate #23 (MiniMax Code transient disconnect/500 auto-recovery): retries terminated/500 cleanly (replaying original when 0 progress and sending continuation when mid-turn progress occurred) while never retrying 2056 quota, content-review, auth, or unsettled-tool turns', async () => {
+  const { AcpEngine, isRetriableMiniMaxTransportError } = await import('../src/host/local-agents/acp.js')
+
+  // 1. Classification positive & negative matrix
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: terminated')), true)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: Internal server error. Please retry your request. (500)')), true)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('MiniMax Code Runtime failed: fetch failed')), true)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('socket hang up')), true)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)')), false)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: Content review blocked the request.')), false)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: invalid access token')), false)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Unauthorized 401')), false)
+
+  const makeMockMiniMaxHarness = (requestImpl) => {
+    const sentPrompts = []
+    const events = []
+    const peer = {
+      request: async (method, params) => {
+        if (method === 'session/prompt') {
+          sentPrompts.push(params.prompt)
+          return requestImpl(sentPrompts.length, params)
+        }
+        return {}
+      },
+    }
+    const engine = Object.create(AcpEngine.prototype)
+    engine.route = 'local-acp-agent-minimax1'
+    engine.engine = { nativeMiniMax: true, kind: 'acp' }
+    engine.caps = { image: false, agentName: 'minimax-code', agentVersion: '0.7.8' }
+    engine.peer = peer
+    engine.child = { exitCode: null }
+    engine.miniMaxRetryDelaysMs = [5, 10]
+    engine.sessions = new Map()
+    engine.openCodeOwnerOf = () => engine
+    engine.workerOf = () => undefined
+    engine.isStrictManagedRoute = () => true
+    engine.ownsMiniMaxFormTransport = () => false
+    engine.miniMaxModeOf = () => undefined
+    engine.ensure = async () => peer
+    const session = {
+      acpSessionId: 'mm-acp-1',
+      dshSessionId: 'mm-dsh-1',
+      dead: false,
+      running: false,
+      toolCalls: new Map(),
+      reportedToolCalls: new Set(),
+      push: ev => events.push(ev),
+    }
+    engine.sessions.set('mm-dsh-1', session)
+    return { engine, session, sentPrompts, events, peer }
+  }
+
+  // 2. Zero-progress transient terminated -> retries original prompt verbatim and finishes cleanly
+  {
+    const { engine, session, sentPrompts, events } = makeMockMiniMaxHarness(async (attempt) => {
+      if (attempt === 1) throw new Error('Internal error: MiniMax Code Runtime failed: terminated')
+      return { stopReason: 'end_turn' }
+    })
+    await engine.prompt(session, [{ type: 'text', text: 'Run full audit' }])
+    assert.equal(sentPrompts.length, 2, 'Zero-progress terminated must retry once')
+    assert.equal(sentPrompts[0][0].text, 'Run full audit')
+    assert.equal(sentPrompts[1][0].text, 'Run full audit', 'Zero-progress retry replays original prompt')
+    assert.equal(events.at(-1)?.type, 'done')
+  }
+
+  // 3. Mid-turn progress (text already streamed) -> retries with transport-recovery continuation prompt (NOT repeating original)
+  {
+    let h
+    h = makeMockMiniMaxHarness(async (attempt) => {
+      if (attempt === 1) {
+        h.engine.onNotice('session/update', {
+          sessionId: 'mm-acp-1',
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: "I'll start by reading the manifest..." } },
+        }, h.peer)
+        throw new Error('Internal error: MiniMax Code Runtime failed: terminated')
+      }
+      return { stopReason: 'end_turn' }
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Execute risky edit once' }])
+    assert.equal(h.sentPrompts.length, 2, 'Mid-turn terminated must retry once')
+    assert.match(h.sentPrompts[1][0].text, /\[DS Bot transport recovery\]/, 'Mid-turn retry sends continuation prompt instead of repeating original prompt')
+    assert.equal(h.events.at(-1)?.type, 'done')
+  }
+
+  // 4. Non-retriable 2056 quota exhaustion -> ZERO retries, fails immediately
+  {
+    const { engine, session, sentPrompts, events } = makeMockMiniMaxHarness(async () => {
+      throw new Error('Internal error: MiniMax Code Runtime failed: 已达到 Token Plan 用量上限 (2056)')
+    })
+    await engine.prompt(session, [{ type: 'text', text: 'Check status' }])
+    assert.equal(sentPrompts.length, 1, '2056 quota exhaustion must NEVER retry')
+    assert.equal(events.at(-1)?.type, 'error')
+  }
+
+  // 5. Unsettled in-progress tool call -> ZERO retries (prevents duplicate side effects)
+  {
+    let h
+    h = makeMockMiniMaxHarness(async () => {
+      h.session.toolCalls.set('tc-live', { toolCallId: 'tc-live', status: 'in_progress' })
+      throw new Error('Internal error: MiniMax Code Runtime failed: terminated')
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Deploy patch' }])
+    assert.equal(h.sentPrompts.length, 1, 'Unsettled in_progress tool call must block automatic retry')
+    assert.equal(h.events.at(-1)?.type, 'error')
+  }
+
+  // 6. Persistent outage exhausting all retries -> surfaces real error without faking success
+  {
+    const { engine, session, sentPrompts, events } = makeMockMiniMaxHarness(async () => {
+      throw new Error('Internal error: MiniMax Code Runtime failed: Internal server error. Please retry your request. (500)')
+    })
+    await engine.prompt(session, [{ type: 'text', text: 'Ping' }])
+    assert.equal(sentPrompts.length, 3, 'Initial attempt + 2 backoff retries = 3 total attempts')
+    assert.equal(events.at(-1)?.type, 'error')
+  }
+})
+
+test('v18.7 Gate #24 (Antigravity 20KB overflow eviction immunity): compactToolsForAntigravity keeps full 44-tool Main Bot catalog under 17.5KB total & <1.1KB max per tool while preserving all core tools, parameter types, enums & required fields', async () => {
+  const { compactToolsForAntigravity, flattenSchema } = await import('../src/host/local-agents/mcp.js')
+  const { install: installTools } = await import('../src/host/tools.js')
+  const { install: installDelivery } = await import('../src/host/delivery.js')
+  const { install: installBuiltinPacks } = await import('../src/host/builtin-packs.js')
+  const { fakeContext } = await import('./fake-ctx.js')
+
+  const state = {
+    bots: { chief: { id: 'chief', name: 'Chief', sessionId: 'chief', tasks: [] } },
+    mainBotIds: ['chief'],
+    rooms: {},
+    prefs: { mainBotPreempt: true },
+    works: {},
+    exchanges: [],
+    capabilities: {},
+    schedules: {},
+  }
+  const ctx = fakeContext()
+  ctx.sessions = { flush: async () => {} }
+  const rt = {
+    ctx,
+    state,
+    teamTools: [],
+    live: new Map(),
+    chatOwners: new Map([['chief', 'chief']]),
+    groupOwners: new Map(),
+    taskOwners: new Map(),
+    pastOwners: new Map(),
+    isMain: id => id === 'chief',
+    botOf: id => state.bots[id],
+    roomOf: id => state.rooms[id],
+    selfOf: sid => sid,
+    chatOf: id => state.bots[id]?.sessionId,
+    isBotSession: sid => sid === 'chief',
+    save: async () => {},
+    warn: () => {},
+    info: () => {},
+    noteFailure: () => {},
+    ledger: { importer() {}, records: () => [], append() {}, written: async () => {} },
+    own: (obj, key) => obj?.[key],
+  }
+  installBuiltinPacks(rt)
+  installDelivery(rt)
+  installTools(rt)
+
+  // Add simulated schedule/goal/mail/task/memory/capability tools if not registered by minimal stub so we test >=44 realistic heavy schemas
+  const existingNames = new Set(rt.teamTools.map(t => t.name))
+  const extraCatalog = [
+    { name: 'group_goal', description: 'Manage a group goal and deliverables '.repeat(6), parameters: { type: 'object', additionalProperties: false, properties: Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`field_${i}`, { type: 'string', description: 'Verbose field description '.repeat(6) }])), required: ['action'] } },
+    { name: 'schedule_edit', description: 'Edit schedule '.repeat(6), parameters: { type: 'object', additionalProperties: false, properties: Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`opt_${i}`, { type: 'string', description: 'Schedule option details '.repeat(6) }])), required: ['id'] } },
+    { name: 'bot_remember', description: 'Save memory entry '.repeat(6), parameters: { type: 'object', additionalProperties: false, properties: { content: { type: 'string', description: 'Entry text '.repeat(8) }, scope: { type: 'string', enum: ['own', 'group', 'team'], description: 'Target scope '.repeat(8) }, replace: { type: 'string', description: 'Old text '.repeat(8) }, pin: { type: 'boolean', description: 'Pin flag '.repeat(6) }, always: { type: 'boolean', description: 'Always flag '.repeat(6) } }, required: ['content'] } },
+    { name: 'read_bot_chats', description: 'Read another Bot chat '.repeat(6), parameters: { type: 'object', additionalProperties: false, properties: { bot: { type: 'string', description: 'Bot name '.repeat(6) }, query: { type: 'string', description: 'Search words '.repeat(6) }, last: { type: 'number', description: 'Last N '.repeat(6) }, chars: { type: 'number', description: 'Chars '.repeat(6) }, max_chars: { type: 'number', description: 'Max chars '.repeat(6) } }, required: ['bot'] } },
+  ]
+  for (const ex of extraCatalog) {
+    if (!existingNames.has(ex.name)) rt.teamTools.push(ex)
+  }
+
+  const mapped = rt.teamTools.map(tool => ({
+    name: tool.name,
+    description: tool.description ?? '',
+    inputSchema: flattenSchema(tool.parameters ?? { type: 'object', properties: {} }),
+  }))
+  const compacted = compactToolsForAntigravity(mapped)
+  const totalBytes = Buffer.byteLength(JSON.stringify(compacted), 'utf8')
+  const maxEntry = compacted.reduce((best, entry) => {
+    const sz = Buffer.byteLength(JSON.stringify(entry), 'utf8')
+    return sz > best.sz ? { sz, name: entry.name } : best
+  }, { sz: 0, name: '' })
+
+  assert.equal(compacted.length, mapped.length, 'Zero team tools may be dropped during Antigravity compaction')
+  assert.ok(totalBytes < 17_500, `Total compacted catalog (${totalBytes} B across ${compacted.length} tools) must stay strictly under 17,500 B (well below Antigravity 20 KB eviction threshold)`)
+  assert.ok(maxEntry.sz < 1_100, `Largest compacted tool ${maxEntry.name} (${maxEntry.sz} B) must stay under 1,100 B`)
+
+  // Verify the exact 8 previously-evicted core tools remain intact with schema structure preserved
+  for (const critical of ['message_bot', 'read_bot_chats', 'update_bot', 'update_group', 'bot_remember', 'create_bot', 'schedule_edit', 'group_goal']) {
+    const entry = compacted.find(item => item.name === critical)
+    assert.ok(entry, `Critical tool ${critical} must be present`)
+    assert.ok(entry.inputSchema?.properties && Object.keys(entry.inputSchema.properties).length > 0, `${critical} must retain all parameter properties`)
+  }
+  assert.equal(compacted.find(x => x.name === 'message_bot')?.inputSchema?.properties?.priority?.type, 'boolean')
+  assert.deepEqual(compacted.find(x => x.name === 'bot_remember')?.inputSchema?.properties?.scope?.enum, ['own', 'group', 'team'])
+})
+
+test('v18.7 Gate #25 (Cross-backend resilience audit): ZCode ECONNRESET/reader-dead recovery, MiniMax 0-progress ACP_SESSION_BUSY recovery, Antigravity noActivityYet network retry + 24h MCP GC, and Cursor thrown transport recovery', async () => {
+  const {
+    AcpEngine,
+    isRetriableZcodeTransportError,
+    isMiniMaxTransientBusyError,
+    isRetriableCursorTransportError,
+  } = await import('../src/host/local-agents/acp.js')
+  const {
+    AntigravityEngine,
+    isRetriableAntigravityNetworkError,
+    pruneStaleAntigravityMcpDirs,
+  } = await import('../src/host/local-agents/antigravity.js')
+  const { existsSync, mkdirSync, utimesSync } = await import('node:fs')
+
+  // 1. ZCode classifier positive & negative checks
+  assert.equal(isRetriableZcodeTransportError(new Error('ZCode turn failed: ECONNRESET')), true)
+  assert.equal(isRetriableZcodeTransportError(new Error('Cannot connect to API: read ECONNRESET')), true)
+  assert.equal(isRetriableZcodeTransportError(new Error('ZCode turn failed: ERR_INVALID_STATE: reader dead')), true)
+  assert.equal(isRetriableZcodeTransportError(new Error('MODEL_TLS_VALIDATION_FAILED: unable to verify the first certificate')), false)
+  assert.equal(isRetriableZcodeTransportError(new Error('Unauthorized (401)')), false)
+  assert.equal(isRetriableZcodeTransportError(new Error('rate limit exceeded')), false)
+
+  // 2. MiniMax ACP_SESSION_BUSY & Cursor thrown transport classifiers
+  assert.equal(isMiniMaxTransientBusyError(Object.assign(new Error('Session already has an active Turn. Use queue send to deliver the message after it.'), { code: 'ACP_SESSION_BUSY' })), true)
+  assert.equal(isMiniMaxTransientBusyError(new Error('Internal error: MiniMax Code Runtime failed: Session already has an active Turn.')), true)
+  assert.equal(isMiniMaxTransientBusyError(new Error('Invalid api key 401')), false)
+  assert.equal(isRetriableCursorTransportError(new Error('read ECONNRESET')), true)
+  assert.equal(isRetriableCursorTransportError(new Error('Unauthorized 401')), false)
+
+  // 3. Antigravity network classifier
+  assert.equal(isRetriableAntigravityNetworkError(new Error('There was a network issue connecting to the server, please try again.')), true)
+  assert.equal(isRetriableAntigravityNetworkError(new Error('fetch failed: ECONNRESET')), true)
+  assert.equal(isRetriableAntigravityNetworkError(new Error('RESOURCE_EXHAUSTED (429)')), false)
+  assert.equal(isRetriableAntigravityNetworkError(new Error('AUTH_ERROR: login required')), false)
+  assert.equal(isRetriableAntigravityNetworkError(Object.assign(new Error('Session not found'), { code: -32602 })), false)
+
+  const makeAcpHarness = (kind, requestImpl) => {
+    const sentPrompts = []
+    const events = []
+    const peer = {
+      request: async (method, params) => {
+        if (method === 'session/prompt') {
+          sentPrompts.push(params.prompt)
+          return requestImpl(sentPrompts.length, params)
+        }
+        return {}
+      },
+    }
+    const engine = Object.create(AcpEngine.prototype)
+    engine.route = kind === 'zcode'
+      ? 'local-acp-agent-zcode1'
+      : kind === 'cursor'
+        ? 'local-cursor-cli'
+        : 'local-acp-agent-minimax1'
+    engine.engine = kind === 'zcode'
+      ? { nativeZcode: true, kind: 'acp' }
+      : kind === 'cursor'
+        ? { kind: 'acp' }
+        : { nativeMiniMax: true, kind: 'acp' }
+    engine.caps = { image: false, agentName: kind, agentVersion: '1.0.0' }
+    engine.peer = peer
+    engine.child = { exitCode: null }
+    engine.acpRetryDelaysMs = [5, 10]
+    engine.cursorRetryDelayMs = 5
+    engine.sessions = new Map()
+    engine.openCodeOwnerOf = () => engine
+    engine.workerOf = () => undefined
+    engine.isStrictManagedRoute = () => true
+    engine.ownsMiniMaxFormTransport = () => false
+    engine.miniMaxModeOf = () => undefined
+    engine.ensure = async () => peer
+    if (kind === 'cursor') {
+      engine.cursorPolicy = {
+        refresh: async () => {},
+        beginPrompt: () => {},
+        finishPrompt: () => undefined,
+        cancelPrompt: () => {},
+      }
+    }
+    const session = {
+      acpSessionId: `${kind}-acp-1`,
+      dshSessionId: `${kind}-dsh-1`,
+      dead: false,
+      running: false,
+      zcodeCatalogueVerified: true,
+      nativePermission: { preset: 'danger-full-access', mode: 'bypassPermissions', verifiedAt: Date.now() },
+      cursorHostProject: { verify() {}, scope: { kind: 'outside' } },
+      cursorDefault: true,
+      cursorSelection: undefined,
+      configOptions: kind === 'zcode'
+        ? [{ id: 'mode', category: 'mode', currentValue: 'bypassPermissions' }]
+        : [],
+      toolCalls: new Map(),
+      reportedToolCalls: new Set(),
+      push: ev => events.push(ev),
+    }
+    engine.sessions.set(session.dshSessionId, session)
+    return { engine, session, sentPrompts, events, peer }
+  }
+
+  // 4. ZCode 0-progress ECONNRESET -> retries original prompt verbatim
+  {
+    const h = makeAcpHarness('zcode', async (attempt) => {
+      if (attempt === 1) throw new Error('ZCode turn failed: Cannot connect to API: read ECONNRESET')
+      return { stopReason: 'end_turn' }
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Verify schema' }])
+    assert.equal(h.sentPrompts.length, 2, 'ZCode 0-progress ECONNRESET must retry once')
+    assert.equal(h.sentPrompts[1][0].text, 'Verify schema')
+    assert.equal(h.events.at(-1)?.type, 'done')
+  }
+
+  // 5. ZCode mid-turn reader dead -> retries with transport-recovery continuation prompt
+  {
+    let h
+    h = makeAcpHarness('zcode', async (attempt) => {
+      if (attempt === 1) {
+        h.engine.onNotice('session/update', {
+          sessionId: 'zcode-acp-1',
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking logs...' } },
+        }, h.peer)
+        throw new Error('ZCode turn failed: ERR_INVALID_STATE reader dead')
+      }
+      return { stopReason: 'end_turn' }
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Patch file' }])
+    assert.equal(h.sentPrompts.length, 2, 'ZCode mid-turn reader dead must retry once')
+    assert.match(h.sentPrompts[1][0].text, /\[DS Bot transport recovery\]/)
+    assert.equal(h.events.at(-1)?.type, 'done')
+  }
+
+  // 6. ZCode MODEL_TLS_VALIDATION_FAILED -> ZERO retries
+  {
+    const h = makeAcpHarness('zcode', async () => {
+      throw new Error('MODEL_TLS_VALIDATION_FAILED: unable to verify the first certificate')
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Check TLS' }])
+    assert.equal(h.sentPrompts.length, 1, 'ZCode TLS validation failure must never retry')
+    assert.equal(h.events.at(-1)?.type, 'error')
+  }
+
+  // 7. MiniMax 0-progress ACP_SESSION_BUSY -> retries original prompt verbatim; mid-turn ACP_SESSION_BUSY -> 0 retries
+  {
+    const h = makeAcpHarness('minimax', async (attempt) => {
+      if (attempt === 1) {
+        throw Object.assign(new Error('Internal error: MiniMax Code Runtime failed: Session already has an active Turn. Use queue send to deliver the message after it.'), { code: 'ACP_SESSION_BUSY' })
+      }
+      return { stopReason: 'end_turn' }
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Next queued task' }])
+    assert.equal(h.sentPrompts.length, 2, 'MiniMax 0-progress ACP_SESSION_BUSY must retry once')
+    assert.equal(h.sentPrompts[1][0].text, 'Next queued task')
+    assert.equal(h.events.at(-1)?.type, 'done')
+  }
+  {
+    let h
+    h = makeAcpHarness('minimax', async () => {
+      h.engine.onNotice('session/update', {
+        sessionId: 'minimax-acp-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial answer' } },
+      }, h.peer)
+      throw Object.assign(new Error('Session already has an active Turn.'), { code: 'ACP_SESSION_BUSY' })
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Do not replay mid-turn busy' }])
+    assert.equal(h.sentPrompts.length, 1, 'Mid-turn ACP_SESSION_BUSY must NOT retry')
+    assert.equal(h.events.at(-1)?.type, 'error')
+  }
+
+  // 8. Cursor thrown ECONNRESET recovers cleanly; Cursor 401 never retries
+  {
+    const h = makeAcpHarness('cursor', async (attempt) => {
+      if (attempt === 1) throw new Error('read ECONNRESET')
+      return { stopReason: 'end_turn' }
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Audit cursor route' }], { turnId: 't-cur-1' })
+    assert.equal(h.sentPrompts.length, 2, 'Cursor thrown ECONNRESET must retry once')
+    assert.equal(h.sentPrompts[1][0].text, 'Audit cursor route')
+    assert.equal(h.events.at(-1)?.type, 'done')
+  }
+  {
+    const h = makeAcpHarness('cursor', async () => {
+      throw new Error('Unauthorized 401')
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Bad auth' }], { turnId: 't-cur-2' })
+    assert.equal(h.sentPrompts.length, 1, 'Cursor 401 must never retry')
+    assert.equal(h.events.at(-1)?.type, 'error')
+  }
+
+  // 9. Antigravity noActivityYet network retry + guard against retrying after activity or on 429
+  const makeAgyHarness = (requestImpl) => {
+    const sentPrompts = []
+    const events = []
+    const peer = {
+      request: async (method, params) => {
+        if (method === 'session/prompt') {
+          sentPrompts.push(params.prompt)
+          return requestImpl(sentPrompts.length, params)
+        }
+        return {}
+      },
+    }
+    const engine = Object.create(AntigravityEngine.prototype)
+    engine.engine = { cwdPerProcess: false, args: [], env: {} }
+    engine.caps = { image: false }
+    engine.peer = peer
+    engine.child = { exitCode: null }
+    engine.antigravityRetryDelaysMs = [5, 10]
+    engine.sessions = new Map()
+    engine.workerOf = () => engine
+    engine.ensure = async () => peer
+    engine.cancel = () => {}
+    const session = {
+      acpSessionId: 'agy-acp-1',
+      dshSessionId: 'agy-dsh-1',
+      dead: false,
+      promptPending: false,
+      configOptions: [],
+      toolCalls: new Map(),
+      reportedToolCalls: new Set(),
+      push: ev => events.push(ev),
+    }
+    engine.sessions.set('agy-dsh-1', session)
+    return { engine, session, sentPrompts, events, peer }
+  }
+
+  {
+    const h = makeAgyHarness(async (attempt) => {
+      if (attempt === 1) throw new Error('There was a network issue connecting to the server, please try again.')
+      return { stopReason: 'end_turn' }
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Check dispatch' }], { turnId: 't-agy-1' })
+    assert.equal(h.sentPrompts.length, 2, 'Antigravity noActivityYet transient network issue must retry')
+    assert.equal(h.events.at(-1)?.type, 'done')
+  }
+  {
+    let h
+    h = makeAgyHarness(async () => {
+      // Mark tool activity so noActivityYet becomes false
+      h.session.activeToolAudit.nativeCalls.set('call-1', { kind: 'read', status: 'completed' })
+      throw new Error('There was a network issue connecting to the server, please try again.')
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Already ran tool' }], { turnId: 't-agy-2' })
+    assert.equal(h.sentPrompts.length, 1, 'Antigravity must NOT replay after tool activity already occurred')
+    assert.equal(h.events.at(-1)?.type, 'error')
+  }
+  {
+    const h = makeAgyHarness(async () => {
+      throw new Error('RESOURCE_EXHAUSTED (429)')
+    })
+    await h.engine.prompt(h.session, [{ type: 'text', text: 'Rate limited' }], { turnId: 't-agy-3' })
+    assert.equal(h.sentPrompts.length, 1, 'Antigravity 429 RESOURCE_EXHAUSTED must NEVER retry')
+    assert.equal(h.events.at(-1)?.type, 'error')
+  }
+
+  // 10. pruneStaleAntigravityMcpDirs deletes ONLY >24h dsbot_<8hex> dirs and preserves dsbot, recent, & unrelated dirs
+  const mcpTmp = mkdtempSync(join(tmpdir(), 'dsb-agy-mcp-gc-'))
+  try {
+    const staleDir = join(mcpTmp, 'dsbot_1234abcd')
+    const recentDir = join(mcpTmp, 'dsbot_5678ef01')
+    const baseDir = join(mcpTmp, 'dsbot')
+    const otherDir = join(mcpTmp, 'playwright')
+    for (const d of [staleDir, recentDir, baseDir, otherDir]) {
+      mkdirSync(d, { recursive: true })
+      writeFileSync(join(d, 'tools.json'), '{}')
+    }
+    const now = Date.now()
+    const oldSec = Math.floor((now - 48 * 3_600_000) / 1000)
+    utimesSync(staleDir, oldSec, oldSec)
+    utimesSync(baseDir, oldSec, oldSec)
+    utimesSync(otherDir, oldSec, oldSec)
+
+    const stats = pruneStaleAntigravityMcpDirs(mcpTmp, { maxAgeMs: 86_400_000, now })
+    assert.equal(stats.removed, 1)
+    assert.equal(stats.keptRecent, 1)
+    assert.equal(stats.keptOther, 2)
+    assert.equal(existsSync(staleDir), false, '>24h dsbot_<8hex> dir must be deleted')
+    assert.equal(existsSync(recentDir), true, '<24h dsbot_<8hex> dir must be kept')
+    assert.equal(existsSync(baseDir), true, 'base dsbot dir must NEVER be deleted regardless of mtime')
+    assert.equal(existsSync(otherDir), true, 'unrelated MCP dir must NEVER be deleted')
+  } finally {
+    rmSync(mcpTmp, { recursive: true, force: true })
+  }
+})

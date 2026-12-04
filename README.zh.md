@@ -21,13 +21,13 @@
   - 修复长程多步工具回合偶遇网关瞬态报错（`PI_AI_ERROR` 上游超时、`502/503/504`、`ECONNRESET`）直接中断整轮任务的问题，新增最多 `3` 次指数退避（`5s → 12s → 25s`）原步自救重试；针对瞬态 `429`（`RATE_LIMIT` / 无可用健康节点）新增路线级 `15s → 30s → 60s` 冷却重试；新增全局 `normalizeToolCallStream` 归一化守卫，防止 OpenAI SSE 转换器漏发首帧或发送空 `id: ""` 冲掉工具调用 ID 引发 V4 落盘 `SessionFormatError` 毒丸死锁。
 - **Antigravity CLI 原生 ACP 后端（`local-antigravity`）**：
   - 新增双账号槽位（Slot A / Slot B）Windows DPAPI 加密存储、一键热切换与 `429 RESOURCE_EXHAUSTED` 自动序列化故障转移（空闲进程即时轮转、在途繁忙进程待回合结案后平滑退役，跨账号无缝桥接会话，OAuth 令牌刷新保持身份 ID 稳定）。
-  - 修复确定性会话（`deterministicKey`）闲置关闭重开时重复拉取 MCP 工具目录导致超时的缺陷，支持安全复用已验证目录缓存；按唯一 `live.contextKey` 隔离 Windows 确定性命名管道并在残留句柄碰撞（`EADDRINUSE`）时自动无感降级为随机管道；修复 `gemini-4-hydrogen` 在多步工具回合运行中途改名/改资料触发 `NATIVE_CONTINUATION_UNVERIFIED` 断流的问题（暂缓至 `idle` 首步送达）；修复 `danger-full-access` 下 `accept-edits` 映射与按席位隔离/共享工作目录逻辑。
+  - 修复确定性会话（`deterministicKey`）闲置关闭重开时重复拉取 MCP 工具目录导致超时的缺陷，支持安全复用已验证目录缓存；按唯一 `live.contextKey` 隔离 Windows 确定性命名管道并在残留句柄碰撞（`EADDRINUSE`）时自动无感降级为随机管道；将全量 44 个团队 MCP 工具声明超紧凑压缩至 `~15 KB`（单工具 `<1.1 KB`，完整保留全部参数名/类型/枚举/必填约束并优先锁定核心工具），彻底免疫 Antigravity CLI 刷新切桥双服叠加触发的 `~20 KB` 大工具淘汰；新增零进展（`noActivityYet`）阶段网络抖动最多 2 次指数退避重试（`2.5 s → 6 s`，严排 `429`/鉴权与已产出内容回合）以及每 6 小时限频回收超过 24 小时孤儿 `dsbot_<8hex>` MCP 缓存目录；修复 `gemini-4-hydrogen` 在多步工具回合运行中途改名/改资料触发 `NATIVE_CONTINUATION_UNVERIFIED` 断流的问题（暂缓至 `idle` 首步送达）；修复 `danger-full-access` 下 `accept-edits` 映射与按席位隔离/共享工作目录逻辑。
 - **Cursor CLI 原生 ACP 后端（`local-cursor-cli`）**：
-  - 修复回合中途流式连接重置（`RetriableError: [aborted/canceled/unavailable]` / `ECONNRESET`）导致的半截断流故障，校验已结案工具状态后自动注入恢复提示续传，双重失败不落残缺回复；临时偏好目录完整保留 `authInfo` 与模型缓存并软链共享 `acp-sessions`。
+  - 修复回合中途流式连接重置（`RetriableError: [aborted/canceled/unavailable]`）及 `session/prompt` 直接抛出的传输异常（`ECONNRESET`/5xx）导致的半截断流故障，校验已结案工具状态后自动注入恢复提示续传，双重失败不落残缺回复；临时偏好目录完整保留 `authInfo` 与模型缓存并软链共享 `acp-sessions`。
 - **ZCode CLI 原生 ACP 后端（`nativeZcode`）**：
-  - 放宽 Windows 模型切换与思考档位协商超时至 `90 s` 并支持瞬态超时重试；当前思考档位已匹配时幂等跳过冗余 `setOption`；提供可选无头桥接器，在内存态同时屏蔽 `config.json` 与 `installed_plugins.json` 重型桌面插件而不改动磁盘原文件，消除数十个冗余插件子进程与 `conhost.exe` 对 Windows 桌面堆的消耗。
+  - 放宽 Windows 模型切换与思考档位协商超时至 `90 s` 并支持瞬态超时重试；当前思考档位已匹配时幂等跳过冗余 `setOption`；新增瞬态连接中断（`ECONNRESET`、`Cannot connect to API`、`ERR_INVALID_STATE reader dead`、`5xx`）最多 2 次指数退避（`2.5 s → 6 s`）安全自救（0 进度原样重发、中途断连发续接提示，严排 `MODEL_TLS_VALIDATION_FAILED`/额度/鉴权与在途工具）；提供可选无头桥接器，在内存态同时屏蔽 `config.json` 与 `installed_plugins.json` 重型桌面插件而不改动磁盘原文件，消除数十个冗余插件子进程与 `conhost.exe` 对 Windows 桌面堆的消耗。
 - **MiniMax Code CLI 原生 ACP 后端（`nativeMiniMax`）**：
-  - 穿透通用 `ACP_UPSTREAM_ERROR` 壳码精准识别套餐额度触顶（`2056`）并归入 `LOCAL_AGENT_QUOTA` 立即挂起止损，消除多轮无效紧循环重试；补齐受管单选问卷表单回读校验。
+  - 穿透通用 `ACP_UPSTREAM_ERROR` 壳码精准识别套餐额度触顶（`2056`）并归入 `LOCAL_AGENT_QUOTA` 立即挂起止损，消除多轮无效紧循环重试；为瞬态断流（`terminated`）、上游 `500/502/503/504` 以及零进展瞬态会话忙（`ACP_SESSION_BUSY`）新增最多 2 次指数退避（`2.5 s → 6 s` / `3 s → 6 s`）安全自动恢复（0 进度原样重发、回合中途断连发续接提示、严格排除 `2056`/内容审查/鉴权错、中段会话忙与未结案在途工具）；补齐受管单选问卷表单回读校验。
 - **Codex CLI 原生 app-server 后端（`local-codex-cli`）**：
   - 直连原生二进制并启用 `directSpawn` 与 Windows Sandbox Service 兼容，传入 `-c notify=[]` 抑制桌面回合结束通知弹窗，自动注入 `DSBOT_HEADLESS_SUBPROCESS=1` 抑制后台子进程窗口；自动探测系统/本地代理并强制将回环地址纳入 `NO_PROXY` 以保证本地 `LoopbackMcp` 与门闩服务直连；将项目范围回环校验服务移入独立 `worker_threads` 线程并经 `SharedArrayBuffer` 原子同步，消除高并发状态落盘时的主线程事件循环阻塞超时，同时支持工作区子目录、未创建目标子路径与显式绑定根目录 `workdir` 校验；精准区分可恢复的 `PreToolUse` 清单下发/防扫重定向与致命策略拒绝，支持纯 `commentary` 阶段回复兜底与 `180 s` MCP 工具超时；当全局 `config.toml` 配置的模型或 `ultra` 思考档位不兼容时自动回退至服务端默认可用模型与 `defaultEffort`，并在探测与恢复异常分支立即回收闲置子进程，剥离宿主供应商密钥环境变量防泄漏。
 - **Loopback MCP、连接器与跨后端重启续接**：

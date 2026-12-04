@@ -39,6 +39,77 @@ const MCP_SERVER = 'dsbot'
 const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|authentication/i
 const TIMEOUT_ERROR = /timed out|timeout/i
 const CANCEL_ACK_TIMEOUT_MS = 3_000
+const MINIMAX_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
+const MINIMAX_BUSY_RETRY_DELAYS_MS = [3_000, 6_000]
+const ZCODE_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
+const MINIMAX_NON_RETRIABLE_RE = /(?:2056|用量上限|quota|insufficient\s+balance|content\s+review\s+blocked|invalid\s+access\s+token|unauthorized|forbidden|\b401\b|\b403\b|invalid\s+api\s+key|billing|rate\s+limit\s+exceeded)/i
+const MINIMAX_TRANSIENT_RE = /(?:MiniMax\s+Code\s+Runtime\s+failed:\s*(?:terminated|fetch\s+failed|network\s+error|socket\s+hang\s+up|Internal\s+server\s+error\b[\s\S]*?\(50[0234]\))|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|socket\s+hang\s+up|\bterminated\b)/i
+const MINIMAX_BUSY_RE = /(?:ACP_SESSION_BUSY|Session\s+already\s+has\s+an\s+active\s+Turn|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it)/i
+const ZCODE_NON_RETRIABLE_RE = /(?:MODEL_TLS_VALIDATION_FAILED|self[- ]signed|unable\s+to\s+verify\s+the\s+first\s+certificate|certificate\s+has\s+expired|quota|insufficient\s+balance|usage\s+limit|rate\s+limit\s+exceeded|invalid\s+api\s+key|invalid\s+access\s+token|unauthorized|forbidden|permission\s+denied|\b401\b|\b403\b|context\s+length|prompt\s+is\s+too\s+long)/i
+const ZCODE_TRANSIENT_RE = /(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ERR_INVALID_STATE|reader\s+dead|Cannot\s+connect\s+to\s+API|socket\s+hang\s+up|fetch\s+failed|network\s+error|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[0234]\b|Internal\s+server\s+error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
+const CURSOR_NON_RETRIABLE_RE = /(?:MODEL_TLS_VALIDATION_FAILED|unauthorized|forbidden|\b401\b|\b403\b|not\s+logged\s+in|login\s+required|quota|billing|permission\s+denied|LOCAL_AGENT_PERMISSION|LOCAL_AGENT_MODEL)/i
+const CURSOR_TRANSIENT_RE = /(?:RetriableError|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|socket\s+hang\s+up|fetch\s+failed|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[234]\b|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
+const MINIMAX_TRANSPORT_RECOVERY_PROMPT = '[DS Bot transport recovery] The previous upstream stream was cut off mid-turn by a transient network/server error. Continue from the current session state without repeating already-completed tool calls or side-effecting edits, verify any partial state if needed, and output your complete final response.'
+
+function extractAcpErrorDetail(error) {
+  if (!error) return ''
+  const parts = [
+    error?.code !== undefined ? String(error.code) : undefined,
+    error?.message,
+    error?.data?.message,
+    error?.data?.details,
+    typeof error?.data === 'string' ? error.data : undefined,
+  ].filter(v => typeof v === 'string' && v.trim() !== '')
+  return parts.join('\n')
+}
+
+// 判断 MiniMax Code 原生 ACP 报错是否属于可安全重试的瞬态网络/上游 5xx 中断（严格排除 2056 额度、风控与鉴权错误）
+export function isRetriableMiniMaxTransportError(error) {
+  const detail = extractAcpErrorDetail(error)
+  if (!detail) return false
+  if (MINIMAX_NON_RETRIABLE_RE.test(detail)) return false
+  return MINIMAX_TRANSIENT_RE.test(detail)
+}
+
+// 判断 MiniMax Code 原生 ACP 是否命中上一轮刚收尾时的瞬态会话忙（仅允许零进展时退避重放原输入）
+export function isMiniMaxTransientBusyError(error) {
+  if (!error) return false
+  if (error?.code === 'ACP_SESSION_BUSY') return true
+  const detail = extractAcpErrorDetail(error)
+  if (!detail) return false
+  if (MINIMAX_NON_RETRIABLE_RE.test(detail)) return false
+  return MINIMAX_BUSY_RE.test(detail)
+}
+
+// 判断 ZCode 原生 ACP 报错是否属于可安全重试的瞬态断连/流读器中断（严格排除 TLS 校验、额度与鉴权错误）
+export function isRetriableZcodeTransportError(error) {
+  const detail = extractAcpErrorDetail(error)
+  if (!detail) return false
+  if (ZCODE_NON_RETRIABLE_RE.test(detail)) return false
+  return ZCODE_TRANSIENT_RE.test(detail)
+}
+
+// 判断 Cursor CLI 抛出的传输异常是否可安全重试
+export function isRetriableCursorTransportError(error) {
+  const detail = extractAcpErrorDetail(error)
+  if (!detail) return false
+  if (CURSOR_NON_RETRIABLE_RE.test(detail)) return false
+  return CURSOR_TRANSIENT_RE.test(detail)
+}
+
+function waitRetryDelay(ms, signal) {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return }
+    const onAbort = () => { clearTimeout(timer); resolve() }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 const BUNDLED_MCP_STDIO = join(dirname(fileURLToPath(import.meta.url)), 'mcp-stdio.js')
 const fsRealDirectory = value => realpathSync.native(value)
 
@@ -657,6 +728,9 @@ export class AcpEngine {
               || this.openCodeParent?.openCodeDrivers.get(this.openCodeContext) !== this
               || this.openCodeParent?.sessions.get(this.openCodeContext) !== session) break
           const text = textOf(update.content)
+          if (session.acpAttemptProgress && text.trim() !== '') {
+            session.acpAttemptProgress.textChars += text.length
+          }
           const trace = prompt.trace
           const messageId = update.messageId
           const currentTrace = trace && trace.peerEpoch === this.miniMaxPeerEpoch
@@ -667,7 +741,13 @@ export class AcpEngine {
             ...(currentTrace ? { miniMaxCompletionTrace: true } : {}),
           })
           if (currentTrace) rememberMiniMaxOrdinaryText(trace, messageId, text)
-        } else session.push({ type: 'text', text: textOf(update.content) })
+        } else {
+          const text = textOf(update.content)
+          if ((this.engine.nativeMiniMax || this.engine.nativeZcode) && session.acpAttemptProgress && text.trim() !== '') {
+            session.acpAttemptProgress.textChars += text.length
+          }
+          session.push({ type: 'text', text })
+        }
         break
       case 'agent_thought_chunk':
         session.push({ type: 'thought', text: textOf(update.content) })
@@ -683,6 +763,9 @@ export class AcpEngine {
         }
         if (session.cursorOpeningActive) break
         if (this.route === 'local-cursor-cli') session.cursorTurnToolCount = (session.cursorTurnToolCount ?? 0) + 1
+        if ((this.engine.nativeMiniMax || this.engine.nativeZcode) && session.acpAttemptProgress) {
+          session.acpAttemptProgress.toolEvents += 1
+        }
         const team = ownToolCall(call)
         const described = describeCall(call)
         const reported = id !== undefined && session.reportedToolCalls.has(id)
@@ -1633,14 +1716,38 @@ export class AcpEngine {
         let nextPrompt = initialPrompt
         let result
         let nativeToolOutcome
+        const cursorDelayMs = typeof this.cursorRetryDelayMs === 'number' ? this.cursorRetryDelayMs : 1_800
         for (let cursorAttempt = 0; cursorAttempt < 2; cursorAttempt += 1) {
           session.cursorAnswerChunks = []
           session.cursorTurnToolCount = 0
           this.cursorPolicy.beginPrompt(session.acpSessionId, turnId)
-          result = await peer.request('session/prompt', {
-            sessionId: session.acpSessionId,
-            prompt: nextPrompt,
-          }, { timeout: 0 })
+          try {
+            result = await peer.request('session/prompt', {
+              sessionId: session.acpSessionId,
+              prompt: nextPrompt,
+            }, { timeout: 0 })
+          } catch (error) {
+            nativeToolOutcome = this.cursorPolicy.finishPrompt(session.acpSessionId, turnId)
+            const unsettledTools = [...(session.toolCalls?.values() ?? [])].some(
+              call => !['completed', 'failed', 'cancelled'].includes(call.status),
+            )
+            const partialText = session.cursorAnswerChunks.join('').trim()
+            const hadProgress = (session.cursorTurnToolCount ?? 0) > 0 || partialText !== ''
+            if (cursorAttempt === 0
+                && isRetriableCursorTransportError(error)
+                && !unsettledTools
+                && this.peer === peer
+                && (!this.child || this.child.exitCode === null)
+                && !session.dead
+                && !signal?.aborted) {
+              nextPrompt = hadProgress ? continuationPrompt : initialPrompt
+              await waitRetryDelay(cursorDelayMs, signal)
+              signal?.throwIfAborted()
+              if (this.peer !== peer || (this.child && this.child.exitCode !== null) || session.dead) throw error
+              continue
+            }
+            throw error
+          }
           const joinedCursorText = session.cursorAnswerChunks.join('')
           const streamErr = result?.stopReason !== 'cancelled' && !signal?.aborted
             ? cursorStreamRetriable.exec(joinedCursorText)
@@ -1654,7 +1761,7 @@ export class AcpEngine {
             const hadProgress = (session.cursorTurnToolCount ?? 0) > 0 || cleanPrefix !== ''
             if (cursorAttempt === 0 && !unsettledTools && this.peer === peer && !signal?.aborted) {
               nextPrompt = hadProgress ? continuationPrompt : initialPrompt
-              await new Promise(resolve => setTimeout(resolve, 1_800))
+              await waitRetryDelay(cursorDelayMs, signal)
               signal?.throwIfAborted()
               continue
             }
@@ -1870,7 +1977,67 @@ export class AcpEngine {
 
     const promptPayload = miniMaxInput ?? blocks.map(block => acpInputOf(block, this.caps.image || !this.isStrictManagedRoute()))
     const requestSignal = turn ? turn.controller.signal : signal
-    const reply = peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: promptPayload }, { signal: requestSignal, timeout: 0 })
+    const isMiniMax = this.engine.nativeMiniMax === true
+    const isZcode = this.engine.nativeZcode === true
+    const acpProgress = (isMiniMax || isZcode)
+      ? (session.acpAttemptProgress = { textChars: 0, toolEvents: 0 })
+      : undefined
+    const runPrompt = async () => {
+      let currentPayload = promptPayload
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          return await peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: currentPayload }, { signal: requestSignal, timeout: 0 })
+        } catch (error) {
+          const unsettledTools = [...(session.toolCalls?.values() ?? [])].some(
+            call => !['completed', 'failed', 'cancelled'].includes(call.status),
+          )
+          const hadProgress = (acpProgress?.toolEvents ?? 0) > 0 || (acpProgress?.textChars ?? 0) > 0
+          let retryDelays = null
+          if (isMiniMax) {
+            if (isRetriableMiniMaxTransportError(error)) {
+              retryDelays = Array.isArray(this.acpRetryDelaysMs)
+                ? this.acpRetryDelaysMs
+                : (Array.isArray(this.miniMaxRetryDelaysMs) ? this.miniMaxRetryDelaysMs : MINIMAX_TRANSIENT_RETRY_DELAYS_MS)
+            } else if (!hadProgress && isMiniMaxTransientBusyError(error)) {
+              // 上一轮刚收尾时的瞬态 ACP_SESSION_BUSY 仅在零进展下退避重放原输入，避免重复执行有副作用回合
+              retryDelays = Array.isArray(this.miniMaxBusyRetryDelaysMs)
+                ? this.miniMaxBusyRetryDelaysMs
+                : (Array.isArray(this.acpRetryDelaysMs)
+                  ? this.acpRetryDelaysMs
+                  : (Array.isArray(this.miniMaxRetryDelaysMs) ? this.miniMaxRetryDelaysMs : MINIMAX_BUSY_RETRY_DELAYS_MS))
+            }
+          } else if (isZcode && isRetriableZcodeTransportError(error)) {
+            retryDelays = Array.isArray(this.acpRetryDelaysMs)
+              ? this.acpRetryDelaysMs
+              : (Array.isArray(this.zcodeRetryDelaysMs) ? this.zcodeRetryDelaysMs : ZCODE_TRANSIENT_RETRY_DELAYS_MS)
+          }
+          const canRetry = retryDelays !== null
+            && attempt < retryDelays.length
+            && !signal?.aborted
+            && !requestSignal?.aborted
+            && !turn?.cancelled
+            && !session.dead
+            && this.peer === peer
+            && (!this.child || this.child.exitCode === null)
+            && !unsettledTools
+            && !admittedPlan
+            && !miniMaxPrompt?.pending
+            && !miniMaxPrompt?.answer
+            && !miniMaxPrompt?.failure
+          if (!canRetry) throw error
+          if (miniMaxPrompt?.trace) miniMaxPrompt.trace.promptRPC = undefined
+          await waitRetryDelay(retryDelays[attempt], requestSignal ?? signal)
+          if (signal?.aborted || requestSignal?.aborted || turn?.cancelled || session.dead
+              || this.peer !== peer || (this.child && this.child.exitCode !== null)) {
+            throw error
+          }
+          if (hadProgress) {
+            currentPayload = [{ type: 'text', text: MINIMAX_TRANSPORT_RECOVERY_PROMPT }]
+          }
+        }
+      }
+    }
+    const reply = runPrompt()
     if (turn) session.pendingPrompt = reply
 
     const handled = reply.then(
@@ -1949,6 +2116,7 @@ export class AcpEngine {
       if (session.nativeTerminalReview === review) session.nativeTerminalReview = undefined
       if (admittedPlan && miniMaxMode.status === 'submitted') miniMaxMode.status = 'unknown'
       if (miniMaxPrompt && session.miniMaxPrompt === miniMaxPrompt) session.miniMaxPrompt = undefined
+      if (acpProgress && session.acpAttemptProgress === acpProgress) session.acpAttemptProgress = undefined
     })
 
     return handled
