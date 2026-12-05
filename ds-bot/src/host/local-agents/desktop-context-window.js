@@ -1,0 +1,288 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
+// 自动读取各处本地 Harness 桌面端/CLI 落盘的真实上下文档位与自动压缩阈值（30s 文件 mtime 缓存，纯只读、零硬编码盘符）。
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { isValidContextWindow, parseContextWindow } from '../../shared/context-window.js'
+
+const CACHE_TTL_MS = 30_000
+const fileCache = new Map()
+
+function readCachedFile(filePath, parser) {
+  if (!filePath || typeof filePath !== 'string') return undefined
+  const now = Date.now()
+  const cached = fileCache.get(filePath)
+  if (cached !== undefined && now - cached.checkedAt < CACHE_TTL_MS) return cached.value
+  try {
+    if (!existsSync(filePath)) {
+      fileCache.set(filePath, { checkedAt: now, mtimeMs: -1, value: undefined })
+      return undefined
+    }
+    const mtimeMs = statSync(filePath).mtimeMs
+    if (cached !== undefined && cached.mtimeMs === mtimeMs) {
+      cached.checkedAt = now
+      return cached.value
+    }
+    const raw = readFileSync(filePath, 'utf8')
+    const value = parser(raw)
+    fileCache.set(filePath, { checkedAt: now, mtimeMs, value })
+    return value
+  } catch {
+    fileCache.set(filePath, { checkedAt: now, mtimeMs: -1, value: undefined })
+    return undefined
+  }
+}
+
+export function clearDesktopContextWindowCache() {
+  fileCache.clear()
+}
+
+function normalizeModelLookup(rawModel) {
+  const s = String(rawModel ?? '').trim()
+  if (s === '' || s === 'default' || s === 'default[]') return ''
+  // MiniMax ACP 编码形如 "m:minimax:MiniMax-M4:v:thinking"
+  const mm = /^m:[^:]+:([^:]+)(?::|$)/i.exec(s)
+  if (mm) return mm[1].trim()
+  // ZCode 编码形如 "builtin:bigmodel-coding-plan\GLM-5.4" 或 "provider/model"
+  const afterSlash = s.includes('\\') ? s.slice(s.lastIndexOf('\\') + 1) : s.includes('/') ? s.slice(s.lastIndexOf('/') + 1) : s
+  // Cursor 参数后缀形如 "grok-4.7[context=256k,effort=high]"
+  const bracket = afterSlash.indexOf('[')
+  return (bracket >= 0 ? afterSlash.slice(0, bracket) : afterSlash).trim()
+}
+
+// 1. Codex 桌面端 / CLI (~/.codex/config.toml + models_cache.json)
+function parseCodexToml(raw) {
+  const out = {}
+  for (const line of String(raw ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) continue
+    if (trimmed.startsWith('[')) break // 仅读取顶层全局配置，避免误读子表字段
+    const mWin = /^model_context_window\s*=\s*(\d+)/.exec(trimmed)
+    if (mWin) out.modelContextWindow = Number(mWin[1])
+    const mCompact = /^model_auto_compact_token_limit\s*=\s*(\d+)/.exec(trimmed)
+    if (mCompact) out.autoCompactLimit = Number(mCompact[1])
+    const mModel = /^model\s*=\s*["']([^"']+)["']/.exec(trimmed)
+    if (mModel) out.defaultModel = mModel[1].trim()
+    const mCat = /^model_catalog_json\s*=\s*["']([^"']+)["']/.exec(trimmed)
+    if (mCat) out.catalogPath = mCat[1].trim()
+  }
+  return out
+}
+
+function readCodexDesktopContext(model, { codexHome } = {}) {
+  const home = codexHome || process.env.CODEX_HOME || join(homedir(), '.codex')
+  const cfg = readCachedFile(join(home, 'config.toml'), parseCodexToml) ?? {}
+  const catalogPath = cfg.catalogPath || join(home, 'models_cache.json')
+  const catalog = readCachedFile(catalogPath, raw => JSON.parse(raw))
+  const list = Array.isArray(catalog?.models) ? catalog.models : []
+  const wanted = normalizeModelLookup(model) || cfg.defaultModel || ''
+  const entry = wanted ? list.find(item => item?.slug === wanted || item?.id === wanted) : undefined
+  const rawCapacity = isValidContextWindow(cfg.modelContextWindow)
+    ? cfg.modelContextWindow
+    : (Number.isInteger(entry?.context_window) && entry.context_window > 0 ? entry.context_window : undefined)
+  if (rawCapacity === undefined) return undefined
+  const pct = Number.isFinite(entry?.effective_context_window_percent)
+    && entry.effective_context_window_percent > 0 && entry.effective_context_window_percent <= 100
+    ? entry.effective_context_window_percent
+    : 100
+  const effectiveWindow = isValidContextWindow(cfg.modelContextWindow)
+    ? cfg.modelContextWindow
+    : Math.floor(rawCapacity * pct / 100)
+  if (!isValidContextWindow(effectiveWindow)) return undefined
+  return {
+    contextWindow: effectiveWindow,
+    rawContextWindow: rawCapacity,
+    ...(isValidContextWindow(cfg.autoCompactLimit) ? { compactLimit: cfg.autoCompactLimit } : {}),
+    source: 'codex-desktop',
+  }
+}
+
+// 2. MiniMax 桌面端 / CLI (MINIMAX_DESKTOP_HOME / MINIMAX_HOME / ~/.minimax/config.yaml)
+function parseMiniMaxConfigYaml(raw) {
+  const models = new Map()
+  let defaultModel = ''
+  let inModels = false
+  let modelsIndent = -1
+  let currentModel = ''
+  let modelIndent = -1
+  let inLimit = false
+  let limitIndent = -1
+  for (const line of String(raw ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) continue
+    const indent = line.length - line.trimStart().length
+    const mDef = /^defaultModel\s*:\s*["']?([^"'\s#]+)["']?/.exec(trimmed)
+    if (mDef) defaultModel = normalizeModelLookup(mDef[1])
+    if (trimmed === 'models:') {
+      inModels = true
+      modelsIndent = indent
+      currentModel = ''
+      inLimit = false
+      continue
+    }
+    if (!inModels) continue
+    if (indent <= modelsIndent) {
+      inModels = false
+      currentModel = ''
+      inLimit = false
+      continue
+    }
+    if (modelIndent === -1 || indent === modelIndent) {
+      const mKey = /^["']?([A-Za-z0-9._-]+)["']?\s*:\s*$/.exec(trimmed)
+      if (mKey) {
+        modelIndent = indent
+        currentModel = mKey[1]
+        inLimit = false
+        continue
+      }
+    }
+    if (!currentModel) continue
+    if (indent <= modelIndent) {
+      currentModel = ''
+      inLimit = false
+      continue
+    }
+    if (trimmed === 'limit:') {
+      inLimit = true
+      limitIndent = indent
+      continue
+    }
+    if (inLimit && indent <= limitIndent) inLimit = false
+    if (inLimit) {
+      const mCtx = /^context\s*:\s*(\d+)/.exec(trimmed)
+      if (mCtx) {
+        const val = Number(mCtx[1])
+        if (isValidContextWindow(val)) models.set(currentModel.toLowerCase(), val)
+      }
+    }
+  }
+  return { models, defaultModel }
+}
+
+function readMiniMaxDesktopContext(model, { minimaxHomes } = {}) {
+  const candidates = Array.isArray(minimaxHomes) && minimaxHomes.length > 0
+    ? minimaxHomes
+    : [
+        process.env.DSBOT_MINIMAX_DESKTOP_HOME,
+        process.env.MINIMAX_DESKTOP_HOME,
+        process.env.MINIMAX_HOME,
+        join(homedir(), '.minimax'),
+      ].filter(Boolean)
+  for (const home of candidates) {
+    const parsed = readCachedFile(join(home, 'config.yaml'), parseMiniMaxConfigYaml)
+    if (!parsed || parsed.models.size === 0) continue
+    const wanted = (normalizeModelLookup(model) || parsed.defaultModel || '').toLowerCase()
+    const hit = (wanted && parsed.models.get(wanted))
+      ?? (wanted ? [...parsed.models.entries()].find(([k]) => wanted.endsWith(k) || k.endsWith(wanted))?.[1] : undefined)
+      ?? (parsed.defaultModel ? parsed.models.get(parsed.defaultModel.toLowerCase()) : undefined)
+      ?? parsed.models.values().next().value
+    if (isValidContextWindow(hit)) {
+      return { contextWindow: hit, source: 'minimax-desktop' }
+    }
+  }
+  return undefined
+}
+
+// 3. ZCode 桌面端 (~/.zcode/v2/provider_config.json)
+function parseZCodeProviderConfig(raw) {
+  const data = JSON.parse(raw)
+  const models = new Map()
+  const rules = data?.config?.modelConfigRules?.providerModelRules
+  if (Array.isArray(rules)) {
+    for (const rule of rules) {
+      const id = typeof rule?.modelId === 'string' ? rule.modelId.trim() : ''
+      const cw = rule?.config?.properties?.contextWindow ?? rule?.config?.contextWindow
+      if (id && isValidContextWindow(cw)) models.set(id.toLowerCase(), cw)
+    }
+  }
+  const defaultModel = typeof data?.config?.defaultModelSelection?.modelId === 'string'
+    ? data.config.defaultModelSelection.modelId.trim()
+    : ''
+  return { models, defaultModel }
+}
+
+function readZCodeDesktopContext(model, { zcodeHome } = {}) {
+  const home = zcodeHome || process.env.ZCODE_HOME || join(homedir(), '.zcode')
+  const parsed = readCachedFile(join(home, 'v2', 'provider_config.json'), parseZCodeProviderConfig)
+  if (!parsed || parsed.models.size === 0) return undefined
+  const wanted = (normalizeModelLookup(model) || parsed.defaultModel || '').toLowerCase()
+  const hit = (wanted && parsed.models.get(wanted))
+    ?? (wanted ? [...parsed.models.entries()].find(([k]) => wanted.endsWith(k) || k.endsWith(wanted))?.[1] : undefined)
+    ?? (parsed.defaultModel ? parsed.models.get(parsed.defaultModel.toLowerCase()) : undefined)
+    ?? parsed.models.values().next().value
+  return isValidContextWindow(hit) ? { contextWindow: hit, source: 'zcode-desktop' } : undefined
+}
+
+// 4. Cursor 桌面端 / CLI (~/.cursor/cli-config.json)
+function parseCursorCliConfig(raw) {
+  const data = JSON.parse(raw)
+  const models = new Map()
+  const params = data?.modelParameters
+  if (params && typeof params === 'object') {
+    for (const [id, list] of Object.entries(params)) {
+      if (!Array.isArray(list)) continue
+      const ctxParam = list.find(item => item?.id === 'context' && typeof item?.value === 'string')
+      if (!ctxParam) continue
+      try {
+        const parsed = parseContextWindow(ctxParam.value)
+        if (isValidContextWindow(parsed)) models.set(id.toLowerCase(), parsed)
+      } catch {}
+    }
+  }
+  const defaultModel = typeof data?.model?.modelId === 'string' ? data.model.modelId.trim() : ''
+  return { models, defaultModel }
+}
+
+function readCursorDesktopContext(model, { cursorHome } = {}) {
+  const rawModel = String(model ?? '')
+  // 优先解析 Cursor 模型串里显式带的参数，如 grok-4.7[context=256k,effort=high]
+  const inline = /\[[^\]]*\bcontext=([0-9.]+[km]?)\b/i.exec(rawModel)
+  if (inline) {
+    try {
+      const val = parseContextWindow(inline[1])
+      if (isValidContextWindow(val)) return { contextWindow: val, source: 'cursor-desktop' }
+    } catch {}
+  }
+  const home = cursorHome || process.env.CURSOR_HOME || join(homedir(), '.cursor')
+  const parsed = readCachedFile(join(home, 'cli-config.json'), parseCursorCliConfig)
+  if (!parsed || parsed.models.size === 0) return undefined
+  const wanted = (normalizeModelLookup(model) || parsed.defaultModel || '').toLowerCase()
+  const hit = (wanted && parsed.models.get(wanted))
+    ?? (parsed.defaultModel ? parsed.models.get(parsed.defaultModel.toLowerCase()) : undefined)
+  return isValidContextWindow(hit) ? { contextWindow: hit, source: 'cursor-desktop' } : undefined
+}
+
+// 5. Antigravity 桌面端默认上下文档位（运行时 ACP usage_update 上报优先，冷启前由此兜底，不再回退 200K）
+function readAntigravityDesktopContext(model) {
+  const m = normalizeModelLookup(model).toLowerCase()
+  if (m === '' || m.includes('gemini-4') || m.includes('gemini-2.5') || m.includes('gemini-3')) {
+    return { contextWindow: 1_048_576, source: 'antigravity-desktop' }
+  }
+  if (m.includes('claude')) return { contextWindow: 1_000_000, source: 'antigravity-desktop' }
+  if (m.includes('gpt-oss')) return { contextWindow: 131_072, source: 'antigravity-desktop' }
+  return undefined
+}
+
+/**
+ * 按接入路由与模型名自动读取对应本地 Harness 桌面端给定的上下文档位。
+ * 优先级位于「用户显式自定义覆盖」之后、「硬编码 200K 兜底」之前。
+ */
+export function readDesktopContextWindow({ route, spec, model, dirs } = {}) {
+  const r = String(route ?? '')
+  if (spec?.kind === 'codex' || r === 'local-codex-cli') {
+    return readCodexDesktopContext(model, dirs)
+  }
+  if (spec?.nativeMiniMax === true || r === 'local-minimax-code') {
+    return readMiniMaxDesktopContext(model, dirs)
+  }
+  if (spec?.nativeZcode === true) {
+    return readZCodeDesktopContext(model, dirs)
+  }
+  if (r === 'local-cursor-cli') {
+    return readCursorDesktopContext(model, dirs)
+  }
+  if (spec?.nativeAntigravity === true || r === 'local-antigravity') {
+    return readAntigravityDesktopContext(model)
+  }
+  return undefined
+}

@@ -23,6 +23,7 @@ import { CodexEngine } from './codex.js'
 import { ClaudeEngine } from './claude.js'
 import { ENGINES, customRoute, engineOf as engineOfRoute, isLocalAgentRoute, signInFor, validateCustom } from './engines.js'
 import { isValidContextWindow, parseContextWindow } from '../../shared/context-window.js'
+import { clearDesktopContextWindowCache, readDesktopContextWindow } from './desktop-context-window.js'
 import { cleanEnv, findEngineExecutable, findExecutable, probeSignIn, probeVersion, refreshSearchDirs } from './discover.js'
 import { installNativePeerFinality } from './peer-finality.js'
 import { installNativePeerCancellation } from './peer-cancellation.js'
@@ -97,6 +98,7 @@ export function pruneDeliveredQueueSessions(sessions, { now = Date.now(), isActi
   let removed = 0
   for (const [key, rec] of Object.entries(sessions)) {
     if (!key.includes(':queue:')) continue
+    if (key.includes(':queue:peer-receipts-')) continue
     if (isActiveKey?.(key)) continue
     if (!rec || typeof rec !== 'object') continue
     if (rec.startUncertain === true) continue
@@ -589,11 +591,18 @@ export function install(rt) {
   // ---------------------------------------------------------------------------
   // The Settings page's endpoints.
 
+  const desktopTierForRoute = (route, spec) => {
+    const usedModel = Object.values(state.bots ?? {})
+      .map(bot => splitRef(bot?.model ?? bot?.appliedModel))
+      .find(ref => ref?.provider === route)?.model
+    return readDesktopContextWindow({ route, spec, model: usedModel })?.contextWindow
+  }
+
   const detected = () => [...found.values()].filter(entry => registeredRoutes.has(entry.route)).map((entry) => {
     const agyStatus = entry.route === 'local-antigravity' ? agyAccounts.statusView() : undefined
     const signedIn = agyStatus?.supported ? (agyStatus.signedIn ?? entry.signedIn ?? null) : (entry.signedIn ?? null)
     const customWin = rt.customContextWindowOf?.({ provider: entry.route })
-    const reportedWin = adapter?.reportedWindowFor?.(entry.route)
+    const reportedWin = adapter?.reportedWindowFor?.(entry.route) ?? desktopTierForRoute(entry.route, ENGINES[entry.route])
     return {
       route: entry.route,
       name: entry.name,
@@ -608,15 +617,17 @@ export function install(rt) {
   })
   const customView = () => store().custom.map((agent) => {
     const route = customRoute(agent.id)
+    const spec = engineOfRoute(route, store().custom)
     const customWin = isValidContextWindow(agent.contextWindow)
       ? agent.contextWindow
       : rt.customContextWindowOf?.({ provider: route })
+    const reportedWin = adapter?.reportedWindowFor?.(route) ?? desktopTierForRoute(route, spec)
     return {
       ...agent,
       route,
       available: registeredRoutes.has(route),
       contextWindow: customWin ?? null,
-      detectedContextWindow: adapter?.reportedWindowFor?.(route) ?? null,
+      detectedContextWindow: reportedWin ?? null,
     }
   })
 
@@ -653,6 +664,7 @@ export function install(rt) {
         return freshList()
       }
       case 'local-agent-refresh': {
+        clearDesktopContextWindowCache()
         adapter.dropModelCache()
         for (const entry of found.values()) delete entry.signedIn
         await agyAccounts.syncFromSystem({ notify: true }).catch(() => undefined)
@@ -775,6 +787,11 @@ export function install(rt) {
     localAgentBadge: (ref) => {
       const provider = splitRef(ref)?.provider
       return provider !== undefined && isLocalAgentRoute(provider) ? provider : undefined
+    },
+    desktopContextWindowOf: ({ provider, model } = {}) => {
+      if (typeof provider !== 'string' || !isLocalAgentRoute(provider)) return undefined
+      const spec = engineOfRoute(provider, customAgents())
+      return readDesktopContextWindow({ route: provider, spec, model })
     },
   })
 }

@@ -3171,3 +3171,208 @@ test('v18.11 Gate #28 (Universal custom context window across all backend types 
   assert.ok(botSettingsSrc.includes('bot.contextWindow') && botSettingsSrc.includes('formatContextWindow'))
   assert.ok(channelSrc.includes("case 'provider-context-window':") && channelSrc.includes("case 'local-agent-context-window':"))
 })
+
+test('v18.12 Gate #29 (Desktop harness context-tier auto-reader + single-session backend switch + gate-storm pooling): reads real desktop tiers, never splits DSH sessions on engine switch, and pools routine peer receipts', async () => {
+  const { fileURLToPath } = await import('node:url')
+  const { mkdirSync } = await import('node:fs')
+  const { readDesktopContextWindow, clearDesktopContextWindowCache } = await import('../src/host/local-agents/desktop-context-window.js')
+  const { LocalAgentAdapter } = await import('../src/host/local-agents/adapter.js')
+  const { install: installParts } = await import('../src/host/parts.js')
+
+  // 1. Desktop harness context-window tier auto-reader across Codex, MiniMax, ZCode, Cursor, Antigravity
+  const tmpDesk = mkdtempSync(join(tmpdir(), 'dsb-desk-tier-'))
+  try {
+    const codexDir = join(tmpDesk, 'codex')
+    const minimaxDir = join(tmpDesk, 'minimax')
+    const zcodeV2 = join(tmpDesk, 'zcode', 'v2')
+    const cursorDir = join(tmpDesk, 'cursor')
+    for (const d of [codexDir, minimaxDir, zcodeV2, cursorDir]) mkdirSync(d, { recursive: true })
+
+    writeFileSync(join(codexDir, 'config.toml'), 'model = "gpt-6.1-terra"\n', 'utf8')
+    writeFileSync(join(codexDir, 'models_cache.json'), JSON.stringify({
+      models: [
+        { slug: 'gpt-6.1-terra', context_window: 500_000, effective_context_window_percent: 95 },
+        { slug: 'gpt-6-astra', context_window: 272_000, effective_context_window_percent: 95 },
+      ],
+    }), 'utf8')
+    writeFileSync(join(minimaxDir, 'config.yaml'), [
+      'provider:',
+      '  minimax:',
+      '    models:',
+      '      MiniMax-M4:',
+      '        limit:',
+      '          context: 400000',
+      '          output: 128000',
+      '      MiniMax-M3.1-Flash:',
+      '        limit:',
+      '          context: 512000',
+      'defaultModel: minimax/MiniMax-M4',
+    ].join('\n'), 'utf8')
+    writeFileSync(join(zcodeV2, 'provider_config.json'), JSON.stringify({
+      config: {
+        modelConfigRules: {
+          providerModelRules: [
+            { modelId: 'GLM-5.4', config: { properties: { contextWindow: 1_000_000 } } },
+            { modelId: 'ling-3.1-flash-free', config: { properties: { contextWindow: 500_000 } } },
+          ],
+        },
+      },
+    }), 'utf8')
+    writeFileSync(join(cursorDir, 'cli-config.json'), JSON.stringify({
+      model: { modelId: 'grok-4.7' },
+      modelParameters: {
+        'grok-4.7': [{ id: 'context', value: '256k' }],
+        'claude-opus-5-5': [{ id: 'context', value: '300k' }],
+      },
+    }), 'utf8')
+
+    clearDesktopContextWindowCache()
+    const dirs = { codexHome: codexDir, minimaxHomes: [minimaxDir], zcodeHome: join(tmpDesk, 'zcode'), cursorHome: cursorDir }
+    assert.equal(readDesktopContextWindow({ route: 'local-codex-cli', model: 'gpt-6.1-terra', dirs })?.contextWindow, 475_000)
+    assert.equal(readDesktopContextWindow({ route: 'local-codex-cli', model: 'gpt-6-astra', dirs })?.contextWindow, 258_400)
+    // Explicit Codex config.toml overrides (both context window & auto-compact limit)
+    writeFileSync(join(codexDir, 'config.toml'), 'model = "gpt-6.1-terra"\nmodel_context_window = 600000\nmodel_auto_compact_token_limit = 420000\n', 'utf8')
+    clearDesktopContextWindowCache()
+    const codexOver = readDesktopContextWindow({ route: 'local-codex-cli', model: 'gpt-6.1-terra', dirs })
+    assert.equal(codexOver?.contextWindow, 600_000)
+    assert.equal(codexOver?.compactLimit, 420_000)
+
+    assert.equal(readDesktopContextWindow({ route: 'local-acp-agent-minimax1', spec: { nativeMiniMax: true }, model: 'm:minimax:MiniMax-M4:v:thinking', dirs })?.contextWindow, 400_000)
+    assert.equal(readDesktopContextWindow({ route: 'local-acp-agent-minimax1', spec: { nativeMiniMax: true }, model: 'm:minimax:MiniMax-M3.1-Flash:v:thinking', dirs })?.contextWindow, 512_000)
+    assert.equal(readDesktopContextWindow({ route: 'local-acp-agent-zcode1', spec: { nativeZcode: true }, model: 'builtin:bigmodel-coding-plan\\GLM-5.4', dirs })?.contextWindow, 1_000_000)
+    assert.equal(readDesktopContextWindow({ route: 'local-cursor-cli', model: 'grok-4.7', dirs })?.contextWindow, 256_000)
+    assert.equal(readDesktopContextWindow({ route: 'local-cursor-cli', model: 'claude-opus-5-5[context=1m]', dirs })?.contextWindow, 1_000_000)
+    assert.equal(readDesktopContextWindow({ route: 'local-antigravity', spec: { nativeAntigravity: true }, model: 'gemini-4-hydrogen', dirs })?.contextWindow, 1_048_576)
+    assert.equal(readDesktopContextWindow({ route: 'local-antigravity', spec: { nativeAntigravity: true }, model: 'claude-sonnet-5-5', dirs })?.contextWindow, 1_000_000)
+  } finally {
+    clearDesktopContextWindowCache()
+    rmSync(tmpDesk, { recursive: true, force: true })
+  }
+
+  // 2. Single-session backend switch: followEngine detaches old local CLI handles in-place without creating new segments in own-chat or group chats
+  const closedSessions = []
+  const fakePartsState = {
+    bots: { b1: { id: 'b1', name: 'OpsBot', sessionId: 'sess-own-1', model: 'local-acp-agent-zcode1/GLM-5.4', segments: [] } },
+    rooms: { r1: { id: 'r1', name: 'OpsRoom', members: ['b1'], sessions: { b1: 'sess-grp-1' }, segments: {} } },
+    switching: {},
+    prefs: {},
+  }
+  const rtParts = {
+    state: fakePartsState,
+    config: {},
+    ctx: { on: () => () => {}, effect: () => {}, get: () => undefined, llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 } }) } },
+    botOf: id => fakePartsState.bots[id],
+    roomOf: id => fakePartsState.rooms[id],
+    chatOf: id => fakePartsState.bots[id]?.sessionId,
+    groupSessionsOf: id => (id === 'b1' ? ['sess-grp-1'] : []),
+    readOnly: () => undefined,
+    closeLocalAgentSession: async (sid, reason) => { closedSessions.push([sid, reason]) },
+    isBotSession: () => true,
+    isLocalAgentRoute: () => true,
+    warn: () => {},
+  }
+  installParts(rtParts)
+  await rtParts.followEngine('b1')
+  assert.deepEqual(closedSessions, [['sess-own-1', 'engine-changed'], ['sess-grp-1', 'engine-changed']], 'followEngine must detach old local handles on own & group sessions')
+  assert.equal(fakePartsState.bots.b1.segments.length, 0, 'followEngine must NEVER split own-chat into a new segment')
+  assert.equal(fakePartsState.bots.b1.sessionId, 'sess-own-1', 'Own-chat sessionId must remain unchanged across backend switches')
+  assert.equal(fakePartsState.rooms.r1.sessions.b1, 'sess-grp-1', 'Group member sessionId must remain unchanged across backend switches')
+
+  // 3. Gate-storm reduction: routine colleague replies across DIFFERENT exchange:<uuid> lanes reuse ONE persistent peer-receipt pool;
+  //    requests / work:* remain isolated; same-session route switch cleanly bridges without leaking old cliSessionId.
+  const persisted = {
+    'sess-m1:queue:sched-old': {
+      hostSessionId: 'sess-m1',
+      route: 'local-acp-agent-minimax1',
+      schedulerAudience: 'schedule:patrol-1',
+      cliSessionId: 'mvs_sched_persisted',
+      nativeCheckpoint: { state: 'delivered', updatedAt: Date.now() },
+    },
+    'sess-switch': {
+      hostSessionId: 'sess-switch',
+      route: 'local-acp-agent-minimax1',
+      schedulerAudience: 'human',
+      cliSessionId: 'mvs_old_engine_id',
+      handedId: 'msg-old-1',
+    },
+  }
+  const adapter29 = new LocalAgentAdapter({
+    rt: { state: { localAgents: { sessions: persisted } } },
+    customAgents: () => [
+      { id: 'agent-minimax1', name: 'MiniMax', command: 'node', args: [] },
+      { id: 'agent-zcode1', name: 'ZCode', command: 'node', args: [] },
+    ],
+    spawnEngine: () => ({ close: async () => {}, forget: () => {} }),
+    record: k => persisted[k],
+    saveRecord: (k, v) => { persisted[k] = v },
+    presetFor: () => 'danger-full-access',
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+
+  // 3a. Two distinct colleague replies (exchange:ex-1 & exchange:ex-2) share the SAME pooled native session!
+  const liveReply1 = await adapter29.liveFor({
+    sessionId: 'sess-m1',
+    provider: 'local-acp-agent-minimax1',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    schedulerAudience: 'exchange:ex-1',
+    schedulerLane: 'exchange:ex-1',
+    messages: [{ id: 'msg-r1', role: 'user', source: { kind: 'bot', role: 'reply', exchangeId: 'ex-1' }, content: [{ type: 'text', text: 'reply 1' }] }],
+  })
+  liveReply1.cliSessionId = 'mvs_pooled_1'
+  const liveReply2 = await adapter29.liveFor({
+    sessionId: 'sess-m1',
+    provider: 'local-acp-agent-minimax1',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    schedulerAudience: 'exchange:ex-2',
+    schedulerLane: 'exchange:ex-2',
+    messages: [{ id: 'msg-r2', role: 'user', source: { kind: 'bot', role: 'reply', exchangeId: 'ex-2' }, content: [{ type: 'text', text: 'reply 2' }] }],
+  })
+  assert.equal(liveReply2, liveReply1, 'Routine colleague replies across distinct exchange IDs must reuse one persistent pooled session')
+  assert.equal(liveReply2.cliSessionId, 'mvs_pooled_1')
+  assert.equal(liveReply2.schedulerAudience, 'exchange:ex-2')
+  assert.equal(liveReply2.schedulerLane, 'exchange:ex-2')
+
+  // 3b. Incoming colleague request (role: 'request') MUST stay isolated and NOT share the peer-receipt pool
+  const liveReq = await adapter29.liveFor({
+    sessionId: 'sess-m1',
+    provider: 'local-acp-agent-minimax1',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    schedulerAudience: 'exchange:req-9',
+    schedulerLane: 'exchange:req-9',
+    messages: [{ id: 'msg-q9', role: 'user', source: { kind: 'bot', role: 'request', exchangeId: 'req-9' }, content: [{ type: 'text', text: 'do work' }] }],
+  })
+  assert.notEqual(liveReq.contextKey, liveReply1.contextKey, 'Colleague work requests must remain isolated from peer-receipt pool')
+
+  // 3c. Persisted resumable schedule session is reused after idle-close instead of minting a new :queue: key
+  const liveSched = await adapter29.liveFor({
+    sessionId: 'sess-m1',
+    provider: 'local-acp-agent-minimax1',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    schedulerAudience: 'schedule:patrol-1',
+    schedulerLane: 'schedule:patrol-1',
+    messages: [{ id: 'msg-s2', role: 'user', source: { kind: 'schedule' }, content: [{ type: 'text', text: 'patrol' }] }],
+  })
+  assert.equal(liveSched.contextKey, 'sess-m1:queue:sched-old', 'Persisted resumable schedule session must be reused')
+  assert.equal(liveSched.cliSessionId, 'mvs_sched_persisted')
+
+  // 3d. In-place backend switch on SAME sessionId drops old CLI cliSessionId and arms engineBridged
+  const liveSwitched = await adapter29.liveFor({
+    sessionId: 'sess-switch',
+    provider: 'local-acp-agent-zcode1',
+    model: 'builtin:bigmodel-coding-plan\\GLM-5.4',
+    messages: [
+      { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'earlier' }] },
+      { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+      { id: 'u2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'continue' }] },
+    ],
+  })
+  assert.equal(liveSwitched.cliSessionId, undefined, 'In-place switch to a new engine must NOT reuse old engine cliSessionId')
+  assert.equal(liveSwitched.engineBridged, true, 'In-place switch must arm engineBridged replay for seamless continuity')
+
+  // 4. Verify parts.js physical limits & no forced engine split in pre-step
+  const partsSrc = readFileSync(fileURLToPath(new URL('../src/host/parts.js', import.meta.url)), 'utf8')
+  assert.ok(partsSrc.includes('MAX_PART_ZSTD_BYTES = 40_000_000'), 'Physical soft fuse must be raised to 40 MB')
+  assert.ok(!partsSrc.includes('switchBeforeStep(agent, payload, { engine: true })'), 'pre-step must never force part splits on engine switch')
+})

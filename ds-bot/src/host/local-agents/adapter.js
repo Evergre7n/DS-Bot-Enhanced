@@ -13,6 +13,7 @@ import { unstartedPrivatePeerReceipt } from '../peer-audience.js'
 import { nativeAsideFor, nativeAsideInternal, nativeAsideOptions } from '../native-aside.js'
 import { textOf } from '../text.js'
 import { acpMode, engineOf, cliMode, signInFor } from './engines.js'
+import { readDesktopContextWindow } from './desktop-context-window.js'
 import { LoopbackMcp } from './mcp.js'
 import { cursorSelection, nativeHarnessRoot } from './acp.js'
 import { rpcInputWasClosed } from './jsonrpc.js'
@@ -44,7 +45,8 @@ const REPLAY_MESSAGES = 12
 const REPLAY_BYTES = 24 * 1024
 const REPLAY_MESSAGES_BRIDGED = 24
 const REPLAY_BYTES_BRIDGED = 48 * 1024
-const IDLE_CLOSE_MS = 10 * 60_000
+// v18.12：延长空闲进程保活至 60 分钟，避免每 10 分钟杀进程换 PID 导致门闩 bootId 失配重读。
+const IDLE_CLOSE_MS = 60 * 60_000
 const APPROVE_TOOL = 'approve_agent_action'
 const COMPACT_START_MS = 15_000
 const NO_TOOLS = 'Tools are not available for this request. Answer with text only.'
@@ -281,7 +283,10 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const overrideWindow = this.deps.rt?.customContextWindowOf?.({ provider: route, model })
     const reportedWindow = this.windows.get(windowKey(route, model))
-    let contextWindow = overrideWindow ?? spec?.contextWindow ?? reportedWindow ?? DEFAULT_CONTEXT_WINDOW
+    const desktopTier = readDesktopContextWindow({ route, spec, model })
+    let contextWindow = overrideWindow ?? spec?.contextWindow ?? reportedWindow
+      ?? (route === 'local-codex-cli' ? undefined : desktopTier?.contextWindow)
+      ?? DEFAULT_CONTEXT_WINDOW
     if (route === 'local-codex-cli' && overrideWindow === undefined && reportedWindow === undefined && spec?.contextWindow === undefined) {
       const cwd = this.deps.rt?.teamFolder?.()
       const cacheKey = JSON.stringify([model, cwd])
@@ -296,7 +301,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         cachedWin = { until: Date.now() + 60_000, value }
         this.codexContexts.set(cacheKey, cachedWin)
       }
-      contextWindow = await cachedWin.value ?? contextWindow
+      contextWindow = (await cachedWin.value) ?? desktopTier?.contextWindow ?? contextWindow
     }
     const supportsImage = spec?.kind !== 'acp' || this.engines.get(route)?.supportsImages?.() !== false
     return {
@@ -453,6 +458,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       } : {}),
       ...(live.openCodeRecoveryDispatch ? { openCodeRecoveryDispatch: live.openCodeRecoveryDispatch } : {}),
       ...(live.dshRecoveryDispatch ? { dshRecoveryDispatch: live.dshRecoveryDispatch } : {}),
+      ...(live.pooledPeerReceipts === true ? { pooledPeerReceipts: true } : {}),
       ...extra,
     }
     if (live.defaultEffort !== undefined) out.defaultEffort = live.defaultEffort
@@ -521,14 +527,34 @@ export class LocalAgentAdapter extends LlmAdapter {
     const { id, live, record } = this.resolveContextEntry(sessionId)
     const context = live?.context ?? record?.context
     const compactions = live?.compactions ?? record?.compactions ?? 0
-    const override = this.deps.rt?.customContextWindowOf?.({ sessionId: id, provider: live?.route ?? record?.route, model: live?.model ?? record?.model })
-    const effectiveSize = override ?? context?.size
-    if (context === undefined && compactions === 0 && override === undefined) return undefined
+    const route = live?.route ?? record?.route
+    const model = live?.model ?? record?.model
+    const override = this.deps.rt?.customContextWindowOf?.({ sessionId: id, provider: route, model })
+    const desktopWin = route ? readDesktopContextWindow({ route, spec: live?.spec ?? engineOf(route, this.deps.customAgents()), model })?.contextWindow : undefined
+    const effectiveSize = override ?? context?.size ?? desktopWin
+    if (context === undefined && compactions === 0 && override === undefined && desktopWin === undefined) return undefined
     return {
       ...(context?.stale === true || context?.used === undefined ? {} : { used: context.used }),
       ...(effectiveSize === undefined ? {} : { size: effectiveSize }),
       compactions,
     }
+  }
+
+  // 在同会话、同后端、同受众下复用干净的持久化原生会话，避免空闲关闭后反复新开 :queue: 会话引发门闩重锁。
+  resumableAudienceContext(sessionId, route, audience) {
+    const records = this.deps.rt?.state?.localAgents?.sessions ?? {}
+    let best
+    for (const [key, record] of Object.entries(records)) {
+      if (!record || record.hostSessionId !== sessionId || record.route !== route || !record.cliSessionId) continue
+      if (record.schedulerAudience !== audience) continue
+      if (record.startUncertain === true || Object.keys(record.nativeOutbox ?? {}).length > 0) continue
+      if (record.failedPublicApi || record.dshPublicFailure) continue
+      const current = this.live.get(key)
+      if (current && (current.parked || current.state !== 'idle' || current.pending.size || current.queue.length || current.events.length || current.agyQuestion?.receipt.cardId)) continue
+      const stamp = Number(record.nativeCheckpoint?.deliveredAt ?? record.nativeCheckpoint?.updatedAt ?? record.nativeCheckpoint?.at ?? 0)
+      if (!best || stamp >= best.stamp) best = { key, stamp }
+    }
+    return best?.key
   }
 
   // ---------------------------------------------------------------------------
@@ -776,27 +802,56 @@ export class LocalAgentAdapter extends LlmAdapter {
       this.inputContexts.set(affinity, contextKey)
     }
     let dshIndependent
+    const isPooledPeerReceipt = !aside && explicit === undefined && options.nativeDelivery?.control === undefined
+      && admitted?.source?.kind === 'bot' && ['reply', 'report'].includes(admitted.source.role)
+      && typeof audience === 'string' && audience.startsWith('exchange:')
+    const peerPoolKey = isPooledPeerReceipt
+      ? `${sessionId}:queue:peer-receipts-${createHash('sha256').update(String(options.provider ?? '')).digest('hex').slice(0, 8)}`
+      : undefined
+    let pooledPeerReceipts = false
     if (contextKey === undefined) {
       const isolateForApproval = audience === 'human' && this.hasParkedKickoffApproval(sessionId)
-      const reusable = !isolateForApproval && scoped && [...this.live.values()].find(value =>
-        value.sessionId === sessionId && value.schedulerAudience === audience && value.schedulerLane === (options.schedulerLane ?? 'public')
-        && value.route === options.provider && value.state === 'idle' && !value.parked && !value.dshFailedPublic
-        && value.pending.size === 0 && value.queue.length === 0 && value.events.length === 0
-        && !value.agyQuestion?.receipt.cardId)
-      const isHumanResume = admitted?.source?.kind === 'bot'
-        && admitted.source.role === 'resume'
-        && admitted.source.resumed === true
-        && admitted.source.audience === 'user'
-      const publicHuman = !aside && !isolateForApproval && audience === 'human' && (options.schedulerLane ?? 'public') === 'public'
-        && (['user', 'user-question-reply'].includes(admitted?.source?.kind) || isHumanResume)
-      const completedKey = publicHuman ? this.completedHumanContext(sessionId, options.provider, options.messages ?? [], { allowResumeFallback: isHumanResume }) : undefined
-      const humanKey = publicHuman ? await this.openCodeHumanContext(sessionId, options, admitted, completedKey) : undefined
-      const dshRecovery = publicHuman && options.provider?.startsWith('local-acp-')
-        ? await this.managedDshRecovery(sessionId, options, admitted, completedKey)
-        : undefined
-      dshIndependent = dshRecovery?.independent
-      contextKey = dshRecovery?.key ?? humanKey ?? reusable?.contextKey ?? (scoped
-        ? `${sessionId}:queue:${createHash('sha256').update(affinity).digest('hex').slice(0, 24)}` : sessionId)
+      if (peerPoolKey !== undefined) {
+        const poolLive = this.live.get(peerPoolKey)
+        const poolRec = this.deps.record(peerPoolKey)
+        const poolLiveReady = !poolLive || (!poolLive.dead && poolLive.route === options.provider && poolLive.state === 'idle'
+          && !poolLive.parked && poolLive.pending.size === 0 && poolLive.queue.length === 0 && poolLive.events.length === 0
+          && !poolLive.agyQuestion?.receipt.cardId)
+        const poolRecReady = !poolRec || (poolRec.route === options.provider && !poolRec.startUncertain && Object.keys(poolRec.nativeOutbox ?? {}).length === 0)
+        if (poolLiveReady && poolRecReady) {
+          contextKey = peerPoolKey
+          pooledPeerReceipts = true
+          if (poolLive) {
+            poolLive.schedulerAudience = audience
+            poolLive.schedulerLane = options.schedulerLane ?? 'public'
+            poolLive.pooledPeerReceipts = true
+          }
+        }
+      }
+      if (contextKey === undefined) {
+        const reusable = !isolateForApproval && scoped && [...this.live.values()].find(value =>
+          value.sessionId === sessionId && value.schedulerAudience === audience && value.schedulerLane === (options.schedulerLane ?? 'public')
+          && value.route === options.provider && value.state === 'idle' && !value.parked && !value.dshFailedPublic
+          && value.pending.size === 0 && value.queue.length === 0 && value.events.length === 0
+          && !value.agyQuestion?.receipt.cardId)
+        const isHumanResume = admitted?.source?.kind === 'bot'
+          && admitted.source.role === 'resume'
+          && admitted.source.resumed === true
+          && admitted.source.audience === 'user'
+        const publicHuman = !aside && !isolateForApproval && audience === 'human' && (options.schedulerLane ?? 'public') === 'public'
+          && (['user', 'user-question-reply'].includes(admitted?.source?.kind) || isHumanResume)
+        const completedKey = publicHuman ? this.completedHumanContext(sessionId, options.provider, options.messages ?? [], { allowResumeFallback: isHumanResume }) : undefined
+        const humanKey = publicHuman ? await this.openCodeHumanContext(sessionId, options, admitted, completedKey) : undefined
+        const dshRecovery = publicHuman && options.provider?.startsWith('local-acp-')
+          ? await this.managedDshRecovery(sessionId, options, admitted, completedKey)
+          : undefined
+        dshIndependent = dshRecovery?.independent
+        const persistedKey = !aside && !isolateForApproval && scoped && !dshRecovery && !humanKey && !reusable && options.provider !== 'local-opencode'
+          ? this.resumableAudienceContext(sessionId, options.provider, audience)
+          : undefined
+        contextKey = dshRecovery?.key ?? humanKey ?? reusable?.contextKey ?? persistedKey ?? (scoped
+          ? `${sessionId}:queue:${createHash('sha256').update(affinity).digest('hex').slice(0, 24)}` : sessionId)
+      }
       this.inputContexts.set(affinity, contextKey)
       if (isolateForApproval) {
         options = { ...options, approvalIsolation: { forInput: admitted?.id, reason: 'An earlier kickoff is awaiting its own approval; this is an independent read-only request.' } }
@@ -819,7 +874,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     if (record?.startUncertain === true) throw new LlmError('The previous native turn/start acceptance is unknown. Inspect that native thread; the original request was not replayed.', 'NATIVE_START_UNCERTAIN')
     const route = options.provider
-    if (options.schedulerAudience !== undefined && (record?.schedulerAudience !== undefined && record.schedulerAudience !== audience
+    const routeSwitched = record?.route !== undefined && record.route !== route
+    const pooledReuse = pooledPeerReceipts || (isPooledPeerReceipt && (record?.pooledPeerReceipts === true || live?.pooledPeerReceipts === true))
+    if (!routeSwitched && !pooledReuse && options.schedulerAudience !== undefined && (record?.schedulerAudience !== undefined && record.schedulerAudience !== audience
         || live?.schedulerAudience !== undefined && live.schedulerAudience !== audience)) {
       throw new LlmError('Native session belongs to another audience', 'NATIVE_CONTEXT_MISMATCH')
     }
@@ -874,53 +931,60 @@ export class LocalAgentAdapter extends LlmAdapter {
     const spec = specPreview
     if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
     const engine = this.engine(route)
-    const priorAgyAccountId = spec.nativeAntigravity === true ? record?.agyAccountId : undefined
+    const effectiveRecord = routeSwitched ? undefined : record
+    const priorAgyAccountId = spec.nativeAntigravity === true ? effectiveRecord?.agyAccountId : undefined
     const agyAccountSwitched = Boolean(
       spec.nativeAntigravity === true && currentAgyAccountId && priorAgyAccountId && priorAgyAccountId !== currentAgyAccountId,
     )
     const savedAgyForCurrent = agyAccountSwitched && currentAgyAccountId
-      ? record?.agySessionsByAccount?.[currentAgyAccountId]
+      ? effectiveRecord?.agySessionsByAccount?.[currentAgyAccountId]
       : undefined
     const canReuseSavedAgySession = Boolean(
       savedAgyForCurrent?.cliSessionId
       && savedAgyForCurrent.handedId !== undefined
-      && savedAgyForCurrent.handedId === record?.handedId
+      && savedAgyForCurrent.handedId === effectiveRecord?.handedId
       && savedAgyForCurrent.model === options.model,
     )
     const effectiveCliSessionId = agyAccountSwitched
       ? (canReuseSavedAgySession ? savedAgyForCurrent.cliSessionId : undefined)
-      : record?.cliSessionId
+      : effectiveRecord?.cliSessionId
     const effectiveHanded = agyAccountSwitched
       ? (canReuseSavedAgySession ? savedAgyForCurrent.handedId : undefined)
-      : record?.handedId
+      : effectiveRecord?.handedId
     const effectivePromptHash = agyAccountSwitched
       ? (canReuseSavedAgySession ? savedAgyForCurrent.promptHash : undefined)
-      : record?.promptHash
+      : effectiveRecord?.promptHash
     const effectiveNativeConfig = spec.nativeAntigravity === true
       ? (agyAccountSwitched
         ? (canReuseSavedAgySession ? savedAgyForCurrent.nativeConfig : undefined)
-        : (record?.model === options.model ? record?.nativeConfig : undefined))
+        : (effectiveRecord?.model === options.model ? effectiveRecord?.nativeConfig : undefined))
       : undefined
+    // 单段会话跨引擎无缝桥接：当同一 DSH sessionId 切换了底层引擎（API→CLI 或 CLI-A→CLI-B）且尚未建新原生线程时，
+    // 保留最近 24 条（48KB）上下文历史注入新引擎首轮，绝不拆段归档。
+    const hasPriorSessionHistory = (options.messages ?? []).filter(message => message.role === 'user' || message.role === 'assistant').length > 1
+    const engineBridged = effectiveCliSessionId === undefined && (routeSwitched || (hasPriorSessionHistory && !aside && (audience === 'human' || audience === 'public')))
     live = {
       sessionId, contextKey, route, spec, engine, dead: false,
       schedulerAudience: audience,
+      pooledPeerReceipts: pooledReuse,
+      engineBridged,
       approvalIsolation: options.approvalIsolation,
       dshIndependent,
-      dshRecoveryDispatch: record?.dshRecoveryDispatch,
+      dshRecoveryDispatch: effectiveRecord?.dshRecoveryDispatch,
       openCodePublicRecovery: this.openCodePublicRecoveries.get(contextKey),
-      openCodeRecoveryDispatch: record?.openCodeRecoveryDispatch,
+      openCodeRecoveryDispatch: effectiveRecord?.openCodeRecoveryDispatch,
       schedulerLane: options.schedulerLane ?? 'public',
-      record,
+      record: effectiveRecord,
       cliSessionId: effectiveCliSessionId,
       handed: effectiveHanded,
-      admittedInputId: record?.admittedInputId ?? admitted?.id,
+      admittedInputId: effectiveRecord?.admittedInputId ?? admitted?.id,
       promptHash: effectivePromptHash,
       defaultEffort: agyAccountSwitched
         ? (canReuseSavedAgySession ? savedAgyForCurrent.defaultEffort : undefined)
-        : (record?.model === options.model ? (record?.defaultEffort ?? record?.nativeConfig?.defaultEffort) : undefined),
+        : (effectiveRecord?.model === options.model ? (effectiveRecord?.defaultEffort ?? effectiveRecord?.nativeConfig?.defaultEffort) : undefined),
       effort: agyAccountSwitched
-        ? (canReuseSavedAgySession ? savedAgyForCurrent.effort : record?.effort)
-        : (record?.effort ?? record?.nativeConfig?.effort),
+        ? (canReuseSavedAgySession ? savedAgyForCurrent.effort : effectiveRecord?.effort)
+        : (effectiveRecord?.effort ?? effectiveRecord?.nativeConfig?.effort),
       engineSession: undefined,
       mcp: undefined,
       events: [],
@@ -930,11 +994,11 @@ export class LocalAgentAdapter extends LlmAdapter {
       state: 'idle',
       queue: [],
       idle: undefined,
-      cwd: record?.cwd,
+      cwd: effectiveRecord?.cwd,
       model: options.model,
       preset: desiredPreset,
-      context: record?.context,
-      compactions: record?.compactions ?? 0,
+      context: effectiveRecord?.context,
+      compactions: effectiveRecord?.compactions ?? 0,
       mute: false,
       ...(spec.nativeAntigravity === true ? {
         nativeConfig: effectiveNativeConfig,
@@ -1276,7 +1340,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     const admittedHere = Array.isArray(originalIds) ? new Set(originalIds) : undefined
     const businessInput = message => message.role === 'user' &&
       ['user', 'user-question-reply', 'schedule', 'bot', 'tool-jobs', 'repeat-tool-reminder'].includes(message.source?.kind)
-    if (!schedulerResume && options.schedulerContext === undefined && live.contextKey !== String(sessionId)) {
+    if (!schedulerResume && options.schedulerContext === undefined && live.contextKey !== String(sessionId)
+      && !(live.engineBridged === true && live.cliSessionId === undefined)) {
       const admitted = [...messages].reverse().find(message => message.role === 'user'
         && ['user', 'user-question-reply', 'schedule', 'bot', 'tool-jobs', 'repeat-tool-reminder'].includes(message.source?.kind))
       if (admitted !== undefined && (live.engineSession === undefined && live.cliSessionId === undefined
@@ -1630,8 +1695,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       : (live.openCodePublicRecovery !== undefined && control?.id !== undefined && live.openCodePublicRecovery.inputId === control.id && hasBusinessInput)
         ? publicRecoveryContext(live.openCodePublicRecovery)
         : ''
-    let promptText = fresh ? renderReplayText(messages, replaySystem, replayed, replayInputIds, { bridged: live.agyAccountSwitched === true })
+    let promptText = fresh ? renderReplayText(messages, replaySystem, replayed, replayInputIds, { bridged: live.agyAccountSwitched === true || live.engineBridged === true })
       : [contextText, ...remaining.map(message => textOf(message.content))].filter(text => text !== '').join('\n\n')
+    if (live.engineBridged === true && fresh) live.engineBridged = false
     if (miniMaxReplacement) {
       promptText = [
         instructions,

@@ -729,16 +729,26 @@ export function install(rt) {
   async function contextLines(session) {
     const route = session.requestHeader()?.config
     if (!route?.provider || !route?.model) return undefined
-    // 方案 A：用户显式自定义了上下文窗口时，优先于 CLI 上报窗口与目录默认值，且解除 380K 软检顶棚。
+    // 方案 A：用户显式自定义了上下文窗口时，优先于桌面端档位、CLI 上报值与目录默认值，且解除 380K 软检顶棚。
     const customWindow = rt.customContextWindowOf?.({ sessionId: session.id, provider: route.provider, model: route.model })
     if (customWindow !== undefined) {
       const info = localPart(session) ? undefined : await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
       const reserve = localPart(session) ? 0 : (route.maxTokens ?? info?.defaultMaxTokens)
       return linesFor({ window: customWindow, reserve, checkRatio: config.checkRatio, checkTokens: config.checkTokens, customWindow: true })
     }
-    // A CLI's window is the one it reports; it keeps its own room for replies.
-    const reported = localPart(session) ? rt.localAgentContext?.(session.id)?.size : undefined
-    if (reported !== undefined) return linesFor({ window: reported, checkRatio: config.checkRatio, checkTokens: config.checkTokens })
+    // 本地 CLI：按 Harness 桌面端档位与运行时上报窗口为准，不再用 380K 顶棚强截桌面端给定的 1M / 512K / 475K 档位。
+    if (localPart(session)) {
+      const desktopTier = rt.desktopContextWindowOf?.({ provider: route.provider, model: route.model })
+      const reported = rt.localAgentContext?.(session.id)?.size ?? desktopTier?.contextWindow
+      if (reported !== undefined) {
+        return linesFor({
+          window: reported,
+          checkRatio: config.checkRatio,
+          checkTokens: desktopTier?.compactLimit ?? config.checkTokens,
+          customWindow: true,
+        })
+      }
+    }
     const info = await ctx.llm.resolveModelInfo(route.provider, route.model)
     return linesFor({ window: info.context?.contextWindow, reserve: route.maxTokens ?? info.defaultMaxTokens, checkRatio: config.checkRatio, checkTokens: config.checkTokens })
   }
@@ -2554,9 +2564,10 @@ export function install(rt) {
     ? { kind: 'enter', messages: [] }
     : { kind: 'reject' })
 
-  const MAX_PART_ZSTD_BYTES = 10_000_000
-  const HARD_PART_ZSTD_BYTES = 14_000_000
-  const MAX_PART_EVENTS = 6_000
+  // 物理日志防爆保险丝放宽至 40 MB / 60 MB / 24,000 事件，避免单段长会话被频繁强拆出多段。
+  const MAX_PART_ZSTD_BYTES = 40_000_000
+  const HARD_PART_ZSTD_BYTES = 60_000_000
+  const MAX_PART_EVENTS = 24_000
   const physicalSizeCache = new Map()
   function physicalLogSize(sessionId) {
     if (typeof sessionId !== 'string') return 0
@@ -2637,9 +2648,7 @@ export function install(rt) {
       }
       return next()
     }
-    if (!readOnly() && engineMoved(agent, place, payload.modelSelection)) return switchBeforeStep(agent, payload, { engine: true })
-    if (offEngine(agent, place, payload.modelSelection)) return holdStep(agent, payload)
-    // Hard physical .zstd ceiling protects MiniMax/ZCode local parts and busy Main Bots from >15MB unbounded log growth once new live work arrives
+    // v18.12：自始至终保持单段会话——跨后端/换模型不再强拆新 part，改为同 sessionId 原地切换 + adapter 底层上下文桥接。
     if (!readOnly() && hasNewLiveEvents && !noteCooldownActive && payload.step === 1 && (physBytes >= HARD_PART_ZSTD_BYTES || evCount >= MAX_PART_EVENTS * 2)) {
       return switchBeforeStep(agent, payload, { hard: true })
     }
@@ -2768,17 +2777,16 @@ export function install(rt) {
     }
   }
 
-  // A Bot's new run mode reaches all its conversations at once: each part that is idle
-  // moves on now, and one that is running at its next step (agent/pre-step).
+  // v18.12：换后端引擎/换模型不再拆段重开私聊或群成员会话。仅关闭旧引擎闲置 CLI 句柄，
+  // 保持私聊与所有群聊始终停留在同一个 DSH sessionId，由 adapter.js 在新引擎首轮自动桥接近期对话。
   async function followEngine(botId) {
     for (const sessionId of [...ownChatSessions(rt.botOf(botId)), ...rt.groupSessionsOf(botId)]) {
-      if (sessionId === undefined || switches.has(sessionId) || readOnly()) continue
+      if (sessionId === undefined || readOnly()) continue
       engineRetry.delete(sessionId)
       try {
-        const agent = await rt.resolveAgent(sessionId)
-        if (agent.status === 'idle' && engineMoved(agent, placeOf(sessionId))) startSwitch(agent, { engine: true })
+        await rt.closeLocalAgentSession?.(sessionId, 'engine-changed')?.catch(() => {})
       } catch (error) {
-        rt.warn('ds-bot: %s did not follow its run mode in %s: %s', rt.botOf(botId)?.name ?? botId, sessionId, error)
+        rt.warn('ds-bot: %s did not detach old local engine in %s: %s', rt.botOf(botId)?.name ?? botId, sessionId, error)
       }
     }
   }
@@ -2860,13 +2868,11 @@ export function install(rt) {
       if (!hard && !hasPartWork(agent.session)) return
       if (!hard && Date.now() < (noteFailures.get(agent.id)?.until ?? 0)) return
       if (!hard && Date.now() < (condenseFailures.get(agent.id) ?? 0)) return
-      if (!hard) {
-        const decision = await decide(agent, { midTurn: false })
-        if (!currentIdle()) return
-        if (decision === 'compact') {
-          const condensed = await condense(agent, lines, { inTurn: false })
-          if (condensed !== false || !currentIdle()) return
-        }
+      // v18.12 单段优先：未达物理保险丝前优先原地压缩（condense），绝不轻易拆新段；仅当原地压缩失败且达 hard 溢窗底线才退回切段。
+      if (!overPhys) {
+        const condensed = await condense(agent, lines, { inTurn: false })
+        if (condensed !== false || !currentIdle()) return
+        if (!hard) return
       }
       if (!await canMakeRoom(agent) || !currentIdle()) return
       startSwitch(agent, { hard })
@@ -2911,19 +2917,19 @@ export function install(rt) {
       }
     }
     const past = tokens !== undefined && tokens >= lines.check && grown(agent.id, tokens, lines)
-    if (!past && !condensed) return
+    // CLI 自身已完成原地压缩且未超检查线：更新基线即可，严禁因 CLI 自动压缩而强拆新段！
+    if (condensed && !past) {
+      partBase.set(agent.id, tokens ?? 0)
+      return
+    }
+    if (!past) return
     checking.add(agent.id)
     try {
-      if (await decide(agent, { midTurn: false }) === 'compact') {
-        // The CLI has just condensed: there is nothing more to do until it grows.
-        if (!past) {
-          partBase.set(agent.id, tokens ?? 0)
-          return
-        }
-        if (await condense(agent, lines, { inTurn: false }) !== false) return
-      }
-      if (switches.has(agent.id) || !await canMakeRoom(agent)) return
-      startSwitch(agent, { hard: (sizeOf(agent.session) ?? tokens ?? 0) >= lines.hard })
+      // v18.12 单段优先：本地 CLI 超软检线时优先原地触发 CLI 自身压缩，仅当压缩失败且逼近硬上限才允许切段兜底。
+      if (await condense(agent, lines, { inTurn: false }) !== false) return
+      const hardReached = (sizeOf(agent.session) ?? tokens ?? 0) >= lines.hard
+      if (!hardReached || switches.has(agent.id) || !await canMakeRoom(agent)) return
+      startSwitch(agent, { hard: true })
     } finally {
       checking.delete(agent.id)
     }

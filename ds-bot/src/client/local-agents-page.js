@@ -106,7 +106,7 @@ function LocalAgentContextWindow({ agent, onAction }) {
       .finally(() => setBusy(false))
   }
   const placeholder = agent.detectedContextWindow
-    ? t('Detected {size}', { size: formatContextWindow(agent.detectedContextWindow) })
+    ? t('Desktop tier {size}', { size: formatContextWindow(agent.detectedContextWindow) })
     : t('Default 200K')
   const dirty = text.trim() !== initialText
   return h('div', {

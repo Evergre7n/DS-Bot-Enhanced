@@ -1993,6 +1993,7 @@ const ZH = {
   "Default 200K (e.g. 128K, 256K, 1M)": "默认 200K（如 128K、256K、1M）",
   "Default 200K": "默认 200K",
   "Detected {size}": "检测到 {size}",
+  "Desktop tier {size}": "桌面档位 {size}",
   "Optional override for this Bot. Blank inherits provider/agent default (e.g. 128K, 256K, 1M).": "仅覆盖此 Bot 的上下文窗口；留空则沿用服务商或本地代理默认值（如 128K、256K、1M）。",
   "Default (e.g. 128K, 1M)": "默认（如 128K、1M）",
   "Context window must be between 4,096 and 10,000,000 tokens (e.g. 128K, 256K, 1M, or 131072)": "上下文窗口必须在 4,096 到 10,000,000 tokens 之间（如 128K、256K、1M 或 131072）",
