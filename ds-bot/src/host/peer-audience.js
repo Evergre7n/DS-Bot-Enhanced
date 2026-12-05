@@ -5,6 +5,7 @@ import { canceledSources } from './canceled-direct-work.js'
 // Outbound authority belongs to the original call's durable input, never to text
 // quoted by a colleague, the current live turn, or a tool's recipient argument.
 import { isAttachedToolFeedback, resolveJobNotice } from './dsh-compat/job-audience.js'
+import { stripLegacyUserReportFooter } from './text.js'
 
 const PRIVATE = Object.freeze({ kind: 'private' })
 const PUBLIC = Object.freeze({ kind: 'public' })
@@ -471,9 +472,11 @@ export function unstartedPrivatePeerReceipt(rt, session, control, controlId, exp
       || !unstartedResume(events, resumes[0])) return
 
   const delivered = rt.exchangeOf(info.exchangeId, info.senderSessionId, owner)
+  const claimedText = textOfPeerInput(claim.data)
   if (delivered?.role !== 'reply' || delivered.from !== info.senderSessionId || delivered.to !== owner
       || delivered.replyTo !== info.replyTo || delivered.roomId !== undefined || delivered.audience !== undefined
-      || !string(delivered.text) || !textOfPeerInput(claim.data).endsWith('\n' + delivered.text)) return
+      || !string(delivered.text)
+      || (!claimedText.endsWith('\n' + delivered.text) && !stripLegacyUserReportFooter(claimedText).endsWith('\n' + delivered.text))) return
   const receipts = claim.data.content.filter(block => block.type === 'image' || block.type === 'file')
     .map(block => block.attachment?.attachmentId)
   const assets = [...(delivered.images ?? []), ...(delivered.files ?? [])].map(file => file.attachmentId)

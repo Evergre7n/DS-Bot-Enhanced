@@ -1,4 +1,6 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { privateReplyAttachmentTarget, privateReplyCanceled, stagedPrivateReplyAttachments, substantivePeerReply } from '../peer-audience.js'
+import { stripLegacyUserReportFooter } from '../text.js'
 import { createHash } from 'node:crypto'
 
 const digest = value => createHash('sha256').update(value).digest('hex')
@@ -139,7 +141,9 @@ export function installNativePeerFinality(rt, ctx, store, absoluteLinks, writesT
           const src = message.source
           if (src?.kind !== 'bot' || src.role !== 'reply' || src.senderSessionId !== self || src.replyTo !== source.exchangeId || src.exchangeId !== exchangeId) continue
           const body = textOf(message.content)
-          if (body.slice(body.indexOf('\n') + 1) !== text) throw new Error('native peer reply identity has different content')
+          const payload = body.slice(body.indexOf('\n') + 1)
+          // 优先按原文精确比对；仅在历史 v18.5–v18.9 信封带旧版末尾 [Host note] 脚注时允许向后兼容剥离
+          if (payload !== text && stripLegacyUserReportFooter(payload) !== text) throw new Error('native peer reply identity has different content')
           messages.set(message.id, { message, seq: event.seq })
         }
       }

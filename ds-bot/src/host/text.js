@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Pure text helpers shared by the host modules: message text, names, model refs,
 // cutting and estimating text, and the clock format of chat anchors.
 import { COLORS, EXTRA_COLORS, LEGACY_COLORS, OWN_CHAT_LINE_MAX } from './constants.js'
@@ -60,3 +61,7 @@ export function reminderPrompts(text) {
     return []
   }
 }
+
+// 兼容剥离 v18.5–v18.9 历史信封末尾追加的旧版 [Host note: ...] 脚注；仅匹配已知固定前缀，绝不误伤同事正文或篡改内容。
+const LEGACY_USER_REPORT_FOOTER = /\n\[Host note: (?:Plain text in this turn stays in background notes;|To send a user-facing update or ask for a decision in the main chat, prefer report_to_user)[^\r\n]*\]$/
+export const stripLegacyUserReportFooter = (value) => (typeof value === 'string' ? value.replace(LEGACY_USER_REPORT_FOOTER, '') : value)

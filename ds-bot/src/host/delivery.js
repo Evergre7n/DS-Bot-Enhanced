@@ -6,7 +6,7 @@ import { peerOriginContext, peerOriginForReply } from './peer-origin.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { HISTORY_TIMEOUT_MS, LONG_HEAD, MESSAGE_INLINE_MAX, READ_LINE_MAX, SOURCE_KIND, TEXT_KEPT, TEXT_SHOW_MAX } from './constants.js'
-import { headOf, textOf } from './text.js'
+import { headOf, stripLegacyUserReportFooter, textOf } from './text.js'
 import { sameConversation } from './threads.js'
 
 const RECEIPT_RESTART = 'Resume handling this same private receipt below. Use the verified assignment and existing tool receipts to identify any unfinished action. Do not resend or redo the closed assignment, replay successful steps, or repeat a user reply already given.'
@@ -176,8 +176,10 @@ export function install(rt) {
     const delivered = heading?.type === 'text' ? heading.text : undefined
     const attachments = blocks.filter(block => block.type === 'image' || block.type === 'file')
     const files = attachments.filter(block => block.type === 'file')
+    const deliveredWithoutLegacyFooter = stripLegacyUserReportFooter(delivered)
     if (typeof original.id !== 'string' || original.id.length === 0
-      || typeof delivered !== 'string' || !delivered.endsWith('\n' + reply.text)
+      || typeof delivered !== 'string'
+      || (!delivered.endsWith('\n' + reply.text) && !deliveredWithoutLegacyFooter.endsWith('\n' + reply.text))
       || (reply.length !== undefined && reply.length !== reply.text.length && files.length === 0)
       || files.length < (reply.files?.length ?? 0)
       || attachments.filter(block => block.type === 'image').length < (reply.images?.length ?? 0)) throw unavailable()
@@ -310,21 +312,23 @@ export function install(rt) {
     const result = replay?.text ?? text
     const resultPrefix = control ? `\n[Host instruction] ${control}\n` : '\n'
     const originPrefix = origin ? `${origin.text}\n` : replay ? '[Original peer result follows.]\n' : ''
+    // v18.10：将 [Host note: ...] 改为首行内联附注（位于首个换行符之前，与 independentRequest 保持同一不变量），
+    // 确保所有新投递信封均原生满足 delivered.endsWith('\n' + result) 与 body.slice(body.indexOf('\n') + 1) === result。
     const isOwnChatTarget = targetSessionId === rt.chatOf(toId) && !rt.groupOwners.has(targetSessionId)
     const userReportFooter = !isOwnChatTarget || replay || progressOnAssignment
       ? ''
       : internalReceipt
-        ? '\n[Host note: Plain text in this turn stays in background notes; to report directly to the user or ask for a decision in the main chat, call report_to_user (or ask_user), or start your user-facing message with [TO_USER] if tools are unavailable.]'
+        ? ' [Host note: Plain text in this turn stays in background notes; to report directly to the user or ask for a decision in the main chat, call report_to_user (or ask_user), or start your user-facing message with [TO_USER] if tools are unavailable; return only [PASS] if nothing needs user attention.]'
         : (role === 'report' && work === undefined)
-          ? '\n[Host note: To send a user-facing update or ask for a decision in the main chat, prefer report_to_user (or ask_user); return [PASS] if nothing needs user attention.]'
+          ? ' [Host note: To send a user-facing update or ask for a decision in the main chat, prefer report_to_user (or ask_user); return [PASS] if nothing needs user attention.]'
           : (role === 'reply' && work === undefined && audience !== 'user')
-            ? '\n[Host note: Plain text in this turn stays in background notes; call report_to_user (or ask_user) to message the user directly, or prefix with [TO_USER] if tools are unavailable.]'
+            ? ' [Host note: Plain text in this turn stays in background notes; call report_to_user (or ask_user) to message the user directly, or prefix with [TO_USER] if tools are unavailable; return only [PASS] if nothing needs user attention.]'
             : ''
     // A steered message cuts into a running turn at its next step; a follow-up
     // queues for the next turn (see turns.js for how each is routed).
     const message = createUserMessage({
       content: [
-        { type: 'text', text: `${originHeading}${independentRequest && role === 'request' && audience !== 'user' && roomId === undefined ? ' [Your final response is delivered to the sender on this assignment. Finish by returning the result once in your final response. Use message_bot to that sender only for a question needed to proceed or an interim update while work remains.]' : ''}${resultPrefix}${originPrefix}${result}${userReportFooter}` },
+        { type: 'text', text: `${originHeading}${independentRequest && role === 'request' && audience !== 'user' && roomId === undefined ? ' [Your final response is delivered to the sender on this assignment. Finish by returning the result once in your final response. Use message_bot to that sender only for a question needed to proceed or an interim update while work remains.]' : ''}${userReportFooter}${resultPrefix}${originPrefix}${result}` },
         ...(replay?.attachments ?? [
           ...images.map(attachment => ({ type: 'image', attachment })),
           ...files.map(attachment => ({ type: 'file', attachment })),
@@ -392,7 +396,7 @@ export function install(rt) {
       for await (const event of rt.eventsBackwards(entry.sessionId ?? rt.chatOf(entry.to), AbortSignal.timeout(HISTORY_TIMEOUT_MS))) {
         if (event.type !== 'user/message' || event.data?.source?.exchangeId !== entry.id) continue
         const delivered = textOf(event.data.content)
-        const text = delivered.slice(delivered.indexOf('\n') + 1)
+        const text = stripLegacyUserReportFooter(delivered.slice(delivered.indexOf('\n') + 1))
         return { text: headOf(text, TEXT_SHOW_MAX), whole: text.length <= TEXT_SHOW_MAX }
       }
     } catch (error) {
@@ -489,8 +493,10 @@ export function install(rt) {
           || src.audience === 'user' || src.roomId !== undefined || src.senderRoomId !== undefined) return
       if (src.exchangeId === 'dsbot-canceled-' + row.requestId) return
       if (src.exchangeId !== row.exchangeId) throw new Error('A different reply already owns this original')
+      const firstText = message.content?.[0]?.type === 'text' ? message.content[0].text : undefined
       if (!message.id || src.work !== row.parent || src.abandoned || src.resumed || src.retried
-          || message.content?.[0]?.type !== 'text' || !message.content[0].text.endsWith('\n' + row.text)
+          || typeof firstText !== 'string'
+          || (!firstText.endsWith('\n' + row.text) && !stripLegacyUserReportFooter(firstText).endsWith('\n' + row.text))
           || !sameValue(attachmentIds(message.content), [
             ...row.stage.images.map(image => ['image', image.attachmentId]),
             ...row.files.map(file => ['file', file.attachmentId]),

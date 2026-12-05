@@ -12,7 +12,7 @@ import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import { HANDOFF_ACK, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPLY_KIND, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { cleanText } from './diagnostics.js'
 import { absoluteLinks } from './links.js'
-import { splitRef, textOf } from './text.js'
+import { splitRef, stripLegacyUserReportFooter, textOf } from './text.js'
 import { sameConversation, threadCurrentOfPart } from './threads.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { reminderText } from './schedules.js'
@@ -1350,10 +1350,12 @@ export function install(rt) {
       if (!active.has(assignment.seq) || !active.has(reply.seq)) return undefined
       const original = rt.exchangeOf(workId, work.from, seat)
       const blocks = assignment.data.content
+      const assignmentText = blocks?.every(block => block.type === 'text') ? blocks.map(block => block.text).join('') : undefined
       if (typeof original?.text !== 'string' || original.role !== 'request' || original.from !== work.from || original.to !== seat
           || original.roomId || original.fromRoomId || original.audience === 'user' || original.files?.length || original.images?.length
           || Buffer.byteLength(original.text, 'utf8') > 16_384 || !original.text.trim() || !blocks?.length
-          || !blocks.every(block => block.type === 'text') || !blocks.map(block => block.text).join('').endsWith('\n' + original.text)) return undefined
+          || typeof assignmentText !== 'string'
+          || (!assignmentText.endsWith('\n' + original.text) && !stripLegacyUserReportFooter(assignmentText).endsWith('\n' + original.text))) return undefined
 
       // A tool result from the original exchange is outside this child receipt's
       // model history. Reuse only the status from the still-owned durable stage.

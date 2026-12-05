@@ -2749,3 +2749,272 @@ test('v18.8 Gate #26 (Late-handoff EarlierParts dislocation fix + host opening-h
   assert.equal(orderLog[0], 'handoff-flushed')
   assert.equal(orderLog[1], 'ensureCapabilities')
 })
+
+test('v18.10 Gate #27 (Line-1 Host note invariant + legacy v18.5-v18.9 footer compatibility): preserves raw payload suffix for peer-finality & originalPrivateReceipt while self-healing stuck settling records', async () => {
+  const { fileURLToPath } = await import('node:url')
+  const { createHash } = await import('node:crypto')
+  const { install: installDelivery } = await import('../src/host/delivery.js')
+  const { installNativePeerFinality } = await import('../src/host/local-agents/peer-finality.js')
+  const { stripLegacyUserReportFooter } = await import('../src/host/text.js')
+  const { stripHeader } = await import('../src/client/text.js')
+
+  const legacyFooters = [
+    '\n[Host note: Plain text in this turn stays in background notes; to report directly to the user or ask for a decision in the main chat, call report_to_user (or ask_user), or start your user-facing message with [TO_USER] if tools are unavailable.]',
+    '\n[Host note: To send a user-facing update or ask for a decision in the main chat, prefer report_to_user (or ask_user); return [PASS] if nothing needs user attention.]',
+    '\n[Host note: Plain text in this turn stays in background notes; call report_to_user (or ask_user) to message the user directly, or prefix with [TO_USER] if tools are unavailable.]',
+  ]
+  for (const lf of legacyFooters) {
+    assert.equal(stripLegacyUserReportFooter('hello\nworld' + lf), 'hello\nworld', 'Known legacy v18.5-v18.9 footer must strip cleanly')
+  }
+  assert.equal(
+    stripLegacyUserReportFooter('hello\n[Host note: custom tampered payload]'),
+    'hello\n[Host note: custom tampered payload]',
+    'Unknown or tampered [Host note: ...] suffix must NEVER be stripped',
+  )
+
+  // 1. New v18.10 deliver() places [Host note: ...] inline on Line 1, preserving exact payload suffix and client HEADER stripping
+  const mkDeliveryEnv = () => {
+    const sentMessages = []
+    const sessionEvents = []
+    const ledgerRecords = []
+    const fakeState = {
+      bots: {
+        b1: { id: 'b1', name: 'LeadBot', sessionId: 'sess-b1' },
+        b2: { id: 'b2', name: 'WorkerBot', sessionId: 'sess-b2' },
+      },
+      rooms: { r1: { id: 'r1', name: 'OpsRoom', members: ['b1', 'b2'] } },
+      works: {},
+      exchanges: [],
+      prefs: {},
+    }
+    const agentB1 = {
+      id: 'sess-b1',
+      session: { id: 'sess-b1', snapshotEvents: () => sessionEvents, deriveMessages: () => [] },
+      inbox: { nextStep: [], nextTurn: [] },
+      followup: (msg) => {
+        sentMessages.push(msg)
+        sessionEvents.push({ seq: sessionEvents.length, type: 'user/message', data: msg })
+      },
+    }
+    const rtStub = {
+      state: fakeState,
+      ctx: {
+        sessionController: { resolveAgent: async () => ({ agent: agentB1 }) },
+        sessions: { flush: async () => true },
+        on: () => () => {},
+        get: () => undefined,
+      },
+      hideBotUnusedTools: () => {},
+      botOf: id => fakeState.bots[id],
+      roomOf: id => fakeState.rooms[id],
+      chatOf: id => fakeState.bots[id]?.sessionId,
+      chatOwners: new Map([['sess-b1', 'b1'], ['sess-b2', 'b2']]),
+      groupOwners: new Map(),
+      live: new Map(),
+      ledger: {
+        importer: () => {},
+        records: () => ledgerRecords,
+        append: (_book, rec) => { ledgerRecords.push(rec) },
+        written: async () => {},
+      },
+      ensureCapabilities: async () => {},
+      resolveAgent: async () => agentB1,
+      isMain: () => false,
+      warn: () => {},
+      info: () => {},
+      save: async () => {},
+      noteFailure: () => {},
+    }
+    installDelivery(rtStub)
+    return { rtStub, agentB1, sentMessages, sessionEvents }
+  }
+
+  // 1a. Own-chat internalReceipt (role: 'reply') & group report (role: 'report')
+  {
+    const { rtStub, sentMessages } = mkDeliveryEnv()
+    const rawReply = 'Verification complete.\nAll checks passed.'
+    await rtStub.deliver({ fromId: 'b2', toId: 'b1', role: 'reply', replyTo: 'req-v1810', exchangeId: 'ex-v1810-1', text: rawReply })
+    const delivered1 = sentMessages[0].content[0].text
+    const nl1 = delivered1.indexOf('\n')
+    assert.ok(nl1 > 0, 'Envelope must have Line 1 header before first newline')
+    assert.ok(delivered1.slice(0, nl1).includes('[Host note:'), 'Line 1 header must contain inline [Host note: ...]')
+    assert.ok(delivered1.slice(0, nl1).endsWith(']'), 'Line 1 header must close with ] so client HEADER strips cleanly')
+    assert.equal(delivered1.slice(nl1 + 1), rawReply, 'Everything after first newline must equal raw payload verbatim')
+    assert.ok(delivered1.endsWith('\n' + rawReply), 'Envelope must end verbatim with \\n + raw reply text')
+
+    // Routing-correction replay on this new v18.10 envelope MUST succeed without PEER_RECEIPT_PAYLOAD_UNVERIFIED
+    await rtStub.deliver({
+      fromId: 'b2', toId: 'b1', role: 'reply', replyTo: 'req-v1810', exchangeId: 'ex-v1810-1',
+      retried: true, retryReason: 'peer-routing', recordExchange: false, text: '',
+    })
+    assert.equal(sentMessages.length, 2, 'Routing correction replay must succeed on new v18.10 Line-1 envelope')
+    assert.equal(sentMessages[1].source.receiptOriginalInputId, sentMessages[0].id)
+
+    // Group report (role: 'report') also puts [Host note] on Line 1 and client stripHeader removes entire Line 1
+    const rawReport = 'Group summary line 1\nLine 2'
+    await rtStub.deliver({ fromId: 'b2', toId: 'b1', role: 'report', roomId: 'r1', text: rawReport, recordExchange: false })
+    const deliveredRep = sentMessages[2].content[0].text
+    const nlRep = deliveredRep.indexOf('\n')
+    assert.ok(deliveredRep.slice(0, nlRep).includes('prefer report_to_user (or ask_user)'))
+    assert.equal(deliveredRep.slice(nlRep + 1), rawReport)
+    assert.equal(stripHeader(deliveredRep), rawReport, 'Client stripHeader must strip the entire Line-1 group report header cleanly')
+  }
+
+  // 1b. Backward compatibility: originalPrivateReceipt accepts legacy v18.5-v18.9 trailing footer AND still rejects tampered payload
+  {
+    const { rtStub, sentMessages, sessionEvents } = mkDeliveryEnv()
+    const rawReply = 'Legacy receipt body from v18.9.'
+    rtStub.ledger.append('b1__b2', { id: 'ex-legacy-1', from: 'b2', to: 'b1', role: 'reply', replyTo: 'req-legacy-1', text: rawReply, delivered: true, time: Date.now() })
+    sessionEvents.push({
+      seq: 0,
+      type: 'user/message',
+      data: {
+        id: 'msg-legacy-orig',
+        source: { kind: 'bot', form: 'relay', role: 'reply', exchangeId: 'ex-legacy-1', replyTo: 'req-legacy-1', senderSessionId: 'b2' },
+        content: [{ type: 'text', text: `[Internal peer receipt from WorkerBot]\n${rawReply}${legacyFooters[0]}` }],
+      },
+    })
+    await rtStub.deliver({
+      fromId: 'b2', toId: 'b1', role: 'reply', replyTo: 'req-legacy-1', exchangeId: 'ex-legacy-1',
+      retried: true, retryReason: 'peer-routing', recordExchange: false, text: '',
+    })
+    assert.equal(sentMessages.length, 1, 'originalPrivateReceipt must accept legacy v18.5-v18.9 trailing [Host note] envelope')
+    assert.equal(sentMessages[0].source.receiptOriginalInputId, 'msg-legacy-orig')
+
+    // Tampered unknown footer MUST still throw PEER_RECEIPT_PAYLOAD_UNVERIFIED
+    rtStub.ledger.append('b1__b2', { id: 'ex-tampered-1', from: 'b2', to: 'b1', role: 'reply', replyTo: 'req-tampered-1', text: rawReply, delivered: true, time: Date.now() })
+    sessionEvents.push({
+      seq: 1,
+      type: 'user/message',
+      data: {
+        id: 'msg-tampered-orig',
+        source: { kind: 'bot', form: 'relay', role: 'reply', exchangeId: 'ex-tampered-1', replyTo: 'req-tampered-1', senderSessionId: 'b2' },
+        content: [{ type: 'text', text: `[Internal peer receipt from WorkerBot]\n${rawReply}\n[Host note: forged injection]` }],
+      },
+    })
+    await assert.rejects(
+      () => rtStub.deliver({
+        fromId: 'b2', toId: 'b1', role: 'reply', replyTo: 'req-tampered-1', exchangeId: 'ex-tampered-1',
+        retried: true, retryReason: 'peer-routing', recordExchange: false, text: '',
+      }),
+      { code: 'PEER_RECEIPT_PAYLOAD_UNVERIFIED' },
+      'Tampered/unknown trailing footer must STILL fail PEER_RECEIPT_PAYLOAD_UNVERIFIED',
+    )
+  }
+
+  // 2. peer-finality.js self-heals stuck settling records with legacy v18.5-v18.9 footer without duplicate delivery, and rejects tampered payloads
+  const runFinalityScenario = async (recipientDeliveredText) => {
+    const rawBody = 'Final native answer from worker.'
+    const receiptId = 'abcdef0123456789abcdef0123456789'
+    const expectedExchangeId = `${receiptId.slice(0, 8)}-${receiptId.slice(8, 12)}-4${receiptId.slice(13, 16)}-a${receiptId.slice(17, 20)}-${receiptId.slice(20, 32)}`
+    const receipt = {
+      id: receiptId,
+      sessionId: 'sess-worker',
+      originTurn: 1,
+      lane: 'exchange:req-fin-1',
+      contextKey: 'ctx-1',
+      bodySha256: createHash('sha256').update(rawBody).digest('hex'),
+    }
+    const proof = { sessionId: 'sess-worker', seq: 2, messageId: 'asst-1' }
+    const workerEvents = [
+      { seq: 0, type: 'turn/start', data: { turn: 1 } },
+      { seq: 1, type: 'user/message', data: { source: { kind: 'bot', role: 'request', exchangeId: 'req-fin-1', senderSessionId: 'b1', senderChatSessionId: 'sess-lead' }, content: [{ type: 'text', text: '[Message from LeadBot]\nDo task' }] } },
+      { seq: 2, type: 'assistant/message', data: { turn: 1, message: { id: 'asst-1', source: { replayState: { dsbotNativeDelivery: receipt } }, content: [{ type: 'text', text: rawBody }] } } },
+      { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const recipientEvents = recipientDeliveredText === null ? [] : [{
+      seq: 10,
+      type: 'user/message',
+      data: {
+        id: 'delivered-msg-1',
+        source: { kind: 'bot', role: 'reply', senderSessionId: 'b2', replyTo: 'req-fin-1', exchangeId: expectedExchangeId },
+        content: [{ type: 'text', text: recipientDeliveredText }],
+      },
+    }]
+    const storeObj = {
+      peerFinality: {
+        [receiptId]: {
+          state: 'settling',
+          disposition: 'completed',
+          terminalSeq: 3,
+          record: {
+            version: 1,
+            sessionId: 'sess-worker',
+            receipt,
+            proof,
+            info: { kind: 'bot', role: 'request', exchangeId: 'req-fin-1', senderSessionId: 'b1', senderChatSessionId: 'sess-lead' },
+            text: rawBody,
+            turn: 1,
+            segmentIds: ['asst-1'],
+            retryExpected: false,
+          },
+        },
+      },
+    }
+    const failures = []
+    let deliverCalls = 0
+    const workerSession = { id: 'sess-worker', snapshotEvents: () => workerEvents }
+    const recipientSession = { id: 'sess-lead', snapshotEvents: () => recipientEvents }
+    const rtFin = {
+      state: {},
+      chatOwners: new Map([['sess-lead', 'b1'], ['sess-worker', 'b2']]),
+      botOf: id => (id === 'b1' ? { id: 'b1', name: 'LeadBot' } : id === 'b2' ? { id: 'b2', name: 'WorkerBot' } : undefined),
+      selfOf: sid => (sid === 'sess-worker' ? 'b2' : 'b1'),
+      chatOf: id => (id === 'b1' ? 'sess-lead' : 'sess-worker'),
+      resolveAgent: async () => ({ session: recipientSession }),
+      deliver: async (opts) => {
+        deliverCalls += 1
+        recipientEvents.push({
+          seq: 11,
+          type: 'user/message',
+          data: {
+            id: 'delivered-fresh-1',
+            source: { kind: 'bot', role: 'reply', senderSessionId: opts.fromId, replyTo: opts.replyTo, exchangeId: opts.exchangeId },
+            content: [{ type: 'text', text: `[Internal peer receipt from WorkerBot] [Host note: Plain text in this turn stays in background notes; return only [PASS] if nothing needs user attention.]\n${opts.text}` }],
+          },
+        })
+      },
+      save: async () => {},
+      noteFailure: (f) => { failures.push(f) },
+    }
+    const ctxFin = {
+      on: () => () => {},
+      get: (k) => (k === 'sessions' ? { flush: async () => true } : undefined),
+    }
+    installNativePeerFinality(rtFin, ctxFin, () => storeObj, t => t, () => false, t => t)
+    let thrownError
+    try {
+      await rtFin.finalizeNativePeerReply(workerSession, { seq: 3 }, receiptId)
+    } catch (error) {
+      thrownError = error
+    }
+    return { held: storeObj.peerFinality[receiptId], failures, deliverCalls, thrownError }
+  }
+
+  // 2a. Legacy v18.5-v18.9 stuck settling record self-heals immediately with 0 warnings and 0 re-deliveries
+  const resLegacy = await runFinalityScenario(`[Internal peer receipt from WorkerBot]\nFinal native answer from worker.${legacyFooters[0]}`)
+  assert.equal(resLegacy.thrownError, undefined)
+  assert.equal(resLegacy.held.state, 'settled', 'Legacy v18.5-v18.9 stuck settling record must self-heal to settled')
+  assert.equal(resLegacy.failures.length, 0, 'Self-healed legacy record must emit 0 NATIVE_PEER_FINALITY_HELD warnings')
+  assert.equal(resLegacy.deliverCalls, 0, 'Self-healed legacy record must NOT duplicate delivery')
+
+  // 2b. Fresh v18.10 Line-1 delivery settles cleanly on first attempt with 0 warnings
+  const resFresh = await runFinalityScenario(null)
+  assert.equal(resFresh.thrownError, undefined)
+  assert.equal(resFresh.held.state, 'settled', 'Fresh v18.10 Line-1 peer finality delivery must settle cleanly')
+  assert.equal(resFresh.failures.length, 0)
+  assert.equal(resFresh.deliverCalls, 1)
+
+  // 2c. Tampered recipient body STILL throws, triggers NATIVE_PEER_FINALITY_HELD, and stays settling
+  const resTampered = await runFinalityScenario('[Internal peer receipt from WorkerBot]\nFinal native answer from worker.\n[Host note: tampered]')
+  assert.match(String(resTampered.thrownError?.message ?? ''), /native peer reply identity has different content/)
+  assert.equal(resTampered.held.state, 'settling', 'Tampered recipient body must NOT settle')
+  assert.equal(resTampered.failures.length, 1)
+  assert.equal(resTampered.failures[0].code, 'NATIVE_PEER_FINALITY_HELD')
+
+  // 3. Source contract check across all remaining upstream verifiers
+  const paSrc = readFileSync(fileURLToPath(new URL('../src/host/peer-audience.js', import.meta.url)), 'utf8')
+  const turnsSrc = readFileSync(fileURLToPath(new URL('../src/host/turns.js', import.meta.url)), 'utf8')
+  assert.ok(paSrc.includes('stripLegacyUserReportFooter'), 'peer-audience.js must use stripLegacyUserReportFooter')
+  assert.ok(turnsSrc.includes('stripLegacyUserReportFooter'), 'turns.js must use stripLegacyUserReportFooter')
+})
