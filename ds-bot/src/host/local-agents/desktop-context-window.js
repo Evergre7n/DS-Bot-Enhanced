@@ -97,26 +97,83 @@ function readCodexDesktopContext(model, { codexHome } = {}) {
   }
 }
 
-// 2. MiniMax 桌面端 / CLI (MINIMAX_DESKTOP_HOME / MINIMAX_HOME / ~/.minimax/config.yaml)
+// 2. MiniMax 桌面端 / CLI (MINIMAX_DESKTOP_HOME / MINIMAX_HOME / MINIMAX_DATA_DIR / ~/.minimax/config.yaml)
 function parseMiniMaxConfigYaml(raw) {
   const models = new Map()
+  const modelLimitsOverride = new Map()
+  const apiLimitsOverride = new Map()
   let defaultModel = ''
+  let defaultModelContextWindow
   let inModels = false
   let modelsIndent = -1
   let currentModel = ''
   let modelIndent = -1
   let inLimit = false
   let limitIndent = -1
+  let inTopOverrides = false
+  let topOverridesIndent = -1
+  let inMinimaxApi = false
+  let minimaxApiIndent = -1
+  let inApiOverrides = false
+  let apiOverridesIndent = -1
   for (const line of String(raw ?? '').split(/\r?\n/)) {
     const trimmed = line.trim()
     if (trimmed === '' || trimmed.startsWith('#')) continue
     const indent = line.length - line.trimStart().length
-    const mDef = /^defaultModel\s*:\s*["']?([^"'\s#]+)["']?/.exec(trimmed)
-    if (mDef) defaultModel = normalizeModelLookup(mDef[1])
+    if (indent === 0) {
+      const mDef = /^defaultModel\s*:\s*["']?([^"'\s#]+)["']?/.exec(trimmed)
+      if (mDef) defaultModel = normalizeModelLookup(mDef[1])
+      const mDefWin = /^defaultModelContextWindow\s*:\s*(\d+)/.exec(trimmed)
+      if (mDefWin) {
+        const val = Number(mDefWin[1])
+        if (isValidContextWindow(val)) defaultModelContextWindow = val
+      }
+    }
+    if (inTopOverrides && indent <= topOverridesIndent) inTopOverrides = false
+    if (inApiOverrides && indent <= apiOverridesIndent) inApiOverrides = false
+    if (inMinimaxApi && indent <= minimaxApiIndent) {
+      inMinimaxApi = false
+      inApiOverrides = false
+    }
+    if (indent === 0 && trimmed === 'minimaxModelContextLimits:') {
+      inTopOverrides = true
+      topOverridesIndent = indent
+      continue
+    }
+    if (inTopOverrides) {
+      const mOv = /^["']?([A-Za-z0-9._-]+)["']?\s*:\s*(\d+)/.exec(trimmed)
+      if (mOv) {
+        const val = Number(mOv[2])
+        if (isValidContextWindow(val)) modelLimitsOverride.set(mOv[1].toLowerCase(), val)
+      }
+      continue
+    }
+    if (indent === 0 && trimmed === 'minimax_api:') {
+      inMinimaxApi = true
+      minimaxApiIndent = indent
+      inApiOverrides = false
+      continue
+    }
+    if (inMinimaxApi) {
+      if (trimmed === 'modelContextLimits:') {
+        inApiOverrides = true
+        apiOverridesIndent = indent
+        continue
+      }
+      if (inApiOverrides) {
+        const mOv = /^["']?([A-Za-z0-9._-]+)["']?\s*:\s*(\d+)/.exec(trimmed)
+        if (mOv) {
+          const val = Number(mOv[2])
+          if (isValidContextWindow(val)) apiLimitsOverride.set(mOv[1].toLowerCase(), val)
+        }
+        continue
+      }
+    }
     if (trimmed === 'models:') {
       inModels = true
       modelsIndent = indent
       currentModel = ''
+      modelIndent = -1
       inLimit = false
       continue
     }
@@ -124,6 +181,7 @@ function parseMiniMaxConfigYaml(raw) {
     if (indent <= modelsIndent) {
       inModels = false
       currentModel = ''
+      modelIndent = -1
       inLimit = false
       continue
     }
@@ -156,6 +214,14 @@ function parseMiniMaxConfigYaml(raw) {
       }
     }
   }
+  // 桌面端/CLI 显式选中的上下文档位优先覆盖目录基线 limit.context：
+  // 1) defaultModelContextWindow 应用于 defaultModel（如 MiniMax Desktop 勾选 1M 写入该键）
+  // 2) minimax_api.modelContextLimits / minimaxModelContextLimits 按模型粒度覆写
+  if (defaultModel && isValidContextWindow(defaultModelContextWindow)) {
+    models.set(defaultModel.toLowerCase(), defaultModelContextWindow)
+  }
+  for (const [k, v] of apiLimitsOverride) models.set(k, v)
+  for (const [k, v] of modelLimitsOverride) models.set(k, v)
   return { models, defaultModel }
 }
 
@@ -166,6 +232,7 @@ function readMiniMaxDesktopContext(model, { minimaxHomes } = {}) {
         process.env.DSBOT_MINIMAX_DESKTOP_HOME,
         process.env.MINIMAX_DESKTOP_HOME,
         process.env.MINIMAX_HOME,
+        process.env.MINIMAX_DATA_DIR,
         join(homedir(), '.minimax'),
       ].filter(Boolean)
   for (const home of candidates) {

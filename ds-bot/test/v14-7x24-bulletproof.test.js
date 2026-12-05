@@ -3239,6 +3239,41 @@ test('v18.12 Gate #29 (Desktop harness context-tier auto-reader + single-session
 
     assert.equal(readDesktopContextWindow({ route: 'local-acp-agent-minimax1', spec: { nativeMiniMax: true }, model: 'm:minimax:MiniMax-M4:v:thinking', dirs })?.contextWindow, 400_000)
     assert.equal(readDesktopContextWindow({ route: 'local-acp-agent-minimax1', spec: { nativeMiniMax: true }, model: 'm:minimax:MiniMax-M3.1-Flash:v:thinking', dirs })?.contextWindow, 512_000)
+    // MiniMax Desktop defaultModelContextWindow (e.g. user selected 1M for MiniMax-M4 in desktop app)
+    writeFileSync(join(minimaxDir, 'config.yaml'), [
+      'provider:',
+      '  minimax:',
+      '    models:',
+      '      MiniMax-M4:',
+      '        limit:',
+      '          context: 400000',
+      '      MiniMax-M3.1-Flash:',
+      '        limit:',
+      '          context: 512000',
+      'defaultModel: minimax/MiniMax-M4',
+      'defaultModelContextWindow: 1000000',
+    ].join('\n'), 'utf8')
+    clearDesktopContextWindowCache()
+    assert.equal(readDesktopContextWindow({ route: 'local-acp-agent-minimax1', spec: { nativeMiniMax: true }, model: 'm:minimax:MiniMax-M4:v:thinking', dirs })?.contextWindow, 1_000_000)
+    assert.equal(readDesktopContextWindow({ route: 'local-acp-agent-minimax1', spec: { nativeMiniMax: true }, model: 'm:minimax:MiniMax-M3.1-Flash:v:thinking', dirs })?.contextWindow, 512_000)
+    // MiniMax CLI per-model minimaxModelContextLimits override (takes precedence even when defaultModel differs)
+    writeFileSync(join(minimaxDir, 'config.yaml'), [
+      'provider:',
+      '  minimax:',
+      '    models:',
+      '      MiniMax-M4:',
+      '        limit:',
+      '          context: 400000',
+      '      MiniMax-M3.1-Flash:',
+      '        limit:',
+      '          context: 512000',
+      'defaultModel: minimax/MiniMax-M3.1-Flash',
+      'minimaxModelContextLimits:',
+      '  MiniMax-M4: 1000000',
+    ].join('\n'), 'utf8')
+    clearDesktopContextWindowCache()
+    assert.equal(readDesktopContextWindow({ route: 'local-acp-agent-minimax1', spec: { nativeMiniMax: true }, model: 'm:minimax:MiniMax-M4:v:thinking', dirs })?.contextWindow, 1_000_000)
+    assert.equal(readDesktopContextWindow({ route: 'local-acp-agent-minimax1', spec: { nativeMiniMax: true }, model: 'm:minimax:MiniMax-M3.1-Flash:v:thinking', dirs })?.contextWindow, 512_000)
     assert.equal(readDesktopContextWindow({ route: 'local-acp-agent-zcode1', spec: { nativeZcode: true }, model: 'builtin:bigmodel-coding-plan\\GLM-5.4', dirs })?.contextWindow, 1_000_000)
     assert.equal(readDesktopContextWindow({ route: 'local-cursor-cli', model: 'grok-4.7', dirs })?.contextWindow, 256_000)
     assert.equal(readDesktopContextWindow({ route: 'local-cursor-cli', model: 'claude-opus-5-5[context=1m]', dirs })?.contextWindow, 1_000_000)
