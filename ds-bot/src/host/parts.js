@@ -1727,6 +1727,8 @@ export function install(rt) {
   const rescued = new Map()
   // Parts that have not started a turn yet, with their handoff package's size.
   const freshParts = new Map()
+  // 新分段交接包尚未入队前拦住并发同事回执，确保 [Handoff] 始终占据 Turn 1
+  const openingHandoffs = new Map()
   // Context size where a part started, or where a checkpoint or a failed switch left
   // it. A part makes room again only once it grew by a quarter of the check line past
   // it, so a large system prompt or a broken switch cannot make it act every turn.
@@ -2442,6 +2444,12 @@ export function install(rt) {
       state.switching[agent.id] = { ...state.switching[agent.id], botId: job.botId,
         ...(job.roomId === undefined ? {} : { roomId: job.roomId }), confirmedNativeHandoff: strict }
     }
+    const handoffGate = Promise.withResolvers()
+    openingHandoffs.set(freshId, handoffGate.promise)
+    const releaseHandoffGate = () => {
+      if (openingHandoffs.get(freshId) === handoffGate.promise) openingHandoffs.delete(freshId)
+      handoffGate.resolve()
+    }
     const rawSegment = { sessionId: agent.id, endedAt: Date.now(), ...(tokens !== undefined ? { tokens } : {}), ...(scope.owner === publicOwner ? noted : {}) }
     const segment = externalizeSegmentNote(agent.id, rawSegment)
     if (bot === undefined) {
@@ -2476,10 +2484,15 @@ export function install(rt) {
       }
     }
     if (strict) { job.moved = true; job.kept = true }
-    await rt.save(strict ? { required: true } : undefined)
-    if (!strict) {
-      const now = bot === undefined ? undefined : await freshRoute(bot, session)
-      if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) await selectRoute({ name }, freshId, now)
+    try {
+      await rt.save(strict ? { required: true } : undefined)
+      if (!strict) {
+        const now = bot === undefined ? undefined : await freshRoute(bot, session)
+        if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) await selectRoute({ name }, freshId, now)
+      }
+    } catch (error) {
+      releaseHandoffGate()
+      throw error
     }
     if (job.failed !== undefined) rescued.set(freshId, job.bare ? 'bare' : 'carried')
     job.moved = true
@@ -2503,9 +2516,11 @@ export function install(rt) {
       freshParts.set(freshId, estimateTokens(text))
       fresh.followup(createUserMessage({ content: [{ type: 'text', text }], source: { ...handoffSource(job, resume), handoffScope: { version: 2, sessionId: freshId, owner: scope.owner ?? null } } }))
       await ctx.sessions.flush(fresh.session)
+      releaseHandoffGate()
       carry.push(...job.carry.splice(0))
       await forward(job, [...carry, ...held], agent.id, agent.session, freshId)
     } catch (error) {
+      releaseHandoffGate()
       job.kept = true
       try { restore(agent, [...carry, ...job.carry.splice(0)]) } catch {}
       throw error
@@ -4902,5 +4917,5 @@ export function install(rt) {
     return await startSwitch(agent, { manual: true })
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfThread, historyEntry, partLines, noteText, readHandoffNote, earlierPage, chatPage, agentPage, taskPage, interruptedApprovalOf, readPartHandoffReview, directReplyNoticeOf, displayItems, applySteps, publicStreamTurn, noteUserReport, refreshUserReportIndex, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, readSessionPageFast, externalizeSegmentNote, readSegmentNote: resolveSegmentNote, isSwitchingPart: id => switches.has(id), newPart, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values() })
+  Object.assign(rt, { clock, partsOf, partsOfThread, historyEntry, partLines, noteText, readHandoffNote, earlierPage, chatPage, agentPage, taskPage, interruptedApprovalOf, readPartHandoffReview, directReplyNoticeOf, displayItems, applySteps, publicStreamTurn, noteUserReport, refreshUserReportIndex, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, readSessionPageFast, externalizeSegmentNote, readSegmentNote: resolveSegmentNote, isSwitchingPart: id => switches.has(id), waitOpeningHandoff: id => openingHandoffs.get(id), newPart, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values() })
 }

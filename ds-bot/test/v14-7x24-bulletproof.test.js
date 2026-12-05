@@ -2666,3 +2666,66 @@ test('v18.7 Gate #25 (Cross-backend resilience audit): ZCode ECONNRESET/reader-d
     rmSync(mcpTmp, { recursive: true, force: true })
   }
 })
+
+test('v18.8 Gate #26 (Late-handoff EarlierParts dislocation fix + host opening-handoff gate): gates concurrent peer delivery behind waitOpeningHandoff and locks EarlierParts strictly to Turn 1', async () => {
+  const { fileURLToPath } = await import('node:url')
+  const { install: installDelivery } = await import('../src/host/delivery.js')
+
+  // 1. Verify parts.js & cells.js & user-message.js source contracts
+  const partsSrc = readFileSync(fileURLToPath(new URL('../src/host/parts.js', import.meta.url)), 'utf8')
+  const cellsSrc = readFileSync(fileURLToPath(new URL('../src/client/cells.js', import.meta.url)), 'utf8')
+  const umSrc = readFileSync(fileURLToPath(new URL('../src/client/user-message.js', import.meta.url)), 'utf8')
+  assert.ok(partsSrc.includes('openingHandoffs') && partsSrc.includes('waitOpeningHandoff'), 'parts.js must expose waitOpeningHandoff gate')
+  assert.ok(cellsSrc.includes('export function hasEarlierParts') && cellsSrc.includes('export function isFirstSessionTurn'), 'cells.js must export first-turn EarlierParts guards')
+  assert.ok(umSrc.includes('isFirstSessionTurn') && umSrc.includes('hasEarlierParts'), 'user-message.js must prepend EarlierParts on Turn 1 direct user messages')
+
+  // 2. Host waitOpeningHandoff gate ordering proof in delivery.js
+  const orderLog = []
+  let releaseGate
+  const gatePromise = new Promise((resolve) => { releaseGate = resolve })
+  const fakeState = {
+    bots: {
+      b1: { id: 'b1', name: 'OpsBot1', sessionId: 'sess-fresh-new' },
+      b2: { id: 'b2', name: 'OpsBot5', sessionId: 'sess-m5' },
+    },
+    rooms: {},
+    works: {},
+    exchanges: [],
+    prefs: {},
+  }
+  const fakeAgent = {
+    id: 'sess-fresh-new',
+    session: { id: 'sess-fresh-new', deriveMessages: () => [] },
+    inbox: { nextStep: [], nextTurn: [] },
+    followup: () => { orderLog.push('delivery-followup') },
+  }
+  const rtStub = {
+    state: fakeState,
+    ctx: { sessionController: { resolveAgent: async () => ({ agent: fakeAgent }) }, sessions: { flush: async () => {} }, on: () => () => {} },
+    hideBotUnusedTools: () => {},
+    botOf: id => fakeState.bots[id],
+    roomOf: id => fakeState.rooms[id],
+    chatOf: id => fakeState.bots[id]?.sessionId,
+    chatOwners: new Map([['sess-fresh-new', 'b1'], ['sess-m5', 'b2']]),
+    groupOwners: new Map(),
+    live: new Map(),
+    ledger: { importer: () => {}, records: () => [], append: () => {}, written: async () => {} },
+    waitOpeningHandoff: (sid) => (sid === 'sess-fresh-new' ? gatePromise : undefined),
+    ensureCapabilities: async () => { orderLog.push('ensureCapabilities') },
+    resolveAgent: async () => fakeAgent,
+    isMain: () => false,
+    warn: () => {},
+    info: () => {},
+    save: async () => {},
+    noteFailure: () => {},
+  }
+  installDelivery(rtStub)
+  const pendingDeliver = rtStub.deliver({ fromId: 'b2', toId: 'b1', role: 'reply', text: 'peer receipt', recordExchange: false })
+  await new Promise(r => setTimeout(r, 20))
+  assert.deepEqual(orderLog, [], 'Delivery MUST wait behind waitOpeningHandoff before touching ensureCapabilities or followup')
+  orderLog.push('handoff-flushed')
+  releaseGate()
+  await pendingDeliver
+  assert.equal(orderLog[0], 'handoff-flushed')
+  assert.equal(orderLog[1], 'ensureCapabilities')
+})

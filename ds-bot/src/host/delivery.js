@@ -274,6 +274,8 @@ export function install(rt) {
       rt.ledger.append(book, { id: exchangeId, from: fromId, to: toId, role, text, time: Date.now(), ...(parentExchangeId ? { parentExchangeId } : {}), ...(images.length ? { images, imageSessionId: targetSessionId } : {}), ...(length !== undefined ? { length, files } : {}), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}), ...(roomId ? { roomId } : {}) })
       await rt.ledger.written(book)
     }
+    const openingHandoff = rt.waitOpeningHandoff?.(targetSessionId)
+    if (openingHandoff) await openingHandoff
     await rt.ensureCapabilities(targetSessionId)
     const agent = await resolveAgent(targetSessionId)
     const routingCorrection = retried && retryReason === 'peer-routing'

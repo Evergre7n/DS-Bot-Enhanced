@@ -33022,12 +33022,18 @@ function HostContent({ data, prepared, shown, folded, control, loadImage, render
     referenceLabels.length > 0 ? (0, import_react34.createElement)("div", { className: "bt-urefs" }, t("Referenced {labels}", { labels: referenceLabels.join(t(", ")) })) : null
   );
 }
-function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageImages, openFile, openSkill, loadImage, renderFactorySlot }) {
+function UserMessageCell({ node, sessionId, useRoster, useSessions, actions, renderMessageImages, openFile, openSkill, loadImage, renderFactorySlot }) {
   const roster = useRoster((value) => value);
+  const order = typeof useSessions === "function" ? useSessions((list) => {
+    const outline = list?.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list?.byId?.[sessionId]?.projectionValues?.turnOutline;
+    return Array.isArray(outline) ? outline.map((entry) => entry.turn).join(",") : "";
+  }) : "";
   const data = node.data ?? {};
+  const turn = node.location?.turn?.turn ?? data.turn;
   const prepared = projects ? void 0 : hostContent(data.content, data);
   const text = prepared?.text ?? contentParts(data.content).text;
   const steering = node.kind === "steering";
+  const prependEarlier = !steering && node.kind === "user" && isFirstSessionTurn(order, turn) && hasEarlierParts(roster, sessionId);
   const sentAt = Number.isFinite(data.time) ? messageClock(data.time) : void 0;
   const via = viaOf2(data.source) ?? roster.imVia?.[sessionId]?.[data.seq];
   const { shown, folded, control } = useFold(text, { markdown: false });
@@ -33051,7 +33057,7 @@ function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageIma
   };
   if (data.source?.kind === "dsbot-continuation") return (0, import_react34.createElement)(CellEmpty);
   const fold = { data, text, shown, folded, control, onClick: tapTools };
-  return (0, import_react34.createElement)(
+  const bubble = (0, import_react34.createElement)(
     "div",
     { ref: row, className: "bt-umsg", "data-steering": steering || void 0 },
     (0, import_react34.createElement)(
@@ -33062,6 +33068,7 @@ function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageIma
     ),
     text === "" ? null : (0, import_react34.createElement)("div", { className: "bt-utools", "data-open": toolsOpen || void 0 }, (0, import_react34.createElement)(CopyButton, { text }))
   );
+  return prependEarlier ? (0, import_react34.createElement)(import_react34.Fragment, null, (0, import_react34.createElement)(EarlierParts, { sessionId, roster, actions }), bubble) : bubble;
 }
 var USER_MESSAGE_CSS = `
 .bt-umsg{display:flex;flex-direction:row-reverse;align-items:center;justify-content:flex-start;gap:4px}
@@ -34544,6 +34551,24 @@ function EarlierUser({ row, actions }) {
     row.via ? (0, import_react35.createElement)("div", { className: "bt-utime" }, (0, import_react35.createElement)(ViaTag, { via: row.via }), Number.isFinite(row.time) ? messageClock(row.time) : null) : null
   );
 }
+function hasEarlierParts(roster, sessionId) {
+  if (!roster || typeof sessionId !== "string" || sessionId === "") return false;
+  const room2 = roster.roomsById?.[sessionId];
+  const owner = roster.byId?.[sessionId] ?? (room2 === void 0 ? void 0 : { parts: room2.ownParts, sessionId: room2.sessionId });
+  const parts = owner?.parts;
+  if (!Array.isArray(parts) || parts.length === 0) return false;
+  const idx = parts.indexOf(sessionId);
+  return idx === -1 || idx > 0;
+}
+function isFirstSessionTurn(order, turn) {
+  const num2 = Number(turn);
+  if (!Number.isFinite(num2)) return false;
+  if (typeof order === "string" && order.length > 0) {
+    const first = Number(order.split(",")[0]);
+    if (Number.isFinite(first)) return num2 === first;
+  }
+  return num2 === 1;
+}
 function EarlierParts({ sessionId, roster, actions }) {
   const [view, setView] = (0, import_react35.useState)({ pages: [], cursor: void 0, loading: true, failed: false, startedAt: null });
   const top = (0, import_react35.useRef)(null);
@@ -35031,8 +35056,12 @@ function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, us
     const first = openingTurn(state[sessionId], order, hiddenTurns);
     return first?.turn === turn && unseenSince(visit, first.start) ? clockLabel(first.start) : "";
   });
+  const firstTurn = isFirstSessionTurn(order, turn);
+  const isHandoffTrigger = source.kind === "bot" && source.handoff === true;
+  const prependEarlier = firstTurn && !isHandoffTrigger && hasEarlierParts(roster, sessionId);
   const body = triggerBody();
-  return unreadOpening ? (0, import_react35.createElement)(import_react35.Fragment, null, (0, import_react35.createElement)("div", { className: "bt-open-new" }, (0, import_react35.createElement)(NewDivider), (0, import_react35.createElement)("div", { className: "bt-time-sep", role: "separator" }, unreadOpening)), body) : body ?? (0, import_react35.createElement)(CellEmpty);
+  const content = unreadOpening ? (0, import_react35.createElement)(import_react35.Fragment, null, (0, import_react35.createElement)("div", { className: "bt-open-new" }, (0, import_react35.createElement)(NewDivider), (0, import_react35.createElement)("div", { className: "bt-time-sep", role: "separator" }, unreadOpening)), body) : body ?? (0, import_react35.createElement)(CellEmpty);
+  return prependEarlier ? (0, import_react35.createElement)(import_react35.Fragment, null, (0, import_react35.createElement)(EarlierParts, { sessionId, roster, actions }), content) : content;
   function triggerBody() {
     if (source.kind === "dsbot-continuation") {
       if (ownBotChat) return null;
@@ -35040,7 +35069,7 @@ function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, us
       return (0, import_react35.createElement)(PatrolDetails, { ...patrolDetail(data, steps, tools, inputs, roster, sessionId, turn, actions), sessionId, roster, actions, streaming: steps.some((step) => step.status === "running") });
     }
     if (source.kind === "bot") {
-      if (source.handoff === true) return (0, import_react35.createElement)(EarlierParts, { sessionId, roster, actions });
+      if (source.handoff === true) return firstTurn ? (0, import_react35.createElement)(EarlierParts, { sessionId, roster, actions }) : null;
       if (source.role === "kickoff" || source.role === "room" || source.role === "goal" || source.role === "task-handoff" || source.role === "handback") return null;
       if (source.role === "secret" || deferred) return null;
       if (source.role === "update") return (0, import_react35.createElement)("div", { className: "bt-event" }, t("Profile updated"));

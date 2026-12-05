@@ -1496,10 +1496,32 @@ function EarlierUser({ row, actions }) {
     row.via ? h('div', { className: 'bt-utime' }, h(ViaTag, { via: row.via }), Number.isFinite(row.time) ? messageClock(row.time) : null) : null)
 }
 
+// 判断当前分段是否存在更早的历史分段（当前主段不在 parts[] 且 parts.length > 0，或本身位于 parts[] 中 idx > 0）
+export function hasEarlierParts(roster, sessionId) {
+  if (!roster || typeof sessionId !== 'string' || sessionId === '') return false
+  const room = roster.roomsById?.[sessionId]
+  const owner = roster.byId?.[sessionId] ?? (room === undefined ? undefined : { parts: room.ownParts, sessionId: room.sessionId })
+  const parts = owner?.parts
+  if (!Array.isArray(parts) || parts.length === 0) return false
+  const idx = parts.indexOf(sessionId)
+  return idx === -1 || idx > 0
+}
+
+// 仅在当前分段的首轮（turnOutline 首项，缺省时退回 turn === 1）允许挂载 <EarlierParts>，严禁迟到交接包在中间轮次插队
+export function isFirstSessionTurn(order, turn) {
+  const num = Number(turn)
+  if (!Number.isFinite(num)) return false
+  if (typeof order === 'string' && order.length > 0) {
+    const first = Number(order.split(',')[0])
+    if (Number.isFinite(first)) return num === first
+  }
+  return num === 1
+}
+
 // The earlier parts of a Bot's own chat, above its current part as one conversation.
 // Pages load from the host as the user scrolls up; a thin line marks where each
 // part begins, the last one where the current part begins.
-function EarlierParts({ sessionId, roster, actions }) {
+export function EarlierParts({ sessionId, roster, actions }) {
   const [view, setView] = useState({ pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
   const top = useRef(null)
   const busy = useRef(false)
@@ -1938,10 +1960,16 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
     const first = openingTurn(state[sessionId], order, hiddenTurns)
     return first?.turn === turn && unseenSince(visit, first.start) ? clockLabel(first.start) : ''
   })
+  const firstTurn = isFirstSessionTurn(order, turn)
+  const isHandoffTrigger = source.kind === 'bot' && source.handoff === true
+  const prependEarlier = firstTurn && !isHandoffTrigger && hasEarlierParts(roster, sessionId)
   const body = triggerBody()
-  return unreadOpening
+  const content = unreadOpening
     ? h(Fragment, null, h('div', { className: 'bt-open-new' }, h(NewDivider), h('div', { className: 'bt-time-sep', role: 'separator' }, unreadOpening)), body)
     : (body ?? h(CellEmpty))
+  return prependEarlier
+    ? h(Fragment, null, h(EarlierParts, { sessionId, roster, actions }), content)
+    : content
 
   function triggerBody() {
     if (source.kind === 'dsbot-continuation') {
@@ -1950,8 +1978,8 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
       return h(PatrolDetails, { ...patrolDetail(data, steps, tools, inputs, roster, sessionId, turn, actions), sessionId, roster, actions, streaming: steps.some(step => step.status === 'running') })
     }
     if (source.kind === 'bot') {
-      // A part opens with its handoff package, so the earlier parts go right above it.
-      if (source.handoff === true) return h(EarlierParts, { sessionId, roster, actions })
+      // 仅在首轮交接包位置渲染历史分段；迟到落入 turn > firstTurn 的交接包静默忽略，防止把旧分段插到新对话中间
+      if (source.handoff === true) return firstTurn ? h(EarlierParts, { sessionId, roster, actions }) : null
       // Group turns belong to the group chat; the member's own chat stays one-to-one.
       // Background task handoff notices and computer handback notices are model-only context.
       if (source.role === 'kickoff' || source.role === 'room' || source.role === 'goal' || source.role === 'task-handoff' || source.role === 'handback') return null

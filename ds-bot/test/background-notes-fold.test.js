@@ -610,3 +610,126 @@ test('v18.6: syncOwnChatStepFolds collapses orphan .bt-time-sep between coalesce
   assert.ok(stylesSrc.includes('.bt-time-sep:not([data-step-coalesced-hidden])'))
   assert.ok(stylesSrc.includes('[data-chat-group-key]:has([data-step-coalesced-hidden]):not(:has('))
 })
+
+test('v18.8 #9 (Late-handoff EarlierParts dislocation fix): locks EarlierParts strictly to Turn 1 across TriggerCell and UserMessageCell and suppresses late turn>1 handoffs', async () => {
+  const { cells, renderIn } = await loadCellsEnv()
+  const { hasEarlierParts, isFirstSessionTurn, EarlierParts, TriggerCell } = cells
+
+  const userMsgBundle = await build({
+    entryPoints: [fileURLToPath(new URL('../src/client/user-message.js', import.meta.url))],
+    bundle: true,
+    format: 'cjs',
+    platform: 'node',
+    write: false,
+    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+  })
+  const reactStub = {
+    Fragment: 'fragment',
+    createContext: (initial) => ({ value: initial, Provider: ({ children }) => children }),
+    useContext: c => c.value,
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useState: init => [typeof init === 'function' ? init() : init, () => {}],
+    useRef: init => ({ current: init }),
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useCallback: fn => fn,
+    useMemo: fn => fn(),
+    memo: c => c,
+  }
+  const umMod = { exports: {} }
+  runInNewContext(userMsgBundle.outputFiles[0].text, {
+    module: umMod,
+    exports: umMod.exports,
+    require: (id) => {
+      if (id === 'react') return reactStub
+      if (id === 'react-dom') return { createPortal: x => x }
+      if (id === '@deepseek-ai/dsh-client-ui-primitives') return {}
+      throw new Error(`Unexpected require: ${id}`)
+    },
+    console,
+    window: { addEventListener() {}, removeEventListener() {} },
+    document: {},
+    setTimeout,
+    clearTimeout,
+    navigator: {},
+    Element: class {},
+  })
+  const { UserMessageCell } = umMod.exports
+
+  const roster = {
+    byId: {
+      'sess-cur': { id: 'opsbot1', name: 'OpsBot1', sessionId: 'sess-cur', parts: ['sess-p1', 'sess-p2'] },
+      'sess-fresh': { id: 'newbot', name: 'NewBot', sessionId: 'sess-fresh', parts: [] },
+      'sess-p1': { id: 'opsbot1', name: 'OpsBot1', sessionId: 'sess-cur', parts: ['sess-p1', 'sess-p2'] },
+      'sess-p2': { id: 'opsbot1', name: 'OpsBot1', sessionId: 'sess-cur', parts: ['sess-p1', 'sess-p2'] },
+    },
+    roomsById: {
+      'room-cur': { id: 'room-1', sessionId: 'room-cur', ownParts: ['room-p1'] },
+    },
+    exchangeTurns: {},
+    bots: [],
+  }
+
+  assert.equal(hasEarlierParts(roster, 'sess-cur'), true)
+  assert.equal(hasEarlierParts(roster, 'sess-fresh'), false)
+  assert.equal(hasEarlierParts(roster, 'sess-p1'), false)
+  assert.equal(hasEarlierParts(roster, 'sess-p2'), true)
+  assert.equal(hasEarlierParts(roster, 'room-cur'), true)
+
+  assert.equal(isFirstSessionTurn('1,2,3,4,5,6,7', 1), true)
+  assert.equal(isFirstSessionTurn('1,2,3,4,5,6,7', 6), false)
+  assert.equal(isFirstSessionTurn('3,4,5', 3), true)
+  assert.equal(isFirstSessionTurn('3,4,5', 4), false)
+  assert.equal(isFirstSessionTurn('', 1), true)
+  assert.equal(isFirstSessionTurn('', 2), false)
+
+  const containsEarlierParts = (vnode) => {
+    if (!vnode || typeof vnode !== 'object') return false
+    if (vnode.type === EarlierParts || vnode.type?.name === 'EarlierParts') return true
+    if (Array.isArray(vnode.children)) return vnode.children.some(containsEarlierParts)
+    if (Array.isArray(vnode.props?.children)) return vnode.props.children.some(containsEarlierParts)
+    return containsEarlierParts(vnode.props?.children)
+  }
+  const makeUseSessions = outlineTurns => sel => sel({
+    projectionsBySession: {
+      'sess-cur': { values: { turnOutline: outlineTurns.map(t => ({ turn: t })) } },
+    },
+    byId: {},
+  })
+  const triggerProps = (turn, source, outlineTurns = [1, 2, 3, 4, 5, 6, 7]) => ({
+    node: { key: `t-${turn}`, location: { turn: { turn } }, data: { seq: turn * 10, turn, source, content: [{ type: 'text', text: '[Handoff]' }] } },
+    sessionId: 'sess-cur',
+    useRoster: sel => sel(roster),
+    useSessions: makeUseSessions(outlineTurns),
+    useTurnClock: sel => sel({}),
+    useUi: sel => sel({ visits: {} }),
+    useTurnSteps: () => [],
+    useTurnTools: () => [],
+    actions: { noteTurnPeer: () => {}, openExchange: () => {}, earlier: async () => ({ items: [] }) },
+  })
+
+  // Exact OpsBot1 session-9eae7e16 repro: late Turn 6 handoff MUST NOT mount EarlierParts mid-chat!
+  const lateTree = renderIn('late-handoff-t6', () => TriggerCell(triggerProps(6, { kind: 'bot', role: 'handoff', handoff: true }))).tree
+  assert.equal(containsEarlierParts(lateTree), false, 'Late turn>1 handoff must NEVER insert EarlierParts mid-transcript')
+
+  // Normal Turn 1 handoff mounts EarlierParts once
+  const normalTree = renderIn('normal-handoff-t1', () => TriggerCell(triggerProps(1, { kind: 'bot', role: 'handoff', handoff: true }, [1, 2]))).tree
+  assert.equal(containsEarlierParts(normalTree), true, 'Normal Turn 1 handoff must mount EarlierParts')
+
+  // Turn 1 non-handoff peer receipt when earlier segments exist prepends EarlierParts at Turn 1!
+  const peerT1Tree = renderIn('peer-t1', () => TriggerCell(triggerProps(1, { kind: 'bot', role: 'reply', senderSessionId: 'opsbot5', senderName: 'OpsBot5' }))).tree
+  assert.equal(containsEarlierParts(peerT1Tree), true, 'Turn 1 non-handoff trigger must prepend EarlierParts when earlier segments exist')
+
+  // Direct human UserMessageCell: Turn 1 user mounts EarlierParts; Turn 2 user & steering do NOT!
+  const umProps = (turn, kind = 'user') => ({
+    node: { kind, location: { turn: { turn } }, data: { seq: turn * 10, turn, time: Date.now(), content: [{ type: 'text', text: 'hello' }] } },
+    sessionId: 'sess-cur',
+    useRoster: sel => sel(roster),
+    useSessions: makeUseSessions([1, 2]),
+    actions: { earlier: async () => ({ items: [] }) },
+    renderFactorySlot: () => ({ type: 'span', props: {}, children: ['hello'] }),
+  })
+  assert.equal(containsEarlierParts(UserMessageCell(umProps(1, 'user'))), true, 'Turn 1 direct user message must prepend EarlierParts')
+  assert.equal(containsEarlierParts(UserMessageCell(umProps(2, 'user'))), false, 'Turn 2 user message must NOT mount EarlierParts')
+  assert.equal(containsEarlierParts(UserMessageCell(umProps(1, 'steering'))), false, 'Steering message must NOT mount EarlierParts')
+})

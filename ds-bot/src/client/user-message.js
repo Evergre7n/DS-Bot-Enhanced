@@ -1,9 +1,11 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
 import * as ui from './dsh-primitives.js'
 import { imPlatform } from '../shared/im-platforms.js'
 import { mentionSpans } from '../shared/mentions.js'
 import { BotMark } from './mark.js'
 import { CellEmpty } from './cell-empty.js'
+import { EarlierParts, hasEarlierParts, isFirstSessionTurn } from './cells.js'
 import { CheckIcon, CopyIcon } from './icons.js'
 import { dateLocale, t } from './i18n.js'
 import { noHover } from './motion.js'
@@ -190,12 +192,20 @@ function HostContent({ data, prepared, shown, folded, control, loadImage, render
 }
 
 // A sent message, or one that joined a running turn ("steering").
-export function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageImages, openFile, openSkill, loadImage, renderFactorySlot }) {
+export function UserMessageCell({ node, sessionId, useRoster, useSessions, actions, renderMessageImages, openFile, openSkill, loadImage, renderFactorySlot }) {
   const roster = useRoster(value => value)
+  const order = typeof useSessions === 'function'
+    ? useSessions((list) => {
+      const outline = list?.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list?.byId?.[sessionId]?.projectionValues?.turnOutline
+      return Array.isArray(outline) ? outline.map(entry => entry.turn).join(',') : ''
+    })
+    : ''
   const data = node.data ?? {}
+  const turn = node.location?.turn?.turn ?? data.turn
   const prepared = projects ? undefined : hostContent(data.content, data)
   const text = prepared?.text ?? contentParts(data.content).text
   const steering = node.kind === 'steering'
+  const prependEarlier = !steering && node.kind === 'user' && isFirstSessionTurn(order, turn) && hasEarlierParts(roster, sessionId)
   const sentAt = Number.isFinite(data.time) ? messageClock(data.time) : undefined
   const via = viaOf(data.source) ?? roster.imVia?.[sessionId]?.[data.seq]
   const { shown, folded, control } = useFold(text, { markdown: false })
@@ -215,13 +225,16 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
   }
   if (data.source?.kind === 'dsbot-continuation') return h(CellEmpty)
   const fold = { data, text, shown, folded, control, onClick: tapTools }
-  return h('div', { ref: row, className: 'bt-umsg', 'data-steering': steering || undefined },
+  const bubble = h('div', { ref: row, className: 'bt-umsg', 'data-steering': steering || undefined },
     h('div', { className: 'bt-ustack' },
       prepared === undefined
         ? h(ProjectedContent, { ...fold, roster, sessionId, actions, renderMessageImages, openFile, openSkill })
         : h(HostContent, { ...fold, prepared, loadImage, renderFactorySlot }),
       (sentAt || via) ? h('div', { className: 'bt-utime', title: clockLabel(data.time) }, ...(via ? [h(ViaTag, { key: 'via', via })] : []), sentAt) : null),
     text === '' ? null : h('div', { className: 'bt-utools', 'data-open': toolsOpen || undefined }, h(CopyButton, { text })))
+  return prependEarlier
+    ? h(Fragment, null, h(EarlierParts, { sessionId, roster, actions }), bubble)
+    : bubble
 }
 
 export const USER_MESSAGE_CSS = `
