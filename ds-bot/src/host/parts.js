@@ -750,7 +750,15 @@ export function install(rt) {
       }
     }
     const info = await ctx.llm.resolveModelInfo(route.provider, route.model)
-    return linesFor({ window: info.context?.contextWindow, reserve: route.maxTokens ?? info.defaultMaxTokens, checkRatio: config.checkRatio, checkTokens: config.checkTokens })
+    const declaredWindow = info.context?.contextWindow
+    // v18.13：直连 API 模型已在 profile/provider 显式声明真实窗口（如 1M / 1,048,576）时，解除默认 380K 软检顶棚。
+    return linesFor({
+      window: declaredWindow,
+      reserve: route.maxTokens ?? info.defaultMaxTokens,
+      checkRatio: config.checkRatio,
+      checkTokens: config.checkTokens,
+      customWindow: Number.isInteger(declaredWindow) && declaredWindow > 0,
+    })
   }
 
   // The backend's own entry points leave Bot Sessions alone, earlier parts and group

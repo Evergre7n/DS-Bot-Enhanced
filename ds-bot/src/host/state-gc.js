@@ -129,12 +129,20 @@ export function sweepStateGarbage(rt, now = Date.now()) {
     }
   }
 
-  // 1. Prune settled localAgents.peerFinality
+  // 1. Prune settled localAgents.peerFinality & orphaned settling records from closed historical segments
   const pf = state.localAgents?.peerFinality
   if (pf && typeof pf === 'object') {
     const entries = Object.entries(pf)
     const settled = []
     for (const [k, v] of entries) {
+      const recSid = v?.record?.sessionId ?? v?.sessionId
+      // 已切段归档的历史旧分段上的终态死账永不可能再结算，直接清理以消除每次重启的 NATIVE_PEER_FINALITY_HELD 刷屏。
+      if (typeof recSid === 'string' && recSid !== '' && !activeSessions.has(recSid)) {
+        delete pf[k]
+        stats.prunedPeerFinality += 1
+        changed = true
+        continue
+      }
       if (v?.state === 'settled') {
         const at = v.updatedAt ?? v.settledAt ?? v.at ?? 0
         if (at > 0 && now - at > SIX_HOURS_MS) {

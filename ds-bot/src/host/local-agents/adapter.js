@@ -5,7 +5,9 @@
 // adapter turns each request into a prompt for the CLI session the Session is
 // mapped to, and the CLI's output back into stream chunks.
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { existsSync, realpathSync } from 'node:fs'
 import { readFile, stat, realpath } from 'node:fs/promises'
+import { join, sep } from 'node:path'
 import { LlmAdapter, LlmError, offloadedImageText, resolveImageAttachmentAccess, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import * as hostPrompt from '../prompt.js'
@@ -38,6 +40,23 @@ import {
   nativePermissionUnresolved,
   nativePermissionFailureText,
 } from './native-permission-result.js'
+
+// 独立工作区自带 .codex-home/config.toml 时，自动为其起独立 Codex 进程与 CODEX_HOME，
+// 确保对外隔离席位不会继承宿主全局 ~/.codex 的个人记忆、MCP 与桌面插件。
+export function isolatedCodexHomeFor(cwd) {
+  if (typeof cwd !== 'string' || cwd.trim() === '') return undefined
+  const candidate = join(cwd, '.codex-home')
+  if (!existsSync(join(candidate, 'config.toml'))) return undefined
+  try {
+    const realCwd = realpathSync.native(cwd)
+    const realHome = realpathSync.native(candidate)
+    const norm = value => (process.platform === 'win32' ? value.toLowerCase() : value)
+    if (!norm(realHome).startsWith(norm(realCwd) + sep)) return undefined
+    return realHome
+  } catch {
+    return undefined
+  }
+}
 
 export const DEFAULT_CONTEXT_WINDOW = 200_000
 const windowKey = (route, model) => `${route}\u0000${model}`
@@ -530,8 +549,13 @@ export class LocalAgentAdapter extends LlmAdapter {
     const route = live?.route ?? record?.route
     const model = live?.model ?? record?.model
     const override = this.deps.rt?.customContextWindowOf?.({ sessionId: id, provider: route, model })
-    const desktopWin = route ? readDesktopContextWindow({ route, spec: live?.spec ?? engineOf(route, this.deps.customAgents()), model })?.contextWindow : undefined
-    const effectiveSize = override ?? context?.size ?? desktopWin
+    const specForCtx = live?.spec ?? (route ? engineOf(route, this.deps.customAgents()) : undefined)
+    const desktopWin = route ? readDesktopContextWindow({ route, spec: specForCtx, model })?.contextWindow : undefined
+    const isMiniMaxCtx = specForCtx?.nativeMiniMax === true || route === 'local-minimax-code'
+    const reportedSize = isMiniMaxCtx && desktopWin !== undefined && context?.size !== undefined && context.size < desktopWin
+      ? desktopWin
+      : context?.size
+    const effectiveSize = override ?? reportedSize ?? desktopWin
     if (context === undefined && compactions === 0 && override === undefined && desktopWin === undefined) return undefined
     return {
       ...(context?.stale === true || context?.used === undefined ? {} : { used: context.used }),
@@ -932,6 +956,17 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
     const engine = this.engine(route)
     const effectiveRecord = routeSwitched ? undefined : record
+    const isMiniMaxRoute = spec.nativeMiniMax === true || route === 'local-minimax-code'
+    const miniMaxDesktopTier = isMiniMaxRoute ? readDesktopContextWindow({ route, spec, model: options.model }) : undefined
+    const frozenSmallerWindow = Boolean(
+      isMiniMaxRoute
+      && effectiveRecord?.cliSessionId
+      && Number.isInteger(effectiveRecord?.context?.size)
+      && Number.isInteger(miniMaxDesktopTier?.contextWindow)
+      && effectiveRecord.context.size < miniMaxDesktopTier.contextWindow
+      && effectiveRecord.startUncertain !== true
+      && Object.keys(effectiveRecord.nativeOutbox ?? {}).length === 0,
+    )
     const priorAgyAccountId = spec.nativeAntigravity === true ? effectiveRecord?.agyAccountId : undefined
     const agyAccountSwitched = Boolean(
       spec.nativeAntigravity === true && currentAgyAccountId && priorAgyAccountId && priorAgyAccountId !== currentAgyAccountId,
@@ -945,24 +980,30 @@ export class LocalAgentAdapter extends LlmAdapter {
       && savedAgyForCurrent.handedId === effectiveRecord?.handedId
       && savedAgyForCurrent.model === options.model,
     )
-    const effectiveCliSessionId = agyAccountSwitched
-      ? (canReuseSavedAgySession ? savedAgyForCurrent.cliSessionId : undefined)
-      : effectiveRecord?.cliSessionId
-    const effectiveHanded = agyAccountSwitched
-      ? (canReuseSavedAgySession ? savedAgyForCurrent.handedId : undefined)
-      : effectiveRecord?.handedId
-    const effectivePromptHash = agyAccountSwitched
-      ? (canReuseSavedAgySession ? savedAgyForCurrent.promptHash : undefined)
-      : effectiveRecord?.promptHash
+    const effectiveCliSessionId = frozenSmallerWindow
+      ? undefined
+      : agyAccountSwitched
+        ? (canReuseSavedAgySession ? savedAgyForCurrent.cliSessionId : undefined)
+        : effectiveRecord?.cliSessionId
+    const effectiveHanded = frozenSmallerWindow
+      ? undefined
+      : agyAccountSwitched
+        ? (canReuseSavedAgySession ? savedAgyForCurrent.handedId : undefined)
+        : effectiveRecord?.handedId
+    const effectivePromptHash = frozenSmallerWindow
+      ? undefined
+      : agyAccountSwitched
+        ? (canReuseSavedAgySession ? savedAgyForCurrent.promptHash : undefined)
+        : effectiveRecord?.promptHash
     const effectiveNativeConfig = spec.nativeAntigravity === true
       ? (agyAccountSwitched
         ? (canReuseSavedAgySession ? savedAgyForCurrent.nativeConfig : undefined)
         : (effectiveRecord?.model === options.model ? effectiveRecord?.nativeConfig : undefined))
       : undefined
-    // 单段会话跨引擎无缝桥接：当同一 DSH sessionId 切换了底层引擎（API→CLI 或 CLI-A→CLI-B）且尚未建新原生线程时，
+    // 单段会话跨引擎无缝桥接：当同一 DSH sessionId 切换了底层引擎（API→CLI 或 CLI-A→CLI-B）或升级了被冻结的 MiniMax 旧窗口且尚未建新原生线程时，
     // 保留最近 24 条（48KB）上下文历史注入新引擎首轮，绝不拆段归档。
     const hasPriorSessionHistory = (options.messages ?? []).filter(message => message.role === 'user' || message.role === 'assistant').length > 1
-    const engineBridged = effectiveCliSessionId === undefined && (routeSwitched || (hasPriorSessionHistory && !aside && (audience === 'human' || audience === 'public')))
+    const engineBridged = effectiveCliSessionId === undefined && (routeSwitched || frozenSmallerWindow || (hasPriorSessionHistory && !aside && (audience === 'human' || audience === 'public')))
     live = {
       sessionId, contextKey, route, spec, engine, dead: false,
       schedulerAudience: audience,
@@ -997,7 +1038,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       cwd: effectiveRecord?.cwd,
       model: options.model,
       preset: desiredPreset,
-      context: effectiveRecord?.context,
+      context: frozenSmallerWindow ? undefined : effectiveRecord?.context,
       compactions: effectiveRecord?.compactions ?? 0,
       mute: false,
       ...(spec.nativeAntigravity === true ? {
@@ -1488,6 +1529,18 @@ export class LocalAgentAdapter extends LlmAdapter {
         })
         if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
           await prevEngine.close?.().catch(() => {})
+        }
+      } else {
+        const isolatedHome = isolatedCodexHomeFor(cwd)
+        if (isolatedHome) {
+          const prevEngine = live.engine
+          live.isolatedCodexHome = isolatedHome
+          live.engine = this.deps.spawnEngine(live.spec.kind, live.route, {
+            ...live.spec, env: { ...live.spec.env, CODEX_HOME: isolatedHome },
+          })
+          if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
+            await prevEngine.close?.().catch(() => {})
+          }
         }
       }
       live.checkedProjectBinding = true
@@ -2570,6 +2623,18 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
           await prevEngine.close?.().catch(() => {})
         }
+      } else {
+        const isolatedHome = isolatedCodexHomeFor(cwd)
+        if (isolatedHome) {
+          const prevEngine = live.engine
+          live.isolatedCodexHome = isolatedHome
+          live.engine = this.deps.spawnEngine(live.spec.kind, live.route, {
+            ...live.spec, env: { ...live.spec.env, CODEX_HOME: isolatedHome },
+          })
+          if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
+            await prevEngine.close?.().catch(() => {})
+          }
+        }
       }
       live.checkedProjectBinding = true
     }
@@ -3613,6 +3678,18 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
           await prevEngine.close?.().catch(() => {})
         }
+      } else {
+        const isolatedHome = isolatedCodexHomeFor(cwd)
+        if (isolatedHome) {
+          const prevEngine = live.engine
+          live.isolatedCodexHome = isolatedHome
+          live.engine = this.deps.spawnEngine(live.spec.kind, live.route, {
+            ...live.spec, env: { ...live.spec.env, CODEX_HOME: isolatedHome },
+          })
+          if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
+            await prevEngine.close?.().catch(() => {})
+          }
+        }
       }
       live.checkedProjectBinding = true
     }
@@ -3792,12 +3869,17 @@ export class LocalAgentAdapter extends LlmAdapter {
     const spec = route === undefined ? undefined : engineOf(route, this.deps.customAgents())
     if (spec === undefined) throw new LlmError('this conversation has no local agent', 'LOCAL_AGENT_MISSING')
     const isolated = spec.kind === 'codex'
-    const engine = isolated ? this.deps.spawnEngine(spec.kind, route, spec) : this.engine(route)
+    const botCwd = isolated ? await this.deps.cwdFor?.(sessionId).catch(() => undefined) : undefined
+    const isolatedCodexHome = isolated ? isolatedCodexHomeFor(botCwd) : undefined
+    const effectiveSpec = isolatedCodexHome
+      ? { ...spec, env: { ...spec.env, CODEX_HOME: isolatedCodexHome } }
+      : spec
+    const engine = isolated ? this.deps.spawnEngine(effectiveSpec.kind, route, effectiveSpec) : this.engine(route)
     const request = { controller: new AbortController(), done: Promise.withResolvers(), engine, isolated }
     this.sideRequests.add(request)
     signal = AbortSignal.any([request.controller.signal, ...(signal === undefined ? [] : [signal])])
     const sideId = `dsbot-side-${randomUUID()}`
-    const cwd = spec.nativeAntigravity === true ? (this.sideProbeCwd ??= this.deps.probeCwd()) : this.deps.probeCwd()
+    const cwd = isolatedCodexHome ? botCwd : (spec.nativeAntigravity === true ? (this.sideProbeCwd ??= this.deps.probeCwd()) : this.deps.probeCwd())
     let session
     try {
       signal.throwIfAborted()

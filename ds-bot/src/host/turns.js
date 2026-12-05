@@ -2004,8 +2004,12 @@ export function install(rt) {
         entry.retrying = retry && !peerReceiptQuiet
         // 隐式同事终回执只在本物理回合真实落终态后结算；正文收据本身不放行。
         if (watched && nativePeerReply) void rt.finalizeNativePeerReply(session, event, nativePeerReply.id, { retry: retry && !peerReceiptQuiet }).catch(() => {})
-        const normalizedReceiptReply = texts.join('\n').trim().replace(/^[`*\s]+|[`*\s.。!！]+$/gu, '')
-        const isPassReply = /^\[PASS\]$/i.test(normalizedReceiptReply)
+        const rawReceiptReply = texts.join('\n').trim()
+        const normalizedReceiptReply = rawReceiptReply.replace(/^[`*\s]+|[`*\s.。!！]+$/gu, '')
+        // v18.13：除裸 [PASS] 外，若模型在简短内部台账确认后以独立尾行 [PASS] 明确签收，也视为合法静默放行，避免误判 PEER_REPLY_UNROUTED 并触发无效重试。
+        const lastReceiptLine = rawReceiptReply.split(/\r?\n/).map(line => line.trim()).filter(Boolean).at(-1) ?? ''
+        const normalizedLastLine = lastReceiptLine.replace(/^[`*\s]+|[`*\s.。!！]+$/gu, '')
+        const isPassReply = /^\[PASS\]$/i.test(normalizedReceiptReply) || /^\[PASS\]$/i.test(normalizedLastLine)
         const peerReplyUnrouted = peerReceiptQuiet && !isCanceledDirectReceipt(info) && reason?.kind === 'completed'
           && !peerReceiptEscalated && !peerReceiptRouted && (!isPassReply || peerReceiptSendUnresolved)
         // 每个真实回合至多处理一次终结；重复 turn/end 不能重投校正。

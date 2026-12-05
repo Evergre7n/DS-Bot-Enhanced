@@ -273,17 +273,78 @@ export function reviewEntries(home, team, budget = REVIEW_MEMORY_MAX, about = ''
 // take the whole answer down — it is set aside and said, and the well-formed ones
 // are saved. Anything else is no answer: the review says so and moves on — the
 // same lines are not read again.
-export function parseReview(text) {
-  const start = text.indexOf('{')
-  const end = text.lastIndexOf('}')
-  if (start === -1 || end <= start) return undefined
-  let value
-  try {
-    value = JSON.parse(text.slice(start, end + 1))
-  } catch {
-    return undefined
+function extractBalancedJsonObjects(source) {
+  const results = []
+  let depth = 0
+  let inString = false
+  let escaped = false
+  let start = -1
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i]
+    if (inString) {
+      if (escaped) { escaped = false; continue }
+      if (ch === '\\') { escaped = true; continue }
+      if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') { inString = true; continue }
+    if (ch === '{') {
+      if (depth === 0) start = i
+      depth += 1
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1
+      if (depth === 0 && start >= 0) {
+        results.push(source.slice(start, i + 1))
+        start = -1
+      }
+    }
   }
-  if (value === null || typeof value !== 'object' || !Array.isArray(value.changes)) return undefined
+  return results
+}
+
+function tryParseReviewObject(raw) {
+  try {
+    const value = JSON.parse(raw)
+    if (value !== null && typeof value === 'object' && Array.isArray(value.changes)) return value
+  } catch {}
+  return undefined
+}
+
+export function parseReview(text) {
+  const str = String(text ?? '')
+  let value
+  // 1) 优先尝试 fenced JSON 代码块，规避模型在前后附加含大括号说明文字时的整段切片污染。
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(str)
+  if (fenced) value = tryParseReviewObject(fenced[1].trim())
+  // 2) 兼容原始首尾大括号切片。
+  if (value === undefined) {
+    const start = str.indexOf('{')
+    const end = str.lastIndexOf('}')
+    if (start !== -1 && end > start) value = tryParseReviewObject(str.slice(start, end + 1))
+  }
+  // 3) 若首尾切片因前后附加说明失败，按平衡括号提取独立的 JSON 对象。
+  if (value === undefined) {
+    for (const candidate of extractBalancedJsonObjects(str)) {
+      value = tryParseReviewObject(candidate)
+      if (value !== undefined) break
+    }
+  }
+  // 4) 若输出在 changes 数组中途被截断，抢救已完整闭合的条目，避免整批记忆评审白跑。
+  if (value === undefined) {
+    const arrMatch = /"changes"\s*:\s*\[/i.exec(str)
+    if (arrMatch) {
+      const tail = str.slice(arrMatch.index + arrMatch[0].length)
+      const salvaged = []
+      for (const objStr of extractBalancedJsonObjects(tail)) {
+        try {
+          const item = JSON.parse(objStr)
+          if (item !== null && typeof item === 'object' && typeof item.op === 'string') salvaged.push(item)
+        } catch {}
+      }
+      if (salvaged.length > 0) value = { changes: salvaged }
+    }
+  }
+  if (value === undefined) return undefined
   const changes = []
   const leftOut = []
   for (const change of value.changes) (wellFormed(change) ? changes : leftOut).push(change)

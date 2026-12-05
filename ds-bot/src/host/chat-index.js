@@ -741,8 +741,16 @@ export function install(rt) {
       }
     }
     try { db.exec('PRAGMA optimize') } catch {}
-    try { db.exec('PRAGMA wal_checkpoint(PASSIVE)') } catch {}
-    return { size, prunedRows, checkpointed: true }
+    // v18.13：当 -wal 文件超过 32 MB 时优先执行 TRUNCATE 回写截断（防止 WAL 膨胀数百 MB），被读锁占用时平滑回退 PASSIVE。
+    const walBytes = await stat(`${indexPath}-wal`).then(info => info.size, () => 0)
+    if (walBytes > 32_000_000) {
+      try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)') } catch {
+        try { db.exec('PRAGMA wal_checkpoint(PASSIVE)') } catch {}
+      }
+    } else {
+      try { db.exec('PRAGMA wal_checkpoint(PASSIVE)') } catch {}
+    }
+    return { size, prunedRows, walBytes, checkpointed: true }
   }
 
   // Fast incremental tail reader for Bidirectional Soul Sync (Private DM -> Group):

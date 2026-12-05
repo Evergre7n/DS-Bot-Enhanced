@@ -3411,3 +3411,132 @@ test('v18.12 Gate #29 (Desktop harness context-tier auto-reader + single-session
   assert.ok(partsSrc.includes('MAX_PART_ZSTD_BYTES = 40_000_000'), 'Physical soft fuse must be raised to 40 MB')
   assert.ok(!partsSrc.includes('switchBeforeStep(agent, payload, { engine: true })'), 'pre-step must never force part splits on engine switch')
 })
+
+test('v18.13 Gate #30 (Platform-wide silent-mismatch fixes: isolated .codex-home detection, Direct API 380K cap lift, MiniMax frozen-window self-heal, nativeMiniMax thought_level, closed-segment peerFinality GC, parseReview salvage & WAL truncate)', async () => {
+  const { mkdirSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const { LocalAgentAdapter, isolatedCodexHomeFor } = await import('../src/host/local-agents/adapter.js')
+  const { isMiniMaxTransientBusyError } = await import('../src/host/local-agents/acp.js')
+  const { clearDesktopContextWindowCache } = await import('../src/host/local-agents/desktop-context-window.js')
+  const { parseReview } = await import('../src/host/memory-entries.js')
+  const { sweepStateGarbage } = await import('../src/host/state-gc.js')
+
+  // 1. Isolated .codex-home detection for physically isolated workspaces
+  const tmp30 = mkdtempSync(join(tmpdir(), 'dsb-gate30-'))
+  try {
+    const isoWs = join(tmp30, 'isolated-seat')
+    const plainWs = join(tmp30, 'plain-seat')
+    mkdirSync(join(isoWs, '.codex-home'), { recursive: true })
+    mkdirSync(plainWs, { recursive: true })
+    writeFileSync(join(isoWs, '.codex-home', 'config.toml'), 'sandbox_mode = "read-only"\n[features]\nmemories = false\n', 'utf8')
+    const detected = isolatedCodexHomeFor(isoWs)
+    assert.ok(detected && detected.toLowerCase().endsWith('.codex-home'), 'Workspace with .codex-home/config.toml must resolve to isolated CODEX_HOME')
+    assert.equal(isolatedCodexHomeFor(plainWs), undefined, 'Workspace without .codex-home must return undefined')
+
+    // 2. MiniMax frozen smaller-window self-heal in liveFor() & contextOf()
+    const mmDir = join(tmp30, 'minimax-desk')
+    mkdirSync(mmDir, { recursive: true })
+    writeFileSync(join(mmDir, 'config.yaml'), [
+      'provider:',
+      '  minimax:',
+      '    models:',
+      '      MiniMax-M4:',
+      '        limit:',
+      '          context: 400000',
+      'defaultModel: minimax/MiniMax-M4',
+      'defaultModelContextWindow: 1000000',
+    ].join('\n'), 'utf8')
+    const prevMmDesk = process.env.DSBOT_MINIMAX_DESKTOP_HOME
+    process.env.DSBOT_MINIMAX_DESKTOP_HOME = mmDir
+    clearDesktopContextWindowCache()
+    try {
+      const persisted30 = {
+        'sess-mm-frozen': {
+          hostSessionId: 'sess-mm-frozen',
+          route: 'local-minimax-code',
+          model: 'm:minimax:MiniMax-M4:v:thinking',
+          schedulerAudience: 'human',
+          cliSessionId: 'mvs_old_frozen_400k',
+          handedId: 'u-old-1',
+          context: { used: 120_000, size: 400_000 },
+        },
+      }
+      const adapter30 = new LocalAgentAdapter({
+        rt: { state: { localAgents: { sessions: persisted30 } } },
+        customAgents: () => [],
+        spawnEngine: () => ({ close: async () => {}, forget: () => {} }),
+        record: k => persisted30[k],
+        saveRecord: (k, v) => { persisted30[k] = v },
+        presetFor: () => 'danger-full-access',
+        cwdFor: async () => tmp30,
+        probeCwd: () => tmp30,
+        toolsFor: () => [],
+      })
+      assert.equal(adapter30.contextOf('sess-mm-frozen')?.size, 1_000_000, 'contextOf must surface upgraded desktop 1M window instead of stale 400K')
+      const healed = await adapter30.liveFor({
+        sessionId: 'sess-mm-frozen',
+        provider: 'local-minimax-code',
+        model: 'm:minimax:MiniMax-M4:v:thinking',
+        schedulerAudience: 'human',
+        messages: [
+          { id: 'u-old-1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'before' }] },
+          { id: 'a-old-1', role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+          { id: 'u-new-2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'after 1m' }] },
+        ],
+      })
+      assert.equal(healed.cliSessionId, undefined, 'Frozen 400K MiniMax cliSessionId must be dropped so a fresh 1M native session opens')
+      assert.equal(healed.engineBridged, true, 'Unfreezing a 400K MiniMax session must arm engineBridged history handoff')
+    } finally {
+      if (prevMmDesk === undefined) delete process.env.DSBOT_MINIMAX_DESKTOP_HOME
+      else process.env.DSBOT_MINIMAX_DESKTOP_HOME = prevMmDesk
+      clearDesktopContextWindowCache()
+    }
+  } finally {
+    rmSync(tmp30, { recursive: true, force: true })
+  }
+
+  // 3. Direct API 380K cap lift in parts.js + nativeMiniMax effort in acp.js + WAL TRUNCATE in chat-index.js + [PASS] tail in turns.js
+  const partsSrc30 = readFileSync(fileURLToPath(new URL('../src/host/parts.js', import.meta.url)), 'utf8')
+  assert.ok(partsSrc30.includes('customWindow: Number.isInteger(declaredWindow) && declaredWindow > 0'), 'Direct API declared contextWindow must lift the 380K cap')
+  const acpSrc30 = readFileSync(fileURLToPath(new URL('../src/host/local-agents/acp.js', import.meta.url)), 'utf8')
+  assert.ok(acpSrc30.includes('else if (this.engine.nativeMiniMax && effort !== undefined)'), 'acp.js must forward UI thought_level natively for MiniMax')
+  const ciSrc30 = readFileSync(fileURLToPath(new URL('../src/host/chat-index.js', import.meta.url)), 'utf8')
+  assert.ok(ciSrc30.includes('PRAGMA wal_checkpoint(TRUNCATE)'), 'chat-index maintenance must TRUNCATE oversized >32MB WAL files')
+  const turnsSrc30 = readFileSync(fileURLToPath(new URL('../src/host/turns.js', import.meta.url)), 'utf8')
+  assert.ok(turnsSrc30.includes('normalizedLastLine'), 'turns.js must accept trailing standalone [PASS] sign-off line')
+
+  // 4. state-gc prunes stuck settling peerFinality entries on closed historical segments while keeping active sessions
+  const gcState = {
+    bots: { b1: { id: 'b1', name: 'Bot1', sessionId: 'sess-active-1', segments: [{ sessionId: 'sess-closed-old' }] } },
+    rooms: {},
+    localAgents: {
+      peerFinality: {
+        dead1: { state: 'settling', record: { sessionId: 'sess-closed-old' } },
+        live1: { state: 'settling', record: { sessionId: 'sess-active-1' } },
+      },
+      sessions: {},
+    },
+    works: {},
+    requests: {},
+  }
+  const gcRes = sweepStateGarbage({ state: gcState }, Date.now())
+  assert.equal(gcRes.stats.prunedPeerFinality, 1)
+  assert.equal(gcState.localAgents.peerFinality.dead1, undefined, 'Stuck settling peerFinality on closed old segment must be pruned')
+  assert.ok(gcState.localAgents.peerFinality.live1, 'Active-session settling peerFinality must be preserved')
+
+  // 5. parseReview handles prose with extra braces and salvages completed entries from truncated output
+  const wrapped = '整理结果如下（参考 {old}）：\n```json\n{"changes":[{"op":"add","text":"记住新规则"}]}\n```\n备注 {ok}'
+  assert.equal(parseReview(wrapped)?.changes.length, 1)
+  assert.equal(parseReview(wrapped)?.changes[0].text, '记住新规则')
+  const truncated = '{"changes":[{"op":"edit","entry":1,"text":"完整条目一"},{"op":"add","text":"半截条目被截断'
+  const salvaged = parseReview(truncated)
+  assert.equal(salvaged?.changes.length, 1, 'Truncated memory review JSON must salvage already-completed valid changes')
+  assert.equal(salvaged?.changes[0].entry, 1)
+
+  // 6. MiniMax managed OAuth refresh race is retried cleanly at zero progress
+  assert.equal(
+    isMiniMaxTransientBusyError({ message: 'Internal error: MiniMax Code Runtime failed: LocalModelResolver: managed OAuth bearer is not synced for provider "minimax".' }),
+    true,
+    'Managed OAuth refresh sync race must trigger zero-progress transient retry',
+  )
+})
