@@ -2189,10 +2189,17 @@ test('v18.6 Gate #23 (MiniMax Code transient disconnect/500 auto-recovery): retr
   // 1. Classification positive & negative matrix
   assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: terminated')), true)
   assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: Internal server error. Please retry your request. (500)')), true)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: {"type":"error","error":{"type":"api_error","message":"unknown error, 715 (1000)"}}')), true)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}')), true)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: request timeout (1001)')), true)
   assert.equal(isRetriableMiniMaxTransportError(new Error('MiniMax Code Runtime failed: fetch failed')), true)
   assert.equal(isRetriableMiniMaxTransportError(new Error('socket hang up')), true)
   assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)')), false)
   assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: Content review blocked the request.')), false)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: {"type":"error","error":{"type":"invalid_request_error","message":"bad param"}}')), false)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: {"type":"error","error":{"type":"authentication_error","message":"invalid key (1004)"}}')), false)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: insufficient balance (1008)')), false)
+  assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: output blocked (1027)')), false)
   assert.equal(isRetriableMiniMaxTransportError(new Error('Internal error: MiniMax Code Runtime failed: invalid access token')), false)
   assert.equal(isRetriableMiniMaxTransportError(new Error('Unauthorized 401')), false)
 
@@ -2297,6 +2304,19 @@ test('v18.6 Gate #23 (MiniMax Code transient disconnect/500 auto-recovery): retr
     await engine.prompt(session, [{ type: 'text', text: 'Ping' }])
     assert.equal(sentPrompts.length, 3, 'Initial attempt + 2 backoff retries = 3 total attempts')
     assert.equal(events.at(-1)?.type, 'error')
+  }
+
+  // 7. v18.9: JSON api_error unknown error, 715 (1000) -> auto-recovers cleanly
+  {
+    const { engine, session, sentPrompts, events } = makeMockMiniMaxHarness(async (attempt) => {
+      if (attempt === 1) {
+        throw new Error('Internal error: MiniMax Code Runtime failed: {"type":"error","error":{"type":"api_error","message":"unknown error, 715 (1000)"}}')
+      }
+      return { stopReason: 'end_turn' }
+    })
+    await engine.prompt(session, [{ type: 'text', text: 'Continue dispatch' }])
+    assert.equal(sentPrompts.length, 2, 'MiniMax JSON api_error 715 (1000) must auto-retry')
+    assert.equal(events.at(-1)?.type, 'done')
   }
 })
 
