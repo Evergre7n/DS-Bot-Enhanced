@@ -9,6 +9,7 @@ import { serviceOf } from './services.js'
 import { ownChatSessions } from './threads.js'
 import { cursorSelection } from './local-agents/acp.js'
 import { engineOf as localAgentEngine } from './local-agents/engines.js'
+import { isValidContextWindow, parseContextWindow } from '../shared/context-window.js'
 
 const CATALOG_TTL_MS = 60_000
 const ROUTE_WAIT_MS = 30_000
@@ -1042,6 +1043,79 @@ export function install(rt) {
     if (bot !== undefined) await applyModel(bot, { force: true })
   }
 
+  const CONTEXT_WINDOW_WRAP = Symbol.for('ds-bot/context-window-wrap')
+  const ownEntry = (table, key) => (table != null && typeof key === 'string' && key !== '' && Object.hasOwn(table, key) ? table[key] : undefined)
+
+  // 统一解析自定义上下文窗口覆盖值，优先级：席位级 > 单模型级 (provider/model) > 接入通道级 (provider/CLI) > 自定义 ACP 代理默认。
+  function customContextWindowOf({ sessionId, botId, provider, model } = {}) {
+    const resolvedBotId = botId ?? (sessionId !== undefined ? rt.selfOf?.(sessionId) : undefined)
+    const bot = resolvedBotId !== undefined ? rt.botOf?.(resolvedBotId) : undefined
+    if (isValidContextWindow(bot?.contextWindow)) return bot.contextWindow
+    const overrides = state.prefs?.contextWindows
+    if (typeof provider === 'string' && provider !== '' && typeof model === 'string' && model !== '') {
+      const perModel = ownEntry(overrides, `${provider}/${model}`)
+      if (isValidContextWindow(perModel)) return perModel
+    }
+    if (typeof provider === 'string' && provider !== '') {
+      const perProvider = ownEntry(overrides, provider)
+      if (isValidContextWindow(perProvider)) return perProvider
+      const customSpec = localAgentEngine(provider, state.localAgents?.custom ?? [])
+      if (isValidContextWindow(customSpec?.contextWindow)) return customSpec.contextWindow
+    }
+    return undefined
+  }
+
+  // 统一写入或清除 state.prefs.contextWindows 中的通道级 / 模型级自定义上下文窗口。
+  async function setContextWindowOverride(key, rawValue, { save = true } = {}) {
+    const cleanKey = typeof key === 'string' ? key.trim() : ''
+    if (cleanKey === '') throw Object.assign(new Error('Target route or model is required'), { code: 'bot/invalid' })
+    const parsed = parseContextWindow(rawValue)
+    state.prefs ??= {}
+    if (parsed === undefined) {
+      if (state.prefs.contextWindows && Object.hasOwn(state.prefs.contextWindows, cleanKey)) {
+        delete state.prefs.contextWindows[cleanKey]
+        if (Object.keys(state.prefs.contextWindows).length === 0) delete state.prefs.contextWindows
+      }
+    } else {
+      state.prefs.contextWindows ??= {}
+      state.prefs.contextWindows[cleanKey] = parsed
+    }
+    dropCatalog()
+    if (save) await rt.save({ required: true })
+    return parsed
+  }
+
+  // 在不修改 DSH 内核的前提下，统一拦截 llm.resolveModelInfo / resolveModelInfoFor，
+  // 使 DSH 状态栏 contextPressure、切模型压缩阈值与宿主各模块读到一致的自定义窗口值。
+  const applyContextWindowOverride = (provider, model, info) => {
+    if (!info || typeof info !== 'object') return info
+    const override = customContextWindowOf({ provider, model })
+    if (override === undefined) return info
+    return { ...info, context: { ...(info.context ?? {}), contextWindow: override } }
+  }
+  const initialLlm = serviceOf(ctx, 'llm')
+  if (initialLlm && initialLlm[CONTEXT_WINDOW_WRAP] === undefined) {
+    const origResolveFor = typeof initialLlm.resolveModelInfoFor === 'function' ? initialLlm.resolveModelInfoFor.bind(initialLlm) : undefined
+    const origResolve = typeof initialLlm.resolveModelInfo === 'function' ? initialLlm.resolveModelInfo.bind(initialLlm) : undefined
+    initialLlm[CONTEXT_WINDOW_WRAP] = { origResolveFor, origResolve }
+    if (origResolveFor) {
+      initialLlm.resolveModelInfoFor = async function wrappedResolveModelInfoFor(registration, model, signal, requestedReasoningEffort) {
+        const info = await origResolveFor(registration, model, signal, requestedReasoningEffort)
+        return applyContextWindowOverride(registration?.provider?.id ?? info?.provider, model, info)
+      }
+    } else if (origResolve) {
+      initialLlm.resolveModelInfo = async function wrappedResolveModelInfo(provider, model, signal) {
+        const info = await origResolve(provider, model, signal)
+        return applyContextWindowOverride(provider, model, info)
+      }
+    }
+    ctx.effect?.(() => () => {
+      if (initialLlm[CONTEXT_WINDOW_WRAP]?.origResolveFor) initialLlm.resolveModelInfoFor = initialLlm[CONTEXT_WINDOW_WRAP].origResolveFor
+      if (initialLlm[CONTEXT_WINDOW_WRAP]?.origResolve) initialLlm.resolveModelInfo = initialLlm[CONTEXT_WINDOW_WRAP].origResolve
+      delete initialLlm[CONTEXT_WINDOW_WRAP]
+    }, 'ds-bot: context window resolveModelInfo override')
+  }
+
   const lifetime = new AbortController()
   ctx.effect?.(() => () => { closing = true; lifetime.abort() }, 'ds-bot: auxiliary llm retry')
   const assembleLlm = options => assembleLlmStream(ctx, options, { signal: lifetime.signal, backoff: rt.config?.llmRetryBackoff })
@@ -1052,6 +1126,6 @@ export function install(rt) {
     catalog, invalidateLocalModelCapabilities, cachedCatalog: () => answerable(catalogCache.value), cachedDefault: () => pickDefault(catalogCache.value),
     defaultRef, defaultModel, defaultBotModel, defaultEffort, isUsable, resolveModel, desiredModel, reasoningOf, resolveEffort, desiredEffort,
     selectSessionModel, applyModel, selectRoomSession, syncRoomSessions, waitForModel, syncModels, routeRefused, dropCatalog, assembleLlm,
-    insistSavedHydrogenExtra,
+    insistSavedHydrogenExtra, customContextWindowOf, setContextWindowOverride,
   })
 }

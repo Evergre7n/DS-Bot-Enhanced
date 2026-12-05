@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Roster: creating, changing, and deleting Bots and group chats, the Main Bot role, and
 // the first Main Bot of a new team.
 import { openSessions } from './threads.js'
@@ -6,6 +7,7 @@ import { mkdir } from 'node:fs/promises'
 import { MAX_AVATAR_IMAGE, ROOM_MAX_MEMBERS, ROOM_MODES, ROOM_NAME_MAX, ROOM_NOTICE_MAX, ROOM_TODO_MAX, ROOM_TODO_TEXT_MAX, SECTION_COLORS, SECTION_NAME_MAX } from './constants.js'
 import { currentColor, isColor, normalize, unquote, splitRef } from './text.js'
 import { nameProblem } from '../shared/mentions.js'
+import { parseContextWindow } from '../shared/context-window.js'
 
 const BROWSER_GRANT_KINDS = new Set(['post', 'upload', 'download', 'delete', '*'])
 const HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$/
@@ -240,8 +242,9 @@ export function install(rt) {
     }
   }
 
-  async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, workDir, copyOf, pickModel = false, section, sectionId, permission }) {
+  async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, contextWindow, workDir, copyOf, pickModel = false, section, sectionId, permission }) {
     const cleanAvatarValue = cleanAvatar(avatar)
+    const parsedContextWindow = parseContextWindow(contextWindow)
     // The model is fixed at creation, so a later change of the DSH default leaves it alone.
     const modelRef = model ? await rt.resolveModel(model) : pickModel ? undefined : await rt.defaultBotModel()
     // A thinking level needs a model to resolve against; with none it would be dropped
@@ -271,6 +274,7 @@ export function install(rt) {
         ...(cleanAvatarValue ? { avatar: cleanAvatarValue } : {}),
         ...(modelRef ? { model: modelRef } : {}),
         ...(effortId ? { effort: effortId } : {}),
+        ...(parsedContextWindow !== undefined ? { contextWindow: parsedContextWindow } : {}),
         ...(preset !== undefined ? { permission: preset } : {}),
         ...(dir ? { workDir: dir } : {}),
         ...(resolvedSecId ? { sectionId: resolvedSecId } : {}),
@@ -420,6 +424,7 @@ export function install(rt) {
       avatar: bot.avatar,
       model: served ? bot.model : undefined,
       effort: served ? (bot.effort ?? null) : undefined,
+      contextWindow: bot.contextWindow,
       workDir,
       sectionId: bot.sectionId,
       copyOf: bot.id,
@@ -525,6 +530,9 @@ export function install(rt) {
     } else if (resetIncompatibleEffort) {
       fields.effort = undefined
       modelChanged = true
+    }
+    if (patch.contextWindow !== undefined) {
+      fields.contextWindow = parseContextWindow(patch.contextWindow)
     }
     if (browserGrants !== undefined) fields.browserGrants = browserGrants ?? undefined
     if (flag !== undefined) fields.private = flag || undefined

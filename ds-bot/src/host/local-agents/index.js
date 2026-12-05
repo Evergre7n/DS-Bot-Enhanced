@@ -22,6 +22,7 @@ import { AgyAccountManager } from './agy-accounts.js'
 import { CodexEngine } from './codex.js'
 import { ClaudeEngine } from './claude.js'
 import { ENGINES, customRoute, engineOf as engineOfRoute, isLocalAgentRoute, signInFor, validateCustom } from './engines.js'
+import { isValidContextWindow, parseContextWindow } from '../../shared/context-window.js'
 import { cleanEnv, findEngineExecutable, findExecutable, probeSignIn, probeVersion, refreshSearchDirs } from './discover.js'
 import { installNativePeerFinality } from './peer-finality.js'
 import { installNativePeerCancellation } from './peer-cancellation.js'
@@ -591,6 +592,8 @@ export function install(rt) {
   const detected = () => [...found.values()].filter(entry => registeredRoutes.has(entry.route)).map((entry) => {
     const agyStatus = entry.route === 'local-antigravity' ? agyAccounts.statusView() : undefined
     const signedIn = agyStatus?.supported ? (agyStatus.signedIn ?? entry.signedIn ?? null) : (entry.signedIn ?? null)
+    const customWin = rt.customContextWindowOf?.({ provider: entry.route })
+    const reportedWin = adapter?.reportedWindowFor?.(entry.route)
     return {
       route: entry.route,
       name: entry.name,
@@ -598,10 +601,24 @@ export function install(rt) {
       version: entry.version ?? null,
       signIn: entry.signIn,
       signedIn,
+      contextWindow: customWin ?? null,
+      detectedContextWindow: reportedWin ?? null,
       ...(agyStatus?.supported ? { agyAccounts: agyStatus } : {}),
     }
   })
-  const customView = () => store().custom.map(agent => ({ ...agent, route: customRoute(agent.id), available: registeredRoutes.has(customRoute(agent.id)) }))
+  const customView = () => store().custom.map((agent) => {
+    const route = customRoute(agent.id)
+    const customWin = isValidContextWindow(agent.contextWindow)
+      ? agent.contextWindow
+      : rt.customContextWindowOf?.({ provider: route })
+    return {
+      ...agent,
+      route,
+      available: registeredRoutes.has(route),
+      contextWindow: customWin ?? null,
+      detectedContextWindow: adapter?.reportedWindowFor?.(route) ?? null,
+    }
+  })
 
   let registrationWrites = Promise.resolve()
   function writeRegistration(change) {
@@ -676,11 +693,37 @@ export function install(rt) {
         applyRoutes()
         return { ...entry, route: customRoute(entry.id) }
       })
+      case 'local-agent-context-window': return writeRegistration(async () => {
+        const route = String(body?.route ?? '').trim()
+        if (!isLocalAgentRoute(route)) throw Object.assign(new Error(`Unknown local agent ${route}`), { code: 'bot/invalid' })
+        const parsed = parseContextWindow(body?.contextWindow)
+        const registered = store().custom
+        const customEntry = registered.find(agent => customRoute(agent.id) === route)
+        if (customEntry !== undefined) {
+          const updated = { ...customEntry }
+          if (parsed === undefined) delete updated.contextWindow
+          else updated.contextWindow = parsed
+          const next = registered.map(agent => (agent === customEntry ? updated : agent))
+          await commitCustomRegistration(registered, next)
+          await rt.setContextWindowOverride?.(route, null, { save: false })
+          await rt.save()
+        } else {
+          await rt.setContextWindowOverride?.(route, parsed)
+        }
+        adapter.codexContexts?.clear?.()
+        rt.dropCatalog?.()
+        return freshList()
+      })
       case 'local-agent-update': return writeRegistration(async () => {
         const registered = store().custom
         const entry = registered.find(agent => agent.id === body.id)
         if (entry === undefined) throw new Error('Unknown agent')
-        const clean = validateCustom({ name: body.name ?? entry.name, command: body.command ?? entry.command, args: body.args ?? entry.args })
+        const clean = validateCustom({
+          name: body.name ?? entry.name,
+          command: body.command ?? entry.command,
+          args: body.args ?? entry.args,
+          contextWindow: Object.hasOwn(body, 'contextWindow') ? body.contextWindow : entry.contextWindow,
+        })
         const route = customRoute(entry.id)
         const oldArgs = entry.args ?? []
         const changed = entry.name !== clean.name || entry.command !== clean.command
@@ -690,6 +733,7 @@ export function install(rt) {
           await revokeMiniMaxQuestionReadback(rt, route)
         }
         const updated = { ...entry, ...clean }
+        if (clean.contextWindow === undefined) delete updated.contextWindow
         const next = registered.map(agent => (agent === entry ? updated : agent))
         await commitCustomRegistration(registered, next)
         adapter.dropModelCache(route)

@@ -137,6 +137,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     return driver
   }
 
+  reportedWindowFor(route) {
+    const prefix = `${route}\u0000`
+    for (const [k, value] of this.windows) {
+      if (k.startsWith(prefix) && Number.isInteger(value) && value > 0) return value
+    }
+    return undefined
+  }
+
   engineInUse(engine, except) {
     return [...this.live.values()].some(other => other.engine === engine && !other.dead)
       || [...this.sideRequests].some(request => request !== except && request.engine === engine)
@@ -271,9 +279,10 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (!exact) throw new LlmError('ZCode did not confirm the exact model’s thinking-level catalogue. The original input is retained; no model prompt was submitted.', 'LOCAL_AGENT_MODEL')
       reasoning = exact.reasoning
     }
+    const overrideWindow = this.deps.rt?.customContextWindowOf?.({ provider: route, model })
     const reportedWindow = this.windows.get(windowKey(route, model))
-    let contextWindow = spec?.contextWindow ?? reportedWindow ?? DEFAULT_CONTEXT_WINDOW
-    if (route === 'local-codex-cli' && reportedWindow === undefined && spec?.contextWindow === undefined) {
+    let contextWindow = overrideWindow ?? spec?.contextWindow ?? reportedWindow ?? DEFAULT_CONTEXT_WINDOW
+    if (route === 'local-codex-cli' && overrideWindow === undefined && reportedWindow === undefined && spec?.contextWindow === undefined) {
       const cwd = this.deps.rt?.teamFolder?.()
       const cacheKey = JSON.stringify([model, cwd])
       let cachedWin = this.codexContexts.get(cacheKey)
@@ -509,13 +518,15 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   contextOf(sessionId) {
-    const { live, record } = this.resolveContextEntry(sessionId)
+    const { id, live, record } = this.resolveContextEntry(sessionId)
     const context = live?.context ?? record?.context
     const compactions = live?.compactions ?? record?.compactions ?? 0
-    if (context === undefined && compactions === 0) return undefined
+    const override = this.deps.rt?.customContextWindowOf?.({ sessionId: id, provider: live?.route ?? record?.route, model: live?.model ?? record?.model })
+    const effectiveSize = override ?? context?.size
+    if (context === undefined && compactions === 0 && override === undefined) return undefined
     return {
       ...(context?.stale === true || context?.used === undefined ? {} : { used: context.used }),
-      ...(context?.size === undefined ? {} : { size: context.size }),
+      ...(effectiveSize === undefined ? {} : { size: effectiveSize }),
       compactions,
     }
   }
@@ -1471,6 +1482,15 @@ export class LocalAgentAdapter extends LlmAdapter {
 
     let freshCli = live.cliSessionId === undefined
     let miniMaxReplacement = false
+    const codexContextWindow = live.spec.kind === 'codex'
+      ? this.deps.rt?.customContextWindowOf?.({ sessionId, provider: live.route, model: options.model })
+      : undefined
+    // 若用户在空闲期间调整了 Codex 自定义上下文窗口，则温和重开线程使 thread/resume 携带新的 model_context_window。
+    if (live.spec.kind === 'codex' && live.engineSession !== undefined && live.state === 'idle'
+      && live.appliedContextWindow !== codexContextWindow) {
+      live.engine?.forget?.(live.contextKey ?? sessionId)
+      live.engineSession = undefined
+    }
     if (live.engineSession === undefined) {
       if (live.route === 'local-cursor-cli' || live.spec.nativeMiniMax === true || live.spec.kind === 'acp') live.cursorToolNames = this.cursorToolNames(options)
       const openArgs = {
@@ -1491,6 +1511,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         } : {}),
         mode,
         ...(live.spec.kind === 'codex' ? { permission: live.nativePermission } : {}),
+        ...(live.spec.kind === 'codex' && codexContextWindow !== undefined ? { contextWindow: codexContextWindow } : {}),
         preset,
         ...(live.dshProject ? { verifyDshPermission: true } : {}),
         ...(live.route === 'local-opencode' || live.spec.nativeZcode === true || live.spec.nativeMiniMax === true ? { hostSessionId: sessionId } : {}),
@@ -1525,6 +1546,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.agyAccountSwitched = true
       }
       live.codexProject?.confirm(live.engineSession.threadId)
+      if (live.spec.kind === 'codex') live.appliedContextWindow = codexContextWindow
       live.cursorProject?.confirm(live.engineSession.acpSessionId)
       if (live.cursorProject) live.engineSession.cursorHostProject = live.cursorProject
       live.antigravityProject?.confirm(live.engineSession.acpSessionId)
@@ -2487,7 +2509,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     live.codexProject?.verify()
     live.nativePermission = { sandbox: 'read-only', approvalPolicy: 'on-request' }
-    live.engineSession = await live.engine.open(key, { cwd, mcp, resumeId: record.cliSessionId, permission: live.nativePermission, model: options.model })
+    const codexRecWindow = this.deps.rt?.customContextWindowOf?.({ sessionId: live.sessionId, provider: live.route, model: options.model })
+    live.engineSession = await live.engine.open(key, {
+      cwd, mcp, resumeId: record.cliSessionId, permission: live.nativePermission, model: options.model,
+      ...(codexRecWindow !== undefined ? { contextWindow: codexRecWindow } : {}),
+    })
     if (live.engineSession.threadId !== record.cliSessionId || live.engineSession.permission?.sandbox !== 'read-only') {
       throw new LlmError('Recovered native thread or permission changed; nothing was resumed.', 'NATIVE_RECOVERY_OWNER_CHANGED')
     }
@@ -3566,12 +3592,16 @@ export class LocalAgentAdapter extends LlmAdapter {
         : { sandbox: mode ?? 'workspace-write', approvalPolicy: mode === 'danger-full-access' ? 'never' : 'on-request' }
     }
     const priorEffort = live.effort ?? live.nativeConfig?.effort ?? this.savedBotEffort(sessionId, live.route, live.model)
+    const codexCompactWindow = live.spec.kind === 'codex'
+      ? this.deps.rt?.customContextWindowOf?.({ sessionId, provider: live.route, model: live.model })
+      : undefined
     live.engineSession = await live.engine.open(live.contextKey ?? sessionId, {
       cwd,
       mcp: undefined,
       resumeId: live.cliSessionId,
       mode,
       ...(live.spec.kind === 'codex' ? { permission: live.nativePermission } : {}),
+      ...(codexCompactWindow !== undefined ? { contextWindow: codexCompactWindow } : {}),
       preset,
       ...(live.dshProject ? { verifyDshPermission: true } : {}),
       ...(live.route === 'local-opencode' || live.spec.nativeZcode === true || live.spec.nativeMiniMax === true ? { hostSessionId: sessionId } : {}),

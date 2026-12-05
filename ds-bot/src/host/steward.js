@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // The context steward. Once a Bot's conversation passes its check line, a separate,
 // small model call reads the latest messages and decides one thing: has the work
 // reached a stopping point (move on to a fresh part), or is it still under way
@@ -22,14 +23,19 @@ const HARD_SHARE = 0.95
 const STEWARD_TOKENS = 6_000
 const STEWARD_LINE_MAX = 1_500
 
-export function linesFor({ window, reserve, checkRatio, checkTokens }) {
+export function linesFor({ window, reserve, checkRatio, checkTokens, customWindow = false }) {
   const declared = Number.isInteger(window) && window > 0 ? window : DEFAULT_WINDOW
   const room = Number.isInteger(reserve) && reserve > 0 ? reserve : 0
   const usable = Math.max(declared - room, Math.floor(declared / 2))
   const hard = Math.floor(usable * HARD_SHARE)
   const ratio = typeof checkRatio === 'number' && checkRatio > 0 && checkRatio < 1 ? checkRatio : DEFAULT_CHECK_RATIO
+  const rawCheck = Math.min(Math.floor(usable * ratio), hard)
+  // 方案 A：用户显式自定义上下文窗口时，若外部未显式限制 checkTokens，则解除默认 380K 软检顶棚，严格按自定义窗口比例触发。
+  if (customWindow === true && !(Number.isInteger(checkTokens) && checkTokens > 0)) {
+    return { window: declared, usable, hard, check: rawCheck }
+  }
   const cap = Number.isInteger(checkTokens) && checkTokens > 0 ? checkTokens : DEFAULT_CHECK_TOKENS
-  return { window: declared, usable, hard, check: Math.min(Math.floor(usable * ratio), hard, cap) }
+  return { window: declared, usable, hard, check: Math.min(rawCheck, cap) }
 }
 
 export const STEWARD_SYSTEM = [

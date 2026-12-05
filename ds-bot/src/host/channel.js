@@ -11,6 +11,7 @@ import { handoffReply, questionReply, viewReply } from './parts.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { validateViewAnswer } from 'deep-view/core'
 import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, ROUTE } from './constants.js'
+import { splitRef } from './text.js'
 
 const STAGED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
 const STAGED_MS = 30 * 60_000
@@ -418,6 +419,9 @@ export function install(rt) {
           return ok(await rt.discoverModels(body))
         case 'provider-models-save':
           return ok(await rt.saveProviderModels(body))
+        case 'provider-context-window':
+          await rt.load()
+          return ok(await rt.setProviderContextWindow(body))
         case 'provider-remove':
           return ok(await rt.removeProvider(String(body.provider ?? '')))
         case 'duplicate-bot':
@@ -469,8 +473,22 @@ export function install(rt) {
           const projections = ctx.get?.('sessionProjections')
           if (projections === undefined) return ok(null)
           const sid = rt.chatOf(bot.id)
+          const applyCustomPressure = (values) => {
+            if (!values || typeof values !== 'object') return values
+            const route = splitRef(bot.appliedModel ?? bot.model)
+            const customWin = rt.customContextWindowOf?.({ botId: bot.id, sessionId: sid, provider: route?.provider, model: route?.model })
+            if (customWin === undefined) return values
+            if (values.contextPressure && typeof values.contextPressure === 'object') {
+              return { ...values, contextPressure: { ...values.contextPressure, contextWindow: customWin } }
+            }
+            const localCtx = rt.localAgentContext?.(sid)
+            if (Number.isFinite(localCtx?.used)) {
+              return { ...values, contextPressure: { pressureTokens: localCtx.used, contextWindow: customWin } }
+            }
+            return values
+          }
           const warmAgent = ctx.get?.('agents')?.get?.(sid)
-          if (warmAgent?.session) return ok(projections.snapshot(warmAgent.session, RUN_STATS).values)
+          if (warmAgent?.session) return ok(applyCustomPressure(projections.snapshot(warmAgent.session, RUN_STATS).values))
           const projCache = ctx.get?.('sessionProjectionCache')
           const persistence = ctx.get?.('sessionPersistence')
           if (projCache?.cachedSnapshot && typeof persistence?.stat === 'function') {
@@ -478,7 +496,7 @@ export function install(rt) {
               const statRec = await persistence.stat(sid)
               if (statRec?.header) {
                 const cached = projCache.cachedSnapshot(statRec.header, RUN_STATS)
-                if (cached?.values) return ok(cached.values)
+                if (cached?.values) return ok(applyCustomPressure(cached.values))
               }
             } catch {}
           } else if (projCache?.cachedSnapshot && typeof ctx.get?.('sessionQuery')?.listSessions === 'function') {
@@ -486,12 +504,12 @@ export function install(rt) {
               const rec = (await ctx.get('sessionQuery').listSessions()).find(r => r.header?.id === sid)
               if (rec?.persisted) {
                 const cached = projCache.cachedSnapshot(rec.header, RUN_STATS)
-                if (cached?.values) return ok(cached.values)
+                if (cached?.values) return ok(applyCustomPressure(cached.values))
               }
             } catch {}
           }
           const agent = await rt.resolveAgent(sid)
-          return ok(projections.snapshot(agent.session, RUN_STATS).values)
+          return ok(applyCustomPressure(projections.snapshot(agent.session, RUN_STATS).values))
         }
         case 'usage':
           await rt.load()
@@ -531,7 +549,7 @@ export function install(rt) {
           return ok(rt.groupRelayReplies(body.sessionId, body.preview))
         case 'create-bot': {
           await rt.bootstrap()
-          const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, workDir: body.workDir, permission: body.permission, section: body.section, sectionId: body.sectionId })
+          const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, contextWindow: body.contextWindow, workDir: body.workDir, permission: body.permission, section: body.section, sectionId: body.sectionId })
           return ok(bot)
         }
         case 'update-bot':
@@ -994,6 +1012,7 @@ export function install(rt) {
         case 'local-agent-add':
         case 'local-agent-update':
         case 'local-agent-remove':
+        case 'local-agent-context-window':
         case 'local-agent-agy-save-slot':
         case 'local-agent-agy-switch-slot':
         case 'local-agent-agy-clear-slot':

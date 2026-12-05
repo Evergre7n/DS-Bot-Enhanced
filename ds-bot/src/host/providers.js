@@ -1,9 +1,11 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Model providers and their API keys, for a window that has no DSH Models page of its
 // own. DSH keeps all of it: a provider route in the settings of the adapter that serves
 // it, the route's key in DSH's credential store under the reference the route names.
 // The providers to add are the ones DSH's directory of configurable providers offers.
 
 import { serviceOf } from './services.js'
+import { isValidContextWindow, parseContextWindow } from '../shared/context-window.js'
 const PI_AI = 'llm-pi-ai'
 const ROUTE_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
 // The baseline wire protocols DSH's pi-ai adapter serves on a custom route; newer DSH
@@ -86,12 +88,15 @@ function lookupKnownModel(known, rawId) {
 
 // A model as the route stores it: what discovery told about it, under pi-ai's names,
 // with any missing capacity or modalities filled from a known catalog model of the same id.
-function modelEntry(model, known) {
+function modelEntry(model, known, fallbackContextWindow) {
   const id = typeof model === 'string' ? model.trim() : typeof model?.id === 'string' ? model.id.trim() : ''
   if (id === '') throw invalid('Every model needs an id')
   const match = lookupKnownModel(known, id)
   const whole = value => (Number.isInteger(value) && value > 0 ? value : undefined)
-  const contextWindow = whole(model?.contextWindow) ?? whole(match?.contextWindow)
+  const explicitWindow = model?.contextWindow !== undefined && model?.contextWindow !== null && model?.contextWindow !== ''
+    ? parseContextWindow(model.contextWindow)
+    : undefined
+  const contextWindow = explicitWindow ?? whole(match?.contextWindow) ?? whole(fallbackContextWindow)
   const maxTokens = whole(model?.maxTokens)
   const rawInput = Array.isArray(model?.inputModalities) && model.inputModalities.length > 0
     ? model.inputModalities
@@ -235,7 +240,25 @@ export function install(rt) {
         continue
       }
       const ref = refOf(profile)
-      const models = catalog.filter(model => model.provider === entry.provider).map(model => ({ id: model.id, ref: model.ref, name: model.name }))
+      const prefWindows = rt.state?.prefs?.contextWindows ?? {}
+      const ownWin = key => (Object.hasOwn(prefWindows, key) && isValidContextWindow(prefWindows[key]) ? prefWindows[key] : undefined)
+      const providerCustomWindow = ownWin(entry.provider)
+      const defaultContextWindow = isValidContextWindow(profile?.defaultContextWindow) ? profile.defaultContextWindow : null
+      const profileModelWindows = new Map((Array.isArray(profile?.models) ? profile.models : []).map(model => [
+        typeof model === 'string' ? model : model?.id,
+        typeof model === 'object' && model !== null && isValidContextWindow(model.contextWindow) ? model.contextWindow : undefined,
+      ]).filter(([id]) => typeof id === 'string' && id !== ''))
+      const models = catalog.filter(model => model.provider === entry.provider).map(model => {
+        const modelOverride = ownWin(`${entry.provider}/${model.id}`)
+        const savedWindow = profileModelWindows.get(model.id)
+        return {
+          id: model.id,
+          ref: model.ref,
+          name: model.name,
+          ...(modelOverride !== undefined ? { customContextWindow: modelOverride } : {}),
+          ...(modelOverride !== undefined || savedWindow !== undefined ? { contextWindow: modelOverride ?? savedWindow } : {}),
+        }
+      })
       if (ref === undefined && models.length === 0 && entry.error === undefined) continue
       const info = ref === undefined ? undefined : await found.credentials.describe(ref).catch(() => undefined)
       // A route can be refreshed when DSH's pi-ai discovery can list its endpoint and
@@ -249,7 +272,15 @@ export function install(rt) {
       const declared = (Array.isArray(profile?.models) ? profile.models : []).map(model => {
         const id = typeof model === 'string' ? model : model?.id
         if (typeof id !== 'string' || id.trim() === '') return undefined
-        return { id, ref: `${entry.provider}/${id}`, name: typeof model?.name === 'string' && model.name.trim() !== '' ? model.name : id }
+        const modelOverride = ownWin(`${entry.provider}/${id}`)
+        const savedWindow = typeof model === 'object' && model !== null && isValidContextWindow(model.contextWindow) ? model.contextWindow : undefined
+        return {
+          id,
+          ref: `${entry.provider}/${id}`,
+          name: typeof model?.name === 'string' && model.name.trim() !== '' ? model.name : id,
+          ...(modelOverride !== undefined ? { customContextWindow: modelOverride } : {}),
+          ...(modelOverride !== undefined || savedWindow !== undefined ? { contextWindow: modelOverride ?? savedWindow } : {}),
+        }
       }).filter(Boolean)
       providers.push({
         id: entry.provider,
@@ -257,6 +288,8 @@ export function install(rt) {
         models,
         declaredModels: declared,
         refreshable,
+        contextWindow: providerCustomWindow ?? null,
+        defaultContextWindow,
         key: ref === undefined ? null : { configured: info?.configured === true, writable: info?.writable !== false },
         removable: entry.settingsNs === PI_AI && profileOf(entry, map, 'user') !== undefined && profileOf(entry, map, 'base') === undefined,
         custom: entry.declared === true,
@@ -308,17 +341,23 @@ export function install(rt) {
     if (key !== undefined && info.writable === false) throw invalid(`The API key for ${provider} is set outside DS Bot and cannot be changed here`)
     // A blank key keeps a key that is already there, else the provider's own sign-in.
     const keyed = key !== undefined || info.configured === true
-    const profile = custom ? customProfile(body, known, protocolsOf(map.get(PI_AI))) : {}
+    const parsedContextWindow = parseContextWindow(body.contextWindow)
+    const profile = custom ? customProfile({ ...body, contextWindow: parsedContextWindow }, known, protocolsOf(map.get(PI_AI))) : {}
     if (keyed) profile.apiKeyEnv = ref
+    if (!custom && parsedContextWindow !== undefined) profile.defaultContextWindow = parsedContextWindow
     await settings.mutate(PI_AI, [{ op: 'set', path: entry?.settingsPath ?? ['providers', provider], value: profile }], map.get(PI_AI)?.revision)
     if (key !== undefined) await credentials.set(ref, key)
+    if (parsedContextWindow !== undefined) {
+      await rt.setContextWindowOverride?.(provider, parsedContextWindow)
+    }
     rt.dropCatalog()
     return providersView()
   }
 
   function customProfile(body, known, protocols = PROTOCOLS) {
     if (!protocols.includes(body.api)) throw invalid(`The protocol must be one of ${protocols.join(', ')}`)
-    const models = Array.isArray(body.models) ? body.models.slice(0, MAX_MODELS).map(model => modelEntry(model, known)) : []
+    const defaultContextWindow = parseContextWindow(body.contextWindow)
+    const models = Array.isArray(body.models) ? body.models.slice(0, MAX_MODELS).map(model => modelEntry(model, known, defaultContextWindow)) : []
     if (models.length === 0) throw invalid('Add at least one model')
     if (new Set(models.map(model => model.id)).size !== models.length) throw invalid('Two models have the same id')
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : ''
@@ -327,6 +366,7 @@ export function install(rt) {
       ...(name ? { displayName: name } : {}),
       api: body.api,
       baseURL: checkEndpoint(body.baseURL),
+      ...(defaultContextWindow !== undefined ? { defaultContextWindow } : {}),
       ...(compat ? { compat: { ...compat } } : {}),
       models,
     }
@@ -405,11 +445,58 @@ export function install(rt) {
       const old = current.get(id)
       const saved = typeof old === 'string' ? { id: old } : old
       const incoming = typeof model === 'string' ? { id: model } : model
-      const next = modelEntry({ ...saved, ...incoming }, known)
+      const next = modelEntry({ ...saved, ...incoming }, known, profile?.defaultContextWindow)
       return { ...saved, ...next }
     })
     if (new Set(models.map(model => model.id)).size !== models.length) throw invalid('Two models have the same id')
     await settings.mutate(PI_AI, [{ op: 'set', path: [...entry.settingsPath, 'models'], value: models }], section?.revision)
+    rt.dropCatalog()
+    return providersView()
+  }
+
+  // 为任意 API 提供商（含自定义 API、已知 API 商、DeepSeek 账号/订阅通道）或其中单个模型设置自定义上下文窗口。
+  // 统一写入 state.prefs.contextWindows，并在支持用户层写入的 llm-pi-ai 路由上同步写回 DSH 设置以联动 pi-ai 溢窗判定。
+  async function setProviderContextWindow(body) {
+    await repairing
+    const provider = String(body?.provider ?? '').trim()
+    if (provider === '') throw invalid('Choose a provider')
+    const model = typeof body?.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined
+    const parsed = parseContextWindow(body?.contextWindow)
+    const found = seams()
+    const entry = found ? entryOf(provider) : undefined
+    const listed = ctx.llm?.listProviders?.().some(item => item.id === provider) === true
+    if (entry === undefined && !listed) throw invalid(`Unknown provider ${provider}`)
+
+    const overrideKey = model ? `${provider}/${model}` : provider
+    await rt.setContextWindowOverride(overrideKey, parsed)
+
+    if (found && entry?.settingsNs === PI_AI) {
+      const map = sections(found.settings)
+      const section = map.get(PI_AI)
+      const userProfile = profileOf(entry, map, 'user')
+      if (userProfile !== undefined) {
+        if (model === undefined) {
+          const op = parsed === undefined
+            ? { op: 'unset', path: [...entry.settingsPath, 'defaultContextWindow'] }
+            : { op: 'set', path: [...entry.settingsPath, 'defaultContextWindow'], value: parsed }
+          await found.settings.mutate(PI_AI, [op], section?.revision).catch(() => {})
+        } else if (Array.isArray(userProfile.models)) {
+          let changed = false
+          const nextModels = userProfile.models.map((item) => {
+            const id = typeof item === 'string' ? item : item?.id
+            if (id !== model) return item
+            changed = true
+            const base = typeof item === 'string' ? { id: item } : { ...item }
+            if (parsed === undefined) delete base.contextWindow
+            else base.contextWindow = parsed
+            return base
+          })
+          if (changed) {
+            await found.settings.mutate(PI_AI, [{ op: 'set', path: [...entry.settingsPath, 'models'], value: nextModels }], section?.revision).catch(() => {})
+          }
+        }
+      }
+    }
     rt.dropCatalog()
     return providersView()
   }
@@ -430,9 +517,21 @@ export function install(rt) {
       const info = await credentials.describe(ref)
       if (info.configured && info.writable) await credentials.unset(ref)
     }
+    // 清理随该自定义服务商保存的自定义上下文窗口映射项
+    if (rt.state?.prefs?.contextWindows) {
+      let cleaned = false
+      for (const k of Object.keys(rt.state.prefs.contextWindows)) {
+        if (k === provider || k.startsWith(`${provider}/`)) {
+          delete rt.state.prefs.contextWindows[k]
+          cleaned = true
+        }
+      }
+      if (Object.keys(rt.state.prefs.contextWindows).length === 0) delete rt.state.prefs.contextWindows
+      if (cleaned) await rt.save?.().catch(() => {})
+    }
     rt.dropCatalog()
     return providersView()
   }
 
-  Object.assign(rt, { keyRefs, missingKeys, providersView, setProviderKey, clearProviderKey, addProvider, discoverModels, saveProviderModels, removeProvider })
+  Object.assign(rt, { keyRefs, missingKeys, providersView, setProviderKey, clearProviderKey, addProvider, discoverModels, saveProviderModels, setProviderContextWindow, removeProvider })
 }

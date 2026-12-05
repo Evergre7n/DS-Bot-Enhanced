@@ -729,6 +729,13 @@ export function install(rt) {
   async function contextLines(session) {
     const route = session.requestHeader()?.config
     if (!route?.provider || !route?.model) return undefined
+    // 方案 A：用户显式自定义了上下文窗口时，优先于 CLI 上报窗口与目录默认值，且解除 380K 软检顶棚。
+    const customWindow = rt.customContextWindowOf?.({ sessionId: session.id, provider: route.provider, model: route.model })
+    if (customWindow !== undefined) {
+      const info = localPart(session) ? undefined : await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
+      const reserve = localPart(session) ? 0 : (route.maxTokens ?? info?.defaultMaxTokens)
+      return linesFor({ window: customWindow, reserve, checkRatio: config.checkRatio, checkTokens: config.checkTokens, customWindow: true })
+    }
     // A CLI's window is the one it reports; it keeps its own room for replies.
     const reported = localPart(session) ? rt.localAgentContext?.(session.id)?.size : undefined
     if (reported !== undefined) return linesFor({ window: reported, checkRatio: config.checkRatio, checkTokens: config.checkTokens })
@@ -808,7 +815,7 @@ export function install(rt) {
           return null
         }
         const info = await ctx.llm.resolveModelInfo(header.config.provider, header.config.model, signal)
-        const window = info.context?.contextWindow
+        const window = rt.customContextWindowOf?.({ sessionId: target?.session?.id, provider: header.config.provider, model: header.config.model }) ?? info.context?.contextWindow
         const reserve = header.config.maxTokens ?? info.defaultMaxTokens ?? 0
         const matched = policy => policy.provider === header.config.provider && policy.model === header.config.model
         const override = this.config.modelPolicies.find(matched)

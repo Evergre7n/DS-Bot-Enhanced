@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // The Models page of a window that has no DSH settings of its own: the model providers
 // DSH serves, with their API keys and models, and the providers it can add. DSH keeps
 // all of it; a key only ever travels from these inputs to the host.
@@ -8,6 +9,7 @@ import { KeyIcon, MaskedInput } from './secret-card.js'
 import { Segmented, SPRING_SHAPE } from './motion.js'
 import { isLocalRoute } from './agent-routes.js'
 import { hostText, t } from './i18n.js'
+import { formatContextWindow } from '../shared/context-window.js'
 
 const PROTOCOL_NAMES = {
   'openai-completions': 'OpenAI Chat Completions',
@@ -229,7 +231,9 @@ export function ProviderRow({ provider, apply, actions, roster, revision, open, 
           : [
               provider.models.length > 0
                 ? h('div', { className: 'bt-provider-models' },
-                    shown.map(model => h('span', { key: model.ref, className: 'bt-tag', title: model.ref }, model.name)),
+                    shown.map(model => h('span', { key: model.ref, className: 'bt-tag', title: model.contextWindow ? `${model.ref} · ${formatContextWindow(model.contextWindow)}` : model.ref },
+                      model.name,
+                      model.customContextWindow ? h('span', { className: 'bt-provider-ctx-tag' }, ` · ${formatContextWindow(model.customContextWindow)}`) : null)),
                     provider.models.length > shown.length ? h('span', { className: 'bt-set-hint' }, t('and {count} more', { count: provider.models.length - shown.length })) : null)
                 : h('div', { className: 'bt-set-hint' }, t('No models')),
               refreshError ? h('div', { className: 'bt-set-hint', 'data-error': '', role: 'alert' }, refreshError) : null,
@@ -242,10 +246,12 @@ export function ProviderRow({ provider, apply, actions, roster, revision, open, 
         h('span', { className: 'bt-set-hint', 'data-error': provider.error ? '' : undefined }, hint)),
       h('span', { className: 'bt-set-control' },
         h(UsedBy, { bots: usersOf(provider, roster) }),
+        provider.contextWindow ? h('span', { className: 'bt-tag bt-provider-ctx-pill', title: t('Custom context window') }, formatContextWindow(provider.contextWindow)) : null,
         state ? h('span', { className: 'bt-provider-state', 'data-state': state[0] }, state[1]) : null)),
     open ? h('div', { className: 'bt-secret-edit' },
       provider.key?.writable ? h(KeyEditor, { provider, apply, actions }) : null,
       provider.key && !provider.key.writable ? h('div', { className: 'bt-set-hint' }, t('This key comes from outside DS Bot, such as an environment variable, and cannot be changed here.')) : null,
+      actions.setProviderContextWindow ? h(ProviderContextWindowEditor, { provider, apply, actions }) : null,
       modelsBlock,
       provider.removable ? h('div', { className: 'bt-secret-row-actions' },
         confirm
@@ -347,26 +353,112 @@ function AddProvider({ view, apply, actions, onDone }) {
     h('div', { hidden: mode !== 'custom' }, h(CustomForm, { view, apply, actions, onDone })))
 }
 
+function ProviderContextWindowEditor({ provider, apply, actions }) {
+  const initialProviderText = formatContextWindow(provider.contextWindow)
+  const [text, setText] = useState(initialProviderText)
+  const [selectedModel, setSelectedModel] = useState('')
+  const [modelText, setModelText] = useState('')
+  const [saved, setSaved] = useState(false)
+  useEffect(() => { setText(formatContextWindow(provider.contextWindow)) }, [provider.contextWindow, provider.id])
+  useEffect(() => {
+    if (!selectedModel) { setModelText(''); return }
+    const found = (provider.models ?? []).find(m => m.id === selectedModel)
+      ?? (provider.declaredModels ?? []).find(m => m.id === selectedModel)
+    setModelText(formatContextWindow(found?.customContextWindow ?? found?.contextWindow))
+  }, [selectedModel, provider.models, provider.declaredModels])
+  const saveProviderWindow = (raw) => {
+    void apply(actions.setProviderContextWindow({ provider: provider.id, contextWindow: raw === '' ? null : raw }))
+      .then((ok) => { if (ok) setSaved(true) })
+  }
+  const saveModelWindow = (raw) => {
+    if (!selectedModel) return
+    void apply(actions.setProviderContextWindow({ provider: provider.id, model: selectedModel, contextWindow: raw === '' ? null : raw }))
+      .then((ok) => { if (ok) setSaved(true) })
+  }
+  const modelOptions = (() => {
+    const seen = new Set()
+    const list = []
+    for (const m of [...(provider.models ?? []), ...(provider.declaredModels ?? [])]) {
+      if (!m?.id || seen.has(m.id)) continue
+      seen.add(m.id)
+      list.push(m)
+    }
+    return list
+  })()
+  const placeholder = provider.defaultContextWindow
+    ? t('Provider default ({size})', { size: formatContextWindow(provider.defaultContextWindow) })
+    : t('Provider default (e.g. 128K, 256K, 1M)')
+  const currentModelObj = modelOptions.find(m => m.id === selectedModel)
+  return h('div', { className: 'bt-secret-edit-block bt-provider-ctx-block' },
+    h('div', { className: 'bt-secret-edit-label' }, t('Context window')),
+    h('div', { className: 'bt-secret-inline' },
+      h('input', {
+        className: 'bt-input bt-provider-ctx-input',
+        'aria-label': t('{provider} context window', { provider: provider.name }),
+        placeholder,
+        value: text,
+        spellCheck: false,
+        autoComplete: 'off',
+        onChange: (event) => { setText(event.target.value); setSaved(false) },
+        onKeyDown: (event) => { if (event.key === 'Enter') saveProviderWindow(text.trim()) },
+      }),
+      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: text.trim() === initialProviderText, onClick: () => saveProviderWindow(text.trim()) }, t('Save')),
+      provider.contextWindow ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { setText(''); saveProviderWindow('') } }, t('Reset')) : null),
+    modelOptions.length > 0 ? h('div', { className: 'bt-secret-inline bt-provider-ctx-model-row' },
+      h('select', {
+        className: 'bt-select bt-provider-ctx-select',
+        'aria-label': t('Override one model'),
+        value: selectedModel,
+        onChange: (event) => { setSelectedModel(event.target.value); setSaved(false) },
+      },
+      h('option', { value: '' }, t('Per-model override (optional)…')),
+      modelOptions.map(m => h('option', { key: m.id, value: m.id },
+        m.customContextWindow ? `${m.id} (${formatContextWindow(m.customContextWindow)})` : m.id))),
+      selectedModel ? h('input', {
+        className: 'bt-input bt-provider-ctx-input',
+        'aria-label': t('{model} context window', { model: selectedModel }),
+        placeholder: t('Inherit provider (e.g. 200K, 1M)'),
+        value: modelText,
+        spellCheck: false,
+        autoComplete: 'off',
+        onChange: (event) => { setModelText(event.target.value); setSaved(false) },
+        onKeyDown: (event) => { if (event.key === 'Enter') saveModelWindow(modelText.trim()) },
+      }) : null,
+      selectedModel ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => saveModelWindow(modelText.trim()) }, t('Save')) : null,
+      selectedModel && currentModelObj?.customContextWindow ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { setModelText(''); saveModelWindow('') } }, t('Reset')) : null) : null,
+    saved ? h('div', { className: 'bt-set-hint bt-secret-ok', role: 'status' }, h(CheckIcon), t('Saved.')) : null)
+}
+
 function KnownForm({ view, apply, actions, onDone }) {
   const [provider, setProvider] = useState('')
   const [key, setKey] = useState('')
+  const [contextWindow, setContextWindow] = useState('')
   const options = [...view.addable].sort((a, b) => a.name.localeCompare(b.name))
   const add = () => {
     if (provider === '') return
-    void apply(actions.addProvider({ provider, key })).then((ok) => { if (ok) onDone() })
+    void apply(actions.addProvider({ provider, key, ...(contextWindow.trim() !== '' ? { contextWindow: contextWindow.trim() } : {}) })).then((ok) => { if (ok) onDone() })
   }
   return h('div', { className: 'bt-provider-form' },
     h('select', { className: 'bt-select', 'aria-label': t('Provider'), value: provider, onChange: event => setProvider(event.target.value) },
       h('option', { value: '', disabled: true }, t('Choose a provider')),
       options.map(option => h('option', { key: option.id, value: option.id }, option.name))),
     h('label', { className: 'bt-q-field bt-secret-field' }, h(KeyIcon), h(MaskedInput, { value: key, onChange: setKey, onEnter: add, label: t('API key') })),
+    h('input', {
+      className: 'bt-input',
+      'aria-label': t('Context window (optional)'),
+      placeholder: t('Default context window (optional, e.g. 128K, 256K, 1M)'),
+      value: contextWindow,
+      spellCheck: false,
+      autoComplete: 'off',
+      onChange: event => setContextWindow(event.target.value),
+    }),
     h(FormActions, { onCancel: onDone, onAdd: add, ready: provider !== '' }))
 }
 
 // Exported so the Add form's readiness and missing-field hint can be driven without a
 // whole settings page: the hint is what tells the user why Add stays disabled.
 export function CustomForm({ view, apply, actions, onDone }) {
-  const [draft, setDraft] = useState({ provider: '', name: '', baseURL: '', api: view.protocols[0], key: '', typed: '' })
+  const [draft, setDraft] = useState({ provider: '', name: '', baseURL: '', api: view.protocols[0], key: '', contextWindow: '', typed: '' })
   const [found, setFound] = useState(null)
   const [picked, setPicked] = useState([])
   const [asking, setAsking] = useState(false)
@@ -390,8 +482,16 @@ export function CustomForm({ view, apply, actions, onDone }) {
   const toggle = id => setPicked(list => (list.includes(id) ? list.filter(item => item !== id) : [...list, id]))
   const add = () => {
     if (!ready) return
-    void apply(actions.addProvider({ custom: true, provider: draft.provider.trim(), name: draft.name, baseURL: draft.baseURL, api: draft.api, key: draft.key, models }))
-      .then((ok) => { if (ok) onDone() })
+    void apply(actions.addProvider({
+      custom: true,
+      provider: draft.provider.trim(),
+      name: draft.name,
+      baseURL: draft.baseURL,
+      api: draft.api,
+      key: draft.key,
+      ...(draft.contextWindow.trim() !== '' ? { contextWindow: draft.contextWindow.trim() } : {}),
+      models,
+    })).then((ok) => { if (ok) onDone() })
   }
   const input = (field, label, placeholder) => h('input', {
     className: 'bt-input', 'aria-label': label, placeholder, value: draft[field], spellCheck: false, autoComplete: 'off', onChange: event => set(field, event.target.value),
@@ -405,6 +505,7 @@ export function CustomForm({ view, apply, actions, onDone }) {
       h('select', { className: 'bt-select', 'aria-label': t('Protocol'), value: draft.api, onChange: event => set('api', event.target.value) },
         view.protocols.map(api => h('option', { key: api, value: api }, PROTOCOL_NAMES[api] ?? api)))),
     h('label', { className: 'bt-q-field bt-secret-field' }, h(KeyIcon), h(MaskedInput, { value: draft.key, onChange: value => set('key', value), label: t('API key') })),
+    input('contextWindow', t('Context window (optional)'), t('Default context window (optional, e.g. 128K, 256K, 1M)')),
     h('div', { className: 'bt-secret-edit-block' },
       h('div', { className: 'bt-provider-models-head' },
         h('span', { className: 'bt-secret-edit-label' }, t('Models')),
@@ -454,5 +555,10 @@ export const PROVIDERS_CSS = `
 .bt-provider-found{max-height:180px;overflow-y:auto;scrollbar-width:thin;padding:3px;margin:-3px}
 .bt-provider-found code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
 .bt-provider-found .bt-secret-bot{padding:0 10px}
+.bt-provider-ctx-pill{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
+.bt-provider-ctx-tag{opacity:.72;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10.5px}
+.bt-provider-ctx-input{flex:1;min-width:130px;max-width:240px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+.bt-provider-ctx-select{flex:1;min-width:140px;max-width:230px}
+.bt-provider-ctx-model-row{margin-top:6px;flex-wrap:wrap}
 @media (prefers-reduced-motion:reduce){.bt-provider-add{animation:none}}
 `

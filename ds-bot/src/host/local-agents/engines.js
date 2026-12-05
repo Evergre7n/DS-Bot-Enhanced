@@ -1,5 +1,6 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { minimaxSpec } from './native-project-registration.js'
+import { isValidContextWindow, parseContextWindow } from '../../shared/context-window.js'
 // The engines a local agent can run on. Each entry names its route, its display
 // name, how it starts, and which driver speaks its protocol: 'acp' (Agent
 // Client Protocol over stdio), 'codex' (the Codex app-server JSON-RPC), or
@@ -128,7 +129,14 @@ export function engineOf(route, custom = []) {
   if (ENGINES[route] !== undefined) return ENGINES[route]
   if (route.startsWith(CUSTOM_PREFIX)) {
     const entry = custom.find(agent => agent.id === route.slice(CUSTOM_PREFIX.length))
-    if (entry !== undefined) return minimaxSpec(zcodeSpec(antigravitySpec({ name: entry.name, kind: 'acp', command: entry.command, args: entry.args ?? [], custom: true })))
+    if (entry !== undefined) return minimaxSpec(zcodeSpec(antigravitySpec({
+      name: entry.name,
+      kind: 'acp',
+      command: entry.command,
+      args: entry.args ?? [],
+      custom: true,
+      ...(isValidContextWindow(entry.contextWindow) ? { contextWindow: entry.contextWindow } : {}),
+    })))
   }
   return undefined
 }
@@ -137,12 +145,14 @@ export const isLocalAgentRoute = route => typeof route === 'string' && (ENGINES[
 
 // A custom agent the user typed: a bare command name, an absolute path or
 // ~/path; args without NUL or newlines (they would smuggle extra arguments).
-export function validateCustom({ name, command, args }) {
+export function validateCustom({ name, command, args, contextWindow }) {
   const clean = {
     name: String(name ?? '').trim().slice(0, 40),
     command: String(command ?? '').trim(),
     args: (Array.isArray(args) ? args : String(args ?? '').split(' ')).map(arg => String(arg).trim()).filter(Boolean),
   }
+  const parsedWindow = parseContextWindow(contextWindow)
+  if (parsedWindow !== undefined) clean.contextWindow = parsedWindow
   if (clean.name === '') throw new Error('Name is required')
   if (clean.command === '' || /[\s]/.test(clean.command) || !(clean.command.startsWith('/') || clean.command.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(clean.command) || /^[\w.-]+$/.test(clean.command))) {
     throw new Error('Command must be a program name, an absolute path, or a ~/path')

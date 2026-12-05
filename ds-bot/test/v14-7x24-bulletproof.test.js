@@ -3018,3 +3018,156 @@ test('v18.10 Gate #27 (Line-1 Host note invariant + legacy v18.5-v18.9 footer co
   assert.ok(paSrc.includes('stripLegacyUserReportFooter'), 'peer-audience.js must use stripLegacyUserReportFooter')
   assert.ok(turnsSrc.includes('stripLegacyUserReportFooter'), 'turns.js must use stripLegacyUserReportFooter')
 })
+
+test('v18.11 Gate #28 (Universal custom context window across all backend types + Option A 380K cap lift): enforces 4-level precedence, wraps resolveModelInfo, forwards Codex model_context_window, and wires all 3 UI surfaces', async () => {
+  const { fileURLToPath } = await import('node:url')
+  const { parseContextWindow, formatContextWindow, MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW } = await import('../src/shared/context-window.js')
+  const { linesFor, DEFAULT_CHECK_TOKENS } = await import('../src/host/steward.js')
+  const { install: installModels } = await import('../src/host/models.js')
+  const { engineOf, validateCustom, customRoute } = await import('../src/host/local-agents/engines.js')
+  const { LocalAgentAdapter } = await import('../src/host/local-agents/adapter.js')
+  const { CodexEngine } = await import('../src/host/local-agents/codex.js')
+
+  // 1. Capacity parser & formatter round-trip and safety bounds
+  assert.equal(parseContextWindow(undefined), undefined)
+  assert.equal(parseContextWindow(null), undefined)
+  assert.equal(parseContextWindow('   '), undefined)
+  assert.equal(parseContextWindow('128K'), 128_000)
+  assert.equal(parseContextWindow('256k'), 256_000)
+  assert.equal(parseContextWindow('1M'), 1_000_000)
+  assert.equal(parseContextWindow('1.5M'), 1_500_000)
+  assert.equal(parseContextWindow('131,072'), 131_072)
+  assert.equal(parseContextWindow(200_000), 200_000)
+  assert.equal(formatContextWindow(1_000_000), '1M')
+  assert.equal(formatContextWindow(200_000), '200K')
+  assert.equal(formatContextWindow(131_072), '131072')
+  assert.equal(formatContextWindow(undefined), '')
+  for (const bad of ['128', 0, -10_000, MIN_CONTEXT_WINDOW - 1, MAX_CONTEXT_WINDOW + 1, '12M', 'abc', '12.3456K']) {
+    assert.throws(() => parseContextWindow(bad), { code: 'bot/invalid' }, `Invalid context window ${String(bad)} must be rejected`)
+  }
+
+  // 2. Option A in steward.js: default models keep 380K check ceiling; explicit customWindow lifts it
+  const default1M = linesFor({ window: 1_000_000 })
+  assert.equal(default1M.check, DEFAULT_CHECK_TOKENS, 'Default 1M model must keep 380K soft-check ceiling')
+  const custom1M = linesFor({ window: 1_000_000, customWindow: true })
+  assert.equal(custom1M.check, 800_000, 'Explicit custom 1M window must lift 380K ceiling (Option A)')
+  assert.equal(custom1M.hard, 950_000)
+  const customSmall = linesFor({ window: 128_000, customWindow: true })
+  assert.equal(customSmall.check, 102_400)
+  assert.equal(customSmall.hard, 121_600)
+
+  // 3. 4-level override precedence + ctx.llm.resolveModelInfoFor wrapper
+  const customAcp = { id: 'agent-ctx1', ...validateCustom({ name: 'MyACP', command: 'my-acp', args: ['acp'], contextWindow: '512K' }) }
+  assert.equal(customAcp.contextWindow, 512_000)
+  const customAcpRoute = customRoute(customAcp.id)
+  assert.equal(engineOf(customAcpRoute, [customAcp])?.contextWindow, 512_000)
+
+  const fakeState = {
+    bots: {
+      b1: { id: 'b1', name: 'Lead', model: 'deepseek/deepseek-chat' },
+      b2: { id: 'b2', name: 'Worker', model: 'deepseek/deepseek-chat', contextWindow: 64_000 },
+    },
+    rooms: {},
+    prefs: {},
+    localAgents: { custom: [customAcp], sessions: {} },
+  }
+  const fakeLlm = {
+    registration: (provider) => ({ provider: { id: provider } }),
+    resolveModelInfo: async function (provider, model, signal) {
+      return this.resolveModelInfoFor(this.registration(provider), model, signal)
+    },
+    resolveModelInfoFor: async (registration, model) => ({
+      provider: registration.provider.id,
+      id: model,
+      name: model,
+      context: { contextWindow: 1_048_576 },
+    }),
+    listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+    listModels: async () => [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+  }
+  const rtStub = {
+    state: fakeState,
+    ctx: { llm: fakeLlm, get: k => (k === 'llm' ? fakeLlm : undefined), on: () => () => {}, effect: () => {} },
+    botOf: id => fakeState.bots[id],
+    selfOf: sid => (sid === 'sess-b1' ? 'b1' : sid === 'sess-b2' ? 'b2' : undefined),
+    isBotSession: () => true,
+    save: async () => {},
+    warn: () => {},
+  }
+  installModels(rtStub)
+
+  // Level 4: Custom ACP agent default
+  assert.equal(rtStub.customContextWindowOf({ provider: customAcpRoute, model: 'default' }), 512_000)
+  // Level 3: Provider default overrides upstream 1,048,576 (including official subscription/account routes!)
+  await rtStub.setContextWindowOverride('deepseek', '256K')
+  assert.equal((await fakeLlm.resolveModelInfo('deepseek', 'deepseek-chat')).context.contextWindow, 256_000)
+  // Level 2: Per-model override beats provider default
+  await rtStub.setContextWindowOverride('deepseek/deepseek-chat', '320K')
+  assert.equal((await fakeLlm.resolveModelInfo('deepseek', 'deepseek-chat')).context.contextWindow, 320_000)
+  assert.equal(rtStub.customContextWindowOf({ sessionId: 'sess-b1', provider: 'deepseek', model: 'deepseek-chat' }), 320_000)
+  // Level 1: Per-Bot override beats per-model & provider defaults
+  assert.equal(rtStub.customContextWindowOf({ sessionId: 'sess-b2', provider: 'deepseek', model: 'deepseek-chat' }), 64_000)
+  // Clearing restores upstream default
+  await rtStub.setContextWindowOverride('deepseek/deepseek-chat', null)
+  await rtStub.setContextWindowOverride('deepseek', '')
+  assert.equal((await fakeLlm.resolveModelInfo('deepseek', 'deepseek-chat')).context.contextWindow, 1_048_576)
+
+  // 4. LocalAgentAdapter resolveModelInfo & contextOf honor custom override over CLI reported size
+  const adapter = new LocalAgentAdapter({
+    rt: rtStub,
+    customAgents: () => fakeState.localAgents.custom,
+    spawnEngine: () => { throw new Error('unexpected spawn') },
+    record: () => ({ route: 'local-antigravity', model: 'default', context: { used: 50_000, size: 1_000_000 } }),
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  adapter.windows.set('local-antigravity\u0000default', 1_000_000)
+  assert.equal((await adapter.resolveModel('local-antigravity', 'default')).context.contextWindow, 1_000_000)
+  await rtStub.setContextWindowOverride('local-antigravity', '300K')
+  assert.equal((await adapter.resolveModel('local-antigravity', 'default')).context.contextWindow, 300_000)
+  assert.equal(adapter.contextOf('sess-b1')?.size, 300_000)
+  assert.equal(adapter.contextOf('sess-b2')?.size, 64_000, 'Bot-level override must win in localAgentContext too')
+
+  // 5. CodexEngine.open forwards config.model_context_window when contextWindow is set
+  const codexRequests = []
+  const codexEng = new CodexEngine('local-codex-cli', { name: 'Codex CLI', kind: 'codex', command: 'codex', args: [] }, { findExecutable: p => p })
+  codexEng.ensure = async () => ({
+    request: async (method, params) => {
+      codexRequests.push({ method, params })
+      if (method === 'thread/start') return { thread: { id: 'thr-ctx-1', model: 'gpt-5' } }
+      if (method === 'thread/resume') return { thread: { id: params.threadId, model: 'gpt-5' } }
+      return {}
+    },
+  })
+  codexEng.resolveEffectiveModel = async (_p, m) => m
+  await codexEng.open('sess-codex-1', {
+    cwd: tmpdir(),
+    permission: { sandbox: 'workspace-write', approvalPolicy: 'on-request' },
+    model: 'gpt-5',
+    contextWindow: 400_000,
+  })
+  const startReq = codexRequests.find(r => r.method === 'thread/start')
+  assert.equal(startReq?.params?.config?.model_context_window, 400_000, 'Codex thread/start must carry config.model_context_window')
+  await codexEng.open('sess-codex-1', {
+    cwd: tmpdir(),
+    resumeId: 'thr-ctx-1',
+    permission: { sandbox: 'workspace-write', approvalPolicy: 'on-request' },
+    model: 'gpt-5',
+    contextWindow: 512_000,
+  })
+  const resumeReq = codexRequests.find(r => r.method === 'thread/resume')
+  assert.equal(resumeReq?.params?.config?.model_context_window, 512_000, 'Codex thread/resume must carry updated config.model_context_window')
+
+  // 6. Client UI & host endpoint contract checks across all 3 pages
+  const providersPageSrc = readFileSync(fileURLToPath(new URL('../src/client/providers-page.js', import.meta.url)), 'utf8')
+  const localAgentsPageSrc = readFileSync(fileURLToPath(new URL('../src/client/local-agents-page.js', import.meta.url)), 'utf8')
+  const botSettingsSrc = readFileSync(fileURLToPath(new URL('../src/client/bot-settings.js', import.meta.url)), 'utf8')
+  const channelSrc = readFileSync(fileURLToPath(new URL('../src/host/channel.js', import.meta.url)), 'utf8')
+  assert.ok(providersPageSrc.includes('ProviderContextWindowEditor') && providersPageSrc.includes('setProviderContextWindow'))
+  assert.ok(localAgentsPageSrc.includes('LocalAgentContextWindow') && localAgentsPageSrc.includes('local-agent-context-window'))
+  assert.ok(botSettingsSrc.includes('bot.contextWindow') && botSettingsSrc.includes('formatContextWindow'))
+  assert.ok(channelSrc.includes("case 'provider-context-window':") && channelSrc.includes("case 'local-agent-context-window':"))
+})

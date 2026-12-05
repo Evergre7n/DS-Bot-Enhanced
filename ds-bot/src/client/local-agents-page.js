@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // The Local agents page: the agent CLIs found on this machine and the custom
 // ACP agents the user added. A Bot runs on one of these when the user chooses it:
 // on the Create Bot form, or later under Runs on in the Bot's settings.
@@ -6,6 +7,7 @@ import { AgentLogo, shortVersion } from './agent-cards.js'
 import { PlusIcon, TrashIcon } from './icons.js'
 import { call } from './api.js'
 import { t } from './i18n.js'
+import { formatContextWindow } from '../shared/context-window.js'
 
 
 export function formatAgentArgs(list) {
@@ -58,9 +60,16 @@ function AgentForm({ initial, submit, close }) {
   const [name, setName] = useState(initial?.name ?? '')
   const [command, setCommand] = useState(initial?.command ?? '')
   const [args, setArgs] = useState(formatAgentArgs(initial?.args))
+  const [contextWindow, setContextWindow] = useState(formatContextWindow(initial?.contextWindow))
   const [error, setError] = useState('')
   const save = () => {
-    const payload = { name, command, args: tokenizeAgentArgs(args) }
+    const trimmedWin = contextWindow.trim()
+    const payload = {
+      name,
+      command,
+      args: tokenizeAgentArgs(args),
+      contextWindow: trimmedWin === '' ? null : trimmedWin,
+    }
     submit(payload).then(() => close()).catch(failure => setError(failure?.message ?? String(failure)))
   }
   return h('div', { className: 'bt-set-form' },
@@ -68,10 +77,57 @@ function AgentForm({ initial, submit, close }) {
     h('div', { className: 'bt-set-form-row' },
       h('label', { className: 'bt-set-field' }, h('span', null, t('Command')), h('input', { className: 'bt-input bt-la-code-input', value: command, placeholder: 'my-agent', spellCheck: false, onChange: event => setCommand(event.target.value) })),
       h('label', { className: 'bt-set-field' }, h('span', null, t('Arguments')), h('input', { className: 'bt-input bt-la-code-input', value: args, placeholder: 'acp', spellCheck: false, onChange: event => setArgs(event.target.value) }))),
+    h('label', { className: 'bt-set-field' },
+      h('span', null, t('Context window (optional)')),
+      h('input', {
+        className: 'bt-input bt-la-code-input',
+        value: contextWindow,
+        placeholder: t('Default 200K (e.g. 128K, 256K, 1M)'),
+        spellCheck: false,
+        autoComplete: 'off',
+        onChange: event => setContextWindow(event.target.value),
+      })),
     error ? h('div', { className: 'bt-error', role: 'alert' }, error) : null,
     h('div', { className: 'bt-set-actions bt-set-form-foot' },
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: close }, t('Cancel')),
       h('button', { type: 'button', className: 'bt-send bt-soft-sm', onClick: save }, t('Save'))))
+}
+
+function LocalAgentContextWindow({ agent, onAction }) {
+  const initialText = formatContextWindow(agent.contextWindow)
+  const [text, setText] = useState(initialText)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { setText(formatContextWindow(agent.contextWindow)) }, [agent.contextWindow, agent.route])
+  if (typeof onAction !== 'function') return null
+  const commit = (raw) => {
+    if (busy) return
+    setBusy(true)
+    Promise.resolve(onAction('local-agent-context-window', { route: agent.route, contextWindow: raw === '' ? null : raw }))
+      .finally(() => setBusy(false))
+  }
+  const placeholder = agent.detectedContextWindow
+    ? t('Detected {size}', { size: formatContextWindow(agent.detectedContextWindow) })
+    : t('Default 200K')
+  const dirty = text.trim() !== initialText
+  return h('div', {
+    className: 'bt-la-ctx-row',
+    style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', marginTop: '6px' },
+  },
+  h('span', { className: 'bt-set-hint', style: { fontSize: '12px' } }, t('Context window')),
+  h('input', {
+    className: 'bt-input bt-la-code-input',
+    style: { width: '132px', height: '26px', fontSize: '12px', padding: '0 8px' },
+    'aria-label': t('{name} context window', { name: agent.name }),
+    placeholder,
+    value: text,
+    disabled: busy,
+    spellCheck: false,
+    autoComplete: 'off',
+    onChange: event => setText(event.target.value),
+    onKeyDown: (event) => { if (event.key === 'Enter' && dirty) commit(text.trim()) },
+  }),
+  dirty ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy, onClick: () => commit(text.trim()) }, t('Save')) : null,
+  agent.contextWindow ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy, onClick: () => { setText(''); commit('') } }, t('Reset')) : null)
 }
 
 function AgyAccountSlots({ agyAccounts, onAction }) {
@@ -160,6 +216,7 @@ export function AgentSignInRow({ agent, onAction }) {
         h('span', { className: 'bt-la-name' }, agent.name),
         version ? h('span', { className: 'bt-la-ver' }, version) : null),
       agent.path ? h('span', { className: 'bt-la-path' }, agent.path) : null,
+      h(LocalAgentContextWindow, { agent, onAction }),
       message,
       agent.agyAccounts?.supported ? h(AgyAccountSlots, { agyAccounts: agent.agyAccounts, onAction }) : null),
     status !== null || canSignIn ? h('div', { className: 'bt-set-control bt-la-actions' },
@@ -200,8 +257,11 @@ export function LocalAgentsPage({ run, Row }) {
           : h('div', { key: agent.id, className: 'bt-set-row bt-la-row' },
             h(AgentLogo, { route: agent.route, name: agent.name, size: 32, className: 'bt-cli-logo bt-la-logo' }),
             h('div', { className: 'bt-set-copy bt-la-copy' },
-              h('span', { className: 'bt-la-head' }, h('span', { className: 'bt-la-name' }, agent.name)),
-              h('span', { className: 'bt-la-path' }, [agent.command, ...(agent.args ?? [])].join(' '))),
+              h('span', { className: 'bt-la-head' },
+                h('span', { className: 'bt-la-name' }, agent.name),
+                agent.contextWindow ? h('span', { className: 'bt-la-ver' }, formatContextWindow(agent.contextWindow)) : null),
+              h('span', { className: 'bt-la-path' }, [agent.command, ...(agent.args ?? [])].join(' ')),
+              h(LocalAgentContextWindow, { agent, onAction: (ep, body) => load(ep, body) })),
             h('div', { className: 'bt-set-control bt-la-actions' },
               h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { setArmedRemove(null); setEditing(agent.id) } }, t('Edit')),
               h('button', {

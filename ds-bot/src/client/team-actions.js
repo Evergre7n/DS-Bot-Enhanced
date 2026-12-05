@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { countCards, heldCardKey } from './sources.js'
 import { noteClientError } from './diagnostics.js'
 import { createSendIntents } from './send-intents.js'
@@ -182,10 +183,10 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
           noteConfirmedBotUpdate?.(updated)
           const snap = roster.getSnapshot()
           if (snap.ready && Array.isArray(snap.bots)) {
-            const bots = snap.bots.map(entry => (entry.id === updated.id ? { ...entry, ...updated, effort: updated.effort } : entry))
+            const bots = snap.bots.map(entry => (entry.id === updated.id ? { ...entry, ...updated, effort: updated.effort, contextWindow: updated.contextWindow } : entry))
             const byId = { ...snap.byId }
             for (const [k, v] of Object.entries(byId)) {
-              if (v?.id === updated.id) byId[k] = { ...v, ...updated, effort: updated.effort }
+              if (v?.id === updated.id) byId[k] = { ...v, ...updated, effort: updated.effort, contextWindow: updated.contextWindow }
             }
             roster.set({ ...snap, bots, byId })
           }
@@ -241,6 +242,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     addProvider: body => after(call('provider-add', body)),
     providerModels: body => call('provider-models', body),
     saveProviderModels: body => call('provider-models-save', body),
+    setProviderContextWindow: body => after(call('provider-context-window', body)),
     removeProvider: provider => after(call('provider-remove', { provider })),
     // After a failed turn: the Bot answers the user's last unanswered message, which is never sent again.
     resume: botId => after(call('resume', { botId })),

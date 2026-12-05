@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createElement as h, Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { paintCss } from './inks.js'
 import { CHARACTERS, PICKER_SHAPES, PICKER_COLUMNS, CHARACTER_COLORS, SHAPES, hasShape, shapeOf, bodyOf, maskBox, holes, nextMarkSerial } from './characters.js'
@@ -14,6 +15,7 @@ import { AvatarLibraryPanel, avatarImage } from './avatar-library.js'
 import { useMemoryCount } from './memory-panel.js'
 import { SPRING_SHAPE, SPRING_TAP, spring, useGlide, useLinger } from './motion.js'
 import { t } from './i18n.js'
+import { formatContextWindow } from '../shared/context-window.js'
 
 const capitalize = word => word[0].toUpperCase() + word.slice(1)
 
@@ -279,6 +281,22 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Model')), h('span', { className: 'bt-set-hint' }, modelHint(bot, roster))),
         h(ModelMenu, { bot, roster, actions, run })),
+      h('div', { className: 'bt-set-row bt-bs-row' },
+        h('span', { className: 'bt-set-copy' },
+          h('span', { className: 'bt-bs-label' }, t('Context window')),
+          h('span', { className: 'bt-set-hint' }, t('Optional override for this Bot. Blank inherits provider/agent default (e.g. 128K, 256K, 1M).'))),
+        h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+          h(InlineText, {
+            label: t('Context window'),
+            value: formatContextWindow(bot.contextWindow),
+            placeholder: t('Default (e.g. 128K, 1M)'),
+            maxLength: 20,
+            onSave: raw => save({ contextWindow: raw === '' ? null : raw }),
+          }),
+          bot.contextWindow ? h('button', {
+            type: 'button', className: 'bt-soft bt-soft-sm',
+            onClick: () => save({ contextWindow: null }),
+          }, t('Reset')) : null)),
       miniMaxRoute.startsWith('local-acp-agent-') && actions.miniMaxQuestionReadback
         ? h(MiniMaxPrivateReadbackSetting, {
             key: `${bot.id}/${miniMaxRoute}`, botId: bot.id, route: miniMaxRoute, readback: actions.miniMaxQuestionReadback, run,

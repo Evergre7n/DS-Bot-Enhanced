@@ -743,7 +743,7 @@ export class CodexEngine {
     }
   }
 
-  async open(dshSessionId, { cwd, mcp, resumeId, mode, permission, instructions, model, ephemeral }) {
+  async open(dshSessionId, { cwd, mcp, resumeId, mode, permission, instructions, model, ephemeral, contextWindow }) {
     const peer = await this.ensure()
     try {
       const projectStop = await this.engine.nativeProjectBinding?.verifyNative(peer)
@@ -755,12 +755,16 @@ export class CodexEngine {
       const effectivePermission = permission ?? (mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' ? 'never' : 'on-request' } : undefined)
       validateCodexPermission(effectivePermission)
       const effectiveModel = await this.resolveEffectiveModel(peer, model, cwd)
+      const threadConfig = {
+        ...(mcp !== undefined ? { mcp_servers: { [MCP_SERVER]: { required: true, url: mcp.url, tool_timeout_sec: 180, startup_timeout_sec: 30, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } : {}),
+        ...(Number.isInteger(contextWindow) && contextWindow > 0 ? { model_context_window: contextWindow } : {}),
+      }
       const params = {
         cwd,
         ...(effectiveModel ? { model: effectiveModel } : {}),
         sandbox: effectivePermission.sandbox,
         approvalPolicy: effectivePermission.approvalPolicy,
-        ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { required: true, url: mcp.url, tool_timeout_sec: 180, startup_timeout_sec: 30, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
+        ...(Object.keys(threadConfig).length > 0 ? { config: threadConfig } : {}),
       }
       if (thread.threadId !== undefined) {
         await peer.request('thread/unsubscribe', { threadId: thread.threadId }, { timeout: 30_000 }).catch(() => {})

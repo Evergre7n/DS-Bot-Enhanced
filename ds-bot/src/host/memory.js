@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Memory: what a Bot keeps across all its conversations, as Markdown in the Agent
 // Memory Repo format (github.com/AgentMemoryRepo/agentmemoryrepo): one entry per
 // bullet line ending in `[key: value; …]` metadata, and a MEMORY.md entry point whose
@@ -766,12 +767,17 @@ export function install(rt) {
   async function noteWindow(bot) {
     if (Date.now() - (windowAsked.get(bot.id) ?? 0) < WINDOW_ASK_MS) return
     windowAsked.set(bot.id, Date.now())
-    const info = await modelFor(bot).then(route => ctx.llm.resolveModelInfo(route.provider, route.model)).catch(() => undefined)
-    const size = info?.context?.contextWindow
-    if (typeof size === 'number' && size > 0) windows.set(bot.id, size - (info.defaultMaxTokens ?? 0))
+    const route = await modelFor(bot).catch(() => undefined)
+    const info = route ? await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined) : undefined
+    const customSize = route ? rt.customContextWindowOf?.({ botId: bot.id, provider: route.provider, model: route.model }) : rt.customContextWindowOf?.({ botId: bot.id })
+    const size = customSize ?? info?.context?.contextWindow
+    if (typeof size === 'number' && size > 0) windows.set(bot.id, size - (info?.defaultMaxTokens ?? 0))
   }
   const windowTokens = (bot) => {
-    const usable = windows.get(bot.id)
+    const ref = bot?.model ?? bot?.appliedModel
+    const route = typeof ref === 'string' ? splitRef(ref) : undefined
+    const customSize = rt.customContextWindowOf?.({ botId: bot?.id, provider: route?.provider, model: route?.model })
+    const usable = customSize ?? windows.get(bot.id)
     return usable === undefined ? undefined : Math.floor(usable * WINDOW_SHARE)
   }
   function shownEntries(file, topics, budget) {

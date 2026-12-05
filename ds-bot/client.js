@@ -16331,7 +16331,25 @@ var ZH = {
   "Colleague reply audience for this message": "本条同事回复受众",
   "Colleague replies for this message": "本条同事回复",
   "Reply privately to Bot": "私回机器人",
-  "Allow {name} to reply to me directly": "允许 {name} 直接回我"
+  "Allow {name} to reply to me directly": "允许 {name} 直接回我",
+  "Context window": "上下文窗口",
+  "Context window (optional)": "上下文窗口（可选）",
+  "Custom context window": "自定义上下文窗口",
+  "Provider default ({size})": "服务商默认（{size}）",
+  "Provider default (e.g. 128K, 256K, 1M)": "服务商默认（如 128K、256K、1M）",
+  "Default context window (optional, e.g. 128K, 256K, 1M)": "默认上下文窗口（可选，如 128K、256K、1M）",
+  "Override one model": "覆盖单个模型上下文窗口",
+  "Per-model override (optional)…": "按模型覆盖（可选）…",
+  "Inherit provider (e.g. 200K, 1M)": "跟随服务商默认（如 200K、1M）",
+  "{provider} context window": "{provider} 上下文窗口",
+  "{model} context window": "{model} 上下文窗口",
+  "{name} context window": "{name} 上下文窗口",
+  "Default 200K (e.g. 128K, 256K, 1M)": "默认 200K（如 128K、256K、1M）",
+  "Default 200K": "默认 200K",
+  "Detected {size}": "检测到 {size}",
+  "Optional override for this Bot. Blank inherits provider/agent default (e.g. 128K, 256K, 1M).": "仅覆盖此 Bot 的上下文窗口；留空则沿用服务商或本地代理默认值（如 128K、256K、1M）。",
+  "Default (e.g. 128K, 1M)": "默认（如 128K、1M）",
+  "Context window must be between 4,096 and 10,000,000 tokens (e.g. 128K, 256K, 1M, or 131072)": "上下文窗口必须在 4,096 到 10,000,000 tokens 之间（如 128K、256K、1M 或 131072）"
 };
 var HOST_ERRORS = [
   [/^Could not reach the mail server at (.+)\. Check the server address\.$/, "连不上邮件服务器 $1，请检查服务器地址。"],
@@ -17413,10 +17431,10 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
           noteConfirmedBotUpdate?.(updated);
           const snap = roster.getSnapshot();
           if (snap.ready && Array.isArray(snap.bots)) {
-            const bots = snap.bots.map((entry) => entry.id === updated.id ? { ...entry, ...updated, effort: updated.effort } : entry);
+            const bots = snap.bots.map((entry) => entry.id === updated.id ? { ...entry, ...updated, effort: updated.effort, contextWindow: updated.contextWindow } : entry);
             const byId = { ...snap.byId };
             for (const [k, v] of Object.entries(byId)) {
-              if (v?.id === updated.id) byId[k] = { ...v, ...updated, effort: updated.effort };
+              if (v?.id === updated.id) byId[k] = { ...v, ...updated, effort: updated.effort, contextWindow: updated.contextWindow };
             }
             roster.set({ ...snap, bots, byId });
           }
@@ -17477,6 +17495,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     addProvider: (body) => after(call2("provider-add", body)),
     providerModels: (body) => call2("provider-models", body),
     saveProviderModels: (body) => call2("provider-models-save", body),
+    setProviderContextWindow: (body) => after(call2("provider-context-window", body)),
     removeProvider: (provider) => after(call2("provider-remove", { provider })),
     // After a failed turn: the Bot answers the user's last unanswered message, which is never sent again.
     resume: (botId) => after(call2("resume", { botId })),
@@ -29940,6 +29959,43 @@ function MemoryDialog({ owner, actions, leaving = false }) {
   );
 }
 
+// src/shared/context-window.js
+var MIN_CONTEXT_WINDOW = 4096;
+var MAX_CONTEXT_WINDOW = 1e7;
+var CAPACITY_PATTERN = /^(\d+(?:\.\d+)?)\s*([km])?$/i;
+var CAPACITY_SCALE = { k: 1e3, m: 1e6 };
+var isValidContextWindow = (value) => Number.isInteger(value) && value >= MIN_CONTEXT_WINDOW && value <= MAX_CONTEXT_WINDOW;
+var invalidContextWindow = () => Object.assign(
+  new Error("Context window must be between 4,096 and 10,000,000 tokens (e.g. 128K, 256K, 1M, or 131072)"),
+  { code: "bot/invalid" }
+);
+function parseContextWindow(input) {
+  if (input === void 0 || input === null) return void 0;
+  if (typeof input === "number") {
+    if (!isValidContextWindow(input)) throw invalidContextWindow();
+    return input;
+  }
+  if (typeof input !== "string") throw invalidContextWindow();
+  const trimmed2 = input.trim().replace(/[,_\s]+/g, "");
+  if (trimmed2 === "") return void 0;
+  const match = CAPACITY_PATTERN.exec(trimmed2);
+  if (match === null) throw invalidContextWindow();
+  const suffix = match[2]?.toLowerCase();
+  const scale = suffix === "k" || suffix === "m" ? CAPACITY_SCALE[suffix] : 1;
+  const scaled = Number(match[1]) * scale;
+  const rounded = Math.round(scaled);
+  if (!Number.isFinite(scaled) || Math.abs(scaled - rounded) >= 1e-6 || !isValidContextWindow(rounded)) {
+    throw invalidContextWindow();
+  }
+  return rounded;
+}
+function formatContextWindow(value) {
+  if (!Number.isInteger(value) || value <= 0) return "";
+  if (value % CAPACITY_SCALE.m === 0) return `${value / CAPACITY_SCALE.m}M`;
+  if (value % CAPACITY_SCALE.k === 0) return `${value / CAPACITY_SCALE.k}K`;
+  return String(value);
+}
+
 // src/client/bot-settings.js
 var import_react28 = require("react");
 var capitalize = (word) => word[0].toUpperCase() + word.slice(1);
@@ -30289,6 +30345,32 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
         { className: "bt-set-row bt-bs-row" },
         (0, import_react28.createElement)("span", { className: "bt-set-copy" }, (0, import_react28.createElement)("span", { className: "bt-bs-label" }, t("Model")), (0, import_react28.createElement)("span", { className: "bt-set-hint" }, modelHint(bot, roster))),
         (0, import_react28.createElement)(ModelMenu, { bot, roster, actions, run: run2 })
+      ),
+      (0, import_react28.createElement)(
+        "div",
+        { className: "bt-set-row bt-bs-row" },
+        (0, import_react28.createElement)(
+          "span",
+          { className: "bt-set-copy" },
+          (0, import_react28.createElement)("span", { className: "bt-bs-label" }, t("Context window")),
+          (0, import_react28.createElement)("span", { className: "bt-set-hint" }, t("Optional override for this Bot. Blank inherits provider/agent default (e.g. 128K, 256K, 1M)."))
+        ),
+        (0, import_react28.createElement)(
+          "div",
+          { style: { display: "inline-flex", alignItems: "center", gap: "6px" } },
+          (0, import_react28.createElement)(InlineText, {
+            label: t("Context window"),
+            value: formatContextWindow(bot.contextWindow),
+            placeholder: t("Default (e.g. 128K, 1M)"),
+            maxLength: 20,
+            onSave: (raw) => save({ contextWindow: raw === "" ? null : raw })
+          }),
+          bot.contextWindow ? (0, import_react28.createElement)("button", {
+            type: "button",
+            className: "bt-soft bt-soft-sm",
+            onClick: () => save({ contextWindow: null })
+          }, t("Reset")) : null
+        )
       ),
       miniMaxRoute.startsWith("local-acp-agent-") && actions.miniMaxQuestionReadback ? (0, import_react28.createElement)(MiniMaxPrivateReadbackSetting, {
         key: `${bot.id}/${miniMaxRoute}`,
@@ -44228,7 +44310,12 @@ function ProviderRow({ provider, apply: apply2, actions, roster, revision, open,
       provider.models.length > 0 ? (0, import_react52.createElement)(
         "div",
         { className: "bt-provider-models" },
-        shown.map((model) => (0, import_react52.createElement)("span", { key: model.ref, className: "bt-tag", title: model.ref }, model.name)),
+        shown.map((model) => (0, import_react52.createElement)(
+          "span",
+          { key: model.ref, className: "bt-tag", title: model.contextWindow ? `${model.ref} · ${formatContextWindow(model.contextWindow)}` : model.ref },
+          model.name,
+          model.customContextWindow ? (0, import_react52.createElement)("span", { className: "bt-provider-ctx-tag" }, ` · ${formatContextWindow(model.customContextWindow)}`) : null
+        )),
         provider.models.length > shown.length ? (0, import_react52.createElement)("span", { className: "bt-set-hint" }, t("and {count} more", { count: provider.models.length - shown.length })) : null
       ) : (0, import_react52.createElement)("div", { className: "bt-set-hint" }, t("No models")),
       refreshError ? (0, import_react52.createElement)("div", { className: "bt-set-hint", "data-error": "", role: "alert" }, refreshError) : null
@@ -44250,6 +44337,7 @@ function ProviderRow({ provider, apply: apply2, actions, roster, revision, open,
         "span",
         { className: "bt-set-control" },
         (0, import_react52.createElement)(UsedBy, { bots: usersOf(provider, roster) }),
+        provider.contextWindow ? (0, import_react52.createElement)("span", { className: "bt-tag bt-provider-ctx-pill", title: t("Custom context window") }, formatContextWindow(provider.contextWindow)) : null,
         state ? (0, import_react52.createElement)("span", { className: "bt-provider-state", "data-state": state[0] }, state[1]) : null
       )
     ),
@@ -44258,6 +44346,7 @@ function ProviderRow({ provider, apply: apply2, actions, roster, revision, open,
       { className: "bt-secret-edit" },
       provider.key?.writable ? (0, import_react52.createElement)(KeyEditor, { provider, apply: apply2, actions }) : null,
       provider.key && !provider.key.writable ? (0, import_react52.createElement)("div", { className: "bt-set-hint" }, t("This key comes from outside DS Bot, such as an environment variable, and cannot be changed here.")) : null,
+      actions.setProviderContextWindow ? (0, import_react52.createElement)(ProviderContextWindowEditor, { provider, apply: apply2, actions }) : null,
       modelsBlock,
       provider.removable ? (0, import_react52.createElement)(
         "div",
@@ -44406,13 +44495,127 @@ function AddProvider({ view, apply: apply2, actions, onDone }) {
     (0, import_react52.createElement)("div", { hidden: mode !== "custom" }, (0, import_react52.createElement)(CustomForm, { view, apply: apply2, actions, onDone }))
   );
 }
+function ProviderContextWindowEditor({ provider, apply: apply2, actions }) {
+  const initialProviderText = formatContextWindow(provider.contextWindow);
+  const [text, setText] = (0, import_react52.useState)(initialProviderText);
+  const [selectedModel, setSelectedModel] = (0, import_react52.useState)("");
+  const [modelText, setModelText] = (0, import_react52.useState)("");
+  const [saved, setSaved] = (0, import_react52.useState)(false);
+  (0, import_react52.useEffect)(() => {
+    setText(formatContextWindow(provider.contextWindow));
+  }, [provider.contextWindow, provider.id]);
+  (0, import_react52.useEffect)(() => {
+    if (!selectedModel) {
+      setModelText("");
+      return;
+    }
+    const found = (provider.models ?? []).find((m) => m.id === selectedModel) ?? (provider.declaredModels ?? []).find((m) => m.id === selectedModel);
+    setModelText(formatContextWindow(found?.customContextWindow ?? found?.contextWindow));
+  }, [selectedModel, provider.models, provider.declaredModels]);
+  const saveProviderWindow = (raw) => {
+    void apply2(actions.setProviderContextWindow({ provider: provider.id, contextWindow: raw === "" ? null : raw })).then((ok) => {
+      if (ok) setSaved(true);
+    });
+  };
+  const saveModelWindow = (raw) => {
+    if (!selectedModel) return;
+    void apply2(actions.setProviderContextWindow({ provider: provider.id, model: selectedModel, contextWindow: raw === "" ? null : raw })).then((ok) => {
+      if (ok) setSaved(true);
+    });
+  };
+  const modelOptions = (() => {
+    const seen = /* @__PURE__ */ new Set();
+    const list = [];
+    for (const m of [...provider.models ?? [], ...provider.declaredModels ?? []]) {
+      if (!m?.id || seen.has(m.id)) continue;
+      seen.add(m.id);
+      list.push(m);
+    }
+    return list;
+  })();
+  const placeholder = provider.defaultContextWindow ? t("Provider default ({size})", { size: formatContextWindow(provider.defaultContextWindow) }) : t("Provider default (e.g. 128K, 256K, 1M)");
+  const currentModelObj = modelOptions.find((m) => m.id === selectedModel);
+  return (0, import_react52.createElement)(
+    "div",
+    { className: "bt-secret-edit-block bt-provider-ctx-block" },
+    (0, import_react52.createElement)("div", { className: "bt-secret-edit-label" }, t("Context window")),
+    (0, import_react52.createElement)(
+      "div",
+      { className: "bt-secret-inline" },
+      (0, import_react52.createElement)("input", {
+        className: "bt-input bt-provider-ctx-input",
+        "aria-label": t("{provider} context window", { provider: provider.name }),
+        placeholder,
+        value: text,
+        spellCheck: false,
+        autoComplete: "off",
+        onChange: (event) => {
+          setText(event.target.value);
+          setSaved(false);
+        },
+        onKeyDown: (event) => {
+          if (event.key === "Enter") saveProviderWindow(text.trim());
+        }
+      }),
+      (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: text.trim() === initialProviderText, onClick: () => saveProviderWindow(text.trim()) }, t("Save")),
+      provider.contextWindow ? (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => {
+        setText("");
+        saveProviderWindow("");
+      } }, t("Reset")) : null
+    ),
+    modelOptions.length > 0 ? (0, import_react52.createElement)(
+      "div",
+      { className: "bt-secret-inline bt-provider-ctx-model-row" },
+      (0, import_react52.createElement)(
+        "select",
+        {
+          className: "bt-select bt-provider-ctx-select",
+          "aria-label": t("Override one model"),
+          value: selectedModel,
+          onChange: (event) => {
+            setSelectedModel(event.target.value);
+            setSaved(false);
+          }
+        },
+        (0, import_react52.createElement)("option", { value: "" }, t("Per-model override (optional)…")),
+        modelOptions.map((m) => (0, import_react52.createElement)(
+          "option",
+          { key: m.id, value: m.id },
+          m.customContextWindow ? `${m.id} (${formatContextWindow(m.customContextWindow)})` : m.id
+        ))
+      ),
+      selectedModel ? (0, import_react52.createElement)("input", {
+        className: "bt-input bt-provider-ctx-input",
+        "aria-label": t("{model} context window", { model: selectedModel }),
+        placeholder: t("Inherit provider (e.g. 200K, 1M)"),
+        value: modelText,
+        spellCheck: false,
+        autoComplete: "off",
+        onChange: (event) => {
+          setModelText(event.target.value);
+          setSaved(false);
+        },
+        onKeyDown: (event) => {
+          if (event.key === "Enter") saveModelWindow(modelText.trim());
+        }
+      }) : null,
+      selectedModel ? (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => saveModelWindow(modelText.trim()) }, t("Save")) : null,
+      selectedModel && currentModelObj?.customContextWindow ? (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => {
+        setModelText("");
+        saveModelWindow("");
+      } }, t("Reset")) : null
+    ) : null,
+    saved ? (0, import_react52.createElement)("div", { className: "bt-set-hint bt-secret-ok", role: "status" }, (0, import_react52.createElement)(CheckIcon), t("Saved.")) : null
+  );
+}
 function KnownForm({ view, apply: apply2, actions, onDone }) {
   const [provider, setProvider] = (0, import_react52.useState)("");
   const [key, setKey] = (0, import_react52.useState)("");
+  const [contextWindow, setContextWindow] = (0, import_react52.useState)("");
   const options = [...view.addable].sort((a, b) => a.name.localeCompare(b.name));
   const add = () => {
     if (provider === "") return;
-    void apply2(actions.addProvider({ provider, key })).then((ok) => {
+    void apply2(actions.addProvider({ provider, key, ...contextWindow.trim() !== "" ? { contextWindow: contextWindow.trim() } : {} })).then((ok) => {
       if (ok) onDone();
     });
   };
@@ -44426,11 +44629,20 @@ function KnownForm({ view, apply: apply2, actions, onDone }) {
       options.map((option) => (0, import_react52.createElement)("option", { key: option.id, value: option.id }, option.name))
     ),
     (0, import_react52.createElement)("label", { className: "bt-q-field bt-secret-field" }, (0, import_react52.createElement)(KeyIcon), (0, import_react52.createElement)(MaskedInput, { value: key, onChange: setKey, onEnter: add, label: t("API key") })),
+    (0, import_react52.createElement)("input", {
+      className: "bt-input",
+      "aria-label": t("Context window (optional)"),
+      placeholder: t("Default context window (optional, e.g. 128K, 256K, 1M)"),
+      value: contextWindow,
+      spellCheck: false,
+      autoComplete: "off",
+      onChange: (event) => setContextWindow(event.target.value)
+    }),
     (0, import_react52.createElement)(FormActions, { onCancel: onDone, onAdd: add, ready: provider !== "" })
   );
 }
 function CustomForm({ view, apply: apply2, actions, onDone }) {
-  const [draft, setDraft] = (0, import_react52.useState)({ provider: "", name: "", baseURL: "", api: view.protocols[0], key: "", typed: "" });
+  const [draft, setDraft] = (0, import_react52.useState)({ provider: "", name: "", baseURL: "", api: view.protocols[0], key: "", contextWindow: "", typed: "" });
   const [found, setFound] = (0, import_react52.useState)(null);
   const [picked, setPicked] = (0, import_react52.useState)([]);
   const [asking, setAsking] = (0, import_react52.useState)(false);
@@ -44459,7 +44671,16 @@ function CustomForm({ view, apply: apply2, actions, onDone }) {
   const toggle = (id) => setPicked((list) => list.includes(id) ? list.filter((item) => item !== id) : [...list, id]);
   const add = () => {
     if (!ready) return;
-    void apply2(actions.addProvider({ custom: true, provider: draft.provider.trim(), name: draft.name, baseURL: draft.baseURL, api: draft.api, key: draft.key, models })).then((ok) => {
+    void apply2(actions.addProvider({
+      custom: true,
+      provider: draft.provider.trim(),
+      name: draft.name,
+      baseURL: draft.baseURL,
+      api: draft.api,
+      key: draft.key,
+      ...draft.contextWindow.trim() !== "" ? { contextWindow: draft.contextWindow.trim() } : {},
+      models
+    })).then((ok) => {
       if (ok) onDone();
     });
   };
@@ -44492,6 +44713,7 @@ function CustomForm({ view, apply: apply2, actions, onDone }) {
       )
     ),
     (0, import_react52.createElement)("label", { className: "bt-q-field bt-secret-field" }, (0, import_react52.createElement)(KeyIcon), (0, import_react52.createElement)(MaskedInput, { value: draft.key, onChange: (value) => set("key", value), label: t("API key") })),
+    input("contextWindow", t("Context window (optional)"), t("Default context window (optional, e.g. 128K, 256K, 1M)")),
     (0, import_react52.createElement)(
       "div",
       { className: "bt-secret-edit-block" },
@@ -44554,6 +44776,11 @@ var PROVIDERS_CSS = `
 .bt-provider-found{max-height:180px;overflow-y:auto;scrollbar-width:thin;padding:3px;margin:-3px}
 .bt-provider-found code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
 .bt-provider-found .bt-secret-bot{padding:0 10px}
+.bt-provider-ctx-pill{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
+.bt-provider-ctx-tag{opacity:.72;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10.5px}
+.bt-provider-ctx-input{flex:1;min-width:130px;max-width:240px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+.bt-provider-ctx-select{flex:1;min-width:140px;max-width:230px}
+.bt-provider-ctx-model-row{margin-top:6px;flex-wrap:wrap}
 @media (prefers-reduced-motion:reduce){.bt-provider-add{animation:none}}
 `;
 
@@ -44607,9 +44834,16 @@ function AgentForm({ initial, submit, close }) {
   const [name, setName] = (0, import_react53.useState)(initial?.name ?? "");
   const [command, setCommand] = (0, import_react53.useState)(initial?.command ?? "");
   const [args, setArgs] = (0, import_react53.useState)(formatAgentArgs(initial?.args));
+  const [contextWindow, setContextWindow] = (0, import_react53.useState)(formatContextWindow(initial?.contextWindow));
   const [error, setError] = (0, import_react53.useState)("");
   const save = () => {
-    const payload = { name, command, args: tokenizeAgentArgs(args) };
+    const trimmedWin = contextWindow.trim();
+    const payload = {
+      name,
+      command,
+      args: tokenizeAgentArgs(args),
+      contextWindow: trimmedWin === "" ? null : trimmedWin
+    };
     submit(payload).then(() => close()).catch((failure) => setError(failure?.message ?? String(failure)));
   };
   return (0, import_react53.createElement)(
@@ -44622,6 +44856,19 @@ function AgentForm({ initial, submit, close }) {
       (0, import_react53.createElement)("label", { className: "bt-set-field" }, (0, import_react53.createElement)("span", null, t("Command")), (0, import_react53.createElement)("input", { className: "bt-input bt-la-code-input", value: command, placeholder: "my-agent", spellCheck: false, onChange: (event) => setCommand(event.target.value) })),
       (0, import_react53.createElement)("label", { className: "bt-set-field" }, (0, import_react53.createElement)("span", null, t("Arguments")), (0, import_react53.createElement)("input", { className: "bt-input bt-la-code-input", value: args, placeholder: "acp", spellCheck: false, onChange: (event) => setArgs(event.target.value) }))
     ),
+    (0, import_react53.createElement)(
+      "label",
+      { className: "bt-set-field" },
+      (0, import_react53.createElement)("span", null, t("Context window (optional)")),
+      (0, import_react53.createElement)("input", {
+        className: "bt-input bt-la-code-input",
+        value: contextWindow,
+        placeholder: t("Default 200K (e.g. 128K, 256K, 1M)"),
+        spellCheck: false,
+        autoComplete: "off",
+        onChange: (event) => setContextWindow(event.target.value)
+      })
+    ),
     error ? (0, import_react53.createElement)("div", { className: "bt-error", role: "alert" }, error) : null,
     (0, import_react53.createElement)(
       "div",
@@ -44629,6 +44876,49 @@ function AgentForm({ initial, submit, close }) {
       (0, import_react53.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: close }, t("Cancel")),
       (0, import_react53.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", onClick: save }, t("Save"))
     )
+  );
+}
+function LocalAgentContextWindow({ agent, onAction }) {
+  const initialText = formatContextWindow(agent.contextWindow);
+  const [text, setText] = (0, import_react53.useState)(initialText);
+  const [busy, setBusy] = (0, import_react53.useState)(false);
+  (0, import_react53.useEffect)(() => {
+    setText(formatContextWindow(agent.contextWindow));
+  }, [agent.contextWindow, agent.route]);
+  if (typeof onAction !== "function") return null;
+  const commit = (raw) => {
+    if (busy) return;
+    setBusy(true);
+    Promise.resolve(onAction("local-agent-context-window", { route: agent.route, contextWindow: raw === "" ? null : raw })).finally(() => setBusy(false));
+  };
+  const placeholder = agent.detectedContextWindow ? t("Detected {size}", { size: formatContextWindow(agent.detectedContextWindow) }) : t("Default 200K");
+  const dirty = text.trim() !== initialText;
+  return (0, import_react53.createElement)(
+    "div",
+    {
+      className: "bt-la-ctx-row",
+      style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", marginTop: "6px" }
+    },
+    (0, import_react53.createElement)("span", { className: "bt-set-hint", style: { fontSize: "12px" } }, t("Context window")),
+    (0, import_react53.createElement)("input", {
+      className: "bt-input bt-la-code-input",
+      style: { width: "132px", height: "26px", fontSize: "12px", padding: "0 8px" },
+      "aria-label": t("{name} context window", { name: agent.name }),
+      placeholder,
+      value: text,
+      disabled: busy,
+      spellCheck: false,
+      autoComplete: "off",
+      onChange: (event) => setText(event.target.value),
+      onKeyDown: (event) => {
+        if (event.key === "Enter" && dirty) commit(text.trim());
+      }
+    }),
+    dirty ? (0, import_react53.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: () => commit(text.trim()) }, t("Save")) : null,
+    agent.contextWindow ? (0, import_react53.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: () => {
+      setText("");
+      commit("");
+    } }, t("Reset")) : null
   );
 }
 function AgyAccountSlots({ agyAccounts, onAction }) {
@@ -44725,6 +45015,7 @@ function AgentSignInRow({ agent, onAction }) {
         version ? (0, import_react53.createElement)("span", { className: "bt-la-ver" }, version) : null
       ),
       agent.path ? (0, import_react53.createElement)("span", { className: "bt-la-path" }, agent.path) : null,
+      (0, import_react53.createElement)(LocalAgentContextWindow, { agent, onAction }),
       message,
       agent.agyAccounts?.supported ? (0, import_react53.createElement)(AgyAccountSlots, { agyAccounts: agent.agyAccounts, onAction }) : null
     ),
@@ -44792,8 +45083,14 @@ function LocalAgentsPage({ run: run2, Row: Row4 }) {
           (0, import_react53.createElement)(
             "div",
             { className: "bt-set-copy bt-la-copy" },
-            (0, import_react53.createElement)("span", { className: "bt-la-head" }, (0, import_react53.createElement)("span", { className: "bt-la-name" }, agent.name)),
-            (0, import_react53.createElement)("span", { className: "bt-la-path" }, [agent.command, ...agent.args ?? []].join(" "))
+            (0, import_react53.createElement)(
+              "span",
+              { className: "bt-la-head" },
+              (0, import_react53.createElement)("span", { className: "bt-la-name" }, agent.name),
+              agent.contextWindow ? (0, import_react53.createElement)("span", { className: "bt-la-ver" }, formatContextWindow(agent.contextWindow)) : null
+            ),
+            (0, import_react53.createElement)("span", { className: "bt-la-path" }, [agent.command, ...agent.args ?? []].join(" ")),
+            (0, import_react53.createElement)(LocalAgentContextWindow, { agent, onAction: (ep, body) => load(ep, body) })
           ),
           (0, import_react53.createElement)(
             "div",
