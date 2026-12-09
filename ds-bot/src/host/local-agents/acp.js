@@ -355,7 +355,7 @@ export function miniMaxForm(params) {
   const field = properties[key]
   if (!recordOf(field) || field.type !== 'string'
       || !keysWithin(field, ['type', 'title', 'description', 'oneOf'])
-      || !Array.isArray(field.oneOf) || field.oneOf.length < 2 || field.oneOf.length > 6
+      || !Array.isArray(field.oneOf) || field.oneOf.length < 2 || field.oneOf.length > 12
       || !miniMaxLabel(field.title) || (field.description !== undefined && !miniMaxLabel(field.description))) return
   let other
   if (fields.length === 2) {
@@ -728,8 +728,11 @@ export class AcpEngine {
               || this.openCodeParent?.openCodeDrivers.get(this.openCodeContext) !== this
               || this.openCodeParent?.sessions.get(this.openCodeContext) !== session) break
           const text = textOf(update.content)
-          if (session.acpAttemptProgress && text.trim() !== '') {
-            session.acpAttemptProgress.textChars += text.length
+          if (text.trim() !== '') {
+            if (session.acpAttemptProgress) session.acpAttemptProgress.textChars += text.length
+            if (prompt.answer && prompt.answer.sessionId === session.acpSessionId && prompt.answer.peer === peer) {
+              prompt.answer.postAnswerTextChars = (prompt.answer.postAnswerTextChars ?? 0) + text.length
+            }
           }
           const trace = prompt.trace
           const messageId = update.messageId
@@ -765,6 +768,11 @@ export class AcpEngine {
         if (this.route === 'local-cursor-cli') session.cursorTurnToolCount = (session.cursorTurnToolCount ?? 0) + 1
         if ((this.engine.nativeMiniMax || this.engine.nativeZcode) && session.acpAttemptProgress) {
           session.acpAttemptProgress.toolEvents += 1
+        }
+        if (this.ownsMiniMaxFormTransport() && session.miniMaxPrompt?.answer
+            && session.miniMaxPrompt.answer.sessionId === session.acpSessionId
+            && session.miniMaxPrompt.answer.peer === peer) {
+          session.miniMaxPrompt.answer.postAnswerToolEvents = (session.miniMaxPrompt.answer.postAnswerToolEvents ?? 0) + 1
         }
         const team = ownToolCall(call)
         const described = describeCall(call)
@@ -915,6 +923,10 @@ export class AcpEngine {
       const reason = !question ? 'MiniMax requested an unsupported questionnaire.'
         : typeof prompt.ask !== 'function' ? 'This MiniMax turn has no verified current human private-chat request.'
           : 'This MiniMax turn already has an open or unsettled question.'
+      if ((!question || typeof prompt.ask !== 'function') && prompt.pending === undefined && !prompt.failure) {
+        prompt.declinedUnsupportedReason ??= reason
+        return { action: 'cancel' }
+      }
       prompt.failure ??= miniMaxQuestionFailure('MINIMAX_QUESTION_UNAVAILABLE',
         reason + ' No answer was submitted. This request remains unfinished.')
       prompt.pending?.controller.abort()
@@ -938,7 +950,15 @@ export class AcpEngine {
           && typeof choice.custom === 'string' && choice.custom.trim() !== '') {
         content = { [question.other.key]: choice.custom }
       } else throw refuseMiniMaxQuestion()
-      prompt.answer = { rpcId: message.id, peer, sessionId: session.acpSessionId, written: false }
+      prompt.answer = {
+        rpcId: message.id,
+        peer,
+        peerEpoch: this.miniMaxPeerEpoch,
+        sessionId: session.acpSessionId,
+        written: false,
+        postAnswerTextChars: 0,
+        postAnswerToolEvents: 0,
+      }
       if (prompt.trace) {
         prompt.trace.acceptedForms += 1
         if (question.options.has(choice)) {
@@ -2065,28 +2085,35 @@ export class AcpEngine {
         const answer = miniMaxPrompt?.answer
         const cancelled = ['cancelled', 'aborted'].includes(result?.stopReason)
         const owner = miniMaxQuestion?.completionOwner
+        const expectedPeerEpoch = miniMaxPrompt?.trace ? miniMaxPrompt.trace.peerEpoch : answer?.peerEpoch
         const current = () => !!owner && !signal?.aborted && !session.dead && this.peer === peer
           && session.acpSessionId === answer?.sessionId && answer?.peer === peer
-          && session.miniMaxPrompt === miniMaxPrompt && miniMaxPrompt.trace?.peerEpoch === this.miniMaxPeerEpoch
+          && session.miniMaxPrompt === miniMaxPrompt && expectedPeerEpoch === this.miniMaxPeerEpoch
           && this.openCodeParent?.openCodeDrivers.get(this.openCodeContext) === this
           && this.openCodeParent?.sessions.get(this.openCodeContext) === session
           && this.nativeProjectMeta?.hostSessionId === owner.hostPart && owner.current() === true
-        const verified = answer && !cancelled && miniMaxPrompt?.trace && !miniMaxPrompt.failure && !miniMaxPrompt.pending
-          && await confirmManagedMiniMaxQuestion(this.miniMaxReadback, {
-            root: this.minimaxScopeRoot,
-            directory: this.openCodeWorkspace,
-            contextKey: this.openCodeContext,
-            agentName: this.caps.agentName,
-            version: this.caps.agentVersion,
-            peerEpoch: this.miniMaxPeerEpoch,
-            owner,
-            nativeSID: session.acpSessionId,
-            trace: miniMaxPrompt.trace,
-            result,
-            answer,
-            current,
-            signal,
-          })
+        const verified = answer && !cancelled && !miniMaxPrompt.failure && !miniMaxPrompt.pending && (
+          miniMaxPrompt?.trace
+            ? await confirmManagedMiniMaxQuestion(this.miniMaxReadback, {
+              root: this.minimaxScopeRoot,
+              directory: this.openCodeWorkspace,
+              contextKey: this.openCodeContext,
+              agentName: this.caps.agentName,
+              version: this.caps.agentVersion,
+              peerEpoch: this.miniMaxPeerEpoch,
+              owner,
+              nativeSID: session.acpSessionId,
+              trace: miniMaxPrompt.trace,
+              result,
+              answer,
+              current,
+              signal,
+            })
+            : (answer.written === true
+              && typeof result?.stopReason === 'string'
+              && ((answer.postAnswerTextChars ?? 0) > 0 || (answer.postAnswerToolEvents ?? 0) > 0)
+              && current())
+        )
         if (answer && (signal?.aborted || cancelled)) {
           finishMiniMaxQuestion()
           review?.finish('interrupted')
@@ -2103,6 +2130,10 @@ export class AcpEngine {
             failure[Symbol.for('dsbot.retain-minimax-question-output')] = session.acpSessionId
           }
           miniMaxPrompt.failure = failure
+        }
+        if (miniMaxPrompt?.declinedUnsupportedReason && !miniMaxPrompt.failure && !cancelled && (acpProgress?.textChars ?? 0) === 0) {
+          miniMaxPrompt.failure = miniMaxQuestionFailure('MINIMAX_QUESTION_UNAVAILABLE',
+            miniMaxPrompt.declinedUnsupportedReason + ' No answer was submitted. This request remains unfinished.')
         }
         const failure = finishMiniMaxQuestion()
         review?.finish(failure ? 'protocol-error' : 'confirmed')

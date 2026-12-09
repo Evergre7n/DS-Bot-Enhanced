@@ -112,6 +112,7 @@ export function install(rt) {
     const entry = entryFor(id)
     if (entry === undefined) return false
     if (entry.auth.kind === 'none') return state.connectors?.[id] !== undefined
+    if (entry.auth.kind === 'oauth' && !entry.custom && state.connectors?.[id] === undefined) return false
     return credentialOf(id) !== undefined
   }
 

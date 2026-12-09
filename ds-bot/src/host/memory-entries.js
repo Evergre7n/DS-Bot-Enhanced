@@ -201,7 +201,7 @@ export function looksLikeKey(text) {
 // "password … is x": a password word (or PIN, passcode, 验证码…), a few words naming whose or where ("for
 // root", "of the staging box", "的"), then the verb that gives its value.
 // "Password manager", "password policy", and words such as 因为 or 作为 give none.
-const PASSWORD_GIVEN = /(?:密码(?!管理|策略|规则)|口令|验证码|校验码|\bpassw(?:or)?d\b(?!\s*(?:managers?|polic(?:y|ies)|rules?|resets?|strength|less)\b)|\bpwd\b|\bpin(?: code)?\b|\bpass(?:code|phrase)\b|\b(?:otp|cvv|cvc)\b|\b(?:security|verification) code\b)[^\n.。;；,，]{0,40}?(?:是|(?<![因作认成以行])为|还是|改成|改为|换成|设为|设成|用(?![户于来途])(?!\s*\S+\s*(?:管理|保存|存|记))|叫|:|：|=|\b(?:is|are|was|remains|stays|becomes)\b|\b(?:set|changed) to\b)\s*\S/i
+const PASSWORD_GIVEN = /(?:密码(?!管理|策略|规则)|口令|验证码|校验码|\bpassw(?:or)?d\b(?!\s*(?:managers?|polic(?:y|ies)|rules?|resets?|strength|less)\b)|\bpwd\b|\bpin(?: code)?\b(?![^\n.。;；,，]{0,24}?(?:[0-9a-f]{12,64}|(?=[^\s,，。;；）)]*[a-f])[0-9a-f]{8,64})\b)|\bpass(?:code|phrase)\b|\b(?:otp|cvv|cvc)\b|\b(?:security|verification) code\b)[^\n.。;；,，]{0,40}?(?:是|(?<![因作认成以行])为|还是|改成|改为|换成|设为|设成|用(?![户于来途])(?!\s*\S+\s*(?:管理|保存|存|记))|叫|:|：|=|\b(?:is|are|was|remains|stays|becomes)\b|\b(?:set|changed) to\b)\s*\S/i
 // The value first, perhaps several words: "uses correct horse battery staple as the
 // root password", "我用 hunter2 当密码".
 const PASSWORD_AFTER = /(?:\b(?:use[sd]?|using|set|sets|chose|chosen|picked|picks)\s+(?:[^\s,.;]+\s+){1,8}?(?:as|for)\s+(?:[\w'-]+\s+){0,3}?(?:passw(?:or)?d\b(?!\s*(?:managers?|polic(?:y|ies)|rules?|resets?|strength|fields?|prompts?|screens?|box(?:es)?)\b)|pwd\b|pin\b(?!\s*(?:pads?|entry|fields?|prompts?|screens?)\b)|pass(?:code|phrase)\b|otp\b)|用(?![户于来途])[^\n,，。;；]{1,40}?(?:当作?|作为?|做)\s*\S{0,6}?(?:密码(?!管理)|口令|验证码))/i
@@ -216,7 +216,12 @@ const ID_GIVEN = /(?:\bssn\b|\bsocial security\b|\bpassport\b|\btax (?:id|number
 export function looksSecret(text) {
   if (looksLikeKey(text)) return true
   if (PASSWORD_GIVEN.test(text) || PASSWORD_AFTER.test(text) || ID_GIVEN.test(text)) return true
-  return /\d{15,}/.test(text.replace(/\bhttps?:\/\/\S+/g, ' ').replace(/(?<=\d) (?=\d)/g, '').replace(/(?<=\d{3})-(?=\d{3})/g, ''))
+  const stripped = text
+    .replace(/\bhttps?:\/\/\S+/g, ' ')
+    .replace(/(?:^|(?<=[^0-9]))20\d{6}(?:[-_]\d{4,6})?(?=$|[^0-9])/g, ' ')
+    .replace(/(?<=\d) (?=\d)/g, '')
+    .replace(/(?<=\d{3})-(?=\d{3})/g, '')
+  return /\d{15,}/.test(stripped)
 }
 
 // The answer of the memory panel's model: {"reply": …, "changes": […]}, perhaps in a

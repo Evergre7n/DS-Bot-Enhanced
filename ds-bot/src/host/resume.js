@@ -965,7 +965,7 @@ export function install(rt) {
     const alreadyDispatchedToNative = Boolean(original?.id && Object.values(state.localAgents?.sessions ?? {}).some(
       row => row?.hostSessionId === sessionId && row.schedulerAudience === 'human' && row.cliSessionId && row.handedId === original.id,
     ))
-    // 若该原生 CLI 真人回合已进入多步执行或已送达原生会话（如 Chief / OpsBot1 / ZCode 执行中途被重启），
+    // 若该原生 CLI 真人回合已进入多步执行或已送达原生会话（如 Main Bot / native CLI 执行中途被重启），
     // 以 audience='user' 投递 resume 续跑指令，自动通过 session/load 接续同一原生会话，无需人工手发“已重启”。
     if (hasPriorActivity || alreadyDispatchedToNative) {
       if (!model || record.trigger !== undefined || record.approval !== undefined) return hold()
@@ -2034,6 +2034,9 @@ export function install(rt) {
             if (!agent.inbox.locate(recovery.message.id)) { agent.inbox.append('next-turn', recovery.message); appended++ }
           } else if (recovery.state === 'unknown' && !autoRecoveredTurns.has(recovery.turn)) {
             rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'SCHEDULE_RECOVERY_UNKNOWN', sessionId: id, text: 'Interrupted schedule retained for review: ' + inputId + ' ' + recovery.reason })
+            if (Number.isSafeInteger(recovery.turn) && journal.some(e => e.type === 'turn/end' && (e.data?.turn ?? 0) > recovery.turn && e.data?.reason?.kind === 'completed')) {
+              clearSettledSchedules(id, new Set([inputId]))
+            }
           }
         }
         const pendingRecoveries = [...(agent.inbox.nextTurn ?? []), ...(agent.inbox.nextStep ?? [])].filter(m => m.source?.scheduleRecovery?.version === 1)

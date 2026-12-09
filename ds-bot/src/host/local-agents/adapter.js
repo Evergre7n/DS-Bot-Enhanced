@@ -75,6 +75,10 @@ const nativeContextMessage = message => message.role === 'user' && (
   || ['ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall'].includes(message.source?.kind) && message.source.form === 'snapshot')
 const nativeUserInput = message => message.role === 'user'
   && message.source?.kind !== 'dsbot-continuation' && !nativeContextMessage(message)
+const SCHEDULE_REPORT_IDS_KEY = Symbol.for('dsbot.cross-audience-schedule-report-ids')
+const isCrossAudienceScheduleReport = message => message?.role === 'assistant'
+  && typeof message.id === 'string'
+  && globalThis[SCHEDULE_REPORT_IDS_KEY]?.has(message.id) === true
 
 function titleChunk(text) {
   const title = text.slice(0, 60)
@@ -826,12 +830,25 @@ export class LocalAgentAdapter extends LlmAdapter {
       this.inputContexts.set(affinity, contextKey)
     }
     let dshIndependent
+    const providerPoolHash = createHash('sha256').update(String(options.provider ?? '')).digest('hex').slice(0, 8)
     const isPooledPeerReceipt = !aside && explicit === undefined && options.nativeDelivery?.control === undefined
-      && admitted?.source?.kind === 'bot' && ['reply', 'report'].includes(admitted.source.role)
+      && admitted?.source?.kind === 'bot' && ['reply', 'report', 'stopped'].includes(admitted.source.role)
       && typeof audience === 'string' && audience.startsWith('exchange:')
+    const hasExactPeerAudience = !isPooledPeerReceipt && !aside && explicit === undefined
+      && typeof audience === 'string' && (audience.startsWith('exchange:') || audience.startsWith('work:'))
+      && (
+        [...this.live.values()].some(value => !value.dead && !value.pooledPeerReceipts && value.sessionId === sessionId && value.schedulerAudience === audience && value.route === options.provider)
+        || (options.provider !== 'local-opencode' && this.resumableAudienceContext(sessionId, options.provider, audience) !== undefined)
+      )
+    const isPooledPeerRequest = !isPooledPeerReceipt && !hasExactPeerAudience
+      && !aside && explicit === undefined && options.nativeDelivery?.control === undefined
+      && admitted?.source?.kind === 'bot' && admitted.source.role === 'request'
+      && typeof audience === 'string' && (audience.startsWith('exchange:') || audience.startsWith('work:'))
     const peerPoolKey = isPooledPeerReceipt
-      ? `${sessionId}:queue:peer-receipts-${createHash('sha256').update(String(options.provider ?? '')).digest('hex').slice(0, 8)}`
-      : undefined
+      ? `${sessionId}:queue:peer-receipts-${providerPoolHash}`
+      : isPooledPeerRequest
+        ? `${sessionId}:queue:peer-requests-${providerPoolHash}`
+        : undefined
     let pooledPeerReceipts = false
     if (contextKey === undefined) {
       const isolateForApproval = audience === 'human' && this.hasParkedKickoffApproval(sessionId)
@@ -841,7 +858,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         const poolLiveReady = !poolLive || (!poolLive.dead && poolLive.route === options.provider && poolLive.state === 'idle'
           && !poolLive.parked && poolLive.pending.size === 0 && poolLive.queue.length === 0 && poolLive.events.length === 0
           && !poolLive.agyQuestion?.receipt.cardId)
-        const poolRecReady = !poolRec || (poolRec.route === options.provider && !poolRec.startUncertain && Object.keys(poolRec.nativeOutbox ?? {}).length === 0)
+        const poolRecReady = !poolRec || (poolRec.route === options.provider && !poolRec.startUncertain
+          && poolRec.nativeCheckpoint?.state !== 'preempted-idle'
+          && Object.keys(poolRec.nativeOutbox ?? {}).length === 0)
         if (poolLiveReady && poolRecReady) {
           contextKey = peerPoolKey
           pooledPeerReceipts = true
@@ -899,7 +918,10 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (record?.startUncertain === true) throw new LlmError('The previous native turn/start acceptance is unknown. Inspect that native thread; the original request was not replayed.', 'NATIVE_START_UNCERTAIN')
     const route = options.provider
     const routeSwitched = record?.route !== undefined && record.route !== route
-    const pooledReuse = pooledPeerReceipts || (isPooledPeerReceipt && (record?.pooledPeerReceipts === true || live?.pooledPeerReceipts === true))
+    const isSharedPeerPoolKey = typeof contextKey === 'string'
+      && (contextKey.includes(':queue:peer-requests-') || contextKey.includes(':queue:peer-receipts-'))
+      && typeof audience === 'string' && (audience.startsWith('exchange:') || audience.startsWith('work:'))
+    const pooledReuse = pooledPeerReceipts || isSharedPeerPoolKey || ((isPooledPeerReceipt || isPooledPeerRequest) && (record?.pooledPeerReceipts === true || live?.pooledPeerReceipts === true))
     if (!routeSwitched && !pooledReuse && options.schedulerAudience !== undefined && (record?.schedulerAudience !== undefined && record.schedulerAudience !== audience
         || live?.schedulerAudience !== undefined && live.schedulerAudience !== audience)) {
       throw new LlmError('Native session belongs to another audience', 'NATIVE_CONTEXT_MISMATCH')
@@ -949,7 +971,14 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.closeAfterTurnForAccountSwap === true
         || Boolean(currentAgyAccountId && live.agyAccountId && live.agyAccountId !== currentAgyAccountId)
       )
-      if (live.model === options.model && !catalogChanged && !presetChanged && !agyAccountChanged) return live
+      if (live.model === options.model && !catalogChanged && !presetChanged && !agyAccountChanged) {
+        if (pooledReuse && live.state === 'idle') {
+          live.schedulerAudience = audience
+          live.schedulerLane = options.schedulerLane ?? 'public'
+          live.pooledPeerReceipts = true
+        }
+        return live
+      }
       await this.closeLive(live, { idle: true })
     } else if (live !== undefined) await this.closeLive(live)
     const spec = specPreview
@@ -1317,6 +1346,16 @@ export class LocalAgentAdapter extends LlmAdapter {
       return
     }
     if (!schedulerResume && savedDeliveries.length >= 64) throw new LlmError('Native delivery outbox is full; verify its original journal receipts before starting more work.', 'NATIVE_OUTBOX_FULL')
+    if (schedulerResume && (
+      (typeof control?.id === 'string' && control.id.includes(':direct:'))
+      || control?.source?.autoRecoveredDirect !== undefined
+      || (this.deps.record(live.contextKey ?? sessionId)?.cliSessionId === undefined
+          && live.cliSessionId === undefined && live.handed === undefined
+          && typeof control?.id === 'string' && control.id.startsWith('dsbot-yield:'))
+    )) {
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
     let preemptedColdResume = false
     if (schedulerResume && live.engineSession === undefined) {
       const record = this.deps.record(live.contextKey ?? sessionId)
@@ -1345,6 +1384,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (recovered === 'already') { yield { type: 'finish', reason: { kind: 'stop' }, replayState: { dsbotNativeAlreadyDelivered: live.replayReceipt } }; return }
         if (recovered === 'drain') { yield* this.drain(live, options); return }
         if (recovered === 'waiting') { yield { type: 'finish', reason: { kind: 'tool-calls' }, replayState: { dsbotSchedulerPause: { contextKey: live.contextKey ?? sessionId } } }; return }
+        if (typeof control?.id === 'string' && control.id.includes(':direct:') || control?.source?.autoRecoveredDirect !== undefined) {
+          yield { type: 'finish', reason: { kind: 'stop' } }
+          return
+        }
         const reason = this.deps.record(live.contextKey ?? sessionId)?.continuationReview?.reason ?? `Native continuation ${control.id} has no verified recoverable native history. No original or tool was replayed.`
         this.deps.saveRecord(live.contextKey ?? sessionId, {
           ...this.deps.record(live.contextKey ?? sessionId),
@@ -1389,13 +1432,23 @@ export class LocalAgentAdapter extends LlmAdapter {
         || live.admittedInputId !== admitted.id)) {
         const earliest = admittedHere ? messages.findIndex(message => admittedHere.has(message.id)) : -1
         const start = earliest >= 0 ? earliest : messages.lastIndexOf(admitted)
-        messages = messages.filter((message, index) => message.role === 'system' || index >= start
+        const handedIdx = live.handed === undefined ? -1 : messages.findIndex(message => message.id === live.handed)
+        const reportWindowStart = handedIdx >= 0 ? handedIdx + 1 : 0
+        const keepRecentScheduleReports = new Set(
+          live.schedulerAudience === 'human' && start > reportWindowStart
+            ? messages.slice(reportWindowStart, start)
+              .filter(message => isCrossAudienceScheduleReport(message) && !live.seenScheduleReportIds?.has(message.id))
+              .slice(-4)
+            : [],
+        )
+        messages = messages.filter((message, index) => message.role === 'system' || keepRecentScheduleReports.has(message) || index >= start
           && (message === admitted || admittedHere?.has(message.id) || message.role === 'user'
             && ['runtime-context', 'time-context', 'skill-catalog'].includes(message.source?.kind)))
       }
     }
     const at = live.handed === undefined ? -1 : messages.findIndex(message => message.id === live.handed)
-    const hasNativeHistory = live.cliSessionId !== undefined && admittedHere?.size > 0 && !schedulerResume
+    const pooledWarmReuse = live.pooledPeerReceipts === true && live.cliSessionId !== undefined && !schedulerResume && control !== undefined && businessInput(control)
+    const hasNativeHistory = live.cliSessionId !== undefined && !schedulerResume && (admittedHere?.size > 0 || pooledWarmReuse)
     const fresh = !hasNativeHistory && (live.handed === undefined || at === -1)
     if (fresh && options[AGY_QUEUE_HISTORY_HELD]) {
       messages = messages.filter(message => message.role === 'system'
@@ -1403,9 +1456,18 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     let delta = fresh ? [] : messages.slice(at + 1)
     if (hasNativeHistory) {
-      const firstOriginal = messages.findIndex(message => admittedHere.has(message.id))
-      if (at === -1 && firstOriginal >= 0) delta = messages.slice(firstOriginal)
-      delta = delta.filter(message => !businessInput(message) || admittedHere.has(message.id))
+      const firstOriginal = admittedHere?.size > 0
+        ? messages.findIndex(message => admittedHere.has(message.id))
+        : messages.lastIndexOf(control)
+      if (at === -1 && firstOriginal >= 0) {
+        const prefixReports = live.schedulerAudience === 'human' && firstOriginal > 0
+          ? messages.slice(0, firstOriginal)
+            .filter(message => isCrossAudienceScheduleReport(message) && !live.seenScheduleReportIds?.has(message.id))
+            .slice(-4)
+          : []
+        delta = [...prefixReports, ...messages.slice(firstOriginal)]
+      }
+      delta = delta.filter(message => !businessInput(message) || (admittedHere ? admittedHere.has(message.id) : message === control))
     }
 
     const handedOffResults = []
@@ -1456,7 +1518,14 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.push(live.deferredDone)
       live.deferredDone = undefined
     }
-    const contextText = [...handedOffResults, ...delta.filter(nativeContextMessage)
+    const unseenScheduleReportMsgs = live.schedulerAudience === 'human' && !fresh
+      ? delta.filter(message => isCrossAudienceScheduleReport(message) && !live.seenScheduleReportIds?.has(message.id))
+      : []
+    const unseenScheduleReports = unseenScheduleReportMsgs
+      .map(message => textOf(message.content).trim())
+      .filter(text => text !== '')
+      .map(text => `[Scheduled report shown earlier in this chat]\n${text}`)
+    const contextText = [...handedOffResults, ...unseenScheduleReports, ...delta.filter(nativeContextMessage)
       .map(message => textOf(message.content))].filter(text => text !== '').join('\n')
 
     const preemptedCheckpoint = live.preemptedForHuman
@@ -1876,6 +1945,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
 
     if (last !== undefined && queuedHydrogen !== true) {
+      if (unseenScheduleReportMsgs.length > 0) {
+        live.seenScheduleReportIds ??= new Set()
+        for (const msg of unseenScheduleReportMsgs) {
+          if (typeof msg.id === 'string') live.seenScheduleReportIds.add(msg.id)
+        }
+      }
       live.handedBefore = live.handed
       live.handed = last.id
       if (last.role === 'user') live.admittedInputId = last.id

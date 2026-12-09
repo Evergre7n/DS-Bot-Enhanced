@@ -4,7 +4,12 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const pins = {
-  'cursor-hook.mjs': new Set(['0dad76896d825efc848eed464be42f74b9f287673ab0846e0d36483632995ce6', '19074bdf289d2b85c7b168c0d5ddb14a26cb6847d25707bd97d2e70e30fc3b8f']),
+  'cursor-hook.mjs': new Set([
+    '0dad76896d825efc848eed464be42f74b9f287673ab0846e0d36483632995ce6',
+    '19074bdf289d2b85c7b168c0d5ddb14a26cb6847d25707bd97d2e70e30fc3b8f',
+    '262c2dd5b0b8cbe64380853136bb2dc56601eff79dc24624542ac30b44b066b3',
+    '417dd932a4092a96756294db892227e403f596322dbb68aecf1fa06314a4febf',
+  ]),
   'core.mjs': new Set([
     'f423db0b0c79dad157000ce65ab0105a186cfa2a9e707f2b4cad809c8afc402f',
     '6271525301bf0e0f57401f49703d023c62581a6ea21c31265c82208a75148062',

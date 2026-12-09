@@ -2,6 +2,8 @@
 import { peerReplyIntent } from './dsh-compat/peer-reply-intent.js'
 // Client channel: the team view the browser renders, and the POST /api/bot endpoints.
 import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { DS_BOT_INTERNAL_PROMPT, PROMPT_INTENT_METADATA, promptContentIdentity, promptRequestMessagesFromEvent, promptRequestVerdict } from './dsh-compat.js'
 import { PUBLISH_ISSUE } from './issue-report.js'
@@ -1555,12 +1557,73 @@ export function install(rt) {
     },
   }), 'ds-bot: api route')
 
+  async function consumePlatformBroadcastOutbox() {
+    if (rt.readOnly() !== undefined) return
+    const outboxPath = join(rt.home, 'platform-broadcast-outbox.json')
+    if (!existsSync(outboxPath)) return
+    let spec
+    try {
+      spec = JSON.parse(readFileSync(outboxPath, 'utf8'))
+    } catch (error) {
+      rt.warn?.('ds-bot: failed to parse platform-broadcast-outbox.json: %s', error)
+      return
+    }
+    const broadcastId = typeof spec?.id === 'string' && spec.id.trim() !== ''
+      ? spec.id.trim().replace(/[^A-Za-z0-9._-]/g, '_')
+      : String(Date.now())
+    const claimedPath = join(rt.home, `platform-broadcast-claimed-${broadcastId}.json`)
+    try {
+      renameSync(outboxPath, claimedPath)
+    } catch {
+      return
+    }
+    await rt.bootstrap()
+    const exclude = new Set(Array.isArray(spec?.excludeBotIds) ? spec.excludeBotIds : [])
+    const perBot = spec?.perBotMessages && typeof spec.perBotMessages === 'object' && !Array.isArray(spec.perBotMessages)
+      ? spec.perBotMessages
+      : {}
+    const defaultMsg = typeof spec?.defaultMessage === 'string' ? spec.defaultMessage.trim() : ''
+    const staggerMs = Number.isFinite(spec?.staggerMs) && spec.staggerMs >= 0 ? Math.min(spec.staggerMs, 10_000) : 850
+    const results = []
+    for (const bot of Object.values(state.bots)) {
+      if (!bot || typeof bot.id !== 'string' || bot.kickoff || exclude.has(bot.id)) continue
+      const custom = Object.hasOwn(perBot, bot.id) ? String(perBot[bot.id] ?? '').trim() : undefined
+      const text = custom !== undefined ? custom : defaultMsg
+      if (!text) continue
+      try {
+        const sid = await sendUser({
+          sessionId: bot.id,
+          requestId: randomUUID(),
+          content: [{ type: 'text', text }],
+        })
+        results.push({ botId: bot.id, name: bot.name, sessionId: sid, ok: true, at: Date.now() })
+      } catch (error) {
+        results.push({ botId: bot.id, name: bot.name, ok: false, error: error?.message ?? String(error), at: Date.now() })
+      }
+      if (staggerMs > 0) {
+        await new Promise((resolve) => { const t = setTimeout(resolve, staggerMs); t.unref?.() })
+      }
+    }
+    try {
+      writeFileSync(
+        join(rt.home, `platform-broadcast-receipt-${broadcastId}.json`),
+        JSON.stringify({ id: broadcastId, finishedAt: Date.now(), count: results.length, results }, null, 2),
+        'utf8',
+      )
+    } catch {}
+  }
+
   ctx.effect(() => {
     void rt.load()
+    const broadcastTimer = setTimeout(() => {
+      void consumePlatformBroadcastOutbox().catch(error => rt.warn?.('ds-bot: broadcast outbox failed: %s', error))
+    }, 5_000)
+    broadcastTimer.unref?.()
     // Registered last, so this disposer runs before the state lock is released.
     // In-flight side questions abort here; their entries stay answering for the
     // next owner.
     return () => {
+      clearTimeout(broadcastTimer)
       clientPromptRecoveryStop.abort()
       return Promise.all([rt.btwDispose?.(), rt.sideDispose?.(), clientPromptRecovery?.catch(() => {})])
     }

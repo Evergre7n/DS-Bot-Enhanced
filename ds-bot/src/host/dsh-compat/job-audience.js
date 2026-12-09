@@ -1,6 +1,52 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // 后台任务的受众证明只由本会话的真实工具、注册、终态和通知账生成。
 export const JOB_NOTICE_RECORD = 'plugin:ds-bot/job-notice';
+const SCHEDULE_REPORT_IDS_KEY = Symbol.for('dsbot.cross-audience-schedule-report-ids');
+const SCHEDULE_REPORT_IDS_MAX = 4096;
+export function crossAudienceScheduleReportIds() {
+ let set = globalThis[SCHEDULE_REPORT_IDS_KEY];
+ if (!(set instanceof Set)) globalThis[SCHEDULE_REPORT_IDS_KEY] = set = new Set();
+ return set;
+}
+function noteCrossAudienceScheduleReportId(id) {
+ if (!string(id)) return;
+ const set = crossAudienceScheduleReportIds();
+ if (set.has(id)) set.delete(id);
+ set.add(id);
+ while (set.size > SCHEDULE_REPORT_IDS_MAX) {
+  const oldest = set.values().next().value;
+  if (oldest === undefined) break;
+  set.delete(oldest);
+ }
+}
+export function scheduleAudienceOf(message) {
+ const source = message?.source;
+ if (string(source?.scheduleId)) return 'schedule:task:' + source.scheduleId;
+ const text = Array.isArray(message?.content)
+  ? message.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n')
+  : (typeof message?.content === 'string' ? message.content : '');
+ if (text) {
+  const single = /^schedule_id_json:\s*(.+)$/m.exec(text);
+  if (single) {
+   try {
+    const id = JSON.parse(single[1]);
+    if (string(id)) return 'schedule:task:' + id;
+   } catch {}
+  }
+  const batch = /^reminders_json:\s*(.+)$/m.exec(text);
+  if (batch) {
+   try {
+    const items = JSON.parse(batch[1]);
+    if (Array.isArray(items)) {
+     const ids = [...new Set(items.map(item => item?.schedule_id).filter(string))].sort();
+     if (ids.length === 1) return 'schedule:task:' + ids[0];
+     if (ids.length > 1) return 'schedule:batch:' + ids.join(',');
+    }
+   } catch {}
+  }
+ }
+ return 'schedule:' + message?.id;
+}
 const cache = new WeakMap();
 const string = value => typeof value === 'string' && value !== '';
 const rootOf = value => value?.toolCall?.rootCallId ?? value?.toolCall?.callId;
@@ -179,6 +225,7 @@ export class InferenceAudience {
     this.offset = 0
     this.turns = new Map()
     this.nodes = new Map()
+    this.reportCalls = new Map()
   }
 
   inputOwner(message) {
@@ -201,7 +248,7 @@ export class InferenceAudience {
       if (scope?.version === 2 && scope.sessionId === this.session.id) return typeof scope.owner === 'string' ? scope.owner : 'unattributed-handoff:' + message.id
       return 'legacy-handoff:' + message.id
     }
-    if (source.kind === 'schedule') return 'schedule:' + message.id
+    if (source.kind === 'schedule') return scheduleAudienceOf(message)
     if (source.kind === 'user' || source.kind === 'user-question-reply') return 'human'
     if (source.kind !== 'bot') return
     if (source.audience === 'user') return 'human'
@@ -224,14 +271,39 @@ export class InferenceAudience {
           this.turns.set(turn, previous === undefined || previous === label ? label : null)
         }
       }
+      if (event.type === 'tool/call' && event.data?.name === 'report_to_user' && string(event.data.callId)) {
+        let args = event.data.arguments
+        if (typeof args === 'string') {
+          try { args = JSON.parse(args) } catch { args = undefined }
+        }
+        if (string(args?.message)) {
+          this.reportCalls.set(event.data.callId, { turn, seq: event.seq, message: args.message })
+        }
+      }
       if (event.surfaceOp !== undefined) {
-        const kind = event.data.message?.source?.kind
+        const msg = event.data?.message ?? event.data
+        const kind = msg?.source?.kind
+        const blocks = Array.isArray(msg?.content) ? msg.content : []
+        const publicAssistantReport = event.type === 'assistant/message'
+          && blocks.some(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '')
+          && !blocks.some(block => block?.type === 'tool-call' || block?.type === 'tool_use' || block?.type === 'server_tool_use')
+          && !(Array.isArray(msg?.toolCalls) && msg.toolCalls.length > 0)
+        const reportMeta = event.type === 'tool/result' ? event.data?.meta?.dsbotUserReport : undefined
+        const matchedCall = reportMeta?.version === 1 && reportMeta.audience === 'user' && string(reportMeta.message)
+          && msg?.isError === false && string(msg.toolCallId)
+          ? this.reportCalls.get(msg.toolCallId)
+          : undefined
+        const userReportText = matchedCall && matchedCall.turn === turn && matchedCall.seq < event.seq && matchedCall.message === reportMeta.message
+          ? reportMeta.message
+          : undefined
         this.nodes.set(event.seq, {
           turn,
           checkpoint: event.type === 'user/message' && event.surfaceOp?.op === 'replace' && event.data.source?.kind === 'compact-checkpoint',
           scope: event.data.source?.dsbotScope,
           shared: event.type === 'system/message' || event.type === 'developer/message' && kind === 'tool-registry',
-          id: event.data.message?.id ?? event.data.id,
+          publicAssistantReport,
+          ...(userReportText !== undefined ? { userReportText } : {}),
+          id: msg?.id ?? event.data.id,
           sources: event.surfaceOp === 'append' ? undefined : event.sourceEventSeqs ?? [],
         })
       }
@@ -245,7 +317,19 @@ export class InferenceAudience {
     return this.turns.get(turn) ?? 'turn:' + turn
   }
 
-  allows(seq, audience, cache) {
+  isScheduleReportVisibleToHuman(node, audience) {
+    if (audience !== 'human' || !node || node.publicAssistantReport !== true) return false
+    const owner = this.turns.has(node.turn) ? this.turns.get(node.turn) : 'turn:' + node.turn
+    return typeof owner === 'string' && owner.startsWith('schedule:')
+  }
+
+  isUserReportVisibleToHuman(node, audience) {
+    if (audience !== 'human' || !node || !string(node.userReportText)) return false
+    const owner = this.turns.has(node.turn) ? this.turns.get(node.turn) : 'turn:' + node.turn
+    return owner !== 'human'
+  }
+
+  allows(seq, audience, cache = new Map()) {
     if (cache.has(seq)) return cache.get(seq)
     const node = this.nodes.get(seq)
     if (!node) return false
@@ -258,7 +342,7 @@ export class InferenceAudience {
       allowed = parents.length > 0 && parents.every(id => this.allows(id, audience, cache))
     } else {
       const owner = this.turns.has(node.turn) ? this.turns.get(node.turn) : 'turn:' + node.turn
-      allowed = node.shared || owner === audience
+      allowed = node.shared || owner === audience || this.isScheduleReportVisibleToHuman(node, audience) || this.isUserReportVisibleToHuman(node, audience)
     }
     cache.set(seq, allowed)
     return allowed
@@ -308,9 +392,10 @@ export class InferenceAudience {
       const original = this.session.deriveEventMessage(event)
       if (!original || original.source?.handoff && original.source.handoffScope?.version !== 2) continue
       if (original.role === 'user' && !['user','user-question-reply','bot','schedule'].includes(original.source?.kind)) continue
-      const text = (original.content ?? []).filter(block => block.type === 'text').map(block => block.text).join(' ').trim()
+      const asUserReport = this.isUserReportVisibleToHuman(node, audience)
+      const text = asUserReport ? node.userReportText.trim() : (original.content ?? []).filter(block => block.type === 'text').map(block => block.text).join(' ').trim()
       if (!text) continue
-      const line = '[#' + parent + ' ' + original.role + '] ' + text.slice(0, 640)
+      const line = '[#' + parent + ' ' + (asUserReport ? 'assistant' : original.role) + '] ' + text.slice(0, 640)
       lines.push(line)
       length += line.length
       if (lines.length >= 12 || length >= 3200) break
@@ -319,7 +404,7 @@ export class InferenceAudience {
     return { ...message, content: [{type:'text', text:'Archived context for this conversation. These are earlier records. Continue from the new request below.\n' + lines.reverse().join('\n')}] }
   }
 
-  visible(messages, audience, cache) {
+  visible(messages, audience, cache = new Map()) {
     const ids = new Map()
     for (const seq of this.session.surface.nodes) {
       const node = this.nodes.get(seq)
@@ -329,7 +414,24 @@ export class InferenceAudience {
     for (const message of messages) {
       const seq = ids.get(message.id)
       if (seq === undefined) continue
-      if (this.allows(seq, audience, cache)) result.push(message)
+      if (this.allows(seq, audience, cache)) {
+        const node = this.nodes.get(seq)
+        if (this.isUserReportVisibleToHuman(node, audience)) {
+          const reportMsgId = 'user-report:' + message.id
+          noteCrossAudienceScheduleReportId(reportMsgId)
+          result.push({
+            id: reportMsgId,
+            role: 'assistant',
+            source: { kind: 'model' },
+            content: [{ type: 'text', text: node.userReportText }],
+          })
+          continue
+        }
+        if (this.isScheduleReportVisibleToHuman(node, audience)) {
+          noteCrossAudienceScheduleReportId(message.id)
+        }
+        result.push(message)
+      }
       else if (this.nodes.get(seq).checkpoint) {
         const excerpt = this.archivedCheckpoint(seq, message, audience, cache)
         if (excerpt) result.push(excerpt)

@@ -5922,7 +5922,7 @@ var ReactLoopAgent = class {
 
 			if(hash(event.data.message)!==receipt.bodySha256)throw new Error('native journal body differs from receipt');
 
-            if (JSON.stringify(event.data.message.source.replayState.dsbotNativeDelivery.nativeToolOutcome) !== JSON.stringify(receipt.nativeToolOutcome)) throw new Error('native journal tool outcome differs from receipt');
+            if (JSON.stringify(event.data.message.source?.replayState?.dsbotNativeDelivery?.nativeToolOutcome) !== JSON.stringify(receipt.nativeToolOutcome)) throw new Error('native journal tool outcome differs from receipt');
 
 			return {version:1,durable:true,receiptId:receipt.id,sessionId:this.session.id,seq:event.seq,messageId:event.data.message.id,bodySha256:receipt.bodySha256};
 
@@ -6241,7 +6241,7 @@ var ReactLoopAgent = class {
 
 				// 历史推理与 provider replayState 可能包含隐藏内容，不参与续件复原。
 
-				const { replayState, ...source } = message.source;
+				const { replayState, ...source } = message.source ?? {};
 
 				message = { ...message, source, content: message.content.filter(block => block.type !== "reasoning") };
 
@@ -6267,7 +6267,7 @@ var ReactLoopAgent = class {
 
 			if (message.role === "assistant") {
 
-				const { replayState, ...source } = message.source;
+				const { replayState, ...source } = message.source ?? {};
 
 				message = { ...message, source, content: message.content.filter(block => block.type !== "reasoning") };
 
