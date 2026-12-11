@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createElement as h, Fragment, useCallback, useMemo, useState } from 'react'
 import * as dshUi from '@deepseek-ai/dsh-client-ui-primitives'
 import { MarkdownText } from './dsh-primitives.js'
@@ -47,6 +48,31 @@ export function BotMarkdown({ text, streaming, labels, variant, fileMentions, ac
     }
   }, [])
 
+  // v18.34：接通本地文件与图片链接右键菜单触发器
+  const getTriggerProps = useCallback((target) => {
+    if (!target || typeof actions?.openMenu !== 'function') return {}
+    const rawTargetPath = target.kind === 'file' ? target.path : target.kind === 'image' ? target.path : undefined
+    if (typeof rawTargetPath !== 'string' || rawTargetPath.trim() === '') return {}
+    return {
+      onContextMenu: (event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        const clean = rawTargetPath.split(/[?#]/u)[0]
+        const resolved = typeof actions?.resolveLocalPath === 'function' ? (actions.resolveLocalPath(clean, sessionId) || clean) : clean
+        actions.openMenu({
+          kind: 'file',
+          path: resolved,
+          rawPath: rawTargetPath,
+          line: target.line,
+          sessionId,
+          openPreview: () => openFile(rawTargetPath, target.line === undefined ? undefined : { line: target.line }),
+          x: event.clientX,
+          y: event.clientY,
+        })
+      },
+    }
+  }, [actions, openFile, sessionId])
+
   const fileImages = useMemo(() => ({
     resolve: filePath => buildLocalMediaUrl(filePath, sessionId, actions),
     resourceAddress: filePath => actions?.localFileResourceAddress?.(filePath, sessionId),
@@ -61,7 +87,7 @@ export function BotMarkdown({ text, streaming, labels, variant, fileMentions, ac
 
   const content = h(MarkdownText, { text: normalized, streaming, labels, variant, fileMentions })
   const wrapped = dshUi.MarkdownDelegateProvider
-    ? h(dshUi.MarkdownDelegateProvider, { openFile, openExternalLink, fileImages }, content)
+    ? h(dshUi.MarkdownDelegateProvider, { openFile, openExternalLink, fileImages, getTriggerProps }, content)
     : content
 
   if (!lightbox || !dshUi.ImageLightbox) return wrapped

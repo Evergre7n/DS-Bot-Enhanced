@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createElement as h, Fragment, useLayoutEffect, useRef, useState } from 'react'
 import { BotMark, colorOf, toolState } from './mark.js'
 import { inkText } from './inks.js'
@@ -96,8 +97,8 @@ function dockModel(sessionId, roster, work, computer) {
     }
   }
   const bot = roster.byId[sessionId]
-  // A running own chat has its activity row.
-  if (!bot || (work.bots?.[bot.id] !== undefined && work.bots[bot.id].roomId === undefined)) return null
+  // A running own chat (or unified single-brain group turn running in own chat) has its activity row.
+  if (!bot || (work.bots?.[bot.id] !== undefined && (work.bots[bot.id].roomId === undefined || work.bots[bot.id].unified === true))) return null
   const groups = botGroupWork(bot.id, work, roster)
   if (groups.length === 0) return null
   const [first] = groups

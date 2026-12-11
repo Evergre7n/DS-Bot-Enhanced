@@ -796,7 +796,7 @@ export function install(rt) {
   // bump without synthesizing an empty turn or marking the member's own turn failed.
   const noteHelperFailure = async (sessionId, { stopReason, helper, closing } = {}) => {
     if (rt.readOnly() !== undefined) return
-    const owner = rt.groupOwners.get(sessionId)
+    const owner = rt.activeRoomOf?.(sessionId) ?? rt.groupOwners.get(sessionId)
     const room = rt.roomOf(owner?.roomId)
     const member = rt.botOf(owner?.botId)
     if (room === undefined || member === undefined || !room.members.includes(member.id)) return
@@ -830,6 +830,23 @@ export function install(rt) {
 
   // Group member prompts start from this room's log and carry only this room's lines.
   async function groupSessionFor(room, member) {
+    // v18.33：内部非隔离群物理合入该成员唯一主 Session（严守 IsolatedBot6 与 isPrivate 物理隔离红线）。
+    if (rt.canUnifyGroupSession?.(room, member) === true) {
+      const ownId = rt.chatOf(member.id)
+      if (ownId !== undefined) {
+        const oldGroupSid = room.sessions?.[member.id]
+        if (oldGroupSid !== undefined && oldGroupSid !== ownId) {
+          const oldLive = rt.live.get(oldGroupSid)
+          if (oldLive?.turn === undefined && rt.hasSubagents?.(oldGroupSid) !== true) {
+            if (rt.archiveUnifiedGroupSession?.(room, member.id)) {
+              void rt.save().catch(() => {})
+            }
+          }
+        }
+        await rt.ensureCapabilities(ownId)
+        return { id: ownId, unified: true }
+      }
+    }
     const known = room.sessions?.[member.id]
     if (known !== undefined && !rt.isLegacyGroupContext(known)) {
       await rt.ensureCapabilities(known)
@@ -990,12 +1007,25 @@ export function install(rt) {
 
   // Members whose turn, DSH subagent, or background task in this group is running, and since when.
   const workingIn = room => room.members.flatMap((id) => {
-    const sessionId = room.sessions?.[id]
-    const entry = rt.live.get(sessionId)
     const bot = rt.botOf(id)
     if (bot === undefined) return []
-    if (entry?.turn !== undefined) return [{ bot, since: entry.since ?? Date.now() }]
-    if ((sessionId !== undefined && rt.hasSubagents?.(sessionId)) || rt.hasRoomTasks?.(room.id, id) === true) {
+    const sessionId = room.sessions?.[id]
+    if (sessionId !== undefined) {
+      const entry = rt.live.get(sessionId)
+      if (entry?.turn !== undefined) return [{ bot, since: entry.since ?? Date.now() }]
+      if (rt.hasSubagents?.(sessionId)) {
+        const workSince = rt.roomWorkView?.()?.[room.id]?.find(item => item.botId === id)?.since
+        return [{ bot, since: workSince ?? Date.now() }]
+      }
+    }
+    if (rt.canUnifyGroupSession?.(room, bot) === true) {
+      const ownId = rt.chatOf(id)
+      const ownEntry = ownId !== undefined ? rt.live.get(ownId) : undefined
+      if (ownEntry?.turn !== undefined && rt.activeRoomOf?.(ownId)?.roomId === room.id) {
+        return [{ bot, since: ownEntry.since ?? Date.now() }]
+      }
+    }
+    if (rt.hasRoomTasks?.(room.id, id) === true) {
       const workSince = rt.roomWorkView?.()?.[room.id]?.find(item => item.botId === id)?.since
       return [{ bot, since: workSince ?? Date.now() }]
     }
@@ -1034,6 +1064,15 @@ export function install(rt) {
     if (sessionId !== undefined && (rt.live.get(sessionId)?.turn !== undefined || rt.hasSubagents?.(sessionId) === true)) return true
     if (rt.hasRoomTasks?.(room.id, botId) === true) return true
     if (sessionId !== undefined && (rt.unreadOf?.(sessionId)?.length ?? 0) > 0) return true
+    const bot = rt.botOf(botId)
+    if (bot !== undefined && rt.canUnifyGroupSession?.(room, bot) === true) {
+      const ownId = rt.chatOf(botId)
+      if (ownId !== undefined) {
+        if (rt.live.get(ownId)?.turn !== undefined && rt.activeRoomOf?.(ownId)?.roomId === room.id) return true
+        const queued = rt.unreadOf?.(ownId) ?? []
+        if (queued.some(item => item?.source?.role === 'room' && item?.source?.roomId === room.id)) return true
+      }
+    }
     return [...rt.roomProgress.values()].some(round => round.roomId === room.id
       && round.slots.some(slot => slot.id === botId && (slot.status === 'waiting' || slot.status === 'speaking')))
   }
@@ -1188,7 +1227,7 @@ export function install(rt) {
   // Session object (its header), never from its id.
   const claimsOf = (session, text, worked, calledPeer = false) => {
     if (session === undefined) return undefined
-    const owner = rt.groupOwners.get(session.id)
+    const owner = rt.activeRoomOf?.(session.id) ?? rt.groupOwners.get(session.id)
     const hasBg = rt.hasSubagents?.(session.id) === true
       || (owner !== undefined && rt.hasRoomTasks?.(owner.roomId, owner.botId) === true)
     return claimsFor({
@@ -1220,7 +1259,12 @@ export function install(rt) {
     // delivery lands: a delivery that failed leaves the member where it was.
     const seenAt = room.seq
     // Checked before the delivery, which may start the turn at once.
+    const unified = rt.canUnifyGroupSession?.(room, member) === true && sessionId === rt.chatOf(member.id)
+    const liveActiveRoom = rt.activeRoomOf?.(sessionId)
     const busy = rt.live.get(sessionId)?.turn !== undefined || rt.hasSubagents?.(sessionId) === true
+    // 物理单大脑下，仅当前正在执行同一群的回合时才允许同群 steer；
+    // 若正在执行私聊或他群回合，强制 steer=false 入 next-turn 队列串行等待，绝不打断在途私聊/他群任务。
+    const shouldSteer = busy && (!unified || liveActiveRoom?.roomId === room.id)
     const done = new Promise((resolve) => {
       let timer
       let grace
@@ -1250,20 +1294,20 @@ export function install(rt) {
       signal.addEventListener('abort', () => finish(null), { once: true })
     })
     try {
-      await rt.deliver({ fromId: undefined, toId: member.id, sessionId, role: 'room', roomId: room.id, exchangeId, note, text, images, files, steer: busy, ...(mainPriority ? { priority: true } : {}), ...(by ? { askedBy: by } : {}) })
+      await rt.deliver({ fromId: undefined, toId: member.id, sessionId, role: 'room', roomId: room.id, exchangeId, note, text, images, files, steer: shouldSteer, ...(unified ? { unifiedBrain: true } : {}), ...(mainPriority ? { priority: true } : {}), ...(by ? { askedBy: by } : {}) })
       // The prompt reached the member: its read position moves on.
       room.seen[member.id] = seenAt
       // Still held by an earlier request: this turn cannot start until the user answers.
       if (rt.state.questions[sessionId] !== undefined || rt.state.views[sessionId] !== undefined) rt.roomWaiters.get(exchangeId)?.resolve({ answer: true })
       else if (rt.waitsForApproval?.(sessionId)) rt.roomWaiters.get(exchangeId)?.approval()
-      // Still at earlier work: the call steers it at its next step; the round goes on.
+      // Still at earlier work: the call steers it at its next step (same room) or queues in next-turn (other surface); the round goes on.
       else if (busy) rt.roomWaiters.get(exchangeId)?.resolve({ working: true })
     } catch (error) {
       rt.warn('ds-bot: group delivery to %s failed: %s', member.name, error)
       // A delivery that failed is not a pass: the round shows it. Nothing here can
       // repair a lost Session, so the member's next turn in the group starts a new one.
       const lost = lostSession(error)
-      if (lost && room.sessions?.[member.id] === sessionId) {
+      if (lost && !unified && room.sessions?.[member.id] === sessionId) {
         rt.retireGroupSession(room, member.id)
         void rt.save().catch(() => {})
       }
@@ -1278,10 +1322,16 @@ export function install(rt) {
 
   // A member that reaches its context limit mid-turn goes on in a fresh Session, so a
   // waiter is also found by the member and group that Session now speaks for.
-  const waitersOf = (sessionId) => {
-    const owner = rt.groupOwners.get(sessionId)
-    return [...rt.roomWaiters.values()].filter(waiter => waiter.sessionId === sessionId
-      || (owner !== undefined && waiter.botId === owner.botId && waiter.roomId === owner.roomId))
+  // 物理单大脑下，仅当该 Session 当前正在跑对应群回合（activeRoomOf 非空）时才匹配该群 waiter，绝不因私聊活动误触发排队的群 waiter。
+  const waitersOf = (sessionId, info) => {
+    const owner = rt.activeRoomOf?.(sessionId, info) ?? rt.groupOwners.get(sessionId)
+    if (owner === undefined) return []
+    const activeExchangeId = (info ?? rt.live.get(sessionId)?.info)?.exchangeId
+    return [...rt.roomWaiters.values()].filter(waiter => waiter.roomId === owner.roomId && (
+      (activeExchangeId !== undefined && waiter.exchangeId === activeExchangeId)
+      || (!owner.unified && waiter.sessionId === sessionId)
+      || waiter.botId === owner.botId
+    ))
   }
   rt.touchRoomTurn = (sessionId) => { for (const waiter of waitersOf(sessionId)) waiter.touch() }
   rt.failRoomTurn = (sessionId, failure) => {
@@ -1298,7 +1348,7 @@ export function install(rt) {
     for (const waiter of waiters) waiter.work()
     // A member that gave up its place in the round (it waits for an approval, or the round
     // moved on) still works for the call its turn answers.
-    const owner = rt.groupOwners.get(sessionId)
+    const owner = rt.activeRoomOf?.(sessionId) ?? rt.groupOwners.get(sessionId)
     if (waiters.length > 0 || owner === undefined) return
     const batch = batchOfTurn(owner.roomId, owner.botId, rt.live.get(sessionId)?.info)
     if (batch !== undefined) batch.worked = true
@@ -2147,7 +2197,7 @@ export function install(rt) {
     async execute(args, exec) {
       await rt.load()
       const id = exec.agent?.id
-      const owner = rt.groupOwners.get(id)
+      const owner = rt.activeRoomOf?.(id) ?? rt.groupOwners.get(id)
       const taskOwner = rt.taskOwners?.get(id)
       const botId = owner?.botId ?? taskOwner?.botId ?? rt.chatOwners.get(id)
       if (botId === undefined) return 'Only Bots on the team can use read_own_chat.'
@@ -2178,7 +2228,7 @@ export function install(rt) {
       const partsNote = parts.length > 1 ? `\n\nYour own chat has ${parts.length} parts: ${rt.partIndex(parts)}. Call read_own_chat with part N for the note that closed an earlier part, or with words to search all parts.` : ''
       if (offset !== undefined) {
         const message = await rt.readOwnChatMessage(botId, around, lookupSession, { includeColleagues: canIncludeColleagues })
-        const currentGroup = rt.groupOwners.get(id)
+        const currentGroup = rt.activeRoomOf?.(id) ?? rt.groupOwners.get(id)
         const currentTask = rt.taskOwners?.get(id)
         const currentBot = currentGroup?.botId ?? currentTask?.botId ?? rt.chatOwners.get(id)
         const currentRoomId = currentGroup?.roomId ?? currentTask?.roomId
@@ -2365,9 +2415,9 @@ export function install(rt) {
   // as soon as it is ready, and the caller is woken once when the last member in the
   // batch finishes.
   async function lateRoomReply(sessionId, info, reply, { shown = false, toolCount = 0 } = {}) {
-    const owner = rt.groupOwners.get(sessionId)
-    const room = rt.roomOf(owner?.roomId ?? info.roomId)
-    const member = rt.botOf(owner?.botId)
+    const owner = rt.activeRoomOf?.(sessionId, info) ?? rt.groupOwners.get(sessionId)
+    const room = rt.roomOf(owner?.roomId ?? info?.roomId)
+    const member = rt.botOf(owner?.botId ?? rt.selfOf(sessionId))
     if (room === undefined || member === undefined || !room.members.includes(member.id)) return
     const text = stripOwnName(member.name, reply)
     if (rt.state.questions[sessionId] !== undefined || rt.state.views[sessionId] !== undefined) {
@@ -2444,9 +2494,9 @@ export function install(rt) {
   rt.lateRoomReply = lateRoomReply
 
   const memberIn = (sessionId, info) => {
-    const owner = rt.groupOwners.get(sessionId)
+    const owner = rt.activeRoomOf?.(sessionId, info) ?? rt.groupOwners.get(sessionId)
     const room = rt.roomOf(owner?.roomId ?? info?.roomId)
-    const member = rt.botOf(owner?.botId)
+    const member = rt.botOf(owner?.botId ?? rt.selfOf(sessionId))
     return room !== undefined && member !== undefined && room.members.includes(member.id) ? { room, member } : undefined
   }
   const callsIn = (room, member, text) => mentionsIn(text, room.members.map(rt.botOf).filter(Boolean)).found.some(bot => bot.id !== member.id)
@@ -2555,14 +2605,27 @@ export function install(rt) {
     await rt.load()
     const room = rt.roomOf(roomId)
     const member = rt.botOf(botId)
-    const sessionId = rt.own(room?.sessions, botId)
-    const turnRunning = sessionId !== undefined && rt.live.get(sessionId)?.turn !== undefined
-    const subRunning = sessionId !== undefined && rt.hasSubagents?.(sessionId) === true
+    if (room === undefined || member === undefined) return false
+    const legacySid = rt.own(room?.sessions, botId)
+    const unified = legacySid === undefined && rt.canUnifyGroupSession?.(room, member) === true
+    const sessionId = legacySid ?? (unified ? rt.chatOf(botId) : undefined)
+    const liveMatchesRoom = sessionId !== undefined && rt.live.get(sessionId)?.turn !== undefined
+      && (!unified || rt.activeRoomOf?.(sessionId)?.roomId === roomId)
+    const subRunning = sessionId !== undefined && (!unified || liveMatchesRoom) && rt.hasSubagents?.(sessionId) === true
     const taskRunning = rt.hasRoomTasks?.(roomId, botId) === true
-    if (room === undefined || member === undefined || (!turnRunning && !subRunning && !taskRunning)) return false
-    if (sessionId !== undefined) await rt.stopSubagents?.(sessionId)
+    let removedQueued = false
+    if (unified && sessionId !== undefined) {
+      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+      for (const message of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
+        if (message?.source?.role === 'room' && message?.source?.roomId === roomId && agent.inbox.remove(message.id)) {
+          removedQueued = true
+        }
+      }
+    }
+    if (!liveMatchesRoom && !subRunning && !taskRunning && !removedQueued) return false
+    if (sessionId !== undefined && (!unified || liveMatchesRoom)) await rt.stopSubagents?.(sessionId)
     if (taskRunning) await rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group')
-    if (turnRunning && sessionId !== undefined) {
+    if (liveMatchesRoom && sessionId !== undefined) {
       const agent = await rt.resolveAgent(sessionId)
       agent.cancel({ kind: 'user' })
     }
@@ -2630,9 +2693,9 @@ export function install(rt) {
   // Nobody answers it unless other members of its batch already finished and waited on
   // the barrier for this member.
   async function lateRoomFailure(sessionId, info, failure) {
-    const owner = rt.groupOwners.get(sessionId)
-    const room = rt.roomOf(owner?.roomId ?? info.roomId)
-    const member = rt.botOf(owner?.botId)
+    const owner = rt.activeRoomOf?.(sessionId, info) ?? rt.groupOwners.get(sessionId)
+    const room = rt.roomOf(owner?.roomId ?? info?.roomId)
+    const member = rt.botOf(owner?.botId ?? rt.selfOf(sessionId))
     if (room === undefined || member === undefined || !room.members.includes(member.id)) return
     // The failed turn answers one call; without that call, every batch of the member ends.
     const owed = info.askedBy !== undefined ? [batchOf(room.id, member.id, info.askedBy)].filter(Boolean) : batchesOf(room.id, member.id)
@@ -2668,6 +2731,19 @@ export function install(rt) {
   rt.greetRoom = greetRoom
 
   async function reportRound(room, post, round) {
+    const poster = rt.botOf(post.botId)
+    // 物理单大脑下：若发帖 Bot 已直接在本轮以单大脑身份在群里参与过互动且无待结 sub-work，
+    // 跳过冗余的私聊 report 回传，根治“同一事件同秒双醒群聊+私聊”的自撞抖动。
+    if (post.sub === undefined && poster !== undefined && rt.canUnifyGroupSession?.(room, poster) === true) {
+      const alreadyParticipated = (round.rows ?? []).some(row => row.botId === post.botId)
+        || (round.passed ?? []).includes(poster.name)
+      const ownId = rt.chatOf(post.botId)
+      const alreadyActiveOrQueuedInRoom = ownId !== undefined && (
+        rt.activeRoomOf?.(ownId)?.roomId === room.id
+        || (rt.unreadOf?.(ownId) ?? []).some(item => item?.source?.role === 'room' && item?.source?.roomId === room.id)
+      )
+      if (alreadyParticipated || alreadyActiveOrQueuedInRoom) return
+    }
     const lines = round.rows.filter(row => row.kind === undefined).map(row => `${row.name}: ${row.text}`)
     const waiting = round.rows.filter(row => row.kind === 'approval').map(row => row.name)
     const working = round.rows.filter(row => row.kind === 'working').map(row => row.name)

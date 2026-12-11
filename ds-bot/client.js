@@ -15256,6 +15256,23 @@ var ZH = {
   "No phones yet": "还没有配对的手机",
   "Paired on {date}": "{date} 配对",
   // Context menu
+  "Show in File Explorer": "在文件资源管理器中显示",
+  "Open with default app": "用默认应用打开",
+  "View full image": "大图查看",
+  "Preview in sidebar": "在侧边栏预览",
+  "Copy full path": "复制完整路径",
+  "Copy file name": "复制文件名",
+  "Copy folder path": "复制所在文件夹路径",
+  "Copy image": "复制图片",
+  "Save as…": "另存为…",
+  "Open folder in terminal": "在终端中打开所在文件夹",
+  "Full path copied": "已复制完整路径",
+  "File name copied": "已复制文件名",
+  "Folder path copied": "已复制所在文件夹路径",
+  "Image copied": "已复制图片",
+  "Saved to {path}": "已另存为 {path}",
+  "Action failed": "操作失败",
+  "This desktop file action is unavailable in the current environment": "当前环境不支持该桌面文件操作",
   Unpin: "取消置顶",
   Pin: "置顶",
   Pinned: "已置顶",
@@ -21710,6 +21727,29 @@ function BotMarkdown({ text, streaming, labels: labels2, variant, fileMentions, 
       window.open(url, "_blank", "noopener,noreferrer");
     }
   }, []);
+  const getTriggerProps = (0, import_react5.useCallback)((target) => {
+    if (!target || typeof actions?.openMenu !== "function") return {};
+    const rawTargetPath = target.kind === "file" ? target.path : target.kind === "image" ? target.path : void 0;
+    if (typeof rawTargetPath !== "string" || rawTargetPath.trim() === "") return {};
+    return {
+      onContextMenu: (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const clean = rawTargetPath.split(/[?#]/u)[0];
+        const resolved = typeof actions?.resolveLocalPath === "function" ? actions.resolveLocalPath(clean, sessionId) || clean : clean;
+        actions.openMenu({
+          kind: "file",
+          path: resolved,
+          rawPath: rawTargetPath,
+          line: target.line,
+          sessionId,
+          openPreview: () => openFile(rawTargetPath, target.line === void 0 ? void 0 : { line: target.line }),
+          x: event.clientX,
+          y: event.clientY
+        });
+      }
+    };
+  }, [actions, openFile, sessionId]);
   const fileImages = (0, import_react5.useMemo)(() => ({
     resolve: (filePath) => buildLocalMediaUrl(filePath, sessionId, actions),
     resourceAddress: (filePath) => actions?.localFileResourceAddress?.(filePath, sessionId),
@@ -21722,7 +21762,7 @@ function BotMarkdown({ text, streaming, labels: labels2, variant, fileMentions, 
     }
   }), [actions, labels2, sessionId]);
   const content = (0, import_react5.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: normalized, streaming, labels: labels2, variant, fileMentions });
-  const wrapped = dshUi.MarkdownDelegateProvider ? (0, import_react5.createElement)(dshUi.MarkdownDelegateProvider, { openFile, openExternalLink, fileImages }, content) : content;
+  const wrapped = dshUi.MarkdownDelegateProvider ? (0, import_react5.createElement)(dshUi.MarkdownDelegateProvider, { openFile, openExternalLink, fileImages, getTriggerProps }, content) : content;
   if (!lightbox || !dshUi.ImageLightbox) return wrapped;
   return (0, import_react5.createElement)(
     import_react5.Fragment,
@@ -33445,15 +33485,15 @@ function ThinkingRow({ text, live, at, ms, viewKey, textInteractionSource }) {
     open ? (0, import_react35.createElement)("div", { ref: box, className: "bt-think-text", role: "region", "aria-label": title, tabIndex: 0, "data-fade": fade, "data-text-interaction-source": textInteractionSource && !live ? "" : void 0, onScroll: measure }, text) : null
   );
 }
-function useFileMentions({ node, openFile, fileMentions, useTurnData }) {
+function useFileMentions({ node, openFile, fileMentions, useTurnData, getFileTriggerProps }) {
   const tail = useTurnData?.("turn-tail");
   const location2 = node.location;
   const turn = location2?.kind === "turn" || location2?.kind === "step" ? location2.turn : void 0;
   const seq = node.data.finalNode?.seq;
   return (0, import_react35.useMemo)(() => {
     if (typeof fileMentions !== "function" || turn?.status !== "closed" || seq === void 0) return void 0;
-    return tail?.closing?.finalNode.seq === seq ? fileMentions({ turn, seq, openFile }) : void 0;
-  }, [fileMentions, openFile, seq, tail, turn]);
+    return tail?.closing?.finalNode.seq === seq ? fileMentions({ turn, seq, openFile }, getFileTriggerProps) : void 0;
+  }, [fileMentions, getFileTriggerProps, openFile, seq, tail, turn]);
 }
 function BotImage({ attachment, sessionId, actions }) {
   const [src, setSrc] = (0, import_react35.useState)(null);
@@ -33839,7 +33879,27 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     }
     return Promise.resolve(openFile?.(filePath, options));
   }, [actions, openFile, sessionId]);
-  const mentions = useFileMentions({ node, openFile: mentionOpenFile, fileMentions, useTurnData });
+  const mentionFileTriggerProps = (0, import_react35.useCallback)((rawPath) => {
+    if (typeof rawPath !== "string" || rawPath.trim() === "" || typeof actions?.openMenu !== "function") return {};
+    return {
+      onContextMenu: (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const clean = rawPath.split(/[?#]/u)[0];
+        const resolved = typeof actions?.resolveLocalPath === "function" ? actions.resolveLocalPath(clean, sessionId) || clean : clean;
+        actions.openMenu({
+          kind: "file",
+          path: resolved,
+          rawPath,
+          sessionId,
+          openPreview: () => mentionOpenFile(rawPath),
+          x: event.clientX,
+          y: event.clientY
+        });
+      }
+    };
+  }, [actions, mentionOpenFile, sessionId]);
+  const mentions = useFileMentions({ node, openFile: mentionOpenFile, fileMentions, useTurnData, getFileTriggerProps: mentionFileTriggerProps });
   const peerPass = quietPeerPass(inputs, data, roster, sessionId);
   const isNonUserOwnTurn = ownBotChat && (patrolQuiet || hasAudienceSources && privateSourceContent(roster, sessionId, inputs, data.turn, patrolSeq(data), actions) || isHiddenTurn(roster, sessionId, data.turn));
   const hidden = ownBotChat ? false : patrol || hasAudienceSources && privateSourceContent(roster, sessionId, inputs, data.turn, patrolSeq(data), actions) || peerPass || Boolean(roster.roomsById[sessionId]) || isHiddenTurn(roster, sessionId, data.turn);
@@ -36958,6 +37018,10 @@ function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useLive, us
     const entry = bot !== void 0 ? work.bots?.[bot.id] : room2 !== void 0 ? work.rooms?.[room2.id]?.find((item) => item.self === true) : void 0;
     return entry?.switching === true && entry.folder === true && entry.roomId === void 0 ? entry.since : 0;
   }) ?? 0;
+  const unifiedRoomName = useWork?.((work) => {
+    const entry = bot !== void 0 ? work.bots?.[bot.id] : void 0;
+    return entry?.unified === true && entry.roomId ? roster.roomsById?.[entry.roomId]?.name ?? "" : "";
+  }) ?? "";
   const entries2 = (0, import_react37.useMemo)(() => Object.values(JSON.parse(liveKey)), [liveKey]);
   const streaming = entries2.some((entry) => entry.text);
   const tools = entries2.filter((entry) => !entry.text).sort((a, b) => a.at - b.at);
@@ -37030,7 +37094,7 @@ function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useLive, us
     (0, import_react37.createElement)(
       "span",
       { className: "bt-typing-text" },
-      (0, import_react37.createElement)("span", { key: `${shown.key}:${shown.at}`, className: "bt-typing-label" }, (0, import_react37.createElement)(Shimmer, null, `${shown.text}…`)),
+      (0, import_react37.createElement)("span", { key: `${shown.key}:${shown.at}`, className: "bt-typing-label" }, (0, import_react37.createElement)(Shimmer, null, unifiedRoomName ? `${t("in {name}", { name: unifiedRoomName })} · ${shown.text}…` : `${shown.text}…`)),
       (0, import_react37.createElement)(Elapsed, { at: moveAt !== 0 ? moveAt : Math.max(turnAt ?? runAt.current, inputAt), className: "bt-typing-time" })
     )
   ), host);
@@ -48615,7 +48679,7 @@ function dockModel(sessionId, roster, work, computer) {
     };
   }
   const bot = roster.byId[sessionId];
-  if (!bot || work.bots?.[bot.id] !== void 0 && work.bots[bot.id].roomId === void 0) return null;
+  if (!bot || work.bots?.[bot.id] !== void 0 && (work.bots[bot.id].roomId === void 0 || work.bots[bot.id].unified === true)) return null;
   const groups = botGroupWork(bot.id, work, roster);
   if (groups.length === 0) return null;
   const [first] = groups;
@@ -52610,12 +52674,13 @@ function ContextMenu({ menu, roster, actions, useWork, leaving = false }) {
     if (!box) return;
     setPlace({ left: Math.max(8, Math.min(menu.x, window.innerWidth - box.width - 8)), top: Math.max(8, Math.min(menu.y, viewBottom() - box.height - 8)) });
   }, [menu.x, menu.y, tick]);
-  const isSpecial = menu.kind === "agent" || menu.kind === "agent-session" || menu.kind === "section" || menu.kind === "section-add";
+  const isSpecial = menu.kind === "agent" || menu.kind === "agent-session" || menu.kind === "section" || menu.kind === "section-add" || menu.kind === "file";
   const bot = isSpecial ? void 0 : roster.byId[menu.id];
   const room2 = isSpecial ? void 0 : roster.roomsById[menu.id];
   const useReadWork = useWork ?? useNullWork;
   const waitsRaw = useReadWork((work) => JSON.stringify(bot ? work.waiting?.[bot.id] ?? null : null));
   const waits = (0, import_react75.useMemo)(() => JSON.parse(waitsRaw), [waitsRaw]);
+  if (menu.kind === "file") return (0, import_react75.createElement)(FileLinkMenu, { menu, actions, leaving });
   if (menu.kind === "agent" || menu.kind === "agent-session") return (0, import_react75.createElement)(AgentMenu, { menu, roster, actions, leaving });
   if (menu.kind === "section" || menu.kind === "section-add") return (0, import_react75.createElement)(SectionMenu, { menu, roster, actions, leaving });
   const entry = bot ?? room2;
@@ -52672,6 +52737,146 @@ function ContextMenu({ menu, roster, actions, useWork, leaving = false }) {
           void Promise.resolve(run2()).catch((error) => actions.reportError(error, "menu"));
         }
       }, (0, import_react75.createElement)(Icon), (0, import_react75.createElement)("span", { className: "bt-menu-label" }, label), checked ? (0, import_react75.createElement)("span", { className: "bt-menu-check" }, (0, import_react75.createElement)(CheckIcon)) : null))
+    ))
+  );
+}
+function ExternalOpenIcon() {
+  return (0, import_react75.createElement)(
+    "svg",
+    { viewBox: "0 0 16 16", width: 15, height: 15, fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+    (0, import_react75.createElement)("path", { d: "M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3" }),
+    (0, import_react75.createElement)("path", { d: "M9.5 2.5h4v4" }),
+    (0, import_react75.createElement)("path", { d: "M13.5 2.5L7.5 8.5" })
+  );
+}
+function PreviewEyeIcon() {
+  return (0, import_react75.createElement)(
+    "svg",
+    { viewBox: "0 0 16 16", width: 15, height: 15, fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+    (0, import_react75.createElement)("path", { d: "M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" }),
+    (0, import_react75.createElement)("circle", { cx: 8, cy: 8, r: 1.8 })
+  );
+}
+function ImageFrameIcon() {
+  return (0, import_react75.createElement)(
+    "svg",
+    { viewBox: "0 0 16 16", width: 15, height: 15, fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+    (0, import_react75.createElement)("rect", { x: 2.2, y: 2.8, width: 11.6, height: 10.4, rx: 1.6 }),
+    (0, import_react75.createElement)("circle", { cx: 5.7, cy: 6.2, r: 1 }),
+    (0, import_react75.createElement)("path", { d: "M3 11.4l3.1-3.1 2.2 2.2 2-2 2.7 2.9" })
+  );
+}
+function SaveDiskIcon() {
+  return (0, import_react75.createElement)(
+    "svg",
+    { viewBox: "0 0 16 16", width: 15, height: 15, fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+    (0, import_react75.createElement)("path", { d: "M8 2.5v7.5" }),
+    (0, import_react75.createElement)("path", { d: "M5.2 7.3L8 10.1l2.8-2.8" }),
+    (0, import_react75.createElement)("path", { d: "M2.8 11.5v1.3a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.3" })
+  );
+}
+function TerminalPromptIcon() {
+  return (0, import_react75.createElement)(
+    "svg",
+    { viewBox: "0 0 16 16", width: 15, height: 15, fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+    (0, import_react75.createElement)("rect", { x: 2, y: 2.8, width: 12, height: 10.4, rx: 1.6 }),
+    (0, import_react75.createElement)("path", { d: "M4.8 6.4L7 8.2 4.8 10" }),
+    (0, import_react75.createElement)("path", { d: "M8.4 10h2.8" })
+  );
+}
+function FileLinkMenu({ menu, actions, leaving }) {
+  const ref = (0, import_react75.useRef)(null);
+  const trigger = (0, import_react75.useRef)(typeof document === "undefined" ? null : document.activeElement);
+  (0, import_react75.useEffect)(() => {
+    const onKey = (event) => {
+      stepMenuFocus(ref.current, event, trigger.current);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
+  const [place, setPlace] = (0, import_react75.useState)({ left: menu.x, top: menu.y });
+  const tick = useViewport();
+  (0, import_react75.useLayoutEffect)(() => {
+    const box = ref.current?.getBoundingClientRect();
+    if (!box) return;
+    setPlace({ left: Math.max(8, Math.min(menu.x, window.innerWidth - box.width - 8)), top: Math.max(8, Math.min(menu.y, viewBottom() - box.height - 8)) });
+  }, [menu.x, menu.y, tick]);
+  const fullPath = String(menu.path ?? "").trim();
+  if (!fullPath) return null;
+  const cleanPath = fullPath.split(/[?#]/u)[0];
+  const fileName = cleanPath.split(/[\\/]/u).filter(Boolean).pop() || cleanPath;
+  const dirPath = cleanPath.replace(/[\\/][^\\/]+$/u, "") || cleanPath;
+  const isImage = /\.(?:png|jpe?g|gif|webp|bmp|ico|svg|avif)$/iu.test(cleanPath);
+  const desktopFileApi = typeof window !== "undefined" ? window.dsBotApp?.localFileAction : void 0;
+  const runDesktop = async (action, okToast) => {
+    if (typeof desktopFileApi === "function") {
+      const res = await desktopFileApi({ action, path: cleanPath });
+      if (res && res.ok === false) {
+        actions.notice?.(res.error || t("Action failed"));
+        return;
+      }
+      if (res?.canceled) return;
+      if (action === "save-as" && res?.savedTo) {
+        actions.notice?.(t("Saved to {path}", { path: res.savedTo }));
+        return;
+      }
+      if (okToast) actions.notice?.(okToast);
+      return;
+    }
+    if (action === "copy-path") {
+      await navigator.clipboard?.writeText(cleanPath);
+      if (okToast) actions.notice?.(okToast);
+      return;
+    }
+    if (action === "copy-name") {
+      await navigator.clipboard?.writeText(fileName);
+      if (okToast) actions.notice?.(okToast);
+      return;
+    }
+    if (action === "copy-dir") {
+      await navigator.clipboard?.writeText(dirPath);
+      if (okToast) actions.notice?.(okToast);
+      return;
+    }
+    actions.notice?.(t("This desktop file action is unavailable in the current environment"));
+  };
+  const openPreview = () => {
+    if (typeof menu.openPreview === "function") return menu.openPreview();
+    return actions.openLocalFile?.(menu.rawPath ?? cleanPath, menu.line === void 0 ? void 0 : { line: menu.line }, menu.sessionId);
+  };
+  const groups = [
+    [
+      [t("Show in File Explorer"), FolderIcon, () => runDesktop("reveal")],
+      [t("Open with default app"), ExternalOpenIcon, () => runDesktop("open")],
+      [isImage ? t("View full image") : t("Preview in sidebar"), PreviewEyeIcon, openPreview]
+    ],
+    [
+      [t("Copy full path"), CopyIcon, () => runDesktop("copy-path", t("Full path copied"))],
+      [t("Copy file name"), CopyIcon, () => runDesktop("copy-name", t("File name copied"))],
+      [t("Copy folder path"), CopyIcon, () => runDesktop("copy-dir", t("Folder path copied"))],
+      isImage ? [t("Copy image"), ImageFrameIcon, () => runDesktop("copy-image", t("Image copied"))] : null
+    ],
+    [
+      [t("Save as…"), SaveDiskIcon, () => runDesktop("save-as")],
+      [t("Open folder in terminal"), TerminalPromptIcon, () => runDesktop("open-terminal")]
+    ]
+  ].map((group) => group.filter(Boolean)).filter((group) => group.length > 0);
+  return (0, import_react75.createElement)(
+    "div",
+    { ref, className: "bt-menu", role: "menu", "aria-label": fileName, style: { ...place, zIndex: 9999 }, "data-leaving": leaving || void 0 },
+    groups.map((group, index) => (0, import_react75.createElement)(
+      import_react75.Fragment,
+      { key: index },
+      index > 0 ? (0, import_react75.createElement)("div", { className: "bt-menu-sep", role: "separator" }) : null,
+      group.map(([label, Icon, run2]) => (0, import_react75.createElement)("button", {
+        key: label,
+        type: "button",
+        role: "menuitem",
+        onClick: () => {
+          actions.closeMenu();
+          void Promise.resolve(run2()).catch((error) => actions.reportError(error, "menu"));
+        }
+      }, (0, import_react75.createElement)(Icon), (0, import_react75.createElement)("span", { className: "bt-menu-label" }, label)))
     ))
   );
 }

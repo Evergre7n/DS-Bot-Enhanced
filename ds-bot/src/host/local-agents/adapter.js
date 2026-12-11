@@ -15,7 +15,7 @@ import { unstartedPrivatePeerReceipt } from '../peer-audience.js'
 import { nativeAsideFor, nativeAsideInternal, nativeAsideOptions } from '../native-aside.js'
 import { textOf } from '../text.js'
 import { acpMode, engineOf, cliMode, signInFor } from './engines.js'
-import { readDesktopContextWindow } from './desktop-context-window.js'
+import { clearDesktopContextWindowCache, externalHarnessConfigStamp, readDesktopContextWindow } from './desktop-context-window.js'
 import { LoopbackMcp } from './mcp.js'
 import { cursorSelection, nativeHarnessRoot } from './acp.js'
 import { rpcInputWasClosed } from './jsonrpc.js'
@@ -72,7 +72,7 @@ const NO_TOOLS = 'Tools are not available for this request. Answer with text onl
 
 const nativeContextMessage = message => message.role === 'user' && (
   ['runtime-context', 'time-context', 'skill-catalog', 'model-selection'].includes(message.source?.kind)
-  || ['ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall'].includes(message.source?.kind) && message.source.form === 'snapshot')
+  || ['ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'ds-bot-soul-sync'].includes(message.source?.kind) && message.source.form === 'snapshot')
 const nativeUserInput = message => message.role === 'user'
   && message.source?.kind !== 'dsbot-continuation' && !nativeContextMessage(message)
 const SCHEDULE_REPORT_IDS_KEY = Symbol.for('dsbot.cross-audience-schedule-report-ids')
@@ -131,6 +131,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.inputContexts = new Map()
     this.openCodePublicRecoveries = new Map()
     this.modelCache = new Map()
+    this.modelCacheStamps = new Map()
     this.windows = new Map()   // route\0model -> the window the CLI reported for it
     this.probes = new Map()    // route -> the probe under way
     this.sideRequests = new Set()
@@ -210,8 +211,18 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   async probeModelDirectory(route) {
-    if (this.modelCache.has(route)) return { models: await this.listModels(route) }
-    if (engineOf(route, this.deps.customAgents()) === undefined) return { models: [] }
+    const spec = engineOf(route, this.deps.customAgents())
+    if (spec === undefined) return { models: [] }
+    const currentStamp = externalHarnessConfigStamp({ route, spec })
+    if (this.modelCache.has(route)) {
+      const prevStamp = this.modelCacheStamps.get(route)
+      if (currentStamp !== '' && prevStamp !== undefined && prevStamp !== currentStamp) {
+        clearDesktopContextWindowCache()
+        this.dropModelCache(route)
+      } else {
+        return { models: await this.listModels(route) }
+      }
+    }
     let probe = this.probes.get(route)
     if (probe === undefined) {
       probe = this.askModels(route).finally(() => this.probes.delete(route))
@@ -228,6 +239,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     try {
       const models = await engine.listModels({ cwd: this.deps.probeCwd(), mcp: undefined })
       if (models?.some(model => model.id !== 'default')) {
+        const spec = engineOf(route, this.deps.customAgents())
+        this.modelCacheStamps.set(route, externalHarnessConfigStamp({ route, spec }))
         this.modelCache.set(route, models.filter(model => model.id !== 'default')
           .map(model => ({
             provider: route,
@@ -251,9 +264,11 @@ export class LocalAgentAdapter extends LlmAdapter {
   dropModelCache(route) {
     if (route === undefined) {
       this.modelCache.clear()
+      this.modelCacheStamps.clear()
       this.zcodeExactModels.clear()
     } else {
       this.modelCache.delete(route)
+      this.modelCacheStamps.delete(route)
       this.zcodeExactModels.delete(route)
     }
     this.cancelExactZcodeProbes(route, new LlmError('The ZCode exact model capability lookup was invalidated. No model prompt was submitted.', 'LOCAL_AGENT_MODEL'))
@@ -517,6 +532,16 @@ export class LocalAgentAdapter extends LlmAdapter {
       else this.deps.saveRecord(key, this.recordOf(live))
       return
     }
+    if (event?.type === 'usage' && event.usage && (live.context?.used === undefined || live.context?.stale === true)) {
+      const promptUsed = (event.usage.inputTokens ?? 0) + (event.usage.cacheReadTokens ?? 0) + (event.usage.cacheWriteTokens ?? 0)
+      if (Number.isFinite(promptUsed) && promptUsed > 0) {
+        const size = live.context?.size
+        live.context = { used: promptUsed, ...(size === undefined ? {} : { size }) }
+        if (this.deps.patchRecord) this.deps.patchRecord(key, { context: live.context })
+        else this.deps.saveRecord(key, this.recordOf(live))
+      }
+      return
+    }
     if (event?.type !== 'compaction') return
     if (event.status === 'started') {
       live.compacting = { before: live.context }
@@ -535,19 +560,62 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.deps.saveRecord(key, this.recordOf(live))
   }
 
+  bestPersistedContextRecord(id) {
+    const records = this.deps.rt?.state?.localAgents?.sessions ?? {}
+    let bestHuman, bestAny
+    for (const [rKey, rec] of Object.entries(records)) {
+      if (!rec || rec.hostSessionId !== id) continue
+      const stamp = Number(rec.nativeCheckpoint?.deliveredAt ?? rec.nativeCheckpoint?.updatedAt ?? rec.nativeCheckpoint?.at ?? 0) * 2 + (rec.context?.used !== undefined ? 1 : 0)
+      if (rec.schedulerAudience === 'human' || rec.schedulerAudience === 'public' || rec.schedulerAudience === undefined) {
+        if (!bestHuman || stamp >= bestHuman.stamp) bestHuman = { key: rKey, rec, stamp }
+      }
+      if (!bestAny || stamp >= bestAny.stamp) bestAny = { key: rKey, rec, stamp }
+    }
+    return { bestHuman, bestAny }
+  }
+
   resolveContextEntry(sessionId) {
     const id = String(sessionId)
     const activeKey = this.activeContext.get(id)
-    const live = (activeKey !== undefined ? this.live.get(activeKey) : undefined)
+    const activeLive = activeKey !== undefined ? this.live.get(activeKey) : undefined
+    const runningLive = activeLive !== undefined && !activeLive.dead && activeLive.state !== 'idle'
+      ? activeLive
+      : [...this.live.values()].find(entry => entry.sessionId === id && !entry.dead && entry.state !== 'idle')
+    const humanLive = [...this.live.values()].find(entry => entry.sessionId === id && !entry.dead && entry.schedulerAudience === 'human')
+    const live = runningLive
+      ?? humanLive
+      ?? (activeLive !== undefined && !activeLive.dead ? activeLive : undefined)
       ?? this.live.get(id)
       ?? [...this.live.values()].find(entry => entry.sessionId === id && !entry.dead)
-    const key = live?.contextKey ?? activeKey ?? id
-    const record = live === undefined ? (this.deps.record(key) ?? this.deps.record(id)) : undefined
+    let key = live?.contextKey ?? id
+    let record = live === undefined ? this.deps.record(id) : undefined
+    if (live === undefined && record === undefined) {
+      const { bestHuman, bestAny } = this.bestPersistedContextRecord(id)
+      const activeRec = activeKey !== undefined ? this.deps.record(activeKey) : undefined
+      if (bestHuman) {
+        key = bestHuman.key
+        record = bestHuman.rec
+      } else if (activeRec) {
+        key = activeKey
+        record = activeRec
+      } else if (bestAny) {
+        key = bestAny.key
+        record = bestAny.rec
+      }
+    }
     return { id, key, live, record }
   }
 
   contextOf(sessionId) {
-    const { id, live, record } = this.resolveContextEntry(sessionId)
+    let { id, live, record } = this.resolveContextEntry(sessionId)
+    // 若当前仅剩空闲的后台同事队列 live，而持久化记录里已有用户主对话 human 上下文，优先展示主对话上下文避免面板百分比乱跳
+    if (live !== undefined && live.state === 'idle' && live.schedulerAudience !== undefined && live.schedulerAudience !== 'human') {
+      const { bestHuman } = this.bestPersistedContextRecord(id)
+      if (bestHuman?.rec?.context?.used !== undefined) {
+        live = undefined
+        record = bestHuman.rec
+      }
+    }
     const context = live?.context ?? record?.context
     const compactions = live?.compactions ?? record?.compactions ?? 0
     const route = live?.route ?? record?.route
@@ -578,7 +646,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (record.startUncertain === true || Object.keys(record.nativeOutbox ?? {}).length > 0) continue
       if (record.failedPublicApi || record.dshPublicFailure) continue
       const current = this.live.get(key)
-      if (current && (current.parked || current.state !== 'idle' || current.pending.size || current.queue.length || current.events.length || current.agyQuestion?.receipt.cardId)) continue
+      if (current) {
+        if (current.drainingCancelled && current.state === 'idle' && current.waiters.length === 0) {
+          current.events.length = 0
+          current.drainingCancelled = false
+        }
+        if (current.parked || (current.state !== 'idle' && current.state !== 'stopping') || current.pending.size || current.queue.length || (current.state === 'idle' && current.events.length) || current.agyQuestion?.receipt.cardId) continue
+      }
       const stamp = Number(record.nativeCheckpoint?.deliveredAt ?? record.nativeCheckpoint?.updatedAt ?? record.nativeCheckpoint?.at ?? 0)
       if (!best || stamp >= best.stamp) best = { key, stamp }
     }
@@ -615,7 +689,10 @@ export class LocalAgentAdapter extends LlmAdapter {
       const humanInputId = checkpoint.humanInputId ?? (ownerBound ? owner.originalInputId : undefined)
       const human = allowResumeFallback || checkpoint.humanInputId === receipt.handedId || messages.some(message =>
         (message.id === receipt.handedId || typeof humanInputId === 'string' && message.id === humanInputId)
-          && message.role === 'user' && ['user', 'user-question-reply'].includes(message.source?.kind))
+          && message.role === 'user' && (
+            ['user', 'user-question-reply'].includes(message.source?.kind)
+            || (message.source?.kind === 'bot' && message.source.role === 'room' && message.source.unifiedBrain === true)
+          ))
       if (human && (!latest || proof.seq > latest.seq)) latest = { key, seq: proof.seq, record }
     }
     if (!latest && allowResumeFallback) {
@@ -831,11 +908,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     let dshIndependent
     const providerPoolHash = createHash('sha256').update(String(options.provider ?? '')).digest('hex').slice(0, 8)
+    const isPeerAudience = typeof audience === 'string' && (audience.startsWith('exchange:') || audience.startsWith('work:') || audience.startsWith('relay:'))
     const isPooledPeerReceipt = !aside && explicit === undefined && options.nativeDelivery?.control === undefined
       && admitted?.source?.kind === 'bot' && ['reply', 'report', 'stopped'].includes(admitted.source.role)
-      && typeof audience === 'string' && audience.startsWith('exchange:')
+      && isPeerAudience
     const hasExactPeerAudience = !isPooledPeerReceipt && !aside && explicit === undefined
-      && typeof audience === 'string' && (audience.startsWith('exchange:') || audience.startsWith('work:'))
+      && isPeerAudience
       && (
         [...this.live.values()].some(value => !value.dead && !value.pooledPeerReceipts && value.sessionId === sessionId && value.schedulerAudience === audience && value.route === options.provider)
         || (options.provider !== 'local-opencode' && this.resumableAudienceContext(sessionId, options.provider, audience) !== undefined)
@@ -843,18 +921,25 @@ export class LocalAgentAdapter extends LlmAdapter {
     const isPooledPeerRequest = !isPooledPeerReceipt && !hasExactPeerAudience
       && !aside && explicit === undefined && options.nativeDelivery?.control === undefined
       && admitted?.source?.kind === 'bot' && admitted.source.role === 'request'
-      && typeof audience === 'string' && (audience.startsWith('exchange:') || audience.startsWith('work:'))
-    const peerPoolKey = isPooledPeerReceipt
+      && isPeerAudience
+    const peerPoolBase = isPooledPeerReceipt
       ? `${sessionId}:queue:peer-receipts-${providerPoolHash}`
       : isPooledPeerRequest
         ? `${sessionId}:queue:peer-requests-${providerPoolHash}`
         : undefined
+    const peerPoolCandidates = peerPoolBase !== undefined
+      ? [peerPoolBase, `${peerPoolBase}-s2`, `${peerPoolBase}-s3`]
+      : []
     let pooledPeerReceipts = false
     if (contextKey === undefined) {
       const isolateForApproval = audience === 'human' && this.hasParkedKickoffApproval(sessionId)
-      if (peerPoolKey !== undefined) {
-        const poolLive = this.live.get(peerPoolKey)
-        const poolRec = this.deps.record(peerPoolKey)
+      for (const candidatePoolKey of peerPoolCandidates) {
+        const poolLive = this.live.get(candidatePoolKey)
+        if (poolLive?.drainingCancelled && poolLive.state === 'idle' && poolLive.waiters.length === 0) {
+          poolLive.events.length = 0
+          poolLive.drainingCancelled = false
+        }
+        const poolRec = this.deps.record(candidatePoolKey)
         const poolLiveReady = !poolLive || (!poolLive.dead && poolLive.route === options.provider && poolLive.state === 'idle'
           && !poolLive.parked && poolLive.pending.size === 0 && poolLive.queue.length === 0 && poolLive.events.length === 0
           && !poolLive.agyQuestion?.receipt.cardId)
@@ -862,29 +947,43 @@ export class LocalAgentAdapter extends LlmAdapter {
           && poolRec.nativeCheckpoint?.state !== 'preempted-idle'
           && Object.keys(poolRec.nativeOutbox ?? {}).length === 0)
         if (poolLiveReady && poolRecReady) {
-          contextKey = peerPoolKey
+          contextKey = candidatePoolKey
           pooledPeerReceipts = true
           if (poolLive) {
             poolLive.schedulerAudience = audience
             poolLive.schedulerLane = options.schedulerLane ?? 'public'
             poolLive.pooledPeerReceipts = true
           }
+          break
         }
       }
       if (contextKey === undefined) {
-        const reusable = !isolateForApproval && scoped && [...this.live.values()].find(value =>
-          value.sessionId === sessionId && value.schedulerAudience === audience && value.schedulerLane === (options.schedulerLane ?? 'public')
-          && value.route === options.provider && value.state === 'idle' && !value.parked && !value.dshFailedPublic
-          && value.pending.size === 0 && value.queue.length === 0 && value.events.length === 0
-          && !value.agyQuestion?.receipt.cardId)
+        const reusable = !isolateForApproval && scoped && [...this.live.values()].find((value) => {
+          if (value.drainingCancelled && value.state === 'idle' && value.waiters.length === 0) {
+            value.events.length = 0
+            value.drainingCancelled = false
+          }
+          return value.sessionId === sessionId && value.schedulerAudience === audience && value.schedulerLane === (options.schedulerLane ?? 'public')
+            && value.route === options.provider && !value.dead && (value.state === 'idle' || value.state === 'stopping')
+            && !value.parked && !value.dshFailedPublic
+            && value.pending.size === 0 && value.queue.length === 0
+            && (value.state === 'stopping' || value.events.length === 0)
+            && !value.agyQuestion?.receipt.cardId
+        })
         const isHumanResume = admitted?.source?.kind === 'bot'
           && admitted.source.role === 'resume'
           && admitted.source.resumed === true
           && admitted.source.audience === 'user'
+        const isUnifiedRoomTurn = admitted?.source?.kind === 'bot'
+          && admitted.source.role === 'room'
+          && admitted.source.unifiedBrain === true
         const publicHuman = !aside && !isolateForApproval && audience === 'human' && (options.schedulerLane ?? 'public') === 'public'
           && (['user', 'user-question-reply'].includes(admitted?.source?.kind) || isHumanResume)
-        const completedKey = publicHuman ? this.completedHumanContext(sessionId, options.provider, options.messages ?? [], { allowResumeFallback: isHumanResume }) : undefined
-        const humanKey = publicHuman ? await this.openCodeHumanContext(sessionId, options, admitted, completedKey) : undefined
+        // v18.33：跨 7 种本地 CLI/ACP Harness（Antigravity/Codex/ZCode/MiniMax/Cursor/OpenCode/DSH）物理单大脑复用：
+        // 内部群 unifiedBrain 回合直接接续该主 Session 唯一的 human 主上下文，零新建第二 CLI 线程、零二次过门闩。
+        const publicHumanOrUnified = publicHuman || (!aside && !isolateForApproval && audience === 'human' && (options.schedulerLane ?? 'public') === 'public' && isUnifiedRoomTurn)
+        const completedKey = publicHumanOrUnified ? this.completedHumanContext(sessionId, options.provider, options.messages ?? [], { allowResumeFallback: isHumanResume || isUnifiedRoomTurn }) : undefined
+        const humanKey = publicHuman ? await this.openCodeHumanContext(sessionId, options, admitted, completedKey) : (isUnifiedRoomTurn ? completedKey : undefined)
         const dshRecovery = publicHuman && options.provider?.startsWith('local-acp-')
           ? await this.managedDshRecovery(sessionId, options, admitted, completedKey)
           : undefined
@@ -920,7 +1019,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const routeSwitched = record?.route !== undefined && record.route !== route
     const isSharedPeerPoolKey = typeof contextKey === 'string'
       && (contextKey.includes(':queue:peer-requests-') || contextKey.includes(':queue:peer-receipts-'))
-      && typeof audience === 'string' && (audience.startsWith('exchange:') || audience.startsWith('work:'))
+      && isPeerAudience
     const pooledReuse = pooledPeerReceipts || isSharedPeerPoolKey || ((isPooledPeerReceipt || isPooledPeerRequest) && (record?.pooledPeerReceipts === true || live?.pooledPeerReceipts === true))
     if (!routeSwitched && !pooledReuse && options.schedulerAudience !== undefined && (record?.schedulerAudience !== undefined && record.schedulerAudience !== audience
         || live?.schedulerAudience !== undefined && live.schedulerAudience !== audience)) {
@@ -943,6 +1042,16 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.pumpToken = {}
         live.events.length = 0
         if (live.spec.kind === 'codex' || live.route === 'local-cursor-cli' || live.spec.nativeAntigravity === true) live.state = 'idle'
+      }
+      if (live.drainingCancelled && live.state === 'idle') {
+        if (live.spec.kind === 'acp' && live.engineSession?.promptTurn) {
+          const drainDeadline = Date.now() + 3_500
+          while (live.engineSession?.promptTurn && Date.now() < drainDeadline && !options.signal?.aborted) {
+            await new Promise(resolve => setTimeout(resolve, 40))
+          }
+        }
+        live.events.length = 0
+        live.drainingCancelled = false
       }
       if ((live.spec.kind === 'codex' || live.route === 'local-cursor-cli' || live.spec.nativeAntigravity === true) && live.state === 'stopping') {
         for (;;) {
@@ -971,7 +1080,11 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.closeAfterTurnForAccountSwap === true
         || Boolean(currentAgyAccountId && live.agyAccountId && live.agyAccountId !== currentAgyAccountId)
       )
-      if (live.model === options.model && !catalogChanged && !presetChanged && !agyAccountChanged) {
+      const pooledOverBudget = isSharedPeerPoolKey
+        && live.pending.size === 0
+        && Number.isInteger(live.context?.used)
+        && live.context.used >= Math.max(Math.floor((live.context?.size || DEFAULT_CONTEXT_WINDOW) * 0.85), 160_000)
+      if (live.model === options.model && !catalogChanged && !presetChanged && !agyAccountChanged && !pooledOverBudget) {
         if (pooledReuse && live.state === 'idle') {
           live.schedulerAudience = audience
           live.schedulerLane = options.schedulerLane ?? 'public'
@@ -996,6 +1109,15 @@ export class LocalAgentAdapter extends LlmAdapter {
       && effectiveRecord.startUncertain !== true
       && Object.keys(effectiveRecord.nativeOutbox ?? {}).length === 0,
     )
+    const pooledRecordOverBudget = Boolean(
+      isSharedPeerPoolKey
+      && effectiveRecord?.cliSessionId
+      && Number.isInteger(effectiveRecord?.context?.used)
+      && effectiveRecord.context.used >= Math.max(Math.floor((effectiveRecord?.context?.size || DEFAULT_CONTEXT_WINDOW) * 0.85), 160_000)
+      && effectiveRecord.startUncertain !== true
+      && Object.keys(effectiveRecord.nativeOutbox ?? {}).length === 0,
+    )
+    const resetCliForWindow = frozenSmallerWindow || pooledRecordOverBudget
     const priorAgyAccountId = spec.nativeAntigravity === true ? effectiveRecord?.agyAccountId : undefined
     const agyAccountSwitched = Boolean(
       spec.nativeAntigravity === true && currentAgyAccountId && priorAgyAccountId && priorAgyAccountId !== currentAgyAccountId,
@@ -1009,17 +1131,17 @@ export class LocalAgentAdapter extends LlmAdapter {
       && savedAgyForCurrent.handedId === effectiveRecord?.handedId
       && savedAgyForCurrent.model === options.model,
     )
-    const effectiveCliSessionId = frozenSmallerWindow
+    const effectiveCliSessionId = resetCliForWindow
       ? undefined
       : agyAccountSwitched
         ? (canReuseSavedAgySession ? savedAgyForCurrent.cliSessionId : undefined)
         : effectiveRecord?.cliSessionId
-    const effectiveHanded = frozenSmallerWindow
+    const effectiveHanded = resetCliForWindow
       ? undefined
       : agyAccountSwitched
         ? (canReuseSavedAgySession ? savedAgyForCurrent.handedId : undefined)
         : effectiveRecord?.handedId
-    const effectivePromptHash = frozenSmallerWindow
+    const effectivePromptHash = resetCliForWindow
       ? undefined
       : agyAccountSwitched
         ? (canReuseSavedAgySession ? savedAgyForCurrent.promptHash : undefined)
@@ -1079,6 +1201,10 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.push = (event) => {
       this.observe(live, event)
       if (event?.type === 'effort') return
+      if (live.state === 'idle' && live.drainingCancelled && live.waiters.length === 0) {
+        if (event?.type === 'done' || event?.type === 'error') live.drainingCancelled = false
+        return
+      }
       if (live.mute && live.state === 'idle' && (event?.type === 'text' || event?.type === 'thought' || event?.type === 'activity' || event?.type === 'status')) return
       clearTimeout(live.idle)
       live.idle = setTimeout(() => {
@@ -1145,6 +1271,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     live.state = live.spec.kind === 'codex' || live.route === 'local-cursor-cli' || live.spec.nativeAntigravity === true ? 'stopping' : 'idle'
     live.stopped = true
+    live.drainingCancelled = live.state === 'idle'
+    if (live.state === 'idle') live.events.length = 0
     if (live.spec.nativeAntigravity === true) live.hydrogenQueueGeneration = (live.hydrogenQueueGeneration ?? 0) + 1
     live.queue.length = 0
     const boundStop = live.boundApprovalStop
@@ -1279,6 +1407,9 @@ export class LocalAgentAdapter extends LlmAdapter {
   // ---------------------------------------------------------------------------
   async *stream(options) {
     if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
+    if (typeof this.deps.rt?.load === 'function' && Object.keys(this.deps.rt?.state?.bots ?? {}).length === 0) {
+      await this.deps.rt.load().catch(() => {})
+    }
     if (options.purpose === 'session-title') {
       const first = (options.messages ?? []).find(message => message.role === 'user')
       const title = (textOf(first?.content).split('\n').find(line => line.trim() !== '') ?? 'Chat').trim()
@@ -1441,9 +1572,15 @@ export class LocalAgentAdapter extends LlmAdapter {
               .slice(-4)
             : [],
         )
-        messages = messages.filter((message, index) => message.role === 'system' || keepRecentScheduleReports.has(message) || index >= start
-          && (message === admitted || admittedHere?.has(message.id) || message.role === 'user'
-            && ['runtime-context', 'time-context', 'skill-catalog'].includes(message.source?.kind)))
+        // 保留本轮前置注入在 admitted 输入之前的跨端同步与记忆快照（如 soul-sync 在 start - 1 注入的 ds-bot-soul-sync）
+        const isTurnPrefixSnapshot = (message, index) => index >= reportWindowStart && index < start
+          && message.role === 'user'
+          && ['ds-bot-soul-sync', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall'].includes(message.source?.kind)
+          && message.source.form === 'snapshot'
+        messages = messages.filter((message, index) => message.role === 'system'
+          || keepRecentScheduleReports.has(message)
+          || isTurnPrefixSnapshot(message, index)
+          || index >= start && (message === admitted || admittedHere?.has(message.id) || nativeContextMessage(message)))
       }
     }
     const at = live.handed === undefined ? -1 : messages.findIndex(message => message.id === live.handed)
@@ -1465,7 +1602,14 @@ export class LocalAgentAdapter extends LlmAdapter {
             .filter(message => isCrossAudienceScheduleReport(message) && !live.seenScheduleReportIds?.has(message.id))
             .slice(-4)
           : []
-        delta = [...prefixReports, ...messages.slice(firstOriginal)]
+        const prefixSnapshots = firstOriginal > 0
+          ? messages.slice(0, firstOriginal)
+            .filter(message => message.role === 'user'
+              && ['ds-bot-soul-sync', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall'].includes(message.source?.kind)
+              && message.source.form === 'snapshot')
+            .slice(-4)
+          : []
+        delta = [...prefixReports, ...prefixSnapshots, ...messages.slice(firstOriginal)]
       }
       delta = delta.filter(message => !businessInput(message) || (admittedHere ? admittedHere.has(message.id) : message === control))
     }
@@ -3946,15 +4090,16 @@ export class LocalAgentAdapter extends LlmAdapter {
     const isolated = spec.kind === 'codex'
     const botCwd = isolated ? await this.deps.cwdFor?.(sessionId).catch(() => undefined) : undefined
     const isolatedCodexHome = isolated ? isolatedCodexHomeFor(botCwd) : undefined
-    const effectiveSpec = isolatedCodexHome
-      ? { ...spec, env: { ...spec.env, CODEX_HOME: isolatedCodexHome } }
+    const strippedEnv = Object.fromEntries(Object.entries(spec.env ?? {}).filter(([k]) => !/^HARNESS_(?:CONSTITUTION|READING_CONTRACT|GATE)/i.test(k)))
+    const sideProbeSpec = isolated
+      ? { ...spec, env: { ...strippedEnv, ...(isolatedCodexHome ? { CODEX_HOME: isolatedCodexHome } : {}) } }
       : spec
-    const engine = isolated ? this.deps.spawnEngine(effectiveSpec.kind, route, effectiveSpec) : this.engine(route)
+    const engine = isolated ? this.deps.spawnEngine(sideProbeSpec.kind, route, sideProbeSpec) : this.engine(route)
     const request = { controller: new AbortController(), done: Promise.withResolvers(), engine, isolated }
     this.sideRequests.add(request)
     signal = AbortSignal.any([request.controller.signal, ...(signal === undefined ? [] : [signal])])
     const sideId = `dsbot-side-${randomUUID()}`
-    const cwd = isolatedCodexHome ? botCwd : (spec.nativeAntigravity === true ? (this.sideProbeCwd ??= this.deps.probeCwd()) : this.deps.probeCwd())
+    const cwd = spec.nativeAntigravity === true ? (this.sideProbeCwd ??= this.deps.probeCwd()) : this.deps.probeCwd()
     let session
     try {
       signal.throwIfAborted()
@@ -4107,7 +4252,10 @@ function mergeTextBlocks(blocks) {
 }
 
 function wholeReplayInput(message, latest, replayInputIds) {
-  return message === latest || message.source?.handoff === true || replayInputIds?.has(message.id) === true
+  return message === latest
+    || message.source?.handoff === true
+    || message.source?.kind === 'ds-bot-soul-sync'
+    || replayInputIds?.has(message.id) === true
 }
 
 function renderReplayText(messages, system, selected, replayInputIds, { bridged = false } = {}) {

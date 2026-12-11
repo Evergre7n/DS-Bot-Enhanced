@@ -13,7 +13,8 @@ export const PREV_WORKSPACE_WRITE_POLICY_SHA = '94a5676e374083498d5fa8ab96cb05c6
 export const WORKSPACE_WRITE_MEMORY_POLICY_SHA = '171681db798725c799ac09b80c70beb0b1aabc483ecbf9558065630c5f6101df'
 export const PEER_INTENT_POLICY_SHA = '153f4fd7093e89d978577e9df39cbf6ef9872dca1f8eeea7c34265d47ed3a57d'
 export const REMEDIATED_0310_POLICY_SHA = 'c59a1ad8b92f850b778e2977e55d08e94d271be10cf3fb7e12071f458cb1cf7f'
-const POLICY_SHAS = new Set([LEGACY_POLICY_SHA, PREV_WORKSPACE_WRITE_POLICY_SHA, WORKSPACE_WRITE_MEMORY_POLICY_SHA, PEER_INTENT_POLICY_SHA, REMEDIATED_0310_POLICY_SHA])
+export const BROWSER_0310_POLICY_SHA = 'b0265f21be599107a720bebd0ef7f323a7eb88fe63a31409fbfef8f5b5d278e0'
+const POLICY_SHAS = new Set([LEGACY_POLICY_SHA, PREV_WORKSPACE_WRITE_POLICY_SHA, WORKSPACE_WRITE_MEMORY_POLICY_SHA, PEER_INTENT_POLICY_SHA, REMEDIATED_0310_POLICY_SHA, BROWSER_0310_POLICY_SHA])
 const supported = new Set(['read-only', 'workspace-write', 'danger-full-access'])
 
 // Host team tools permitted under `read-only` (and `workspace-write`): includes both
@@ -33,6 +34,9 @@ export const CURSOR_READ_ONLY_HOST_TOOLS = Object.freeze([
 export const CURSOR_WORKSPACE_WRITE_HOST_TOOLS = Object.freeze([
   'remember', 'forget', 'bot_remember', 'bot_forget',
   'group_todo', 'task_start', 'task_send', 'task_stop', 'show_view', 'request_secret', 'request_connector',
+  'browser_open', 'browser_snapshot', 'browser_click', 'browser_upload', 'browser_type', 'browser_select',
+  'browser_press', 'browser_tabs', 'browser_back', 'browser_screenshot', 'browser_handoff', 'browser_resume',
+  'computer_handoff',
 ])
 
 const READ_ONLY_HOST_SET = new Set(CURSOR_READ_ONLY_HOST_TOOLS)

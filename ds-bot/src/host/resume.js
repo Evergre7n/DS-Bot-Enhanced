@@ -24,7 +24,7 @@ import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 
 // Long enough for DSH to finish opening its workspaces after a start.
-export const RESUME_DELAY_MS = 3000
+export const RESUME_DELAY_MS = 1200
 const RESUME_LOG_TIMEOUT_MS = HISTORY_TIMEOUT_MS
 const RESUME_HISTORY_PAGES_MAX = Math.max(HISTORY_PAGES_MAX, 250)
 
@@ -573,16 +573,38 @@ export function install(rt) {
     return Boolean(cached.sessions?.[sessionId]?.length)
   }
 
+  let migrationWriting = Promise.resolve()
+  const persistConfirmedInterrupted = () => {
+    if (stopped || rt.readOnly() !== undefined) return
+    const payload = JSON.stringify({ version: 1, sessions: confirmedInterrupted })
+    migrationWriting = migrationWriting.then(async () => {
+      await mkdir(home, { recursive: true })
+      const target = join(home, 'schedule-recovery-once-v1.json')
+      const tmp = target + '.pending'
+      await writeFile(tmp, payload, { encoding: 'utf8', mode: 0o600 })
+      await rename(tmp, target)
+    }).catch(() => {})
+  }
+
   function clearSettledSchedules(id, settled) {
     let changed = false
+    let migrationChanged = false
     for (const key of Object.keys(scheduleRecoveries[id] ?? {})) {
       if (!settled.has(key)) continue
       delete scheduleRecoveries[id][key]
       changed = true
     }
     if (scheduleRecoveries[id] && !Object.keys(scheduleRecoveries[id]).length) delete scheduleRecoveries[id]
-    if (confirmedInterrupted[id]) confirmedInterrupted[id] = confirmedInterrupted[id].filter(key => !settled.has(key))
+    if (confirmedInterrupted[id]) {
+      const beforeLen = confirmedInterrupted[id].length
+      confirmedInterrupted[id] = confirmedInterrupted[id].filter(key => !settled.has(key))
+      if (confirmedInterrupted[id].length !== beforeLen) {
+        if (!confirmedInterrupted[id].length) delete confirmedInterrupted[id]
+        migrationChanged = true
+      }
+    }
     if (changed) persist()
+    if (migrationChanged) persistConfirmedInterrupted()
   }
 
   function privateNativeModel(sessionId, record) {
@@ -736,7 +758,7 @@ export function install(rt) {
     }
     switch (event.type) {
       case 'turn/start': {
-        const owner = rt.groupOwners.get(id)
+        const owner = rt.activeRoomOf?.(id) ?? rt.groupOwners.get(id)
         const taskOwner = rt.taskOwners?.get(id)
         const botId = owner?.botId ?? taskOwner?.botId ?? rt.chatOwners.get(id)
         const roomId = owner?.roomId
@@ -965,7 +987,7 @@ export function install(rt) {
     const alreadyDispatchedToNative = Boolean(original?.id && Object.values(state.localAgents?.sessions ?? {}).some(
       row => row?.hostSessionId === sessionId && row.schedulerAudience === 'human' && row.cliSessionId && row.handedId === original.id,
     ))
-    // 若该原生 CLI 真人回合已进入多步执行或已送达原生会话（如 Main Bot / native CLI 执行中途被重启），
+    // 若该原生 CLI 真人回合已进入多步执行或已送达原生会话（如 Chief / OpsBot1 / ZCode 执行中途被重启），
     // 以 audience='user' 投递 resume 续跑指令，自动通过 session/load 接续同一原生会话，无需人工手发“已重启”。
     if (hasPriorActivity || alreadyDispatchedToNative) {
       if (!model || record.trigger !== undefined || record.approval !== undefined) return hold()
@@ -1018,7 +1040,8 @@ export function install(rt) {
     const existing = [...(agent.inbox.nextTurn ?? []), ...(agent.inbox.nextStep ?? [])]
     if (later.some(event => event.type === 'user/message' && event.seq > claim.seq && same(event.data))
         || existing.some(same)) return await ctx.get('sessions').flush(agent.session) === true
-    if (message.source.principal !== undefined || message.source.peerReplyIntent !== undefined
+    if (message.source.principal !== undefined
+      || (message.source.peerReplyIntent !== undefined && message.source.peerReplyIntent?.replyTo !== 'me')
       || agent.inbox.locate(message.id) || state.questions?.[sessionId] || state.views?.[sessionId]
       || stopped || rt.readOnly() !== undefined) return hold()
     agent.inbox.append('next-turn', { role: 'user', id: message.id,
@@ -1243,7 +1266,9 @@ export function install(rt) {
       if (room === undefined || !room.members.includes(bot.id)) return true
       await rt.postToRoom(room, bot, '', { resumed: true, quiet: true, ...(record.resumed ? { again: true } : {}) })
       if (record.resumed) return false
-      await rt.deliver({ toId: bot.id, sessionId: room.sessions?.[bot.id] ?? sessionId, role: 'room', roomId: room.id, note: 'picking up after a restart', resumed: true, text, ...(record.trigger?.askedBy ? { askedBy: record.trigger.askedBy } : {}) })
+      const unified = rt.canUnifyGroupSession?.(room, bot) === true
+      const targetSid = unified ? rt.chatOf(bot.id) : (room.sessions?.[bot.id] ?? sessionId)
+      await rt.deliver({ toId: bot.id, sessionId: targetSid, role: 'room', roomId: room.id, note: 'picking up after a restart', resumed: true, ...(unified ? { unifiedBrain: true } : {}), text, ...(record.trigger?.askedBy ? { askedBy: record.trigger.askedBy } : {}) })
       return true
     }
     if (record.resumed) return false
@@ -1685,7 +1710,7 @@ export function install(rt) {
       // established. The sender is told that, and the work is not run again.
       const why = 'the record of that work could not be read'
       const text = `${name} could not answer your message: ${why}, so what it did is unknown (its session is ${sessionId}). It may have done part of the work. Tell the user if it matters; do not run the work again without asking.`
-      const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId)
+      const room = rt.roomOf((rt.activeRoomOf?.(sessionId) ?? rt.groupOwners.get(sessionId))?.roomId)
       rt.noteFailure?.({
         level: 'warn',
         source: 'turn',
@@ -1765,7 +1790,7 @@ export function install(rt) {
         rt.noteCutOffTurn?.(sessionId, { withoutText })
         const context = events.findLast(event => event?.type === 'request/context')?.data
         const ref = context?.provider && context?.model ? `${context.provider}/${context.model}` : undefined
-        const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId)
+        const room = rt.roomOf((rt.activeRoomOf?.(sessionId) ?? rt.groupOwners.get(sessionId))?.roomId)
         rt.noteFailure?.({
           level: 'warn',
           source: 'turn',
@@ -2033,9 +2058,16 @@ export function install(rt) {
             planned.add(recovery.message.id)
             if (!agent.inbox.locate(recovery.message.id)) { agent.inbox.append('next-turn', recovery.message); appended++ }
           } else if (recovery.state === 'unknown' && !autoRecoveredTurns.has(recovery.turn)) {
-            rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'SCHEDULE_RECOVERY_UNKNOWN', sessionId: id, text: 'Interrupted schedule retained for review: ' + inputId + ' ' + recovery.reason })
-            if (Number.isSafeInteger(recovery.turn) && journal.some(e => e.type === 'turn/end' && (e.data?.turn ?? 0) > recovery.turn && e.data?.reason?.kind === 'completed')) {
+            const yieldTurnMatch = /^dsbot-yield:[^:]+:(\d+)$/.exec(inputId)
+            const effectiveTurn = Number.isSafeInteger(recovery.turn)
+              ? recovery.turn
+              : (yieldTurnMatch ? Number(yieldTurnMatch[1]) : undefined)
+            const supersededByLaterEnd = effectiveTurn === undefined
+              || journal.some(e => e.type === 'turn/end' && (e.data?.turn ?? 0) >= effectiveTurn && e.data?.reason?.kind !== 'yielded')
+            if (supersededByLaterEnd) {
               clearSettledSchedules(id, new Set([inputId]))
+            } else {
+              rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'SCHEDULE_RECOVERY_UNKNOWN', sessionId: id, text: 'Interrupted schedule retained for review: ' + inputId + ' ' + recovery.reason })
             }
           }
         }
@@ -2138,14 +2170,19 @@ export function install(rt) {
     const isHot = id => !rt.isLegacyGroupContext(id) && (
       Boolean(ctx.get('agents').get(id)) || hotSessionIds.has(id) || recoveryIds(id).size > 0
     )
+    const isHumanRecoveryRecord = rec => Boolean(rec?.nativeHuman || (rec?.trigger === undefined && !rec?.scheduleOrigin && rec?.roomId === undefined))
+    const hasHumanRecovery = sid => recordsOf(sid).some(([, row]) => isHumanRecoveryRecord(row?.record))
     const tier1 = ids.filter(isHot)
     tier1.sort((a, b) => {
+      const aHum = Number(hasHumanRecovery(a))
+      const bHum = Number(hasHumanRecovery(b))
+      if (bHum !== aHum) return bHum - aHum
+      const aMain = Number((rt.isMain?.(rt.selfOf?.(a)) ?? rt.isMainBot?.(rt.selfOf?.(a))) === true)
+      const bMain = Number((rt.isMain?.(rt.selfOf?.(b)) ?? rt.isMainBot?.(rt.selfOf?.(b))) === true)
+      if (bMain !== aMain) return bMain - aMain
       const aLive = Number(Boolean(ctx.get('agents').get(a)))
       const bLive = Number(Boolean(ctx.get('agents').get(b)))
       if (bLive !== aLive) return bLive - aLive
-      const aMain = Number(rt.isMainBot?.(rt.selfOf?.(a)) === true)
-      const bMain = Number(rt.isMainBot?.(rt.selfOf?.(b)) === true)
-      if (bMain !== aMain) return bMain - aMain
       const aRec = recordsOf(a).length + (deliveries.get(a)?.length ?? 0)
       const bRec = recordsOf(b).length + (deliveries.get(b)?.length ?? 0)
       return bRec - aRec
@@ -2169,7 +2206,9 @@ export function install(rt) {
             code: 'GROUP_CONTEXT_REVIEW', sessionId, text: 'An earlier group turn was retained for context review.' })
           return
         }
-        const records = recordsOf(sessionId)
+        const records = [...recordsOf(sessionId)].sort(([, a], [, b]) =>
+          Number(isHumanRecoveryRecord(b?.record)) - Number(isHumanRecoveryRecord(a?.record)),
+        )
         const resume = []
         for (const [key, { record }] of records) {
           const first = firstObserved?.get(sessionId)

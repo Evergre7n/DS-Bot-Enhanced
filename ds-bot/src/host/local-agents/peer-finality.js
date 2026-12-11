@@ -15,8 +15,8 @@ const failedNativeTools = receipt => {
 export function nativePeerBody(session, receipt, proof, info) {
   if (session.id !== receipt.sessionId || proof.sessionId !== session.id || !privateRequest(info)) throw new Error('native peer owner mismatch')
   const events = session.snapshotEvents().filter(event => event.seq <= proof.seq)
-  const final = events.find(event => event.seq === proof.seq && event.type === 'assistant/message' && event.data.message.id === proof.messageId)
-  const saved = final?.data.message.source?.replayState?.dsbotNativeDelivery
+  const final = events.find(event => event.seq === proof.seq && event.type === 'assistant/message' && event.data?.message?.id === proof.messageId)
+  const saved = final?.data?.message?.source?.replayState?.dsbotNativeDelivery
   if (saved?.id !== receipt.id || JSON.stringify(saved) !== JSON.stringify(receipt) || digest(textOf(final.data.message.content)) !== receipt.bodySha256) throw new Error('native peer body proof mismatch')
   if (receipt.lane !== `exchange:${info.exchangeId}` && receipt.lane !== `work:${info.work}`) throw new Error('native peer audience mismatch')
   const turns = new Set([receipt.originTurn]), segments = [], seen = new Set()
@@ -29,8 +29,9 @@ export function nativePeerBody(session, receipt, proof, info) {
       if (source?.kind === 'dsbot-continuation' && source.version === 1 && source.sessionId === session.id && source.originTurn === receipt.originTurn
         && source.lane === receipt.lane && source.routing?.nativeContext === receipt.contextKey && turns.has(source.previousTurn)) turns.add(turn)
     }
-    if (event.type !== 'assistant/message' || !turns.has(event.data.turn ?? turn)) continue
-    const message = event.data.message
+    if (event.type !== 'assistant/message' || !turns.has(event.data?.turn ?? turn)) continue
+    const message = event.data?.message
+    if (!message) continue
     const pause = message.source?.replayState?.dsbotSchedulerPause
     if (event !== final && pause?.contextKey !== receipt.contextKey) continue
     if (seen.has(message.id)) throw new Error('duplicate native peer text segment')

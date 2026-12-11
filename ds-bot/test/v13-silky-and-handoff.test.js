@@ -74,7 +74,7 @@ async function startTeam(extraTeam = {}, extraSessionPages = {}) {
     promptsSent,
     stop: async () => {
       await ctx.dispose()
-      rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+      try { rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }) } catch {}
     },
   }
 }

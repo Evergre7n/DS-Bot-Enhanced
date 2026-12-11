@@ -1242,7 +1242,7 @@ var ReactLoopInbox = class {
 
 		const overdue=scheduled&&this.isOverduePatrol(scheduled.message)?scheduled:undefined;
 
-		if(overdue&&!this.urgentHumanUsed){const human=choose("human");if(human)return {...human,priority:"human"};}
+		if(!this.urgentHumanUsed){const human=choose("human");if(human&&(overdue||human.message?.source?.kind!=="dsbot-continuation"))return {...human,priority:"human"};}
 
 		if(this.scheduleRun>=2){for(let offset=0;offset<this.sourceClasses.length;offset++){const kind=this.sourceClasses[(this.sourceCursor+offset)%4];if(kind!=="schedule"){const other=choose(kind);if(other)return other;}}}
 
@@ -2252,7 +2252,7 @@ var AssistantStreamAttempt = class {
 
 	get finish() {
 
-		return this.assembler.finish;
+		return this.assembler?.finish;
 
 	}
 
@@ -2260,7 +2260,7 @@ var AssistantStreamAttempt = class {
 
 	get replayState() {
 
-		return this.assembler.replayState;
+		return this.assembler?.replayState;
 
 	}
 
@@ -5914,7 +5914,7 @@ var ReactLoopAgent = class {
 
 			await durable('native journal receipt');
 
-			const matches=this.session.snapshotEvents().filter(event=>event.type==='assistant/message' && event.data.message.source?.replayState?.dsbotNativeDelivery?.id===receipt.id);
+			const matches=this.session.snapshotEvents().filter(event=>event.type==='assistant/message' && event.data?.message?.source?.replayState?.dsbotNativeDelivery?.id===receipt.id);
 
 			if(matches.length>1)throw new Error('duplicate native journal receipt');
 
@@ -5922,7 +5922,7 @@ var ReactLoopAgent = class {
 
 			if(hash(event.data.message)!==receipt.bodySha256)throw new Error('native journal body differs from receipt');
 
-            if (JSON.stringify(event.data.message.source?.replayState?.dsbotNativeDelivery?.nativeToolOutcome) !== JSON.stringify(receipt.nativeToolOutcome)) throw new Error('native journal tool outcome differs from receipt');
+            if (JSON.stringify(event.data?.message?.source?.replayState?.dsbotNativeDelivery?.nativeToolOutcome) !== JSON.stringify(receipt.nativeToolOutcome)) throw new Error('native journal tool outcome differs from receipt');
 
 			return {version:1,durable:true,receiptId:receipt.id,sessionId:this.session.id,seq:event.seq,messageId:event.data.message.id,bodySha256:receipt.bodySha256};
 

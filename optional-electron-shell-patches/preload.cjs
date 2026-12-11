@@ -51,6 +51,14 @@ if (startPage !== undefined) {
     // Computer use: the OS idle time behind the foreground gate, and the floating
     // indicator's entries; the window answers its buttons.
     idleSeconds: () => ipcRenderer.invoke('ds-bot:idle-seconds'),
+    // v18.34：本地文件链接右键菜单系统级动作桥接。
+    localFileAction: (payload) => {
+      if (payload === null || typeof payload !== 'object') return Promise.resolve({ ok: false, error: 'invalid request' })
+      return ipcRenderer.invoke('ds-bot:local-file-action', {
+        action: String(payload.action ?? '').slice(0, 40),
+        path: String(payload.path ?? '').slice(0, 4096),
+      })
+    },
     // Notifications: the window asks, the shell decides whether the operator is looking,
     // and a click comes back as the Session to open (#1504).
     notify: (notice) => {

@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // The record of a memory change that is about to be published.
 //
 // A change touches more than one file (the entry, the Index that links a topic, the
@@ -20,7 +21,7 @@ export const PENDING_FILE = 'pending.json'
 const PENDING = 'memory/pending'
 // A change is one entry, so its record stays small; a larger one was not written by
 // this.
-const MAX_BYTES = 1_048_576
+const MAX_BYTES = 4 * 1_048_576
 
 export function pendingPath(root) {
   return join(root, PENDING_FILE)

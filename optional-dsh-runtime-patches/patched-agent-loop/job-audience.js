@@ -1,3 +1,4 @@
+// Local runtime patch (not part of upstream Fei-Craft/DS-Bot plugin; see MODIFICATIONS.md).
 // 后台任务的受众证明只由本会话的真实工具、注册、终态和通知账生成。
 export const JOB_NOTICE_RECORD = 'plugin:ds-bot/job-notice';
 const SCHEDULE_REPORT_IDS_KEY = Symbol.for('dsbot.cross-audience-schedule-report-ids');
@@ -190,7 +191,7 @@ export function toolImageContext(session, callId) {
  const all=session.snapshotEvents(),calls=all.filter(e=>e.type==='tool/call'&&e.data.callId===callId);
  if(calls.length!==1)return;
  const call=calls[0],events=all.filter(e=>e.seq<call.seq),routes=new Map();let turn;
- const ignored=s=>s?.kind==='runtime-context'&&s.form==='snapshot'||s?.kind==='skill-catalog'&&s.form==='catalog'||s?.kind==='time-context'&&s.form==='snapshot'||['ds-bot-group-memory','ds-bot-memory-update','ds-bot-memory-recall'].includes(s?.kind)&&s.form==='snapshot';
+ const ignored=s=>s?.kind==='runtime-context'&&s.form==='snapshot'||s?.kind==='skill-catalog'&&s.form==='catalog'||s?.kind==='time-context'&&s.form==='snapshot'||['ds-bot-group-memory','ds-bot-memory-update','ds-bot-memory-recall','ds-bot-soul-sync'].includes(s?.kind)&&s.form==='snapshot';
  for(const event of events){
   if(event.type==='turn/start'){turn=event.data.turn;continue}
   if(event.type!=='user/message'||ignored(event.data.source)||isAttachedToolFeedback(event,turn,session,all))continue;
@@ -253,7 +254,7 @@ export class InferenceAudience {
     if (source.audience === 'user') return 'human'
     const lane = this.routeLane(message)
     if (lane !== 'public') return lane
-    if (source.roomId) return 'room:' + source.roomId
+    if (source.roomId) return source.unifiedBrain === true ? 'human' : 'room:' + source.roomId
     if (source.senderRoomId) return 'room-request:' + (source.exchangeId ?? message.id)
     return source.role === 'kickoff' ? 'human' : 'relay:' + (source.exchangeId ?? message.id)
   }

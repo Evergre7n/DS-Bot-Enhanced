@@ -179,7 +179,7 @@ export function install(rt) {
     if (lines.length === 0) return ''
     const recent = lines.slice(-CONTEXT_FALLBACK_ITEMS).join('\n')
     const clipped = recent.length > CONTEXT_FALLBACK_MAX ? `${recent.slice(0, CONTEXT_FALLBACK_MAX)}…` : recent
-    const room = rt.roomOf(rt.groupOwners.get(fromSessionId)?.roomId)
+    const room = rt.roomOf((rt.activeRoomOf?.(fromSessionId) ?? rt.groupOwners.get(fromSessionId))?.roomId)
     const label = room !== undefined ? `group "${room.name}"` : 'your own chat'
     return `\n\n[Recent context from ${label}]\n${clipped}`
   }
@@ -301,7 +301,7 @@ export function install(rt) {
       if (task.roomId !== undefined) {
         const room = rt.roomOf(task.roomId)
         if (room === undefined || !room.members.includes(bot.id)) return
-        targetSession = room.sessions?.[bot.id]
+        targetSession = room.sessions?.[bot.id] ?? (rt.canUnifyGroupSession?.(room, bot) === true ? rt.chatOf(bot.id) : undefined)
         if (targetSession === undefined) {
           await rt.reconcileStoppedRoomTask?.(task.roomId, bot.id).catch(() => {})
           return
@@ -359,7 +359,7 @@ export function install(rt) {
     if (rt.taskOwners?.has(fromSessionId)) {
       throw Object.assign(new Error('Background tasks cannot start nested background tasks. Finish this task and report back to your chat instead.'), { code: 'bot/invalid' })
     }
-    const groupOwner = rt.groupOwners.get(fromSessionId)
+    const groupOwner = rt.activeRoomOf?.(fromSessionId) ?? rt.groupOwners.get(fromSessionId)
     const room = groupOwner === undefined ? undefined : rt.roomOf(groupOwner.roomId)
     const botId = groupOwner !== undefined ? groupOwner.botId : rt.chatOwners.get(fromSessionId)
     const bot = botId === undefined ? undefined : rt.botOf(botId)
@@ -1273,7 +1273,7 @@ export function install(rt) {
   const callerScopeOf = (exec) => {
     const id = exec.agent?.id
     if (id === undefined || rt.taskOwners?.has(id)) return undefined
-    const groupOwner = rt.groupOwners.get(id)
+    const groupOwner = rt.activeRoomOf?.(id) ?? rt.groupOwners.get(id)
     if (groupOwner !== undefined) {
       const bot = rt.botOf(groupOwner.botId)
       return bot === undefined ? undefined : { bot, roomId: groupOwner.roomId }

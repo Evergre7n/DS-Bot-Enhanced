@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // The memory tidy. Once a day at most, for each memory that changed, a model reads all
 // its entries and merges repeats, settles what contradicts, and moves details to topics.
 // A merge loses words, so nothing is deleted: what leaves goes to retired.jsonl beside
@@ -16,6 +17,23 @@ const SHARE_MAX = 5
 const RETIRED = 'retired.jsonl'
 const NOTE_MAX = 120
 const ITEMS_SHOWN = 20
+// 单次整理输入上限与失败退避：防止 200KB+ 超大记忆文件每次超时并队头阻塞后续全部 Bot/群/团队记忆。
+const MAX_TIDY_OFFERED_ENTRIES = 80
+const MAX_TIDY_OFFERED_BYTES = 32_000
+const FAIL_BACKOFF_MS = 4 * 60 * 60_000
+
+export function selectTidySlice(open, maxEntries = MAX_TIDY_OFFERED_ENTRIES, maxBytes = MAX_TIDY_OFFERED_BYTES) {
+  const slice = []
+  let usedBytes = 0
+  for (const entry of open) {
+    if (slice.length >= maxEntries) break
+    const sz = Buffer.byteLength(String(entry?.text ?? ''), 'utf8') + 24
+    if (slice.length >= ENTRIES_MIN && usedBytes + sz > maxBytes) break
+    slice.push(entry)
+    usedBytes += sz
+  }
+  return slice
+}
 
 function parseTidy(text) {
   const start = text.indexOf('{')
@@ -65,10 +83,11 @@ export function installTidy(rt, memory) {
     const offered = offeredOf(job, files)
     const ended = offered.filter(entry => isExpired(entry, day))
     const open = offered.filter(entry => !isExpired(entry, day))
+    const slice = selectTidySlice(open)
     let changes = []
-    if (open.length >= ENTRIES_MIN) {
-      const max = Math.max(1, Math.floor(offered.length / SHARE_MAX))
-      const reply = await botShot(job.keeper, tidySystem({ who: job.who, max }), tidyRequest({ entries: open, language: languageNow() }), { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory' })
+    if (slice.length >= ENTRIES_MIN) {
+      const max = Math.max(1, Math.floor(slice.length / SHARE_MAX))
+      const reply = await botShot(job.keeper, tidySystem({ who: job.who, max }), tidyRequest({ entries: slice, language: languageNow() }), { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory' })
       const parsed = parseTidy(reply)
       if (parsed === undefined) rt.warn('ds-bot: the memory tidy of %s got no list of changes from the model', key)
       else changes = parsed
@@ -77,7 +96,7 @@ export function installTidy(rt, memory) {
       await recoverPending()
       if (rt.botOf(job.keeper.id) === undefined) return
       writable(job.scope, USER)
-      await applyTidy(job, key, day, changes, open, ended, prior)
+      await applyTidy(job, key, day, changes, slice, ended, prior)
     })
   }
 
@@ -228,20 +247,49 @@ export function installTidy(rt, memory) {
   }
 
   // One memory at a time, and only one that changed since its last tidy, on a new day.
-  const due = (job) => {
+  // 对单席失败/超时加入 4 小时作用域级退避 + 轮转游标，彻底杜绝单席超时造成其余全部 Bot 长期饿死。
+  const failedAt = new Map()
+  let nextCursor = 0
+  const due = (job, nowMs) => {
+    const key = scopeKey(job.scope)
+    const lastFail = failedAt.get(key)
+    if (lastFail !== undefined && nowMs - lastFail < FAIL_BACKOFF_MS) return false
     const last = doneOf(job.scope)
-    return last?.day !== today() && changedSince(scopeKey(job.scope), last?.time)
+    return last?.day !== today() && changedSince(key, last?.time)
   }
   let running = false
   async function tick() {
     if (running || rt.readOnly() !== undefined) return
     running = true
+    let activeJob
     try {
       await rt.load()
-      const job = jobs().find(due)
-      if (job !== undefined) await tidy(job)
+      const allJobs = jobs()
+      const nowMs = Date.now()
+      if (allJobs.length > 0) {
+        const start = nextCursor % allJobs.length
+        for (let offset = 0; offset < allJobs.length; offset++) {
+          const idx = (start + offset) % allJobs.length
+          const candidate = allJobs[idx]
+          if (due(candidate, nowMs)) {
+            activeJob = candidate
+            nextCursor = (idx + 1) % allJobs.length
+            break
+          }
+        }
+      }
+      if (activeJob !== undefined) {
+        await tidy(activeJob)
+        failedAt.delete(scopeKey(activeJob.scope))
+      }
     } catch (error) {
-      rt.warn('ds-bot: the memory tidy failed: %s', error?.message ?? error)
+      if (activeJob !== undefined) {
+        const key = scopeKey(activeJob.scope)
+        failedAt.set(key, Date.now())
+        rt.warn('ds-bot: the memory tidy of %s (%s) failed (backoff 4h): %s', key, activeJob.keeper?.name ?? 'unknown', error?.message ?? error)
+      } else {
+        rt.warn('ds-bot: the memory tidy failed: %s', error?.message ?? error)
+      }
     } finally {
       running = false
     }

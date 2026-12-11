@@ -1014,7 +1014,14 @@ export class AntigravityEngine {
         if (error) { session.push({ type: 'error', turnId, error }); return }
         if (result?.stopReason === 'end_turn' && !visibleText && audit.hostCalls === 0 && !signal?.aborted
           && await confirmCompaction?.() && !signal?.aborted) session.push({ type: 'text', text: 'Context compacted.', turnId })
-        session.push({ type: 'done', turnId, ...failedToolEvidence(audit), reason: result?.stopReason ?? 'end_turn', ...(usageOf(result?.usage) ? { usage: usageOf(result.usage) } : {}) })
+        const toolEvidence = failedToolEvidence(audit)
+        // 若 agy.exe 发起的平台工具全部在客户端侧失败且 0 次送达 DS Bot（典型为缓存的 stdio 桥已断），
+        // 立刻失效本 worker 的 MCP 缓存并标记回合结束回收，避免下一轮继续撞上 NATIVE_MCP_ACTION_UNCONFIRMED 死循环。
+        if (toolEvidence.nativeToolOutcome?.failedCount > 0 && toolEvidence.nativeToolOutcome.hostCalls === 0) {
+          this.verifiedMcpServers.clear()
+          this.retireAfterPrompt = true
+        }
+        session.push({ type: 'done', turnId, ...toolEvidence, reason: result?.stopReason ?? 'end_turn', ...(usageOf(result?.usage) ? { usage: usageOf(result.usage) } : {}) })
       },
       async (error) => { await nativeStatusOutput.finish(); session.push({ type: 'error', turnId, error }) },
     ).finally(() => {
@@ -1029,6 +1036,10 @@ export class AntigravityEngine {
       }
       if (this.retireAfterPrompt && ![...this.sessions.values()].some(s => s?.promptPending === true)) {
         this.retireAfterPrompt = false
+        if (this.ownedByPool && this.poolParent) {
+          for (const [k, entry] of this.poolParent.workers) if (entry === this) this.poolParent.workers.delete(k)
+          for (const [sid, entry] of this.poolParent.sessionWorkers) if (entry === this) this.poolParent.sessionWorkers.delete(sid)
+        }
         const retiredCb = this.onRetiredIdle
         this.onRetiredIdle = undefined
         retiredCb?.()
@@ -1274,6 +1285,8 @@ export function serversFor(mcp, mode = 'http') {
         ...(hasPipe ? [] : [{ name: 'DSBOT_MCP_URL', value: mcp.url }]),
         { name: 'DSBOT_MCP_TOKEN', value: mcp.token },
         ...(hasPipe ? [{ name: 'DSBOT_MCP_PIPE', value: mcp.pipeName }] : []),
+        ...(hasPipe && mcp.deterministicPipeSuffix ? [{ name: 'DSBOT_MCP_PERSISTENT_PIPE', value: '1' }] : []),
+        { name: 'DSBOT_MCP_HOST_PID', value: String(process.pid) },
         ...(toolsRev ? [{ name: 'DSBOT_MCP_TOOLS_REV', value: toolsRev }] : []),
       ],
     }]

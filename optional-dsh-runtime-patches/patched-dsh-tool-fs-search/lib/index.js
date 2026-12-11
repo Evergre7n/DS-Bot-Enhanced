@@ -1,3 +1,4 @@
+// Local runtime patch (not part of upstream Fei-Craft/DS-Bot plugin; see MODIFICATIONS.md).
 import z from "@deepseek-ai/schemastery";
 import { MAX_TIMER_DELAY_MS } from "@deepseek-ai/dsh-timeout";
 import { isAbsolute, join, parse, relative, sep } from "node:path";
@@ -168,10 +169,14 @@ async function runRipgrep(ctx, exec, toolName, argv, rawOutputMaxBytes, graceMs,
 	const workdir = exec.agent === void 0 ? process.cwd() : await ctx.workingDirectory.ensure(exec.agent, exec.signal);
 	let handle;
 	try {
+		const defaultGuards = toolName === "grep"
+			? ["--max-filesize", "4M", "--glob", "!.git/**", "--glob", "!node_modules/**", "--glob", "!__pycache__/**"]
+			: ["--glob", "!.git/**", "--glob", "!node_modules/**", "--glob", "!__pycache__/**"];
 		handle = ctx.subprocess.spawn({
 			argv: [
 				await resolveRgPath(),
 				"--no-config",
+				...defaultGuards,
 				...argv
 			],
 			cwd: workdir,

@@ -110,7 +110,7 @@ test('v14 Gate #1 (4-state message_bot matrix + Windows drive path regression): 
   assert.equal(deliveries.at(-1)?.steer, false, 'Must NOT steer into active human turn!')
   emit('qwen1', 'turn/end', { turn: 10, reason: { kind: 'completed' } })
 
-  // State 3: Recipient Qwen1 is in an active COLLEAGUE turn (the exact path that previously hit REPLY_KIND ReferenceError at tools.js:598!)
+  // State 3: Recipient Qwen1 is in an active COLLEAGUE turn from Chief (unrelated sender zcode1 queues cleanly without ReferenceError)
   emit('qwen1', 'turn/start', { turn: 11 })
   emit('qwen1', 'user/message', {
     content: text('Task from Chief'),
@@ -118,10 +118,13 @@ test('v14 Gate #1 (4-state message_bot matrix + Windows drive path regression): 
   })
   const r3 = await msgTool.execute({ to: 'Qwen1', message: winPathMsg }, { agent: { id: 'zcode1' }, callId: 'call-colleague' })
   assert.ok(!String(r3).includes('is not defined'), `Unexpected error in colleague state: ${r3}`)
-  assert.equal(deliveries.at(-1)?.steer, true, 'Colleague turn should allow steer without ReferenceError!')
+  assert.equal(deliveries.at(-1)?.steer, false, 'Unrelated colleague turn queues cleanly (v18.28 anti-collision)!')
+  const r3Same = await msgTool.execute({ to: 'Qwen1', message: winPathMsg }, { agent: { id: 'chief' }, callId: 'call-same-colleague' })
+  assert.ok(!String(r3Same).includes('is not defined'), `Unexpected error in same-colleague state: ${r3Same}`)
+  assert.equal(deliveries.at(-1)?.steer, true, 'Same-colleague turn still allows steer without ReferenceError!')
   emit('qwen1', 'turn/end', { turn: 11, reason: { kind: 'completed' } })
 
-  // State 4: Recipient Qwen1 is in an active PATROL schedule turn
+  // State 4: Recipient Qwen1 is in an active PATROL schedule turn (queues cleanly without ReferenceError)
   emit('qwen1', 'turn/start', { turn: 12 })
   emit('qwen1', 'user/message', {
     content: text('Scheduled check'),
@@ -129,7 +132,7 @@ test('v14 Gate #1 (4-state message_bot matrix + Windows drive path regression): 
   })
   const r4 = await msgTool.execute({ to: 'Qwen1', message: winPathMsg }, { agent: { id: 'zcode1' }, callId: 'call-patrol' })
   assert.ok(!String(r4).includes('is not defined'), `Unexpected error in patrol state: ${r4}`)
-  assert.equal(deliveries.at(-1)?.steer, true, 'Patrol turn should allow steer cleanly!')
+  assert.equal(deliveries.at(-1)?.steer, false, 'Patrol quiet turn queues cleanly (v18.28 anti-collision)!')
 })
 
 test('v14 Gate #2 (Data Security Gate): public Fei2411/DS-Bot GitHub issue submission & bundled auto-skill are hard-blocked and saved strictly locally', async (t) => {

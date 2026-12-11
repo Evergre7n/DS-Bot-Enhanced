@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { BotMark, RoomAvatar } from './mark.js'
@@ -140,6 +141,11 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
       : room !== undefined ? work.rooms?.[room.id]?.find(item => item.self === true) : undefined
     return entry?.switching === true && entry.folder === true && entry.roomId === undefined ? entry.since : 0
   }) ?? 0
+  // v18.34：物理单大脑在主 Session 执行群回合时，在主状态行直接展示所属群名
+  const unifiedRoomName = useWork?.((work) => {
+    const entry = bot !== undefined ? work.bots?.[bot.id] : undefined
+    return entry?.unified === true && entry.roomId ? (roster.roomsById?.[entry.roomId]?.name ?? '') : ''
+  }) ?? ''
   const entries = useMemo(() => Object.values(JSON.parse(liveKey)), [liveKey])
   const streaming = entries.some(entry => entry.text)
   const tools = entries.filter(entry => !entry.text).sort((a, b) => a.at - b.at)
@@ -212,6 +218,6 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
   return createPortal(h('div', { className: 'bt-typing', 'data-exiting': phase === 'out' ? '' : undefined, 'aria-hidden': true },
     bot ? h(BotMark, { bot, size: 28, state: markState.current, live: true, pokeable: true }) : h(RoomAvatar, { room, roster, size: 28 }),
     h('span', { className: 'bt-typing-text' },
-      h('span', { key: `${shown.key}:${shown.at}`, className: 'bt-typing-label' }, h(Shimmer, null, `${shown.text}…`)),
+      h('span', { key: `${shown.key}:${shown.at}`, className: 'bt-typing-label' }, h(Shimmer, null, unifiedRoomName ? `${t('in {name}', { name: unifiedRoomName })} · ${shown.text}…` : `${shown.text}…`)),
       h(Elapsed, { at: moveAt !== 0 ? moveAt : Math.max(turnAt ?? runAt.current, inputAt), className: 'bt-typing-time' }))), host)
 }

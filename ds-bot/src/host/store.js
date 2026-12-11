@@ -845,6 +845,59 @@ export function install(rt) {
   const selfOf = id => chatOwners.get(id) ?? groupOwners.get(id)?.botId ?? pastOwners.get(id)?.botId
   // A Session where the Bot speaks now, as opposed to an archived segment.
   const isBotSession = id => chatOwners.has(id) || groupOwners.has(id)
+  // v18.33：物理单大脑合一隔离闸与动态回合归属。
+  // 严守对外物理隔离席位（DSBOT_ISOLATED_SEAT_IDS/NAMES）与私密 Bot（isPrivate）红线：凡成员自身或群内任一成员属于隔离席/私密席，
+  // 一律保持独立 room.sessions[botId]，严禁将内部私聊上下文带入外群；仅内部非隔离群合入唯一主 Session。
+  const isolatedUnifyIds = () => new Set((process.env.DSBOT_ISOLATED_SEAT_IDS || '').split(',').map(s => s.trim()).filter(Boolean))
+  const isolatedUnifyNames = () => new Set((process.env.DSBOT_ISOLATED_SEAT_NAMES || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean))
+  const isIsolatedForUnify = (bot) => {
+    if (!bot || typeof bot !== 'object') return true
+    if (isolatedUnifyIds().has(String(bot.id ?? ''))) return true
+    if (isolatedUnifyNames().has(String(bot.name ?? '').trim().toUpperCase())) return true
+    if (bot.private === true || bot.isPrivate === true || rt.isPrivate?.(bot.id) === true) return true
+    return false
+  }
+  const canUnifyGroupSession = (room, member) => {
+    if (!room || !member) return false
+    if (isIsolatedForUnify(member)) return false
+    const members = Array.isArray(room.members) ? room.members : []
+    if (!members.includes(member.id)) return false
+    const isoIds = isolatedUnifyIds()
+    for (const memberId of members) {
+      if (isoIds.has(String(memberId))) return false
+      const peer = botOf(memberId)
+      if (peer && isIsolatedForUnify(peer)) return false
+    }
+    return true
+  }
+  const activeRoomOf = (sessionId, info) => {
+    if (sessionId === undefined) return undefined
+    const staticOwner = groupOwners.get(sessionId)
+    if (staticOwner !== undefined) return staticOwner
+    const activeInfo = info ?? rt.live?.get(sessionId)?.info
+    if (activeInfo?.role === 'room' && typeof activeInfo.roomId === 'string' && activeInfo.roomId !== '') {
+      const botId = selfOf(sessionId)
+      if (botId !== undefined) return { botId, roomId: activeInfo.roomId, unified: true }
+    }
+    return undefined
+  }
+  // 将已并轨内部群的旧独立会话无损归档至 room.segments + pastOwners（历史、日志与 Token 账本零丢失）。
+  const archiveUnifiedGroupSession = (room, botId) => {
+    const sessionId = room?.sessions?.[botId]
+    if (sessionId === undefined || sessionId === chatOf(botId)) return false
+    room.segments ??= {}
+    const segs = (room.segments[botId] ??= [])
+    if (!segs.some(seg => seg?.sessionId === sessionId)) {
+      segs.push({ sessionId, endedAt: Date.now(), unifiedToOwn: true })
+    }
+    pastOwners.set(sessionId, { botId, roomId: room.id })
+    delete room.sessions[botId]
+    delete state.switching[sessionId]
+    groupOwners.delete(sessionId)
+    rt.cancelApprovals?.(sessionId)
+    void ctx.workspaceRegistry?.archiveSession?.(sessionId, { stopActivity: true })?.catch?.(() => {})
+    return true
+  }
   const groupSessionsOf = botId => Object.values(state.rooms).map(room => room.sessions?.[botId]).filter(Boolean)
   const dropGroupSession = (room, botId) => {
     if (room.memberDirs !== undefined) delete room.memberDirs[botId]
@@ -907,6 +960,7 @@ export function install(rt) {
     state, load, save, refresh, readOnly, hasLoaded, retireParts, isRetiring, syncReadOnly, own, onSaved, closeCard,
     botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession,
     chatOwners, taskOwners, groupOwners, roomOwners, pastOwners, isLegacyGroupContext, markScopedGroupContext,
+    canUnifyGroupSession, activeRoomOf, archiveUnifiedGroupSession,
     groupSessionsOf, dropGroupSession, retireGroupSession, findBot, findRooms, isAdminOf,
   })
 }

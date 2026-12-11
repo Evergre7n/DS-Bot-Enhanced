@@ -23,9 +23,12 @@ export function install(rt) {
     return resolved.agent
   }
 
-  const headerFor = (role, fromName, roomName, audience, note = 'new message', deferred = false, { resumed = false, retried = false, resent = false, abandoned = false, asker } = {}) => {
+  const headerFor = (role, fromName, roomName, audience, note = 'new message', deferred = false, { resumed = false, retried = false, resent = false, abandoned = false, asker, pendingPeers = [] } = {}) => {
     // What came back for work another Bot gave this one says where its answer goes.
-    const goesOn = asker === undefined ? '' : ` · for the work ${asker} asked you for; your answer goes to ${asker} once everything you handed on is back`
+    const waitingSuffix = Array.isArray(pendingPeers) && pendingPeers.length > 0
+      ? ` (still waiting on: ${pendingPeers.join(', ')}; substantive text you write now is sent to ${asker} as an interim progress update and kept for the final consolidated answer)`
+      : `; your answer goes to ${asker} once everything you handed on is back`
+    const goesOn = asker === undefined ? '' : ` · for the work ${asker} asked you for${waitingSuffix}`
     // A wait the user gave up reads as its own thing: the other Bot never answered.
     if (abandoned) return `[Waiting given up · ${fromName} did not hand back this work; go on with the work it was for${goesOn}]`
     if (deferred && role === 'reply') return `[Reply from ${fromName} · you read it during your last task; go on with the work it is for now${goesOn}]`
@@ -215,7 +218,7 @@ export function install(rt) {
   // result that came back goes on with. `merged`: a request that takes in an earlier
   // one its recipient had not read, under that one's exchange. `fromPart`: the Session
   // of the sending Bot, which a reply comes back to when that is a background part.
-  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
+  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, unifiedBrain = false, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw new Error(`Unknown Bot ${toId}`)
@@ -227,6 +230,13 @@ export function install(rt) {
       && (rt.mainBotPreemptEnabled?.() === true || rt.state?.prefs?.mainBotPreempt === true)
       && priorityCaller !== undefined && priorityCaller !== toId && rt.isMain?.(priorityCaller) === true
       && !deferred && !resumed && !retried && !abandoned && role !== 'reply'
+    const targetSessionId = sessionId ?? rt.chatOf(toId)
+    // 二次兜底校验：仅非隔离内部群且目标确为该席主 Session 时，才允许打 unifiedBrain 标记并入统一大脑上下文。
+    const effectiveUnifiedBrain = unifiedBrain === true
+      && role === 'room'
+      && room !== undefined
+      && targetSessionId === rt.chatOf(toId)
+      && rt.canUnifyGroupSession?.(room, to) === true
     // Session events reject `undefined` members, so optional fields are omitted instead.
     const source = {
       kind: SOURCE_KIND,
@@ -234,6 +244,9 @@ export function install(rt) {
       role,
       exchangeId,
       ...(mainBotPriority ? { mainBotPriority: true } : {}),
+      ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt: Math.trunc(expiresAt) } : {}),
+      ...(autoRoutedNote ? { autoRoutedNote: true } : {}),
+      ...(effectiveUnifiedBrain ? { unifiedBrain: true } : {}),
       ...(independentRequest ? { independentRequest: true } : {}),
       ...(parentExchangeId ? { parentExchangeId } : {}),
       senderName: fromName,
@@ -255,7 +268,6 @@ export function install(rt) {
       ...(fromRoomId ? { senderRoomId: fromRoomId } : {}),
       ...(abandoned ? { abandoned: true } : {}),
     }
-    const targetSessionId = sessionId ?? rt.chatOf(toId)
     const internalReceipt = role === 'reply' && from !== undefined && fromId !== toId
       && targetSessionId === rt.chatOf(toId) && roomId === undefined && fromRoomId === undefined
       && audience !== 'user' && work === undefined && !abandoned && taskId === undefined
@@ -267,7 +279,14 @@ export function install(rt) {
       : internalReceipt
       ? (retried ? '[Internal peer receipt · one-time routing correction]'
         : `[Internal peer receipt from ${fromName} · the original exchange is closed. If nothing else is requested, return only [PASS]. Do not acknowledge the receipt or send a readiness update. Use message_bot only for separate work that actually remains]`)
-      : headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, asker })
+      : headerFor(role, fromName, room?.name, audience, note, deferred, {
+        resumed,
+        retried,
+        resent,
+        abandoned,
+        asker,
+        pendingPeers: work !== undefined && role === 'reply' ? (rt.pendingPeersOf?.(work, replyTo) ?? []) : [],
+      })
     // On disk before it goes out: a message the book could not keep is not sent, so none is
     // delivered with no record of it. A resend keeps the record it has; only a merged request
     // replaces it with its added text.
@@ -337,15 +356,19 @@ export function install(rt) {
       source,
     })
     if (verifiedPeerReply && !verifiedPeerReply(agent)) throw new Error('Private reply was canceled or its authority changed before admission')
+    const humanUrgentFollowup = audience === 'user' && (resumed === true || role === 'continue')
     if (steer) agent.steer(message)
-    else if (mainBotPriority && typeof agent.inbox?.prepend === 'function') {
+    else if ((humanUrgentFollowup || mainBotPriority) && typeof agent.inbox?.prepend === 'function') {
       agent.followup(message)
       const inNextTurn = agent.inbox.nextTurn ?? []
       if (inNextTurn.length > 1 && inNextTurn[0]?.id !== message.id) {
-        const afterUsers = inNextTurn.findIndex(item => item.id !== message.id
-          && item?.source?.kind !== 'user' && item?.source?.kind !== 'user-question-reply'
-          && item?.source?.mainBotPriority !== true)
-        if (afterUsers === 0 && agent.inbox.remove(message.id)) {
+        const isHumanTier = item => item?.source?.kind === 'user'
+          || item?.source?.kind === 'user-question-reply'
+          || (item?.source?.kind === 'bot' && item?.source?.audience === 'user' && (item?.source?.resumed === true || item?.source?.role === 'continue'))
+        const afterHigher = inNextTurn.findIndex(item => item.id !== message.id
+          && !isHumanTier(item)
+          && (humanUrgentFollowup || item?.source?.mainBotPriority !== true))
+        if (afterHigher === 0 && agent.inbox.remove(message.id)) {
           agent.inbox.prepend('next-turn', message)
         }
       }

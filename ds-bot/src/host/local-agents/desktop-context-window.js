@@ -268,16 +268,34 @@ function parseZCodeProviderConfig(raw) {
   return { models, defaultModel }
 }
 
+function resolveZCodeDataDirs(zcodeHome) {
+  const primary = zcodeHome || process.env.ZCODE_HOME || join(homedir(), '.zcode')
+  const dirs = [primary]
+  const setting = readCachedFile(join(primary, 'v2', 'setting.json'), raw => JSON.parse(raw))
+  const customBase = typeof setting?.dataBaseDir === 'string' ? setting.dataBaseDir.trim() : ''
+  if (customBase) {
+    const alt = join(customBase, '.zcode')
+    if (!dirs.includes(alt)) dirs.unshift(alt)
+  }
+  return dirs
+}
+
 function readZCodeDesktopContext(model, { zcodeHome } = {}) {
-  const home = zcodeHome || process.env.ZCODE_HOME || join(homedir(), '.zcode')
-  const parsed = readCachedFile(join(home, 'v2', 'provider_config.json'), parseZCodeProviderConfig)
-  if (!parsed || parsed.models.size === 0) return undefined
-  const wanted = (normalizeModelLookup(model) || parsed.defaultModel || '').toLowerCase()
-  const hit = (wanted && parsed.models.get(wanted))
-    ?? (wanted ? [...parsed.models.entries()].find(([k]) => wanted.endsWith(k) || k.endsWith(wanted))?.[1] : undefined)
-    ?? (parsed.defaultModel ? parsed.models.get(parsed.defaultModel.toLowerCase()) : undefined)
-    ?? parsed.models.values().next().value
-  return isValidContextWindow(hit) ? { contextWindow: hit, source: 'zcode-desktop' } : undefined
+  const wanted = normalizeModelLookup(model).toLowerCase()
+  let fallbackHit
+  for (const home of resolveZCodeDataDirs(zcodeHome)) {
+    const parsed = readCachedFile(join(home, 'v2', 'provider_config.json'), parseZCodeProviderConfig)
+    if (!parsed || parsed.models.size === 0) continue
+    const w = wanted || (parsed.defaultModel || '').toLowerCase()
+    const exact = (w && parsed.models.get(w))
+      ?? (w ? [...parsed.models.entries()].find(([k]) => w.endsWith(k) || k.endsWith(w))?.[1] : undefined)
+    if (isValidContextWindow(exact)) return { contextWindow: exact, source: 'zcode-desktop' }
+    if (!isValidContextWindow(fallbackHit)) {
+      fallbackHit = (parsed.defaultModel ? parsed.models.get(parsed.defaultModel.toLowerCase()) : undefined)
+        ?? parsed.models.values().next().value
+    }
+  }
+  return isValidContextWindow(fallbackHit) ? { contextWindow: fallbackHit, source: 'zcode-desktop' } : undefined
 }
 
 // 4. Cursor 桌面端 / CLI (~/.cursor/cli-config.json)
@@ -352,4 +370,59 @@ export function readDesktopContextWindow({ route, spec, model, dirs } = {}) {
     return readAntigravityDesktopContext(model)
   }
   return undefined
+}
+
+/**
+ * 计算各本地 Harness 外部供应商/模型配置文件的实时 mtime:size 指纹，
+ * 用于在外部桌面端增删改模型后自动使 DS Bot 内存 modelCache 失效重探（遵守缓存比 mtime 铁律）。
+ */
+export function externalHarnessConfigStamp({ route, spec, dirs } = {}) {
+  const r = String(route ?? '')
+  const home = homedir()
+  const files = []
+  if (spec?.nativeZcode === true || r.includes('zcode')) {
+    const zHome = dirs?.zcodeHome || process.env.ZCODE_HOME || join(home, '.zcode')
+    files.push(join(zHome, 'v2', 'provider_config.json'), join(zHome, 'v2', 'config.json'), join(zHome, 'v2', 'setting.json'))
+    try {
+      const settingPath = join(zHome, 'v2', 'setting.json')
+      if (existsSync(settingPath)) {
+        const stObj = JSON.parse(readFileSync(settingPath, 'utf8'))
+        if (typeof stObj?.dataBaseDir === 'string' && stObj.dataBaseDir.trim() !== '') {
+          files.push(join(stObj.dataBaseDir.trim(), '.zcode', 'v2', 'provider_config.json'))
+        }
+      }
+    } catch {}
+  } else if (spec?.nativeMiniMax === true || r === 'local-minimax-code' || r.includes('minimax')) {
+    const mmHomes = Array.isArray(dirs?.minimaxHomes) && dirs.minimaxHomes.length > 0
+      ? dirs.minimaxHomes
+      : [process.env.DSBOT_MINIMAX_DESKTOP_HOME, process.env.MINIMAX_DESKTOP_HOME, process.env.MINIMAX_HOME, process.env.MINIMAX_DATA_DIR, join(home, '.minimax')].filter(Boolean)
+    for (const mh of mmHomes) files.push(join(mh, 'config.yaml'))
+  } else if (spec?.kind === 'codex' || r === 'local-codex-cli') {
+    const cHome = dirs?.codexHome || process.env.CODEX_HOME || join(home, '.codex')
+    files.push(join(cHome, 'config.toml'), join(cHome, 'models_cache.json'))
+  } else if (r === 'local-cursor-cli' || r.includes('cursor')) {
+    const curHome = dirs?.cursorHome || process.env.CURSOR_HOME || join(home, '.cursor')
+    files.push(join(curHome, 'cli-config.json'))
+  } else if (spec?.kind === 'opencode' || r.includes('opencode')) {
+    files.push(join(home, '.config', 'opencode', 'opencode.json'), join(home, '.local', 'share', 'opencode', 'auth.json'))
+  } else if (spec?.nativeAntigravity === true || r === 'local-antigravity') {
+    files.push(join(home, '.gemini', 'settings.json'), join(home, '.gemini', 'oauth_creds.json'))
+  } else if (spec?.nativeDsh === true || r.includes('dsh')) {
+    files.push(join(home, '.dsh', 'config.json'))
+  }
+  if (files.length === 0) return ''
+  const parts = []
+  for (const fp of files) {
+    try {
+      if (existsSync(fp)) {
+        const st = statSync(fp)
+        parts.push(`${fp}:${Math.trunc(st.mtimeMs)}:${st.size}`)
+      } else {
+        parts.push(`${fp}:missing`)
+      }
+    } catch {
+      parts.push(`${fp}:err`)
+    }
+  }
+  return parts.join('|')
 }

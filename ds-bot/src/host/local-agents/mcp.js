@@ -27,6 +27,19 @@ const COMPACT_TOP_DESCRIPTIONS = Object.freeze({
   update_group: 'Rename group, set notice, add/remove members, change admin or mode ("admin"|"everyone").',
   create_bot: 'Main Bot only: create a new Bot on the team with name, role, model, and brief.',
   group_goal: 'Manage a group goal/deliverables/plan/status/checkpoint in a group chat.',
+  browser_open: 'Open URL in Bot built-in browser panel and return ARIA snapshot.',
+  browser_snapshot: 'Return current ARIA snapshot of Bot built-in browser panel.',
+  browser_click: 'Click element by ARIA ref (e.g. e12); confirm=true only on 2nd delete click.',
+  browser_type: 'Fill element by ARIA ref; submit=true presses Enter.',
+  browser_select: 'Select dropdown values by ARIA ref.',
+  browser_press: 'Press Playwright key on current built-in browser page.',
+  browser_tabs: 'List, select, or close built-in browser tabs.',
+  browser_back: 'Go back in built-in browser and return snapshot.',
+  browser_screenshot: 'Capture screenshot of current built-in browser page.',
+  browser_handoff: 'Hand built-in browser to user for login, payment, or captcha and pause.',
+  browser_resume: 'Resume built-in browser control after user finishes handoff.',
+  browser_upload: 'Upload 1-10 local files to file input by ARIA ref.',
+  computer_handoff: 'Hand desktop app control to user for login, payment, captcha, or confirmation.',
 })
 
 const CORE_ANTIGRAVITY_TOOL_PRIORITY = new Set([
@@ -53,6 +66,19 @@ const CORE_ANTIGRAVITY_TOOL_PRIORITY = new Set([
   'group_goal',
   'stop_bot',
   'get_peer_reply_intent',
+  'browser_open',
+  'browser_snapshot',
+  'browser_click',
+  'browser_type',
+  'browser_select',
+  'browser_press',
+  'browser_tabs',
+  'browser_back',
+  'browser_screenshot',
+  'browser_handoff',
+  'browser_resume',
+  'browser_upload',
+  'computer_handoff',
 ])
 
 function trimText(value, limit) {

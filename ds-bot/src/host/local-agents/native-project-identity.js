@@ -1,5 +1,6 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -68,6 +69,16 @@ export function ownerOf(sessionId, state) {
   if (matches.size !== 1) fail();
   return JSON.parse([...matches][0])[0];
 }
+function isIsolatedSideProbe(meta, dir, rawCwd) {
+  if (typeof meta?.contextKey !== 'string' || !/^dsbot-side-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(meta.contextKey)) return false;
+  if (!/^dsb-probe-[a-z0-9]+$/i.test(path.basename(dir))) return false;
+  try {
+    if (fs.lstatSync(rawCwd).isSymbolicLink()) return false;
+    return directory(path.dirname(dir)) === directory(os.tmpdir());
+  } catch {
+    return false;
+  }
+}
 // config/state/meta 由可信宿主取得，不能取自模型正文。此纯判定可供其他原生路由复用。
 export function classifyHostProjectScope(config, state, meta, cwd) {
   if (!isObject(meta) || typeof meta.hostSessionId !== 'string' || !meta.hostSessionId || typeof meta.contextKey !== 'string' || !meta.contextKey
@@ -75,7 +86,8 @@ export function classifyHostProjectScope(config, state, meta, cwd) {
     || !config.boundBotIds.every(id => typeof id === 'string')) fail();
   const dir = directory(cwd), owner = ownerOf(meta.hostSessionId, state);
   const roots = [config.repositoryRoot, ...config.boundWorkspaceRoots].map(directory);
-  const bound = config.boundBotIds.includes(owner) || config.boundBotIds.includes(meta.hostSessionId) || roots.some(base => inside(base, dir));
+  const sideProbe = isIsolatedSideProbe(meta, dir, cwd);
+  const bound = !sideProbe && (config.boundBotIds.includes(owner) || config.boundBotIds.includes(meta.hostSessionId) || roots.some(base => inside(base, dir)));
   const scope = { kind: bound ? 'bound' : 'outside', owner, hostSessionId: meta.hostSessionId, contextKey: meta.contextKey, dir };
   Object.defineProperty(scope, 'allowedDirs', {
     value: bound ? [...new Set([dir, ...roots])] : [dir],

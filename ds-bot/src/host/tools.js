@@ -26,6 +26,20 @@ import { install as installBuiltinPacks } from './builtin-packs.js'
 
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 export const GROUP_REF = { type: 'string', required: true, description: 'Exact group chat name from list_bots' }
+export const DEFAULT_PEER_QUEUE_TTL_MIN = 120
+
+// Mechanical default 120-minute inbox expiry for ordinary peer requests (ttl_minutes=0 opts out).
+export function resolveEffectivePeerExpiresAt({ rawTtlArg, room, replyTo, effectivePriority, nowMs = Date.now() } = {}) {
+  const hasExplicit = rawTtlArg !== undefined && rawTtlArg !== null
+  const explicitTtlMin = hasExplicit ? Number(rawTtlArg) : undefined
+  if (explicitTtlMin !== undefined && (!Number.isFinite(explicitTtlMin) || (explicitTtlMin !== 0 && (explicitTtlMin < 1 || explicitTtlMin > 1440)))) {
+    throw new Error('ttl_minutes must be 0 (no expiry) or between 1 and 1440 minutes.')
+  }
+  const defaultApplies = !hasExplicit && room === undefined && replyTo !== 'user' && !effectivePriority
+  const effectiveTtlMin = explicitTtlMin === 0 ? undefined : (explicitTtlMin ?? (defaultApplies ? DEFAULT_PEER_QUEUE_TTL_MIN : undefined))
+  const effectiveExpiresAt = effectiveTtlMin !== undefined ? nowMs + Math.round(effectiveTtlMin * 60_000) : undefined
+  return { explicitTtlMin, effectiveTtlMin, effectiveExpiresAt }
+}
 const BLOCKING_QUESTION_TOOL = 'ask_user_question'
 // DS Bot has its own group goals; DSH's session goal still does not survive conversation parts.
 const GOAL_TOOLS = ['create_goal', 'update_goal', 'get_goal']
@@ -119,7 +133,7 @@ export function install(rt) {
 
   const callerBot = (exec) => rt.botOf(rt.selfOf(exec.agent?.id))
   const callerRoom = (exec) => {
-    const roomId = (rt.groupOwners.get(exec.agent?.id) ?? rt.pastOwners?.get(exec.agent?.id))?.roomId
+    const roomId = (rt.activeRoomOf?.(exec.agent?.id) ?? rt.groupOwners.get(exec.agent?.id) ?? rt.pastOwners?.get(exec.agent?.id))?.roomId
     return roomId ? { fromRoomId: roomId } : {}
   }
   // The part of its own chat the caller speaks from, so a reply comes back to that part
@@ -285,7 +299,7 @@ export function install(rt) {
     async execute(args, exec) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)
-      const sender = rt.botOf(self), groupOwner = rt.groupOwners.get(exec.agent?.id)
+      const sender = rt.botOf(self), groupOwner = rt.activeRoomOf?.(exec.agent?.id) ?? rt.groupOwners.get(exec.agent?.id)
       const callerRoomObj = rt.roomOf(groupOwner?.roomId)
       if (Object.keys(state.bots).length === 0) return 'No Bots yet.'
       const { bots, rooms, none, error } = listScope(args, self)
@@ -313,7 +327,7 @@ export function install(rt) {
     return { running, idle: running.length === 0 }
   }
   const whereOf = (sessionId) => {
-    const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId)
+    const room = rt.roomOf((rt.activeRoomOf?.(sessionId) ?? rt.groupOwners.get(sessionId))?.roomId)
     if (room) return `group "${room.name}"`
     if (rt.taskOwners?.has(sessionId)) return 'a background task'
     return 'its own chat'
@@ -326,6 +340,39 @@ export function install(rt) {
         && (source.audience === 'user') === toUser && !source.deferred && !source.resumed) return { message, steered }
     }
     return undefined
+  }
+  const pruneExpiredUnreadRequests = (agent, nowMs = Date.now()) => {
+    let expiredCount = 0
+    for (const message of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
+      const source = message?.source
+      if (source?.kind !== SOURCE_KIND || source.role !== 'request' || source.deferred || source.resumed) continue
+      if (!Number.isFinite(source.expiresAt) || nowMs < source.expiresAt) continue
+      if (agent.inbox?.remove?.(message.id) === true) {
+        expiredCount += 1
+        if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
+          rt.forgetDelivery?.(source.exchangeId)
+          rt.dropWork?.(source.exchangeId)
+        }
+      }
+    }
+    return expiredCount
+  }
+  const supersedeUnreadRequests = (agent, senderId, toUser, fromPart) => {
+    let supersededCount = 0
+    for (const message of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
+      const source = message?.source
+      if (source?.kind !== SOURCE_KIND || source.role !== 'request' || source.senderSessionId !== senderId) continue
+      if ((source.audience === 'user') !== toUser || source.deferred || source.resumed) continue
+      if (!toUser && fromPart !== undefined && source.senderPart !== undefined && source.senderPart !== fromPart) continue
+      if (agent.inbox?.remove?.(message.id) === true) {
+        supersededCount += 1
+        if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
+          rt.forgetDelivery?.(source.exchangeId)
+          rt.dropWork?.(source.exchangeId)
+        }
+      }
+    }
+    return supersededCount
   }
   // A message's own words and files, without its header line.
   const bodyOf = (message) => {
@@ -452,6 +499,14 @@ export function install(rt) {
         type: 'boolean',
         description: 'Main Bot only (when queue-jump is enabled in Settings): true jumps ahead of ordinary Bot messages and scheduled tasks, right after user messages; omit/false keeps normal order.',
       },
+      supersede: {
+        type: 'boolean',
+        description: 'Set true to cancel and remove your unread queued request(s) in the recipient inbox before delivering this updated order.',
+      },
+      ttl_minutes: {
+        type: 'number',
+        description: 'Optional expiry (1–1440 min, or 0 for no expiry) for queued peer requests: defaults to 120 min when omitted so stale unread orders expire cleanly.',
+      },
       request_id: {
         type: 'string',
         description: `Your own name for this request, up to ${NAME_MAX} characters, so that a repeat of it is not sent twice. Send the same request_id with the same message when you repeat a call: the receipt of the first call comes back and nothing is sent again. A request_id names one request: with other content it is refused.`,
@@ -481,7 +536,7 @@ export function install(rt) {
       if (taskRoomId !== undefined) {
         refuse('Background tasks in a group chat cannot call message_bot directly. Finish your work and mention @Name in your final reply so it goes to the group.')
       }
-      const groupOwner = rt.groupOwners.get(exec.agent?.id)
+      const groupOwner = rt.activeRoomOf?.(exec.agent?.id) ?? rt.groupOwners.get(exec.agent?.id)
       const room = rt.roomOf(groupOwner?.roomId)
       if (groupOwner !== undefined && room === undefined) refuse('Not sent: the original group binding is unavailable. No message was sent outside it.')
       const requestedPriority = args.priority === true
@@ -491,6 +546,19 @@ export function install(rt) {
       const priorityIgnoredNote = requestedPriority && isSenderMain && !switchOn
         ? ' (Note: priority=true was not applied because "Allow Main Bot messages to jump the queue" is currently OFF in Settings → General → Advanced.)'
         : ''
+      const requestedSupersede = args.supersede === true
+      let explicitTtlMin
+      let effectiveExpiresAt
+      try {
+        ;({ explicitTtlMin, effectiveExpiresAt } = resolveEffectivePeerExpiresAt({
+          rawTtlArg: args.ttl_minutes,
+          room,
+          replyTo: args.reply_to,
+          effectivePriority,
+        }))
+      } catch (ttlErr) {
+        refuse(ttlErr.message)
+      }
       // The request the caller named: it is admitted once, and a repeat of it is not sent again.
       const request = name === '' ? undefined : rt.requestIdentity({
         caller: sender.id,
@@ -502,6 +570,8 @@ export function install(rt) {
           reply_to: args.reply_to === 'user' ? 'user' : 'me',
           when: args.when === 'queue' ? 'queue' : 'now',
           ...(requestedPriority ? { priority: true } : {}),
+          ...(requestedSupersede ? { supersede: true } : {}),
+          ...(explicitTtlMin !== undefined ? { ttl_minutes: Math.round(explicitTtlMin) } : {}),
           ...(typeof args.requires_reply === 'boolean' ? { requires_reply: args.requires_reply } : {}),
           ...(images.length ? { images: images.map(image => image.attachmentId) } : {}),
         },
@@ -557,6 +627,7 @@ export function install(rt) {
           await rt.deliver({ fromId: sender.id, toId: target.id, ...(fromPart ? { fromPart } : {}), text: long.text, files: long.files, images,
             length: long.length, role: requiresReply ? 'request' : 'reply', parentExchangeId,
             ...(requiresReply && effectivePriority ? { priority: true } : {}),
+            ...(requiresReply && effectiveExpiresAt !== undefined ? { expiresAt: effectiveExpiresAt } : {}),
             ...(requiresReply ? { fromSessionId: exec.agent.id, peerRequest: true, replyOptional: args.requires_reply !== true } : {}),
             steer: args.when !== 'queue' && args.reply_to !== 'user' })
           const queued = args.when === 'queue' && rt.live.get(rt.chatOf(target.id))?.turn !== undefined
@@ -575,6 +646,8 @@ export function install(rt) {
         const fromPart = callerPart(exec).fromPart
         const chat = rt.chatOf(target.id)
         const agent = await rt.resolveAgent(chat)
+        pruneExpiredUnreadRequests(agent)
+        const supersededCount = requestedSupersede ? supersedeUnreadRequests(agent, sender.id, toUser, fromPart) : 0
         const status = rt.statusOf(target.id)
         // A request it has not read yet, sent for the same work, takes this one in, so
         // messages to a Bot that cannot read them do not pile up. Two parts of the
@@ -597,9 +670,22 @@ export function install(rt) {
           && !rt.groupOwners.has(chat)
           && !rt.taskOwners?.has(chat)
           && liveTurnEntry?.patrolQuiet !== true
-          && (liveTurnEntry?.info === undefined || liveTurnEntry?.info?.kind === 'user' || liveTurnEntry?.info?.audience === 'user' || liveTurnEntry?.info?.kind === REPLY_KIND)
-        // Never steer a colleague message into the middle of an active human public turn (prevents leaking colleague monologues into user chat!)
-        const steer = !runningHumanPublicTurn && ((args.when !== 'queue' && !toUser) || (joins && earlier.steered))
+          && (liveTurnEntry?.info === undefined || liveTurnEntry?.info?.kind === 'user' || liveTurnEntry?.info?.audience === 'user' || liveTurnEntry?.info?.kind === REPLY_KIND || liveTurnEntry?.info?.role === 'room')
+        // Never steer a colleague message into the middle of an active human public turn, a quiet receipt/patrol turn,
+        // or a turn belonging to an unrelated colleague's work (prevents cross-colleague answers getting stranded in background notes!)
+        const runningQuietOrUnrelatedPeerTurn = working
+          && !effectivePriority
+          && (
+            liveTurnEntry?.peerReceiptQuiet === true
+            || liveTurnEntry?.patrolQuiet === true
+            || (
+              liveTurnEntry?.info?.kind === SOURCE_KIND
+              && liveTurnEntry.info.senderSessionId !== undefined
+              && liveTurnEntry.info.senderSessionId !== sender.id
+              && !(work !== undefined && rt.sameWork(liveTurnEntry.info.exchangeId, work))
+            )
+          )
+        const steer = !runningHumanPublicTurn && !runningQuietOrUnrelatedPeerTurn && ((args.when !== 'queue' && !toUser) || (joins && earlier.steered))
         const exchangeId = joins ? earlier.message.source.exchangeId : randomUUID()
         const spawnInBackground = working && !toUser && !joins && args.when !== 'queue'
           && request === undefined && images.length === 0
@@ -618,6 +704,7 @@ export function install(rt) {
           const asker = rt.ownsWork(sender.id, work) ? rt.botOf(state.works[work].from)?.name : undefined
           const notes = [
             `Delivered to ${target.name} in a background task while its foreground chat is busy. Its reply will arrive later as a new message; do not wait for it.`,
+            supersededCount > 0 ? `Superseded ${supersededCount} unread queued request(s) from you.` : '',
             asker ? `When you have handed on everything, end your turn: each reply brings you back to this work, and your answer goes to ${asker} once all of it is back.` : '',
           ].filter(Boolean)
           return notes.join(' ')
@@ -626,7 +713,7 @@ export function install(rt) {
         else if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, ...(fromPart ? { fromPart } : {}), peerOrigin: capturePeerOrigin(rt, exec, sender.id), summary: text })
         const mergedPriority = effectivePriority || Boolean(joins && earlier?.message?.source?.mainBotPriority === true && isSenderMain && switchOn)
         try {
-          await rt.deliver({ fromId: sender.id, toId: target.id, ...(fromPart ? { fromPart } : {}), text: long.text, images: [...new Map([...(joins ? before.images : []), ...images].map(image => [image.attachmentId, image])).values()], files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', steer, ...(mergedPriority && !toUser ? { priority: true } : {}), exchangeId, independentRequest: request !== undefined, ...(request !== undefined && !toUser ? { fromSessionId: exec.agent.id } : {}), ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
+          await rt.deliver({ fromId: sender.id, toId: target.id, ...(fromPart ? { fromPart } : {}), text: long.text, images: [...new Map([...(joins ? before.images : []), ...images].map(image => [image.attachmentId, image])).values()], files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', steer, ...(mergedPriority && !toUser ? { priority: true } : {}), ...(effectiveExpiresAt !== undefined ? { expiresAt: effectiveExpiresAt } : {}), exchangeId, independentRequest: request !== undefined, ...(request !== undefined && !toUser ? { fromSessionId: exec.agent.id } : {}), ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
         } catch (error) {
           // The delivery stays noted for the next start while its Bot exists
           // (resume.js), and the resent request still answers up the tree, so the
@@ -650,7 +737,9 @@ export function install(rt) {
                 : `Delivered to ${target.name}. Its reply will arrive later as a new message; do not wait for it.`)
         const asker = rt.ownsWork(sender.id, work) ? rt.botOf(state.works[work].from)?.name : undefined
         const notes = [
+          supersededCount > 0 ? `Superseded ${supersededCount} unread queued request(s) from you.` : '',
           joins ? `${target.name} had not read your earlier message yet, so this one was added to it, and it answers both at once.` : '',
+          explicitTtlMin !== undefined && explicitTtlMin > 0 ? `Expires if unread after ${Math.round(explicitTtlMin)} min.` : '',
           status === 'idle' ? '' : `${target.name} now: ${status}.`,
           asker ? `When you have handed on everything, end your turn: each reply brings you back to this work, and your answer goes to ${asker} once all of it is back.` : '',
           priorityIgnoredNote ? priorityIgnoredNote.trim() : '',
@@ -804,7 +893,7 @@ export function install(rt) {
     const bot = callerBot(exec)
     if (bot === undefined) return next()
     const taskEntry = rt.taskBySession?.(exec.agent.id)?.task
-    const room = rt.roomOf(rt.groupOwners.get(exec.agent.id)?.roomId ?? taskEntry?.roomId)
+    const room = rt.roomOf((rt.activeRoomOf?.(exec.agent.id) ?? rt.groupOwners.get(exec.agent.id))?.roomId ?? taskEntry?.roomId)
     const taskDir = taskEntry?.workDir !== undefined ? (taskEntry.workDir ?? undefined) : rt.workDirOf({ botId: bot.id, roomId: room?.id })
     const home = taskDir ?? rt.teamFolder()
     const target = await rt.folderAt(rt.sessionFolder(session), cd)
@@ -1118,7 +1207,7 @@ export function install(rt) {
       const { room, error } = pickRoom(args.group, self)
       if (error) return error
       const { images, scope } = resolveImages(args, exec)
-      const ownRoom = (rt.groupOwners.get(exec.agent?.id) ?? rt.taskOwners?.get(exec.agent?.id))?.roomId
+      const ownRoom = (rt.activeRoomOf?.(exec.agent?.id) ?? rt.groupOwners.get(exec.agent?.id) ?? rt.taskOwners?.get(exec.agent?.id))?.roomId
       if (images.length && (scope.route.lane !== 'public' || ownRoom !== undefined && ownRoom !== room.id)) refuse('These images belong to another audience. No group post was sent.')
       requireGroupPostAudience(rt, exec, room.id)
       // An ordinary member's post calls only the members it names (openingSpeakers).
@@ -1188,7 +1277,7 @@ export function install(rt) {
     async execute(args, exec) {
       await rt.load()
       const id = exec.agent?.id
-      if (!rt.chatOwners.has(id) || rt.groupOwners.has(id) || rt.taskOwners?.has(id)) throw new Error('report_to_user only publishes from your own Bot chat.')
+      if (!rt.chatOwners.has(id) || rt.groupOwners.has(id) || rt.activeRoomOf?.(id) !== undefined || rt.taskOwners?.has(id)) throw new Error('report_to_user only publishes from your own Bot chat.')
       if (rt.live.get(id)?.turn === undefined) throw new Error('report_to_user requires an active turn.')
       const message = typeof args.message === 'string' ? args.message : ''
       if (message.trim() === '' || message.length > 20000) throw new Error('Give a non-empty report up to 20000 characters.')
@@ -1226,7 +1315,7 @@ export function install(rt) {
       await rt.load()
       const id = exec.agent?.id
       if (rt.taskOwners?.has(id)) return 'Background tasks cannot show question cards directly. Put the question in your reply so it goes back to your own chat, where you can ask the user and start a follow-up task if needed.'
-      const owner = rt.groupOwners.get(id)
+      const owner = rt.activeRoomOf?.(id) ?? rt.groupOwners.get(id)
       if (owner !== undefined && !rt.roomHasImOrigin?.(owner.roomId)) return 'Question cards only work in your own chat. In a group, ask in your message instead.'
       if (owner !== undefined && args.allowCustom === true) return 'Group question cards accept listed choices only. Call ask_user with allowCustom: false, or ask for free text in your message instead.'
       if (owner === undefined && !rt.chatOwners.has(id)) return `Only Bots on the team can use ask_user. Use ${BLOCKING_QUESTION_TOOL} if it is available in this session, or ask the user in your reply.`
@@ -1286,7 +1375,7 @@ export function install(rt) {
       await rt.load()
       const id = exec.agent?.id
       if (rt.taskOwners?.has(id)) return 'Background tasks cannot show view cards directly. Report the data or question back to your own chat, where you can show a view to the user.'
-      const owner = rt.groupOwners.get(id)
+      const owner = rt.activeRoomOf?.(id) ?? rt.groupOwners.get(id)
       if (owner !== undefined && !rt.roomHasImOrigin?.(owner.roomId)) return 'View cards only work in your own chat. In a group, ask in your message instead.'
       if (owner === undefined && !rt.chatOwners.has(id)) return `Only Bots on the team can use show_view. Use ${BLOCKING_QUESTION_TOOL} if it is available in this session, or ask the user in your reply.`
       const checked = checkShownView(args.title, args.view)
@@ -1575,7 +1664,7 @@ export function install(rt) {
     if (preset !== undefined) return preset === 'read-only'
     const sid = agent?.session?.id
     const bot = rt.botOf(rt.selfOf(sid))
-    const room = rt.roomOf(rt.groupOwners.get(sid)?.roomId ?? rt.taskOwners?.get(sid)?.roomId)
+    const room = rt.roomOf((rt.activeRoomOf?.(sid) ?? rt.groupOwners.get(sid))?.roomId ?? rt.taskOwners?.get(sid)?.roomId)
     return (room?.permission ?? bot?.permission) === 'read-only'
   }
   const isReadOnlyBlockedConnectorTool = (name, sessionId) => {

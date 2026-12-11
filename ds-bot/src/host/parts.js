@@ -57,6 +57,74 @@ export function cardText(args) {
 // The card text and reply format live in the shared deep-view core.
 export { viewCardText, viewReply }
 
+// Direct API 长思考模型压缩摘要自适应预算与防截断回退：
+// 1) 优先取模型声明的最大输出上限（不被早期会话较小的 route.maxTokens 卡死）；
+// 2) 将 max/xhigh/high 思考强度收敛为 medium 防止思考链独占预算；
+// 3) 若首次仍命中 max-tokens 或思考吃光导致正文为空，自动去掉重度思考并附紧凑提示重试一次。
+export async function executeCompactionSummaryWithFallback({
+  one,
+  head,
+  tail,
+  prompt,
+  maxTokens,
+  info,
+  session,
+  input,
+  signal,
+  runAssemble,
+}) {
+  const modelMaxOut = info?.maxOutputTokens ?? info?.maxTokens ?? info?.defaultMaxTokens
+  const limit = outputTokenBudget(modelMaxOut, modelMaxOut ?? maxTokens)
+  const cappedEffort = ['max', 'xhigh', 'high'].includes(String(one.reasoningEffort ?? '').toLowerCase())
+    ? 'medium'
+    : one.reasoningEffort
+  const runCompactionCall = async (effortOverride, concisePrompt) => {
+    const callOptions = {
+      ...one,
+      ...(effortOverride === null ? {} : effortOverride !== undefined ? { reasoningEffort: effortOverride } : {}),
+      messages: [...head, ...tail, { role: 'user', content: [{ type: 'text', text: concisePrompt }] }],
+      toolHistory: session.toolHistory(),
+      ...(input?.tools ? { tools: [...input.tools] } : {}),
+      maxTokens: limit,
+      sessionId: session.id,
+      purpose: 'compaction',
+      signal,
+    }
+    if (effortOverride === null) delete callOptions.reasoningEffort
+    return await runAssemble(callOptions)
+  }
+  let assembler
+  try {
+    assembler = await runCompactionCall(cappedEffort, prompt)
+  } catch (effortErr) {
+    if (signal?.aborted || cappedEffort === one.reasoningEffort) throw effortErr
+    assembler = await runCompactionCall(one.reasoningEffort, prompt)
+  }
+  let finish = assembler.finish
+  if (finish.kind === 'error' || finish.kind === 'aborted') throw new Error(finish.failure?.message ?? finish.kind)
+  let rawOutput = assembler.blocks()
+  let summary = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
+  if (finish.kind === 'max-tokens' || summary === '') {
+    const conciseRetryPrompt = `${prompt}\n\nIMPORTANT: Keep this checkpoint summary concise and high-density (under 2,000 words) so it completes cleanly within the output token limit.`
+    const retryAssembler = await runCompactionCall(null, conciseRetryPrompt)
+    if (retryAssembler.finish.kind !== 'error' && retryAssembler.finish.kind !== 'aborted') {
+      const retryBlocks = retryAssembler.blocks()
+      const retrySummary = retryBlocks.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
+      if (retrySummary !== '') {
+        assembler = retryAssembler
+        finish = retryAssembler.finish
+        rawOutput = retryBlocks
+        summary = finish.kind === 'max-tokens'
+          ? `${retrySummary}\n\n[Checkpoint summary truncated at output token limit; earlier events remain in session history.]`
+          : retrySummary
+      }
+    }
+  }
+  if (summary === '' && finish.kind === 'max-tokens') throw new Error('the checkpoint was cut off at the output limit')
+  if (summary === '') throw new Error('the checkpoint was empty')
+  return { summary, rawOutput, provider: one.provider, model: one.model, usage: assembler.usage }
+}
+
 // What one event adds to a Bot's chat history: an answer of the Bot's (its text, or a
 // question card), or a message from the user (`who: 'user'`) or another Bot
 // (`who: 'bot'`) that the answers after it belong to. Context that other plugins append
@@ -1460,25 +1528,18 @@ export function install(rt) {
     for (const one of routes) {
       try {
         const info = await ctx.llm.resolveModelInfo(one.provider, one.model, signal).catch(() => undefined)
-        const limit = outputTokenBudget(info?.defaultMaxTokens, maxTokens)
-        const callOptions = {
-          ...one,
-          messages: [...head, ...tail, { role: 'user', content: [{ type: 'text', text: prompt }] }],
-          toolHistory: session.toolHistory(),
-          ...(input.tools ? { tools: [...input.tools] } : {}),
-          maxTokens: limit,
-          sessionId: session.id,
-          purpose: 'compaction',
+        return await executeCompactionSummaryWithFallback({
+          one,
+          head,
+          tail,
+          prompt,
+          maxTokens,
+          info,
+          session,
+          input,
           signal,
-        }
-        const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
-        const finish = assembler.finish
-        if (finish.kind === 'error' || finish.kind === 'aborted') throw new Error(finish.failure?.message ?? finish.kind)
-        if (finish.kind === 'max-tokens') throw new Error('the checkpoint was cut off at the output limit')
-        const rawOutput = assembler.blocks()
-        const summary = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
-        if (summary === '') throw new Error('the checkpoint was empty')
-        return { summary, rawOutput, provider: one.provider, model: one.model, usage: assembler.usage }
+          runAssemble: callOptions => (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff })),
+        })
       } catch (error) {
         // A cancelled request is the caller's own decision, not a route that cannot answer.
         if (!forSwitch || signal?.aborted) throw error

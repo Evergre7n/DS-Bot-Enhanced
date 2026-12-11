@@ -12,6 +12,8 @@ import { userInfo } from 'node:os'
 const url = process.env.DSBOT_MCP_URL || process.argv[2]
 const token = process.env.DSBOT_MCP_TOKEN || process.argv[3]
 const pipe = process.env.DSBOT_MCP_PIPE
+const hostPid = Number.parseInt(process.env.DSBOT_MCP_HOST_PID ?? '', 10)
+const persistentPipe = process.env.DSBOT_MCP_PERSISTENT_PIPE === '1'
 
 if ((!url && !pipe) || !token) process.exit(1)
 
@@ -43,12 +45,31 @@ let lastActivityAt = Date.now()
 let deadPipeChecks = 0
 const inFlight = new Set()
 
-// Prevent orphan `mcp-stdio` zombie accumulation under long-lived CLI daemons (e.g. `agy.exe`)
-// that never close child stdin after DS Bot tears down a turn's LoopbackMcp named pipe:
-// once idle with 0 in-flight requests and the session's named pipe no longer exists twice in a row, exit cleanly.
-if (pipe !== undefined && process.platform === 'win32') {
+const isHostDead = () => {
+  if (!Number.isInteger(hostPid) || hostPid <= 0) return false
+  try {
+    process.kill(hostPid, 0)
+    return false
+  } catch (error) {
+    return error?.code === 'ESRCH'
+  }
+}
+
+// 防止长驻 CLI 守护进程（如 agy.exe）下的孤儿 mcp-stdio 累积：
+// 1. 若 DS Bot 宿主进程本身已退出（ESRCH），立即安全退出；
+// 2. 对于确定性持久化命名管道（DSBOT_MCP_PERSISTENT_PIPE=1，如 local-antigravity 跨闲置复用），
+//    绝不因闲置期间临时关管（!existsSync(pipe)）自杀，以免打断 agy.exe 进程内缓存的 MCP 连接导致后续调用 hostCalls=0；
+// 3. 仅对一次性随机管道保留双次无管退出机制。
+if ((pipe !== undefined || (Number.isInteger(hostPid) && hostPid > 0)) && process.platform === 'win32') {
   const orphanWatch = setInterval(() => {
-    if (inFlight.size > 0 || Date.now() - lastActivityAt < 30_000) {
+    if (inFlight.size > 0) {
+      deadPipeChecks = 0
+      return
+    }
+    if (isHostDead()) {
+      process.exit(0)
+    }
+    if (persistentPipe || pipe === undefined || Date.now() - lastActivityAt < 30_000) {
       deadPipeChecks = 0
       return
     }
@@ -179,8 +200,20 @@ async function forward(raw) {
       const errCode = causeCode(error)
       const zeroBytesSent = error?.beforeConnect === true || ['ENOENT', 'ECONNREFUSED'].includes(errCode)
       if (!url && usedPipe && !policyDenied(error) && zeroBytesSent) {
-        await new Promise(resolve => setTimeout(resolve, 100))
-        response = await pipeFetch(raw, headers, control)
+        let lastErr = error
+        for (const delayMs of [100, 250, 500]) {
+          await new Promise(resolve => setTimeout(resolve, delayMs))
+          try {
+            response = await pipeFetch(raw, headers, control)
+            lastErr = undefined
+            break
+          } catch (retryErr) {
+            lastErr = retryErr
+            const retryCode = causeCode(retryErr)
+            if (policyDenied(retryErr) || !(retryErr?.beforeConnect === true || ['ENOENT', 'ECONNREFUSED'].includes(retryCode))) break
+          }
+        }
+        if (lastErr !== undefined) throw lastErr
       } else {
         const canRecover = Boolean(url) && usedPipe && !policyDenied(error) && (zeroBytesSent || (control && !controlRecovered))
         if (!canRecover) throw error

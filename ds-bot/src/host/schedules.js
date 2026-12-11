@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Scheduled tasks. DSH's schedule service stores each task with the Session it belongs
 // to and, when it is due, sends its prompt to that Session as a new message. This
 // module lists the team's tasks for Settings, creates and removes them there, and moves
@@ -298,7 +299,11 @@ export function install(rt) {
     if (hostWide(service)) {
       for (const entry of await service.catalog()) {
         if (entry.status === 'ended' || sessionOf(entry) !== fromId) continue
-        await service.edit({ id: entry.id, action: 'update', patch: { target: { kind: 'session', sessionId: toId } } })
+        try {
+          await service.edit({ id: entry.id, action: 'update', patch: { target: { kind: 'session', sessionId: toId } } })
+        } catch (error) {
+          rt.warn?.('ds-bot: moving schedule %s (%s -> %s) deferred: %s', entry.id, fromId, toId, error?.message ?? error)
+        }
       }
       return
     }

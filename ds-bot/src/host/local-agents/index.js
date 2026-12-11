@@ -33,9 +33,9 @@ const SIGNED_IN_TTL_MS = 60_000
 const MAIL_TOOL_NAMES = new Set(['mail_search', 'mail_read', 'mail_draft', 'mail_send', 'mail_update'])
 const MAIL_WRITE_TOOL_NAMES = new Set(['mail_draft', 'mail_send', 'mail_update'])
 // Antigravity CLI v1.5.18+ 同时存在工具数量阈值与全会话工具 Schema 总字节预算上限（超预算时按单个工具 Schema 字节数从大到小剔除最大工具，导致体积第 1 的 message_bot 与第 2 的 show_view 首当其冲被剔除）；
-// 配合 mcp.js 紧凑化与 34 KB 字节守卫，将数量上限统一收紧为 44，并按核心发信/排程优先级排序确保 message_bot 等核心工具 100% Eager 暴露。
-const MAX_ANTIGRAVITY_MCP_TOOLS = 44
-const MAX_ANTIGRAVITY_WITH_CAPS_MCP_TOOLS = 44
+// 配合 mcp.js 紧凑化与 19 KB / 34 KB 字节守卫，放宽槽位上限至 56/64（内置 12 个 browser_* + computer_handoff 全量入席），并按核心发信/排程/浏览器优先级排序确保 message_bot 等核心工具 100% Eager 暴露。
+const MAX_ANTIGRAVITY_MCP_TOOLS = 56
+const MAX_ANTIGRAVITY_WITH_CAPS_MCP_TOOLS = 64
 const MAIN_BOT_ONLY_TOOLS = new Set(['create_bot', 'create_group', 'delete_group', 'delete_capability', 'request_connector'])
 const ROOM_ADMIN_ONLY_TOOLS = new Set(['update_group', 'group_goal'])
 const PRIORITY_TEAM_TOOLS = [
@@ -46,6 +46,9 @@ const PRIORITY_TEAM_TOOLS = [
   'ask_user', 'show_view', 'skill',
   'task_start', 'task_send', 'task_stop', 'task_list', 'task_read',
   'image_attachments', 'attach_peer_reply_images', 'working_directory',
+  'browser_open', 'browser_snapshot', 'browser_click', 'browser_type', 'browser_select', 'browser_press',
+  'browser_tabs', 'browser_back', 'browser_screenshot', 'browser_handoff', 'browser_resume', 'browser_upload',
+  'computer_handoff',
   'update_bot', 'update_group', 'stop_bot', 'create_bot', 'create_group', 'delete_group',
 ]
 const PRIORITY_TOOL_RANK = new Map(PRIORITY_TEAM_TOOLS.map((name, idx) => [name, idx]))
@@ -57,7 +60,7 @@ const PRIORITY_TOOL_RANK = new Map(PRIORITY_TEAM_TOOLS.map((name, idx) => [name,
 // instead of the mode they asked for (#1539).
 export function presetOf(rt, sessionId) {
   const bot = rt.botOf(rt.selfOf(sessionId))
-  const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId)
+  const room = rt.roomOf((rt.activeRoomOf?.(sessionId) ?? rt.groupOwners.get(sessionId))?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId)
   return room?.permission ?? bot?.permission ?? rt.permissionCatalog?.()?.defaultPreset ?? 'workspace-write'
 }
 
@@ -133,6 +136,24 @@ export function install(rt) {
     if (removeMiniMaxReader) ctx.effect(() => removeMiniMaxReader)
   } catch { /* no scoped installation */ }
 
+  const hostHome = rt.home ?? (root ? join(root, 'data', 'bot') : undefined)
+  let bootstrapStateCache
+  let bootstrapSettled = false
+  function peekDiskBootstrapState() {
+    if (bootstrapSettled) return null
+    if (bootstrapStateCache !== undefined) return bootstrapStateCache
+    if (typeof hostHome !== 'string' || hostHome === '') return (bootstrapStateCache = null)
+    try {
+      const diskPath = join(hostHome, 'state.json')
+      if (!existsSync(diskPath)) return (bootstrapStateCache = null)
+      const parsed = JSON.parse(readFileSync(diskPath, 'utf8'))
+      bootstrapStateCache = parsed && typeof parsed === 'object' ? parsed : null
+    } catch {
+      bootstrapStateCache = null
+    }
+    return bootstrapStateCache
+  }
+
   // state.localAgents is replaced by the state load after install; read it
   // each time instead of holding the pre-load object.
   const store = () => {
@@ -142,8 +163,13 @@ export function install(rt) {
     return live
   }
 
-  const customAgents = () => store().custom
-  const customRouteId = () => store().custom.map(agent => customRoute(agent.id))
+  const customAgents = () => {
+    const liveCustom = store().custom
+    if (liveCustom.length > 0 || bootstrapSettled) return liveCustom
+    const diskCustom = peekDiskBootstrapState()?.localAgents?.custom
+    return Array.isArray(diskCustom) ? diskCustom : liveCustom
+  }
+  const customRouteId = () => customAgents().map(agent => customRoute(agent.id))
   const allRoutes = () => [...Object.keys(ENGINES), ...customRouteId()]
 
   // Only CLIs found on this machine get a route; the scan result feeds the page.
@@ -189,7 +215,6 @@ export function install(rt) {
 
   let adapter
   let lastQueuePruneAt = 0
-  const hostHome = rt.home ?? (root ? join(root, 'data', 'bot') : undefined)
   const mcpSecret = loadOrCreateMcpSecret(hostHome)
   const agyAccounts = new AgyAccountManager({
     home: hostHome,
@@ -264,7 +289,7 @@ export function install(rt) {
     cwdFor: async (sessionId) => {
       try {
         const agent = await rt.resolveAgent(sessionId)
-        return agent.session.header?.cwd ?? rt.workDirOf?.({ botId: rt.selfOf(sessionId), roomId: rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId }) ?? rt.teamFolder?.() ?? tmpdir()
+        return agent.session.header?.cwd ?? rt.workDirOf?.({ botId: rt.selfOf(sessionId), roomId: (rt.activeRoomOf?.(sessionId) ?? rt.groupOwners.get(sessionId))?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId }) ?? rt.teamFolder?.() ?? tmpdir()
       } catch {
         return rt.teamFolder?.() ?? tmpdir()
       }
@@ -309,9 +334,16 @@ export function install(rt) {
       const isAnyRoomAdmin = botId !== undefined && Object.values(state.rooms ?? {}).some(room => room?.admin === botId)
       const hasPackItems = Object.values(state.capabilities?.items ?? {}).some(item => item?.kind === 'pack')
       const mailReady = hasConnectorScope && Object.keys(state.connectors?.mail?.accounts ?? {}).length > 0
+      const isReadOnlyBot = options.sessionId !== undefined && presetOf(rt, options.sessionId) === 'read-only'
+      const botComputerLevel = bot == null ? 'off' : (rt.computerLevelOf?.(bot) ?? bot?.computer?.level ?? 'off')
+      const computerActiveForBot = !isReadOnlyBot && isLocalAgentRoute(options.provider) && bot != null && rt.isBotSession(options.sessionId)
+        && rt.computerEnabled?.() === true && rt.computerStatus?.()?.state === 'ready'
+        && botComputerLevel !== 'off'
       const filtered = (options.tools ?? []).filter((tool) => {
         const name = tool.name
         if (deniedPrefixes !== undefined && deniedPrefixes.some(prefix => name.startsWith(prefix))) return false
+        // 只读隔离席位（如 IsolatedBot6）严禁暴露宿主浏览器与桌面操控工具。
+        if (isReadOnlyBot && (name === 'read_browser' || name.startsWith('browser_') || name === 'computer_handoff')) return false
         if (nativeAntigravity) {
           // ACP 会话走原生 session/request_permission，不经模型自调 approve_agent_action；按席位角色裁剪无权限管理槽位，确保 Schema 远离预算线。
           if (!isRoomCoordinator && name === 'group_relay') return false
@@ -319,21 +351,24 @@ export function install(rt) {
           if (!isMainBot && !isAnyRoomAdmin && !isRoomCoordinator && ROOM_ADMIN_ONLY_TOOLS.has(name)) return false
           if (name === 'approve_agent_action' || name === 'prepare_ds_bot_issue') return false
           if ((name === 'use_pack' || name === 'drop_pack') && !hasPackItems) return false
-          if (name === 'read_browser' && bot?.computerLevel == null) return false
+          if (name === 'read_browser' && (bot == null || !rt.isBotSession(options.sessionId))) return false
           if (MAIL_WRITE_TOOL_NAMES.has(name)) return false
         }
+        // computer_handoff 由 computer/index.js 动态挂载在 agent.ctx.tools 上，不在 rt.teamTools，须为所有本地 CLI Harness 同步桥接。
+        if (name === 'computer_handoff') return computerActiveForBot
         const computer = classify(name)
         if (computer?.provider === PROVIDERS.driver) {
-          if (nativeAntigravity && bot?.computerLevel == null) return false
-          return isLocalAgentRoute(options.provider) && bot != null && rt.isBotSession(options.sessionId)
-            && rt.computerEnabled?.() === true && rt.computerStatus?.()?.state === 'ready'
+          return computerActiveForBot
             && !DRIVER_REFUSED.has(computer.method)
-            && levelAllows(rt.computerLevelOf?.(bot), computer.kind)
+            && levelAllows(botComputerLevel, computer.kind)
         }
-        const isReadOnlyBot = options.sessionId !== undefined && presetOf(rt, options.sessionId) === 'read-only'
         const mcpId = mcpServerId(name)
         if (mcpId !== undefined) {
-          if (nativeAntigravity) return capabilityMcpNames.has(mcpId)
+          if (nativeAntigravity) {
+            if (capabilityMcpNames.has(mcpId)) return true
+            if (mcpId === 'playwright' && !isReadOnlyBot && connectorReady('playwright')) return true
+            return false
+          }
           if (capabilityMcpNames.has(mcpId)) return true
           if (!connectorReady(mcpId)) return false
           if (isReadOnlyBot && rt.connectorIsReadOnly?.(mcpId) !== true) {
@@ -352,7 +387,7 @@ export function install(rt) {
       const coreTools = []
       const extraTools = []
       for (const tool of filtered) {
-        if (names.has(tool.name)) coreTools.push(tool)
+        if (names.has(tool.name) || tool.name === 'computer_handoff') coreTools.push(tool)
         else extraTools.push(tool)
       }
       coreTools.sort((a, b) => (PRIORITY_TOOL_RANK.get(a.name) ?? 999) - (PRIORITY_TOOL_RANK.get(b.name) ?? 999))
@@ -490,7 +525,13 @@ export function install(rt) {
 
   const llm = () => serviceOf(ctx, 'llm')
   const supported = () => typeof llm()?.registerAdapter === 'function'
-  const usedRefs = () => [...new Set(Object.values(state.bots ?? {}).flatMap(bot => [bot.model, bot.appliedModel]).filter(Boolean))]
+  const usedRefs = () => {
+    const liveBots = Object.values(state.bots ?? {})
+    const sourceBots = (liveBots.length > 0 || bootstrapSettled)
+      ? liveBots
+      : Object.values(peekDiskBootstrapState()?.bots ?? {})
+    return [...new Set(sourceBots.flatMap(bot => [bot?.model, bot?.appliedModel]).filter(Boolean))]
+  }
   const servedRoutes = () => [...new Set([...found.keys(), ...customRouteId(), ...usedRefs().map(ref => splitRef(ref)?.provider).filter(isLocalAgentRoute)])]
 
   function applyRoutes() {
@@ -514,6 +555,8 @@ export function install(rt) {
   try { applyRoutes() } catch (error) { rt.warn?.('ds-bot: initial local agent registration failed: %s', error) }
   const initialScan = scan().catch(error => rt.warn?.('ds-bot: initial local agent scan failed: %s', error))
   void rt.load?.().then(async () => {
+    bootstrapSettled = true
+    bootstrapStateCache = null
     if (disposed) return
     applyRoutes()
     await recoverNativePeerCancellation()
@@ -640,9 +683,11 @@ export function install(rt) {
 
   const localAgentModels = async (route, includeDiscoveryStatus = false) => {
     if (!registeredRoutes.has(route)) return includeDiscoveryStatus ? { models: [] } : []
-    const wasCached = adapter.modelCache.has(route)
+    const prevCached = adapter.modelCache.get(route)
     const result = await adapter.probeModelDirectory(route)
-    if (!wasCached && adapter.modelCache.has(route)) rt.invalidateLocalModelCapabilities?.(route)
+    if (adapter.modelCache.has(route) && adapter.modelCache.get(route) !== prevCached) {
+      rt.invalidateLocalModelCapabilities?.(route)
+    }
     return includeDiscoveryStatus ? result : result.models
   }
 
@@ -687,9 +732,9 @@ export function install(rt) {
       }
       case 'local-agent-models': {
         const route = String(body.route ?? '')
-        const wasCached = adapter.modelCache.has(route)
+        const prevCached = adapter.modelCache.get(route)
         const models = await localAgentModels(route, body.includeDiscoveryStatus === true)
-        if (!wasCached && adapter.modelCache.has(route)) await rt.catalog?.({ fresh: true })
+        if (adapter.modelCache.has(route) && adapter.modelCache.get(route) !== prevCached) await rt.catalog?.({ fresh: true })
         else await rt.catalog?.()
         return models
       }

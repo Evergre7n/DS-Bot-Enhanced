@@ -2,7 +2,7 @@
 import { peerReplyIntent } from './dsh-compat/peer-reply-intent.js'
 // Client channel: the team view the browser renders, and the POST /api/bot endpoints.
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { DS_BOT_INTERNAL_PROMPT, PROMPT_INTENT_METADATA, promptContentIdentity, promptRequestMessagesFromEvent, promptRequestVerdict } from './dsh-compat.js'
@@ -479,13 +479,29 @@ export function install(rt) {
             if (!values || typeof values !== 'object') return values
             const route = splitRef(bot.appliedModel ?? bot.model)
             const customWin = rt.customContextWindowOf?.({ botId: bot.id, sessionId: sid, provider: route?.provider, model: route?.model })
+            const isLocal = rt.isLocalAgentRoute?.(route?.provider) === true || String(route?.provider ?? '').startsWith('local-')
+            if (isLocal) {
+              const localCtx = rt.localAgentContext?.(sid)
+              const desktopWin = rt.desktopContextWindowOf?.({ provider: route?.provider, model: route?.model })?.contextWindow
+              const effectiveWin = customWin ?? localCtx?.size ?? desktopWin ?? values.contextPressure?.contextWindow
+              if (Number.isFinite(localCtx?.used) && Number.isFinite(effectiveWin) && effectiveWin > 0) {
+                return {
+                  ...values,
+                  contextPressure: {
+                    pressureTokens: localCtx.used,
+                    projectedTokens: localCtx.used,
+                    contextWindow: effectiveWin,
+                  },
+                }
+              }
+              // 本地 CLI 会话刚压缩或尚未上报首次真实上下文时，不展示 Direct API 全日志累加出的假 100%
+              const next = { ...values }
+              delete next.contextPressure
+              return next
+            }
             if (customWin === undefined) return values
             if (values.contextPressure && typeof values.contextPressure === 'object') {
               return { ...values, contextPressure: { ...values.contextPressure, contextWindow: customWin } }
-            }
-            const localCtx = rt.localAgentContext?.(sid)
-            if (Number.isFinite(localCtx?.used)) {
-              return { ...values, contextPressure: { pressureTokens: localCtx.used, contextWindow: customWin } }
             }
             return values
           }
@@ -1557,15 +1573,44 @@ export function install(rt) {
     },
   }), 'ds-bot: api route')
 
-  async function consumePlatformBroadcastOutbox() {
-    if (rt.readOnly() !== undefined) return
-    const outboxPath = join(rt.home, 'platform-broadcast-outbox.json')
-    if (!existsSync(outboxPath)) return
+  const isolatedSeatIds = () => new Set((process.env.DSBOT_ISOLATED_SEAT_IDS || '').split(',').map(s => s.trim()).filter(Boolean))
+  const isolatedSeatNames = () => new Set((process.env.DSBOT_ISOLATED_SEAT_NAMES || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean))
+  const isPhysicallyIsolatedBot = bot => !bot || bot.private === true || bot.isPrivate === true || isolatedSeatIds().has(String(bot.id ?? '')) || isolatedSeatNames().has(String(bot.name ?? '').trim().toUpperCase())
+
+  // 严禁任何后台告警/巡检/自动唤醒占用用户的 sendUser 对话发送通道；
+  // 统一走 DS Bot 原生后台定时静默通道（source.kind === 'schedule' -> patrolQuiet），
+  // 绝不以用户蓝泡出现，普通结单正文自动收进后台巡检抽屉，仅 Bot 显式调 report_to_user 时才上主聊天流。
+  async function sendInternalPatrolWake({ botId, text, alertId }) {
+    const sessionId = rt.chatOf(botId)
+    if (!sessionId || rt.groupOwners?.has(sessionId) || rt.taskOwners?.has(sessionId)) {
+      throw new Error(`No own-chat target session for Bot ${botId}`)
+    }
+    const cleanText = String(text ?? '').trim()
+    if (!cleanText) throw new Error('Empty internal patrol alert text')
+    const firstLine = cleanText.split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? '0-Token 巡检后台唤醒'
+    const summaryTitle = firstLine.length > 120 ? `${firstLine.slice(0, 117)}…` : firstLine
+    const framedText = `[SCHEDULE REMINDER]\nreminder_prompt_json: ${JSON.stringify(summaryTitle)}\n\n${cleanText}`
+    await rt.ensureCapabilities(sessionId)
+    const agent = await rt.resolveAgent(sessionId)
+    agent.followup(createUserMessage({
+      content: [{ type: 'text', text: framedText }],
+      source: {
+        kind: 'schedule',
+        via: 'platform-alert-outbox',
+        ...(alertId ? { alertId } : {}),
+      },
+    }))
+    await ctx.sessions.flush(agent.session)
+    return sessionId
+  }
+
+  async function consumeOutboxSpecFile(outboxPath) {
+    if (rt.readOnly() !== undefined || !existsSync(outboxPath)) return
     let spec
     try {
       spec = JSON.parse(readFileSync(outboxPath, 'utf8'))
     } catch (error) {
-      rt.warn?.('ds-bot: failed to parse platform-broadcast-outbox.json: %s', error)
+      rt.warn?.('ds-bot: failed to parse outbox %s: %s', outboxPath, error)
       return
     }
     const broadcastId = typeof spec?.id === 'string' && spec.id.trim() !== ''
@@ -1578,27 +1623,53 @@ export function install(rt) {
       return
     }
     await rt.bootstrap()
-    const exclude = new Set(Array.isArray(spec?.excludeBotIds) ? spec.excludeBotIds : [])
+    const exclude = new Set([...isolatedSeatIds(), ...(Array.isArray(spec?.excludeBotIds) ? spec.excludeBotIds : [])])
     const perBot = spec?.perBotMessages && typeof spec.perBotMessages === 'object' && !Array.isArray(spec.perBotMessages)
       ? spec.perBotMessages
       : {}
     const defaultMsg = typeof spec?.defaultMessage === 'string' ? spec.defaultMessage.trim() : ''
     const staggerMs = Number.isFinite(spec?.staggerMs) && spec.staggerMs >= 0 ? Math.min(spec.staggerMs, 10_000) : 850
     const results = []
+    const peerDeliveries = Array.isArray(spec?.peerDeliveries) ? spec.peerDeliveries : []
+    for (const item of peerDeliveries) {
+      if (!item || typeof item !== 'object') continue
+      const { fromId, toId, text, role = 'reply', parentExchangeId, audience } = item
+      if (typeof fromId !== 'string' || typeof toId !== 'string' || typeof text !== 'string' || !text.trim()) continue
+      const fromBot = rt.botOf(fromId)
+      const toBot = rt.botOf(toId)
+      if (!fromBot || !toBot || isPhysicallyIsolatedBot(fromBot) || isPhysicallyIsolatedBot(toBot) || exclude.has(fromId) || exclude.has(toId)) continue
+      try {
+        const exId = await rt.deliver({
+          fromId,
+          toId,
+          role,
+          ...(parentExchangeId ? { parentExchangeId } : {}),
+          ...(audience ? { audience } : {}),
+          exchangeId: randomUUID(),
+          text: text.trim(),
+        })
+        results.push({ kind: 'peer', fromId, toId, exchangeId: exId, ok: true, at: Date.now() })
+      } catch (error) {
+        results.push({ kind: 'peer', fromId, toId, ok: false, error: error?.message ?? String(error), at: Date.now() })
+      }
+      if (staggerMs > 0) {
+        await new Promise((resolve) => { const t = setTimeout(resolve, staggerMs); t.unref?.() })
+      }
+    }
     for (const bot of Object.values(state.bots)) {
-      if (!bot || typeof bot.id !== 'string' || bot.kickoff || exclude.has(bot.id)) continue
+      if (!bot || typeof bot.id !== 'string' || bot.kickoff || isPhysicallyIsolatedBot(bot) || exclude.has(bot.id)) continue
       const custom = Object.hasOwn(perBot, bot.id) ? String(perBot[bot.id] ?? '').trim() : undefined
       const text = custom !== undefined ? custom : defaultMsg
       if (!text) continue
       try {
-        const sid = await sendUser({
-          sessionId: bot.id,
-          requestId: randomUUID(),
-          content: [{ type: 'text', text }],
+        const sid = await sendInternalPatrolWake({
+          botId: bot.id,
+          text,
+          alertId: broadcastId,
         })
-        results.push({ botId: bot.id, name: bot.name, sessionId: sid, ok: true, at: Date.now() })
+        results.push({ botId: bot.id, name: bot.name, sessionId: sid, channel: 'schedule-quiet', ok: true, at: Date.now() })
       } catch (error) {
-        results.push({ botId: bot.id, name: bot.name, ok: false, error: error?.message ?? String(error), at: Date.now() })
+        results.push({ botId: bot.id, name: bot.name, channel: 'schedule-quiet', ok: false, error: error?.message ?? String(error), at: Date.now() })
       }
       if (staggerMs > 0) {
         await new Promise((resolve) => { const t = setTimeout(resolve, staggerMs); t.unref?.() })
@@ -1613,17 +1684,47 @@ export function install(rt) {
     } catch {}
   }
 
+  let outboxBusy = false
+  async function consumePlatformBroadcastOutbox() {
+    if (outboxBusy || rt.readOnly() !== undefined) return
+    outboxBusy = true
+    try {
+      await consumeOutboxSpecFile(join(rt.home, 'platform-broadcast-outbox.json'))
+      const alertDir = join(rt.home, 'platform-alert-outbox')
+      if (existsSync(alertDir)) {
+        const files = readdirSync(alertDir).filter(f => f.endsWith('.json') && !f.endsWith('.tmp.json')).sort()
+        for (const fname of files) {
+          await consumeOutboxSpecFile(join(alertDir, fname))
+        }
+      }
+    } finally {
+      outboxBusy = false
+    }
+  }
+
   ctx.effect(() => {
     void rt.load()
     const broadcastTimer = setTimeout(() => {
       void consumePlatformBroadcastOutbox().catch(error => rt.warn?.('ds-bot: broadcast outbox failed: %s', error))
     }, 5_000)
     broadcastTimer.unref?.()
+    // 15s live watcher for 0-Token Python pre-checkers to wake Bots on red-light alerts only
+    // (disabled inside node:test workers unless DS_BOT_APP=1, matching state-gc.js)
+    const liveAlertPollEnabled = process.env.NODE_TEST_CONTEXT
+      ? process.env.DS_BOT_APP === '1'
+      : true
+    const alertPollTimer = liveAlertPollEnabled
+      ? setInterval(() => {
+          void consumePlatformBroadcastOutbox().catch(error => rt.warn?.('ds-bot: alert outbox poll failed: %s', error))
+        }, 15_000)
+      : undefined
+    alertPollTimer?.unref?.()
     // Registered last, so this disposer runs before the state lock is released.
     // In-flight side questions abort here; their entries stay answering for the
     // next owner.
     return () => {
       clearTimeout(broadcastTimer)
+      if (alertPollTimer !== undefined) clearInterval(alertPollTimer)
       clientPromptRecoveryStop.abort()
       return Promise.all([rt.btwDispose?.(), rt.sideDispose?.(), clientPromptRecovery?.catch(() => {})])
     }

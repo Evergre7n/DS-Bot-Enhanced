@@ -7,12 +7,13 @@
 // what the start window and the tray need is imported up front; the rest loads once the start
 // window is up (docs/plans/2026-10-26-start-window.md §11).
 import './host-process.mjs'
-import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
+import { spawn } from 'node:child_process'
 import { createComputerIndicator, indicatorHtml } from './computer-indicator.mjs'
 import { createComputerCursor } from './computer-cursor.mjs'
 import { badgeCount, createNotifications } from './notifications.mjs'
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { copyFile, readFile } from 'node:fs/promises'
 import { release } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -55,6 +56,7 @@ const IPC = {
   appUpdateChanged: 'ds-bot:app-update-changed',
   idleSeconds: 'ds-bot:idle-seconds', computer: 'ds-bot:computer', computerAction: 'ds-bot:computer-action', computerCursor: 'ds-bot:computer-cursor',
   notify: 'ds-bot:notify', notifyStatus: 'ds-bot:notify-status', badge: 'ds-bot:badge', openSession: 'ds-bot:open-session',
+  localFileAction: 'ds-bot:local-file-action',
 }
 // A cookie export larger than this is not a cookie export.
 const IMPORT_FILE_MAX = 32 * 1024 * 1024
@@ -837,6 +839,102 @@ function handleIpc() {
     shell.setComputer(list)
   })
   ipcMain.handle(IPC.idleSeconds, (event) => (fromWindow(event) ? powerMonitor.getSystemIdleTime() : 0))
+  // v18.34：本地文件链接右键菜单系统级动作（资源管理器高亮定位、默认应用打开、复制路径/文件名/图片、另存为、在终端打开所在目录）。
+  ipcMain.handle(IPC.localFileAction, async (event, payload) => {
+    if (!fromWindow(event)) return { ok: false, error: 'forbidden' }
+    const action = typeof payload?.action === 'string' ? payload.action : ''
+    let raw = typeof payload?.path === 'string' ? payload.path.trim() : ''
+    if (!raw) return { ok: false, error: '文件路径为空' }
+    if (/^file:\/\//i.test(raw)) {
+      try { raw = fileURLToPath(raw) } catch { raw = decodeURIComponent(raw.replace(/^file:\/\/\/?/i, '')) }
+    }
+    const clean = raw.split(/[?#]/u)[0]
+    const targetPath = isAbsolute(clean) ? resolve(clean) : resolve(clean)
+    const exists = existsSync(targetPath)
+    let isDir = false
+    if (exists) {
+      try { isDir = statSync(targetPath).isDirectory() } catch {}
+    }
+    const parentDir = isDir ? targetPath : dirname(targetPath)
+    try {
+      switch (action) {
+        case 'reveal': {
+          if (exists) {
+            electronShell.showItemInFolder(targetPath)
+            return { ok: true }
+          }
+          if (existsSync(parentDir)) {
+            const err = await electronShell.openPath(parentDir)
+            return err ? { ok: false, error: err } : { ok: true, fallback: 'dir' }
+          }
+          return { ok: false, error: '文件与所在目录均不存在' }
+        }
+        case 'open': {
+          if (!exists) return { ok: false, error: '文件不存在' }
+          const err = await electronShell.openPath(targetPath)
+          return err ? { ok: false, error: err } : { ok: true }
+        }
+        case 'open-dir': {
+          if (!existsSync(parentDir)) return { ok: false, error: '所在目录不存在' }
+          const err = await electronShell.openPath(parentDir)
+          return err ? { ok: false, error: err } : { ok: true }
+        }
+        case 'copy-path':
+          clipboard.writeText(targetPath)
+          return { ok: true }
+        case 'copy-name':
+          clipboard.writeText(basename(targetPath))
+          return { ok: true }
+        case 'copy-dir':
+          clipboard.writeText(parentDir)
+          return { ok: true }
+        case 'copy-image': {
+          if (!exists || isDir) return { ok: false, error: '图片文件不存在' }
+          const img = nativeImage.createFromPath(targetPath)
+          if (img.isEmpty()) return { ok: false, error: '无法读取图片内容' }
+          clipboard.writeImage(img)
+          return { ok: true }
+        }
+        case 'save-as': {
+          if (!exists || isDir) return { ok: false, error: '源文件不存在' }
+          const picked = await dialog.showSaveDialog(mainWindow ?? undefined, {
+            defaultPath: basename(targetPath),
+          })
+          if (picked.canceled || !picked.filePath) return { ok: true, canceled: true }
+          await copyFile(targetPath, picked.filePath)
+          return { ok: true, savedTo: picked.filePath }
+        }
+        case 'open-terminal': {
+          if (!existsSync(parentDir)) return { ok: false, error: '所在目录不存在' }
+          if (process.platform === 'win32') {
+            const spawnFallback = () => {
+              const escaped = parentDir.replace(/'/g, "''")
+              const ps = spawn('powershell.exe', ['-NoExit', '-Command', `Set-Location -LiteralPath '${escaped}'`], {
+                cwd: parentDir, detached: true, stdio: 'ignore',
+              })
+              ps.on('error', () => {})
+              ps.unref()
+            }
+            const wt = spawn('wt.exe', ['-d', parentDir], { cwd: parentDir, detached: true, stdio: 'ignore' })
+            wt.on('error', spawnFallback)
+            wt.unref()
+          } else if (process.platform === 'darwin') {
+            const sh = spawn('open', ['-a', 'Terminal', parentDir], { detached: true, stdio: 'ignore' })
+            sh.on('error', () => {})
+            sh.unref()
+          } else {
+            const err = await electronShell.openPath(parentDir)
+            if (err) return { ok: false, error: err }
+          }
+          return { ok: true }
+        }
+        default:
+          return { ok: false, error: `未知操作: ${action}` }
+      }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
   // The renderer knows which conversation is visible; focusing the window alone
   // does not mean a reply in another conversation has been seen.
   const notifications = createNotifications({ Notification, systemPreferences, platform: process.platform, log: logs })

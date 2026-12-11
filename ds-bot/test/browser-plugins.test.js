@@ -50,7 +50,7 @@ function start(config, { services = {}, team = TEAM } = {}) {
       return response.json()
     },
     stop: () => {
-      rmSync(home, { recursive: true, force: true })
+      try { rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }) } catch {}
     },
   }
 }

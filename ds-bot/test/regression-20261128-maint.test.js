@@ -17,7 +17,7 @@ import { antigravityEnv } from '../src/host/local-agents/antigravity.js'
 test('permissions: agent/created syncs offline bot.permission onto existing session when pendingPermission is unset', async () => {
   const writes = []
   let createdListener
-  const currentMap = new Map([['opsbot6-sess', 'workspace-write']])
+  const currentMap = new Map([['isolatedbot6-sess', 'workspace-write']])
   const service = {
     catalog: () => ({ options: [{ value: 'read-only' }, { value: 'workspace-write' }, { value: 'danger-full-access' }], defaultPreset: 'danger-full-access' }),
     resolve: () => ({}),
@@ -30,8 +30,8 @@ test('permissions: agent/created syncs offline bot.permission onto existing sess
       on: (event, fn) => { if (event === 'agent/created') createdListener = fn },
     },
     load: async () => {},
-    selfOf: () => 'opsbot6',
-    botOf: id => (id === 'opsbot6' ? { id: 'opsbot6', name: 'OpsBot6', permission: 'read-only' } : undefined),
+    selfOf: () => 'isolatedbot6',
+    botOf: id => (id === 'isolatedbot6' ? { id: 'isolatedbot6', name: 'IsolatedBot6', permission: 'read-only' } : undefined),
     chatOf: id => `${id}-sess`,
     groupSessionsOf: () => [],
     groupOwners: new Map(),
@@ -41,9 +41,9 @@ test('permissions: agent/created syncs offline bot.permission onto existing sess
   }
   installPermissions(rt)
   assert.equal(typeof createdListener, 'function')
-  await createdListener({ agent: { session: { id: 'opsbot6-sess' } } })
-  assert.deepEqual(writes, ['opsbot6-sess=read-only'])
-  assert.equal(currentMap.get('opsbot6-sess'), 'read-only')
+  await createdListener({ agent: { session: { id: 'isolatedbot6-sess' } } })
+  assert.deepEqual(writes, ['isolatedbot6-sess=read-only'])
+  assert.equal(currentMap.get('isolatedbot6-sess'), 'read-only')
 })
 
 // 2. B2 backend: deliveredReplyOf ignores stale pre-redelivery replies and synthetic failure notices
@@ -114,12 +114,12 @@ test('peer-audience: requireGroupPostAudience allows Worker9 posting to shared g
     botOf: id => ({
       opsbot1: { id: 'opsbot1', name: 'OpsBot1' },
       worker9: { id: 'worker9', name: 'Worker9' },
-      opsbot6: { id: 'opsbot6', name: 'OpsBot6' },
+      isolatedbot6: { id: 'isolatedbot6', name: 'IsolatedBot6' },
     }[id]),
     isMain: () => false,
     roomOf: id => ({
       'room-core': { id: 'room-core', name: 'Core Ops Room', members: ['opsbot1', 'worker9'] },
-      'room-ext': { id: 'room-ext', name: 'Support Triage Room', members: ['opsbot1', 'opsbot6'] },
+      'room-ext': { id: 'room-ext', name: 'Support Triage Room', members: ['opsbot1', 'isolatedbot6'] },
     }[id]),
   }
   const exec = {

@@ -26,6 +26,33 @@ export const BLOCKING_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL
 const KEY_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH'])
 const SIGN_IN_CODES = new Set(['ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID'])
 const LOCAL_AGENT_SWAP_CODES = new Set(['LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_EXIT', 'LOCAL_AGENT_MODEL', 'LOCAL_AGENT_RESUME_UNVERIFIED'])
+export const QUOTA_CODES = new Set(['QUOTA', 'ACCOUNT_QUOTA', 'LOCAL_AGENT_QUOTA'])
+
+// 解析配额错误消息中的重置时刻（仅返回纯数字毫秒时间戳，绝不持久化原始错误文本以防密钥片段泄漏）。
+export function parseQuotaResetAtMs(message, nowMs = Date.now()) {
+  const text = typeof message === 'string' ? message : ''
+  const clockMatch = /\btry again at\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?/i.exec(text)
+  if (clockMatch !== null) {
+    let hour = Number(clockMatch[1])
+    const minute = Number(clockMatch[2])
+    const meridiem = clockMatch[3]?.toUpperCase()
+    if (meridiem === 'PM' && hour < 12) hour += 12
+    else if (meridiem === 'AM' && hour === 12) hour = 0
+    const target = new Date(nowMs)
+    target.setHours(hour, minute, 0, 0)
+    let ts = target.getTime()
+    if (ts <= nowMs - 2 * 60_000) ts += 24 * 60 * 60_000
+    return Math.max(nowMs + 60_000, ts + 45_000)
+  }
+  const relMatch = /\btry again in\s+(\d+)\s*(second|sec|minute|min|hour|hr)s?\b/i.exec(text)
+  if (relMatch !== null) {
+    const qty = Number(relMatch[1])
+    const unit = relMatch[2].toLowerCase()
+    const mult = unit.startsWith('h') ? 3_600_000 : unit.startsWith('m') ? 60_000 : 1_000
+    return nowMs + Math.max(60_000, qty * mult + 15_000)
+  }
+  return nowMs + 15 * 60_000
+}
 
 // A failed turn's `LlmFailure`, kept to what can be shown and logged. Like DSH's own
 // error row, an AUTH failure loses its message: providers may echo part of the key.
@@ -107,6 +134,117 @@ function dropSuppressedWork(rt, exchangeId, name, text) {
   if (parent !== undefined) rt.takenWork?.(parent, exchangeId)
 }
 
+const isolatedSeatIds = () => new Set((process.env.DSBOT_ISOLATED_SEAT_IDS || '').split(',').map(s => s.trim()).filter(Boolean))
+const isolatedSeatNames = () => new Set((process.env.DSBOT_ISOLATED_SEAT_NAMES || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean))
+
+export function canonicalTeamToolName(rawName) {
+  const s = String(rawName ?? '').trim()
+  const m = /^(?:mcp__dsbot__|mcp_dsbot_)(.+)$/i.exec(s)
+  return m ? m[1] : s
+}
+
+export function isSubstantiveReportStep(body) {
+  const s = String(body ?? '').trim()
+  if (s.length >= 220) return true
+  if (/(?:^|\n)\s*(?:##+\s|\|[^\n]+\|\r?\n\s*\|[\s:-]+\||```)/u.test(s)) return true
+  if (/^(?:[*#\s>]*)(?:【|\[)\s*[A-Za-z0-9_\u4e00-\u9fa5]+\s*(?:→|->|—>|=>|⟶|~>|致|回复|\s+to\s+)\s*@?[A-Za-z0-9_\u4e00-\u9fa5]+/iu.test(s)) return true
+  return false
+}
+
+function isPhysicallyIsolatedBot(bot) {
+  if (!bot || typeof bot !== 'object') return true
+  if (bot.private === true || bot.isPrivate === true) return true
+  if (isolatedSeatIds().has(String(bot.id ?? ''))) return true
+  if (isolatedSeatNames().has(String(bot.name ?? '').trim().toUpperCase())) return true
+  return false
+}
+
+/**
+ * 识别滞留在后台小结（回执轮/巡检轮/非回复触发轮）中本应发给某位内部同事却漏调 message_bot 的回复，
+ * 在严守物理隔离（严禁触碰 IsolatedBot6）、不重复投递、最多 1 跳防乒乓的前提下返回自动直投目标。
+ */
+export function resolveStrandedColleagueReply({
+  text,
+  selfBot,
+  bots = {},
+  info,
+  peerReceiptQuiet = false,
+  messagedTargets,
+  originalReplyText = '',
+} = {}) {
+  if (!selfBot || isPhysicallyIsolatedBot(selfBot)) return undefined
+  const trimmed = String(text ?? '').trim()
+  if (trimmed === '' || trimmed === '已知悉' || /^\[TO_USER\]/iu.test(trimmed)) return undefined
+  const normPass = trimmed.replace(/^[`*\s]+|[`*\s.。!！]+$/gu, '')
+  if (/^\[PASS\](?:$|[\s:：—\-·,，;；(（/]|[A-Za-z0-9_.-]{1,64}$)/i.test(normPass)) return undefined
+
+  const findUniqueBotByName = (candidateName) => {
+    const wanted = String(candidateName ?? '').trim().replace(/^@/, '').toLowerCase()
+    if (!wanted) return undefined
+    const matches = Object.values(bots).filter(b => b && !b.kickoff && String(b.name ?? '').trim().toLowerCase() === wanted)
+    return matches.length === 1 ? matches[0] : undefined
+  }
+
+  let targetBot
+  const nonEmptyLines = trimmed.split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(0, 3)
+
+  // 模式 1：显式同事交付头（如 【OpsBot3 → OpsBot1｜...】、[AGY1 -> AGY0 | ...]、【致 Step1】、首行 AGY0：...）
+  for (let i = 0; i < nonEmptyLines.length; i += 1) {
+    const ln = nonEmptyLines[i]
+    const mPair = /^(?:[*#\s>-]*)(?:【|\[)\s*@?([A-Za-z0-9_\u4e00-\u9fa5]{2,24})\s*(?:→|->|—>|=>|⟶|~>|\s+to\s+|致|回复)\s*@?([A-Za-z0-9_\u4e00-\u9fa5]{2,24})(?=\s|$|[|｜:：\]】·—\-])/iu.exec(ln)
+    if (mPair) {
+      const lhs = mPair[1].trim().toLowerCase()
+      const selfLower = String(selfBot.name ?? '').trim().toLowerCase()
+      if (lhs === selfLower || findUniqueBotByName(lhs)?.id === selfBot.id) {
+        targetBot = findUniqueBotByName(mPair[2])
+        if (targetBot) break
+      }
+    }
+    const mDirect = /^(?:[*#\s>-]*)(?:【|\[)\s*(?:致|回复|To)\s*@?([A-Za-z0-9_\u4e00-\u9fa5]{2,24})(?=\s|$|[|｜:：\]】·—\-])/iu.exec(ln)
+    if (mDirect) {
+      targetBot = findUniqueBotByName(mDirect[1])
+      if (targetBot) break
+    }
+    if (i === 0 && trimmed.length >= 36) {
+      const mColon = /^(?:[*#\s>-]*)@?([A-Za-z0-9_]{3,24})\s*[：:]\s*\S/u.exec(ln)
+      if (mColon) {
+        const cand = findUniqueBotByName(mColon[1])
+        if (cand && cand.id !== selfBot.id) {
+          targetBot = cand
+          break
+        }
+      }
+    }
+  }
+
+  // 模式 2：peerReceiptQuiet 内部回执轮对原发件同事追问的实质性答复（仅限首跳非 autoRoutedNote，硬防乒乓）
+  if (!targetBot && peerReceiptQuiet && info?.role === 'reply' && info?.autoRoutedNote !== true && typeof info?.senderSessionId === 'string') {
+    const senderBot = bots[info.senderSessionId]
+    if (senderBot && !senderBot.kickoff && senderBot.id !== selfBot.id && !isPhysicallyIsolatedBot(senderBot)) {
+      if (trimmed.length >= 60 && substantivePeerReply(trimmed)) {
+        const monologueOnly = trimmed.length < 180 && /^(?:门闩已读|先按门闩|规约已读|收到回执|已收到|无需动作|无待办)/u.test(trimmed)
+        if (!monologueOnly) {
+          const origAsked = /[?？]|请问|三问|两问|请核|请确认|请补|请答复|请报|需要你|麻烦你|告诉我/u.test(String(originalReplyText ?? ''))
+          const structuredAnswer = /(?:^|\n)\s*(?:##+\s|\*\*[一二三四五1-9]|(?:[1-9]\.|[①②③④⑤])\s|\|[^\n]+\|)|`?req[=:-]|\bPASS\b|\bHOLD\b/u.test(trimmed)
+          if (origAsked || structuredAnswer) {
+            targetBot = senderBot
+          }
+        }
+      }
+    }
+  }
+
+  if (!targetBot || targetBot.id === selfBot.id || targetBot.kickoff || isPhysicallyIsolatedBot(targetBot)) {
+    return undefined
+  }
+  if (messagedTargets instanceof Set) {
+    if (messagedTargets.has(targetBot.id) || messagedTargets.has(String(targetBot.name ?? '').trim().toLowerCase())) {
+      return undefined
+    }
+  }
+  return { targetBot, text: trimmed }
+}
+
 // A completed private independent assignment returns the final response. Keep tool progress
 // in its original journal, and keep the existing reply if any part of that boundary is uncertain.
 function completedIndependentPeerText(session, terminal, info, originTurn, texts, normalize) {
@@ -150,8 +288,9 @@ function completedIndependentPeerText(session, terminal, info, originTurn, texts
     })
     if (toolBlocks.length > 0 && !completed) return
     if (body === '' || body === HANDOFF_ACK) continue
-    output.push({ text: normalize(body), progress: step !== final && completed })
-    hadToolProgress ||= step !== final && completed
+    const isProgress = step !== final && completed && !isSubstantiveReportStep(body)
+    output.push({ text: normalize(body), progress: isProgress })
+    hadToolProgress ||= isProgress
   }
   if (!hadToolProgress || output.length !== texts.length || output.some((segment, index) => segment.text !== texts[index])) return
   return output.filter(segment => !segment.progress).map(segment => segment.text).join('\n\n').trim()
@@ -488,7 +627,7 @@ export function install(rt) {
       label: label || existing?.label || subagentLabelFromCall(live.get(parentId)),
       since: existing?.since ?? since,
     })
-    if (rt.groupOwners.has(parentId)) rt.workRoomTurn?.(parentId, 'subagent')
+    if (rt.activeRoomOf?.(parentId) !== undefined || rt.groupOwners.has(parentId)) rt.workRoomTurn?.(parentId, 'subagent')
   }
 
   // The settlement notice can arrive before subagent/end, so the label must outlive the
@@ -611,8 +750,10 @@ export function install(rt) {
   // An exchange whose turn already ended stays in the set, so it is bounded.
   async function stopRoomTurn(sessionId, exchangeId) {
     rememberStopped(stoppedRoomTurns, exchangeId)
-    await stopSubagents(sessionId)
-    const groupOwner = rt.groupOwners.get(sessionId)
+    const entryBefore = live.get(sessionId)
+    const ownsThisTurn = rt.groupOwners.has(sessionId) || entryBefore?.info?.exchangeId === exchangeId
+    if (ownsThisTurn) await stopSubagents(sessionId)
+    const groupOwner = ownsThisTurn ? (rt.activeRoomOf?.(sessionId) ?? rt.groupOwners.get(sessionId)) : rt.groupOwners.get(sessionId)
     if (groupOwner !== undefined) {
       await rt.stopMemberRoomTasks?.(groupOwner.roomId, groupOwner.botId, 'group round stopped')
     }
@@ -817,7 +958,7 @@ export function install(rt) {
       }
       return
     }
-    if (rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
+    if (rt.activeRoomOf?.(id) !== undefined || rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
     if (event.type !== 'activity' && event.type !== 'status') return
     const text = String(event.text ?? '').replace(/^\s*▸\s*/, '').trim()
     // A call to DS Bot's own MCP server is dispatched by DSH and counted there. An
@@ -832,7 +973,7 @@ export function install(rt) {
     showCall(id, entry)
     if (event.type === 'activity' && event.failed !== true) {
       entry.toolCount = (entry.toolCount ?? 0) + 1
-      if (rt.groupOwners.has(id)) rt.workRoomTurn?.(id, doing.tool)
+      if (rt.activeRoomOf?.(id) !== undefined || rt.groupOwners.has(id)) rt.workRoomTurn?.(id, doing.tool)
     }
   }
 
@@ -868,10 +1009,8 @@ export function install(rt) {
     entry.peerReceiptQuiet = false
     if (entry.turn !== undefined) unmarkExchangeTurn(id, entry.turn)
   }
-  // A group Session speaks only in its group, so what its turns write goes there, also
-  // for turns that a finished background job or a fresh part starts; a Bot's private
-  // message to it is answered privately.
-  const speaksInGroup = (id, info) => rt.groupOwners.has(id) && !(info !== undefined && expectsReply(info))
+  // A group Session (or a unified-brain session while running a room turn) speaks in its group.
+  const speaksInGroup = (id, info) => (rt.activeRoomOf?.(id, info) !== undefined || rt.groupOwners.has(id)) && !(info !== undefined && expectsReply(info))
 
   // The group hears what the member says while it works. A text with a tool call goes
   // on at once; one without may be the turn's last, so it waits for the next text or the
@@ -1002,15 +1141,15 @@ export function install(rt) {
     const bots = {}
     for (const [id, entry] of live) {
       if (entry.turn === undefined || rt.taskOwners?.has(id)) continue
-      const owner = rt.groupOwners.get(id)
+      const owner = rt.activeRoomOf?.(id, entry.info) ?? rt.groupOwners.get(id)
       const botId = owner?.botId ?? rt.chatOwners.get(id)
-      if (botId === undefined || (owner !== undefined && bots[botId] !== undefined)) continue
-      bots[botId] = { since: entry.since, ...doingOf(entry), ...(owner ? { roomId: owner.roomId } : {}) }
+      if (botId === undefined || (owner !== undefined && !owner.unified && bots[botId] !== undefined)) continue
+      bots[botId] = { since: entry.since, ...doingOf(entry), ...(owner ? { roomId: owner.roomId, ...(owner.unified ? { unified: true } : {}) } : {}) }
     }
     for (const [id] of subagentsByParent) {
       const sub = subagentDoingOf(id)
       if (sub === undefined) continue
-      const owner = rt.groupOwners.get(id)
+      const owner = rt.activeRoomOf?.(id) ?? rt.groupOwners.get(id)
       const botId = owner?.botId ?? rt.chatOwners.get(id)
       if (botId === undefined || bots[botId] !== undefined) continue
       bots[botId] = { ...sub, ...(owner ? { roomId: owner.roomId } : {}) }
@@ -1048,11 +1187,11 @@ export function install(rt) {
       rooms[roomId] = [...(rooms[roomId] ?? []), { botId, ...work, ...(speaking.has(`${roomId}:${botId}`) ? { speaking: true } : {}) }]
     }
     for (const [id, entry] of live) {
-      const owner = rt.groupOwners.get(id)
+      const owner = rt.activeRoomOf?.(id, entry.info) ?? rt.groupOwners.get(id)
       if (entry.turn !== undefined && owner !== undefined) add(owner.roomId, owner.botId, { since: entry.since, ...doingOf(entry) })
     }
     for (const [id] of subagentsByParent) {
-      const owner = rt.groupOwners.get(id)
+      const owner = rt.activeRoomOf?.(id) ?? rt.groupOwners.get(id)
       const sub = owner !== undefined ? subagentDoingOf(id) : undefined
       if (sub !== undefined) add(owner.roomId, owner.botId, sub)
     }
@@ -1079,7 +1218,7 @@ export function install(rt) {
 
   // Where a Session speaks, for the diagnostics log.
   const placeOf = (id) => {
-    const room = rt.roomOf(rt.groupOwners.get(id)?.roomId ?? rt.taskOwners?.get(id)?.roomId) ?? rt.roomOf(id)
+    const room = rt.roomOf((rt.activeRoomOf?.(id) ?? rt.groupOwners.get(id))?.roomId ?? rt.taskOwners?.get(id)?.roomId) ?? rt.roomOf(id)
     return room ? `group "${room.name}"` : 'own chat'
   }
   const noteTurnFailure = (id, failure) => {
@@ -1152,16 +1291,27 @@ export function install(rt) {
   // (roster.js). Never the message: a provider may echo part of the key. The provider
   // is the failing route's, which is the Session's last request, else the model the
   // Bot runs on.
+  const quotaPoolKeyOf = (bot, explicitProvider) => {
+    const provider = explicitProvider ?? bot?.blocked?.provider ?? splitRef(bot?.appliedModel ?? bot?.model)?.provider ?? ''
+    if (provider === '') return ''
+    const dir = String(bot?.directory ?? bot?.folder ?? bot?.cwd ?? '').trim().toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '')
+    // 物理隔离独立目录（如 isolated-support）拥有独立 .codex-home，不与主工作区池混用
+    const scopeTag = provider === 'local-codex-cli' && dir !== '' ? dir : 'shared'
+    return `${provider}::${scopeTag}`
+  }
+
   const blockBot = (id, session, failure) => {
     const bot = rt.botOf(rt.selfOf(id))
     if (bot === undefined || !BLOCKING_CODES.has(failure.code)) return false
     const provider = session?.requestHeader?.()?.config?.provider ?? splitRef(bot.appliedModel)?.provider
+    const now = Date.now()
     bot.blocked = {
       code: failure.code,
       ...(failure.status === undefined ? {} : { status: failure.status }),
       ...(failure.requestId === undefined ? {} : { requestId: failure.requestId }),
       ...(provider ? { provider } : {}),
-      at: Date.now(),
+      at: now,
+      ...(QUOTA_CODES.has(failure.code) ? { retryAfter: parseQuotaResetAtMs(failure.message, now) } : {}),
     }
     void rt.save().catch(() => {})
     return true
@@ -1171,6 +1321,34 @@ export function install(rt) {
     if (bot?.blocked === undefined) return
     delete bot.blocked
     void rt.save().catch(() => {})
+  }
+  const unblockQuotaPoolSiblings = (completedBotId, session) => {
+    if (rt.readOnly?.() !== undefined) return
+    const completedBot = rt.botOf(completedBotId)
+    if (completedBot === undefined) return
+    const provider = session?.requestHeader?.()?.config?.provider ?? splitRef(completedBot.appliedModel ?? completedBot.model)?.provider
+    const poolKey = quotaPoolKeyOf(completedBot, provider)
+    if (poolKey === '') return
+    const siblings = Object.values(state.bots ?? {}).filter(other => other && other.id !== completedBotId
+      && other.blocked !== undefined && QUOTA_CODES.has(other.blocked.code)
+      && quotaPoolKeyOf(other) === poolKey)
+    if (siblings.length === 0) return
+    const priorCodes = new Map(siblings.map(b => [b.id, b.blocked.code]))
+    for (const sibling of siblings) delete sibling.blocked
+    void rt.save().catch(() => {})
+    siblings.forEach((sibling, idx) => {
+      const delayMs = 800 * (idx + 1)
+      const timer = setTimeout(() => {
+        if (rt.greetingOut?.(sibling.id) || live.get(rt.chatOf(sibling.id))?.turn !== undefined) return
+        const priorCode = priorCodes.get(sibling.id) ?? 'LOCAL_AGENT_QUOTA'
+        void rt.deliver({
+          toId: sibling.id,
+          role: 'continue',
+          text: `Your last turn failed (${priorCode}) and shared provider quota has recovered. Continue and finish any unanswered work.`,
+        }).catch(err => rt.warn?.('ds-bot: sibling quota auto-resume of %s failed: %s', sibling.name, err))
+      }, delayMs)
+      timer.unref?.()
+    })
   }
 
   // A key set (`ref`) or a sign-in may be the user's fix (models.js): the blocks it can
@@ -1218,6 +1396,7 @@ export function install(rt) {
     await rt.deliver({
       toId: bot.id,
       role: 'continue',
+      audience: 'user',
       text: `Your last turn failed${code ? ` (${code})` : ''} and the user has fixed it. Answer the user's last unanswered message.`,
     })
   }
@@ -1237,7 +1416,7 @@ export function install(rt) {
     const helper = subagentsByParent.get(parentId)?.get(info?.id)?.label ?? endedSubagentLabels.get(info?.id)
     noteSubagentEnd(info?.id)
     endedSubagentLabels.delete(info?.id)
-    const owner = rt.groupOwners.get(parentId)
+    const owner = rt.activeRoomOf?.(parentId) ?? rt.groupOwners.get(parentId)
     if (owner === undefined) return
     if (typeof info?.stopReason === 'string' && info.stopReason !== 'completed'
       && !stoppedSubagentParents.has(parentId) && !stoppedSubagents.has(info.id)) {
@@ -1383,25 +1562,42 @@ export function install(rt) {
   ctx.on('agent/turn-yielding', (payload, next) => {
     const id = payload.agent?.session?.id
     const entry = id === undefined ? undefined : live.get(id)
-    if (!entry || entry.turn !== payload.turn || entry.cut !== undefined || entry.switched === true || entry.suppressedSubagent === true) return next()
-    if (payload.nativeReceiptOrigin !== undefined) {
-      if (!Number.isSafeInteger(payload.nativeReceiptOrigin) || payload.nativeReceiptOrigin !== (entry.originTurn ?? entry.turn)) return next()
-    } else {
-      if (!payload.shutdown && !payload.nativePause && rt.hasUnparkableNativeTurn?.(id, payload.agent?.model?.current?.()?.provider, payload.lane)) {
-        return next()
-      }
-      const publicNonPatrol = payload.lane === 'public' && entry.patrolQuiet !== true
-      const ownQuestion = state.questions?.[id] !== undefined && (publicNonPatrol || state.questions[id] !== entry.peerReceiptQuestionAtStart)
-      const ownView = state.views?.[id] !== undefined && (publicNonPatrol || state.views[id] !== entry.peerReceiptViewAtStart)
-      if (ownQuestion || ownView) return next()
-    }
     const fields = ['since', 'info', 'joined', 'later', 'texts', 'shown', 'answers', 'opened', 'toolCount',
       'patrolQuiet', 'peerReceiptQuiet', 'peerReceiptPublic', 'peerReceiptEscalated', 'peerReceiptRouted', 'peerReceiptQuestionAtStart', 'peerReceiptViewAtStart']
+    if (payload.nativeReceiptOrigin !== undefined) {
+      // 原生 CLI 已完成生成并准备将回执落盘：即便本轮中途收到 steer/cut、模型切换或插件热重载导致 live 缺项，也必须提供持久化路由，防止抛 native delivery routing is unavailable 丢弃已生成回复。
+      if (id === undefined || !Number.isSafeInteger(payload.nativeReceiptOrigin) || entry?.suppressedSubagent === true) return next()
+      if (entry) {
+        if (entry.turn !== payload.turn || payload.nativeReceiptOrigin !== (entry.originTurn ?? entry.turn)) return next()
+      } else {
+        if ((!rt.isBotSession?.(id) && !rt.roomOf?.(id)) || payload.nativeReceiptOrigin !== payload.turn) return next()
+      }
+      const routing = { originTurn: entry ? (entry.originTurn ?? entry.turn) : payload.nativeReceiptOrigin }
+      if (entry) {
+        for (const key of fields) if (entry[key] !== undefined) routing[key] = entry[key]
+      }
+      routing.peerReceiptCards = [...(entry?.peerReceiptCards ?? [])]
+      routing.peerReceiptSendCalls = [...(entry?.peerReceiptSendCalls ?? [])]
+      routing.peerReceiptSendFailures = [...(entry?.peerReceiptSendFailures ?? [])]
+      routing.messagedTargets = [...(entry?.messagedTargets ?? [])]
+      const nativeContext = rt.nativeQueueContext?.(id, payload.agent?.model?.current?.()?.provider, payload.lane)
+      if (nativeContext !== undefined) routing.nativeContext = nativeContext
+      return { protocol: 1, routing: JSON.parse(JSON.stringify(routing)) }
+    }
+    if (!entry || entry.turn !== payload.turn || entry.cut !== undefined || entry.switched === true || entry.suppressedSubagent === true) return next()
+    if (!payload.shutdown && !payload.nativePause && rt.hasUnparkableNativeTurn?.(id, payload.agent?.model?.current?.()?.provider, payload.lane)) {
+      return next()
+    }
+    const publicNonPatrol = payload.lane === 'public' && entry.patrolQuiet !== true
+    const ownQuestion = state.questions?.[id] !== undefined && (publicNonPatrol || state.questions[id] !== entry.peerReceiptQuestionAtStart)
+    const ownView = state.views?.[id] !== undefined && (publicNonPatrol || state.views[id] !== entry.peerReceiptViewAtStart)
+    if (ownQuestion || ownView) return next()
     const routing = { originTurn: entry.originTurn ?? entry.turn }
     for (const key of fields) if (entry[key] !== undefined) routing[key] = entry[key]
     routing.peerReceiptCards = [...(entry.peerReceiptCards ?? [])]
     routing.peerReceiptSendCalls = [...(entry.peerReceiptSendCalls ?? [])]
     routing.peerReceiptSendFailures = [...(entry.peerReceiptSendFailures ?? [])]
+    routing.messagedTargets = [...(entry.messagedTargets ?? [])]
     const nativeContext = rt.nativeQueueContext?.(id, payload.agent?.model?.current?.()?.provider, payload.lane)
     if (nativeContext !== undefined) routing.nativeContext = nativeContext
     return { protocol: 1, routing: JSON.parse(JSON.stringify(routing)) }
@@ -1423,7 +1619,7 @@ export function install(rt) {
       return
     }
     const entry = liveOf(id)
-    if (rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
+    if (rt.activeRoomOf?.(id, entry.info) !== undefined || rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
     switch (event.type) {
       case 'subagent/catalog': {
         const childId = event.data?.childId
@@ -1433,25 +1629,31 @@ export function install(rt) {
       }
       case 'tool/call': {
         const name = String(event.data?.name ?? '')
-        if (entry.peerReceiptQuiet === true && name === 'message_bot') {
+        const baseName = canonicalTeamToolName(name)
+        const rawArgs = event.data?.arguments ?? event.data?.input
+        if (baseName === 'message_bot') {
           let args
-          try { args = typeof event.data?.arguments === 'string' ? JSON.parse(event.data.arguments) : event.data?.arguments } catch {}
-          ;(entry.peerReceiptSendCalls ??= new Map()).set(event.data?.callId, typeof args?.to === 'string' ? args.to : event.data?.callId)
+          try { args = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs } catch {}
+          const toSpec = typeof args?.to === 'string' ? args.to.trim() : ''
+          ;(entry.allSendCalls ??= new Map()).set(event.data?.callId, toSpec)
+          if (entry.peerReceiptQuiet === true) {
+            ;(entry.peerReceiptSendCalls ??= new Map()).set(event.data?.callId, toSpec || event.data?.callId)
+          }
         }
-        if (entry.peerReceiptQuiet === true && (name === 'report_to_user' || name === 'post_to_group')) {
-          ;(entry.peerReceiptRouteActions ??= new Map()).set(event.data?.callId, name)
+        if (entry.peerReceiptQuiet === true && (baseName === 'report_to_user' || baseName === 'post_to_group')) {
+          ;(entry.peerReceiptRouteActions ??= new Map()).set(event.data?.callId, baseName)
         }
-        if (entry.peerReceiptQuiet === true && (name === 'ask_user' || name === 'show_view')) {
+        if (entry.peerReceiptQuiet === true && (baseName === 'ask_user' || baseName === 'show_view')) {
           let args
-          try { args = typeof event.data?.arguments === 'string' ? JSON.parse(event.data.arguments) : event.data?.arguments } catch {}
+          try { args = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs } catch {}
           // 普通非交互 show_view 仍可能被隐藏，不是用户介入出口。
-          ;(entry.peerReceiptCards ??= new Map()).set(event.data?.callId, { name, waits: name === 'ask_user' || args?.await_reply === true })
+          ;(entry.peerReceiptCards ??= new Map()).set(event.data?.callId, { name: baseName, waits: baseName === 'ask_user' || args?.await_reply === true })
         }
         startCall(id, entry, event.data?.callId, name, String(event.data?.arguments ?? ''))
         // A program is as quick as the tools it runs, so its sub-calls decide.
         if (name !== PROGRAM_TOOL) {
           entry.toolCount = (entry.toolCount ?? 0) + 1
-          if (rt.groupOwners.has(id)) rt.workRoomTurn?.(id, name)
+          if (rt.activeRoomOf?.(id, entry.info) !== undefined || rt.groupOwners.has(id)) rt.workRoomTurn?.(id, name)
         }
         break
       }
@@ -1459,7 +1661,7 @@ export function install(rt) {
         const name = String(event.data?.name ?? '')
         startCall(id, entry, event.data?.subCallId, name, JSON.stringify(event.data?.arguments ?? {}))
         entry.toolCount = (entry.toolCount ?? 0) + 1
-        if (rt.groupOwners.has(id)) rt.workRoomTurn?.(id, name)
+        if (rt.activeRoomOf?.(id, entry.info) !== undefined || rt.groupOwners.has(id)) rt.workRoomTurn?.(id, name)
         break
       }
       case 'tool/ptc-dispatch':
@@ -1468,6 +1670,19 @@ export function install(rt) {
       case 'tool/result': {
         const message = event.data?.message
         const callId = event.data?.callId ?? message?.toolCallId ?? message?.source?.callId
+        if (entry.allSendCalls?.has(callId)) {
+          const rawTarget = entry.allSendCalls.get(callId)
+          entry.allSendCalls.delete(callId)
+          const receipt = textOf(message?.content).trim()
+          if (message?.isError !== true && event.data?.isError !== true && /^(?:Delivered to |Queued for )/u.test(receipt)) {
+            const set = (entry.messagedTargets ??= new Set())
+            if (rawTarget) {
+              set.add(rawTarget.replace(/^@/, '').toLowerCase())
+              const resolved = rt.findBot?.(rawTarget)
+              if (resolved?.id) set.add(resolved.id)
+            }
+          }
+        }
         if (entry.peerReceiptSendCalls?.has(callId)) {
           const target = entry.peerReceiptSendCalls.get(callId)
           entry.peerReceiptSendCalls.delete(callId)
@@ -1514,9 +1729,13 @@ export function install(rt) {
         entry.peerReceiptSendCalls = undefined
         entry.peerReceiptSendFailures = undefined
         entry.peerReceiptRouteActions = undefined
+        entry.allSendCalls = undefined
+        entry.messagedTargets = undefined
         entry.peerReceiptQuestionAtStart = state.questions?.[id]
         entry.peerReceiptViewAtStart = state.views?.[id]
         entry.toolCount = 0
+        entry.allSendCalls = undefined
+        entry.messagedTargets = undefined
         entry.localDoing = undefined
         entry.usage = undefined
         entry.suppressedSubagent = false
@@ -1611,6 +1830,7 @@ export function install(rt) {
           entry.peerReceiptCards = new Map(routing.peerReceiptCards ?? [])
           entry.peerReceiptSendCalls = new Map(routing.peerReceiptSendCalls ?? [])
           entry.peerReceiptSendFailures = new Set(routing.peerReceiptSendFailures ?? [])
+          entry.messagedTargets = new Set(routing.messagedTargets ?? [])
           if (entry.patrolQuiet === true) markExchangeTurn(id, entry.turn)
           break
         }
@@ -1643,7 +1863,8 @@ export function install(rt) {
           // child active and preserves its label until it actually settles.
           if (source.kind === 'subagent-settled' && childId !== undefined) {
             noteSubagentEnd(childId)
-            if (rt.groupOwners.has(id)) void rt.goalSettled?.(rt.roomOf(rt.groupOwners.get(id).roomId)).catch(error => rt.warn('ds-bot: goal settle failed: %s', error))
+            const activeSubRoom = rt.activeRoomOf?.(id, entry.info) ?? rt.groupOwners.get(id)
+            if (activeSubRoom !== undefined) void rt.goalSettled?.(rt.roomOf(activeSubRoom.roomId)).catch(error => rt.warn('ds-bot: goal settle failed: %s', error))
           }
           if (stoppedSubagentParents.has(id) || (childId !== undefined && stoppedSubagents.has(childId))) {
             entry.suppressedSubagent = true
@@ -1656,7 +1877,7 @@ export function install(rt) {
             const stopReason = noticeStopReason(source, event.data?.content)
             const label = endedSubagentLabels.get(childId)
             endedSubagentLabels.delete(childId)
-            if (stopReason !== undefined && rt.groupOwners.has(id)) noteSubagentFailure(id, childId, { stopReason, helper: label })
+            if (stopReason !== undefined && (rt.activeRoomOf?.(id, entry.info) !== undefined || rt.groupOwners.has(id))) noteSubagentFailure(id, childId, { stopReason, helper: label })
           }
         } else if (source?.kind === 'user' || source?.kind === SOURCE_KIND) {
           stoppedSubagentParents.delete(id)
@@ -1893,6 +2114,7 @@ export function install(rt) {
           || (state.views?.[id] !== undefined && state.views[id] !== entry.peerReceiptViewAtStart)
         const peerReceiptSendUnresolved = (entry.peerReceiptSendCalls?.size ?? 0) > 0 || (entry.peerReceiptSendFailures?.size ?? 0) > 0
         const peerReceiptRouted = entry.peerReceiptRouted === true && !peerReceiptSendUnresolved
+        const messagedTargets = entry.messagedTargets ? new Set(entry.messagedTargets) : undefined
         const usage = entry.usage
         const toolCount = entry.toolCount ?? 0
         const suppressedSubagent = entry.suppressedSubagent === true
@@ -1909,6 +2131,8 @@ export function install(rt) {
         entry.shown = 0
         entry.step = undefined
         entry.toolCount = 0
+        entry.allSendCalls = undefined
+        entry.messagedTargets = undefined
         entry.suppressedSubagent = false
         entry.switched = false
         entry.lastSwitched = switched
@@ -1960,13 +2184,13 @@ export function install(rt) {
           const ref = config?.provider && config?.model ? `${config.provider}/${config.model}` : undefined
           if (ref !== undefined) void rt.routeRefused(ref, rt.botOf(rt.selfOf(id))).catch(error => rt.warn('ds-bot: %s still failing: %s', ref, error))
         }
-        const held = rt.groupOwners.has(id) ? rt.takeRoomSteps?.(id) ?? '' : ''
+        const groupOwner = rt.activeRoomOf?.(id, info) ?? rt.groupOwners.get(id)
+        const held = groupOwner !== undefined ? rt.takeRoomSteps?.(id) ?? '' : ''
         if (switched) {
           rt.dropRoomStepEcho?.(id)
           break
         }
         const owner = rt.chatOwners.get(id)
-        const groupOwner = rt.groupOwners.get(id)
         // A turn cut off at the output limit is not a finish: whoever reads its answer
         // is told, and the diagnostics record it. Nothing written at all, twice in a
         // row, is what a route over the window it really has leaves behind, and the
@@ -1985,7 +2209,9 @@ export function install(rt) {
           if (groupOwner !== undefined) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'failed', code: failure.code, ...(failure.status ? { status: failure.status } : {}) })
         } else if (reason?.kind === 'completed') {
           forgetFailure(id)
-          unblockBot(rt.selfOf(id))
+          const selfBotId = rt.selfOf(id)
+          unblockBot(selfBotId)
+          unblockQuotaPoolSiblings(selfBotId, session)
           // A turn picked up after a restart that did not touch its tasks leaves them in doubt.
           if (groupOwner !== undefined && info?.resumed === true) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'restarted' }, since)
           else if (groupOwner !== undefined) rt.unblockTasks?.(groupOwner.roomId, groupOwner.botId)
@@ -2011,20 +2237,65 @@ export function install(rt) {
         const normalizedLastLine = lastReceiptLine.replace(/^[`*\s]+|[`*\s.。!！]+$/gu, '')
         const isPassToken = s => /^\[PASS\](?:$|[\s:：—\-·,，;；(（/]|[A-Za-z0-9_.-]{1,64}$)/i.test(s)
         const isPassReply = isPassToken(normalizedReceiptReply) || isPassToken(normalizedLastLine)
-        const peerReplyUnrouted = peerReceiptQuiet && !isCanceledDirectReceipt(info) && reason?.kind === 'completed'
-          && !peerReceiptEscalated && !peerReceiptRouted && (!isPassReply || peerReceiptSendUnresolved)
-        // 每个真实回合至多处理一次终结；重复 turn/end 不能重投校正。
+        const isProgressReceipt = info?.role === 'reply' && info?.parentExchangeId !== undefined && info?.replyTo === undefined
+
+        // v18.28：自动拯救滞留在后台小结（回执轮/巡检轮/后台同事轮）中忘了调用 message_bot 的跨席位回复（严守 IsolatedBot6 隔离与 1 跳防乒乓）
+        let autoRoutedColleague = false
+        const naturallyAnswersPeer = !speaksInGroup(id, info)
+          && info !== undefined
+          && (expectsReply(info) || (rt.workOf?.(info) !== undefined && rt.ownsWork?.(rt.selfOf(id), rt.workOf?.(info))))
+          && !answersUser(info)
+        if (watched && !retry && !wroteCall && failure === undefined && reason?.kind === 'completed'
+          && !naturallyAnswersPeer && owner !== undefined && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)
+          && info?.role !== 'room'
+          && (peerReceiptQuiet || patrolQuiet || info?.kind === SOURCE_KIND)
+          && !peerReceiptEscalated && rawReceiptReply !== '') {
+          const selfBotId = rt.selfOf(id)
+          const selfBot = selfBotId !== undefined ? rt.botOf(selfBotId) : undefined
+          const origEx = (peerReceiptQuiet && info?.exchangeId && info?.senderSessionId && selfBotId)
+            ? rt.exchangeOf?.(info.exchangeId, info.senderSessionId, selfBotId)
+            : undefined
+          const stranded = resolveStrandedColleagueReply({
+            text: rawReceiptReply,
+            selfBot,
+            bots: state.bots ?? {},
+            info,
+            peerReceiptQuiet,
+            messagedTargets,
+            originalReplyText: origEx?.text ?? '',
+          })
+          if (stranded !== undefined && selfBotId !== undefined && rt.chatOf(selfBotId) === id) {
+            autoRoutedColleague = true
+            void rt.deliver({
+              fromId: selfBotId,
+              toId: stranded.targetBot.id,
+              role: 'reply',
+              autoRoutedNote: true,
+              exchangeId: randomUUID(),
+              text: stranded.text,
+            }).catch(err => rt.warn?.('ds-bot: auto-routing stranded colleague reply from %s to %s failed: %s', selfBot?.name, stranded.targetBot.name, err))
+          }
+        }
+
+        const peerReplyUnrouted = peerReceiptQuiet && !autoRoutedColleague && !isCanceledDirectReceipt(info) && reason?.kind === 'completed'
+          && !peerReceiptEscalated && !peerReceiptRouted
+          && ((!isPassReply && !isProgressReceipt) || peerReceiptSendUnresolved)
+        // 每个真实回合至多处理一次终结；重复 turn/end 不能重投校正。已切段归档的旧 Part 或跨段迁移无原始单据的闭合回执不重投校正。
         if (watched && peerReplyUnrouted) {
           rt.noteFailure?.({ source: 'turn', level: 'warn', code: 'PEER_REPLY_UNROUTED',
             text: 'Internal peer receipt ended without [PASS] or a native user-intervention card; no prose was treated as delivery.',
             sessionId: id })
-          if (info?.retried !== true) {
-            void rt.deliver({ fromId: info.senderSessionId, toId: rt.selfOf(id), sessionId: id,
-              role: info.role, exchangeId: info.exchangeId, ...(info.replyTo ? { replyTo: info.replyTo } : {}), ...(info.peerOrigin ? { peerOrigin: info.peerOrigin } : {}),
+          const selfBotId = rt.selfOf(id)
+          if (info?.retried !== true && !isProgressReceipt && selfBotId !== undefined && rt.chatOf(selfBotId) === id) {
+            void rt.deliver({ fromId: info.senderSessionId, toId: selfBotId, sessionId: id,
+              role: info.role, exchangeId: info.exchangeId, ...(info.replyTo ? { replyTo: info.replyTo } : {}), ...(info.parentExchangeId ? { parentExchangeId: info.parentExchangeId } : {}), ...(info.peerOrigin ? { peerOrigin: info.peerOrigin } : {}),
               retried: true, retryReason: 'peer-routing', recordExchange: false,
               note: 'internal peer receipt routing correction',
-            }).catch(() => rt.noteFailure?.({ source: 'turn', code: 'PEER_REPLY_CORRECTION_FAILED',
-              text: 'Internal peer receipt routing correction could not be queued; inspect its original session log.', sessionId: id }))
+            }).catch((err) => {
+              if (err?.code === 'PEER_RECEIPT_PAYLOAD_UNVERIFIED' && !peerReceiptSendUnresolved) return
+              rt.noteFailure?.({ source: 'turn', code: 'PEER_REPLY_CORRECTION_FAILED',
+                text: 'Internal peer receipt routing correction could not be queued; inspect its original session log.', sessionId: id })
+            })
           }
         }
         // 原生写成文本的工具重试与本策略互斥，避免一次回合投递两条校正。
@@ -2097,7 +2368,31 @@ export function install(rt) {
           const deferToReceipt = () => reason?.kind === 'completed'
             && privateWorkReceiptStillPending(rt, id, work, session.snapshotEvents())
           if (deferToReceipt()) return
-          if (rt.waitsWork(work)) return rt.holdWork(work, reply)
+          if (rt.waitsWork(work)) {
+            rt.holdWork(work, reply)
+            if (reason?.kind === 'completed'
+              && source?.role === 'reply'
+              && asker?.senderSessionId
+              && asker.senderRoomId === undefined
+              && rt.botOf(asker.senderSessionId) !== undefined
+              && substantivePeerReply(reply)
+              && reply.trim().length >= 40
+              && rt.noteWorkProgressSent?.(work, reply) === true) {
+              const targetSession = asker.senderPart === undefined
+                ? undefined
+                : threadCurrentOfPart(rt.botOf(asker.senderSessionId), asker.senderPart)
+              void rt.deliver({
+                fromId: rt.selfOf(id),
+                toId: asker.senderSessionId,
+                ...(targetSession ? { sessionId: targetSession } : {}),
+                role: 'reply',
+                parentExchangeId: work,
+                exchangeId: randomUUID(),
+                text: reply,
+              }).catch(error => rt.warn('ds-bot: interim work progress from %s not sent: %s', name, error))
+            }
+            return
+          }
           // With what came back, the answer may pass what one message carries.
           const text = rt.answerText(work, reply, name)
           const terminalSeq = reason?.kind === 'completed' && substantivePeerReply(reply) ? event.seq : undefined
@@ -2239,6 +2534,45 @@ export function install(rt) {
       return () => { if (controller.prompt === admitted) controller.prompt = prompt }
     }, 'ds-bot: prompt rejection reasons')
   }
+
+  ctx.effect(() => {
+    const quotaSweep = setInterval(() => {
+      if (rt.readOnly?.() !== undefined) return
+      const now = Date.now()
+      // 0-Token 清理所有已加载 Agent 收件箱中超时未读的 ttl_minutes 低优排队单，免唤醒模型写“零执行证明”
+      for (const agent of (ctx.get?.('agents')?.list?.() ?? [])) {
+        for (const msg of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
+          const src = msg?.source
+          if (src?.kind !== SOURCE_KIND || src.role !== 'request' || src.deferred || src.resumed) continue
+          if (!Number.isFinite(src.expiresAt) || now < src.expiresAt) continue
+          if (agent.inbox?.remove?.(msg.id) === true && typeof src.exchangeId === 'string' && src.exchangeId !== '') {
+            rt.forgetDelivery?.(src.exchangeId)
+            rt.dropWork?.(src.exchangeId)
+          }
+        }
+      }
+      const probedPools = new Set()
+      for (const bot of Object.values(state.bots ?? {})) {
+        if (!bot || bot.kickoff || bot.blocked === undefined || !QUOTA_CODES.has(bot.blocked.code)) continue
+        const dueAt = Number.isFinite(bot.blocked.retryAfter) ? bot.blocked.retryAfter : (Number(bot.blocked.at ?? 0) + 15 * 60_000)
+        if (now < dueAt) continue
+        const poolKey = quotaPoolKeyOf(bot) || bot.id
+        if (probedPools.has(poolKey)) continue
+        if (rt.greetingOut?.(bot.id) || live.get(rt.chatOf(bot.id))?.turn !== undefined) continue
+        probedPools.add(poolKey)
+        const priorCode = bot.blocked.code
+        delete bot.blocked
+        void rt.save().catch(() => {})
+        void rt.deliver({
+          toId: bot.id,
+          role: 'continue',
+          text: `Your last turn failed (${priorCode}) and the quota cooldown window has elapsed. Continue and finish any unanswered work.`,
+        }).catch(err => rt.warn?.('ds-bot: scheduled quota probe of %s failed: %s', bot.name, err))
+      }
+    }, 60_000)
+    quotaSweep.unref?.()
+    return () => clearInterval(quotaSweep)
+  }, 'ds-bot: quota recovery sweep')
 
   Object.assign(rt, { live, liveOf, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, stopSubagents, adoptLiveWork })
 }

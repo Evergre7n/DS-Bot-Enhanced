@@ -241,6 +241,31 @@ export function install(rt) {
 
   const owns = (botId, workId) => workId !== undefined && works()[workId]?.to === botId
   const waits = workId => (works()[workId]?.open.length ?? 0) > 0
+  function pendingPeersOf(workId, excludeChildId) {
+    const work = workId === undefined ? undefined : works()[workId]
+    if (!work || !Array.isArray(work.open) || work.open.length === 0) return []
+    const names = []
+    for (const childId of work.open) {
+      if (childId === excludeChildId) continue
+      const child = works()[childId]
+      if (!child) continue
+      const label = child.room !== undefined
+        ? `group "${rt.roomOf(child.room)?.name ?? 'group'}"`
+        : (nameOf(child.to) ?? child.name ?? 'teammate')
+      if (label && !names.includes(label)) names.push(label)
+    }
+    return names
+  }
+  function noteWorkProgressSent(workId, text) {
+    const work = workId === undefined ? undefined : works()[workId]
+    const trimmed = typeof text === 'string' ? text.trim() : ''
+    if (!work || trimmed === '') return false
+    const hash = createHash('sha256').update(trimmed).digest('hex').slice(0, 24)
+    if (work.lastProgressHash === hash) return false
+    work.lastProgressHash = hash
+    save()
+    return true
+  }
   function hold(workId, text) {
     const work = works()[workId]
     if (work === undefined || text === '') return
@@ -651,14 +676,14 @@ export function install(rt) {
     const own = bot === undefined ? [chat] : ownChatSessions(bot)
     const sessions = [...new Set([...own, ...(rt.groupSessionsOf?.(botId) ?? [])])]
     const place = sessionId => {
-      const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId)
+      const room = rt.roomOf((rt.activeRoomOf?.(sessionId) ?? rt.groupOwners.get(sessionId))?.roomId)
       if (room) return `in group "${room.name}"`
       const task = rt.taskBySession?.(sessionId)?.task
       if (task !== undefined) return `in background task "${task.title}"`
       return 'in its own chat'
     }
     const forWhom = (sessionId, info) => {
-      if (rt.groupOwners.has(sessionId)) return info?.askedBy && nameOf(info.askedBy) ? `, for ${nameOf(info.askedBy)}` : ''
+      if (rt.activeRoomOf?.(sessionId, info) !== undefined || rt.groupOwners.has(sessionId)) return info?.askedBy && nameOf(info.askedBy) ? `, for ${nameOf(info.askedBy)}` : ''
       const asker = info?.role === 'request' || info?.role === 'stopped' ? info.senderSessionId : works()[workOf(info)]?.from
       if (asker !== undefined) return nameOf(asker) ? `, for ${nameOf(asker)}` : ''
       return info === undefined ? ', for the user' : ''
@@ -706,5 +731,5 @@ export function install(rt) {
     return lines.join('; ')
   }
 
-  Object.assign(rt, { workOf, openWork, closeWork, dropWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned, reconcileLostWorks })
+  Object.assign(rt, { workOf, openWork, closeWork, dropWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, pendingPeersOf, noteWorkProgressSent, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned, reconcileLostWorks })
 }

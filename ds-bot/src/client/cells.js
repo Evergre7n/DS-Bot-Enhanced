@@ -266,15 +266,15 @@ export function ThinkingRow({ text, live, at, ms, viewKey, textInteractionSource
 
 // The files a finished turn changed or delivered, linked from inline code in its
 // reply as in DSH's own chat. DSH resolves them for the step that closes the turn.
-function useFileMentions({ node, openFile, fileMentions, useTurnData }) {
+function useFileMentions({ node, openFile, fileMentions, useTurnData, getFileTriggerProps }) {
   const tail = useTurnData?.('turn-tail')
   const location = node.location
   const turn = location?.kind === 'turn' || location?.kind === 'step' ? location.turn : undefined
   const seq = node.data.finalNode?.seq
   return useMemo(() => {
     if (typeof fileMentions !== 'function' || turn?.status !== 'closed' || seq === undefined) return undefined
-    return tail?.closing?.finalNode.seq === seq ? fileMentions({ turn, seq, openFile }) : undefined
-  }, [fileMentions, openFile, seq, tail, turn])
+    return tail?.closing?.finalNode.seq === seq ? fileMentions({ turn, seq, openFile }, getFileTriggerProps) : undefined
+  }, [fileMentions, getFileTriggerProps, openFile, seq, tail, turn])
 }
 
 // 图片正文只用 DSH 的同 Session 授权取图入口和官方原图预览，不解析 Markdown 或路径。
@@ -685,7 +685,28 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
     }
     return Promise.resolve(openFile?.(filePath, options))
   }, [actions, openFile, sessionId])
-  const mentions = useFileMentions({ node, openFile: mentionOpenFile, fileMentions, useTurnData })
+  // v18.34：反引号文件提及右键触发本地文件菜单
+  const mentionFileTriggerProps = useCallback((rawPath) => {
+    if (typeof rawPath !== 'string' || rawPath.trim() === '' || typeof actions?.openMenu !== 'function') return {}
+    return {
+      onContextMenu: (event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        const clean = rawPath.split(/[?#]/u)[0]
+        const resolved = typeof actions?.resolveLocalPath === 'function' ? (actions.resolveLocalPath(clean, sessionId) || clean) : clean
+        actions.openMenu({
+          kind: 'file',
+          path: resolved,
+          rawPath,
+          sessionId,
+          openPreview: () => mentionOpenFile(rawPath),
+          x: event.clientX,
+          y: event.clientY,
+        })
+      },
+    }
+  }, [actions, mentionOpenFile, sessionId])
+  const mentions = useFileMentions({ node, openFile: mentionOpenFile, fileMentions, useTurnData, getFileTriggerProps: mentionFileTriggerProps })
   const peerPass = quietPeerPass(inputs, data, roster, sessionId)
   const isNonUserOwnTurn = ownBotChat && (
     patrolQuiet

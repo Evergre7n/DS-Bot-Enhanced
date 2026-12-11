@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { isMuted, toggleMuted } from './notifications.js'
 import { inkFill } from './inks.js'
@@ -50,13 +51,14 @@ export function ContextMenu({ menu, roster, actions, useWork, leaving = false })
     if (!box) return
     setPlace({ left: Math.max(8, Math.min(menu.x, window.innerWidth - box.width - 8)), top: Math.max(8, Math.min(menu.y, viewBottom() - box.height - 8)) })
   }, [menu.x, menu.y, tick])
-  const isSpecial = menu.kind === 'agent' || menu.kind === 'agent-session' || menu.kind === 'section' || menu.kind === 'section-add'
+  const isSpecial = menu.kind === 'agent' || menu.kind === 'agent-session' || menu.kind === 'section' || menu.kind === 'section-add' || menu.kind === 'file'
   const bot = isSpecial ? undefined : roster.byId[menu.id]
   const room = isSpecial ? undefined : roster.roomsById[menu.id]
   // Only a Bot that is waiting on a hand-off offers to give one up. Keep hook order unconditional.
   const useReadWork = useWork ?? useNullWork
   const waitsRaw = useReadWork(work => JSON.stringify(bot ? (work.waiting?.[bot.id] ?? null) : null))
   const waits = useMemo(() => JSON.parse(waitsRaw), [waitsRaw])
+  if (menu.kind === 'file') return h(FileLinkMenu, { menu, actions, leaving })
   if (menu.kind === 'agent' || menu.kind === 'agent-session') return h(AgentMenu, { menu, roster, actions, leaving })
   if (menu.kind === 'section' || menu.kind === 'section-add') return h(SectionMenu, { menu, roster, actions, leaving })
   const entry = bot ?? room
@@ -102,6 +104,118 @@ export function ContextMenu({ menu, roster, actions, useWork, leaving = false })
           void Promise.resolve(run()).catch(error => actions.reportError(error, 'menu'))
         },
       }, h(Icon), h('span', { className: 'bt-menu-label' }, label), checked ? h('span', { className: 'bt-menu-check' }, h(CheckIcon)) : null)))))
+}
+
+// v18.34：本地文件与图片链接右键菜单图标与组件
+function ExternalOpenIcon() {
+  return h('svg', { viewBox: '0 0 16 16', width: 15, height: 15, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+    h('path', { d: 'M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3' }),
+    h('path', { d: 'M9.5 2.5h4v4' }),
+    h('path', { d: 'M13.5 2.5L7.5 8.5' }))
+}
+
+function PreviewEyeIcon() {
+  return h('svg', { viewBox: '0 0 16 16', width: 15, height: 15, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+    h('path', { d: 'M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z' }),
+    h('circle', { cx: 8, cy: 8, r: 1.8 }))
+}
+
+function ImageFrameIcon() {
+  return h('svg', { viewBox: '0 0 16 16', width: 15, height: 15, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+    h('rect', { x: 2.2, y: 2.8, width: 11.6, height: 10.4, rx: 1.6 }),
+    h('circle', { cx: 5.7, cy: 6.2, r: 1 }),
+    h('path', { d: 'M3 11.4l3.1-3.1 2.2 2.2 2-2 2.7 2.9' }))
+}
+
+function SaveDiskIcon() {
+  return h('svg', { viewBox: '0 0 16 16', width: 15, height: 15, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+    h('path', { d: 'M8 2.5v7.5' }),
+    h('path', { d: 'M5.2 7.3L8 10.1l2.8-2.8' }),
+    h('path', { d: 'M2.8 11.5v1.3a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.3' }))
+}
+
+function TerminalPromptIcon() {
+  return h('svg', { viewBox: '0 0 16 16', width: 15, height: 15, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+    h('rect', { x: 2, y: 2.8, width: 12, height: 10.4, rx: 1.6 }),
+    h('path', { d: 'M4.8 6.4L7 8.2 4.8 10' }),
+    h('path', { d: 'M8.4 10h2.8' }))
+}
+
+function FileLinkMenu({ menu, actions, leaving }) {
+  const ref = useRef(null)
+  const trigger = useRef(typeof document === 'undefined' ? null : document.activeElement)
+  useEffect(() => {
+    const onKey = (event) => { stepMenuFocus(ref.current, event, trigger.current) }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [])
+  const [place, setPlace] = useState({ left: menu.x, top: menu.y })
+  const tick = useViewport()
+  useLayoutEffect(() => {
+    const box = ref.current?.getBoundingClientRect()
+    if (!box) return
+    setPlace({ left: Math.max(8, Math.min(menu.x, window.innerWidth - box.width - 8)), top: Math.max(8, Math.min(menu.y, viewBottom() - box.height - 8)) })
+  }, [menu.x, menu.y, tick])
+  const fullPath = String(menu.path ?? '').trim()
+  if (!fullPath) return null
+  const cleanPath = fullPath.split(/[?#]/u)[0]
+  const fileName = cleanPath.split(/[\\/]/u).filter(Boolean).pop() || cleanPath
+  const dirPath = cleanPath.replace(/[\\/][^\\/]+$/u, '') || cleanPath
+  const isImage = /\.(?:png|jpe?g|gif|webp|bmp|ico|svg|avif)$/iu.test(cleanPath)
+  const desktopFileApi = typeof window !== 'undefined' ? window.dsBotApp?.localFileAction : undefined
+  const runDesktop = async (action, okToast) => {
+    if (typeof desktopFileApi === 'function') {
+      const res = await desktopFileApi({ action, path: cleanPath })
+      if (res && res.ok === false) {
+        actions.notice?.(res.error || t('Action failed'))
+        return
+      }
+      if (res?.canceled) return
+      if (action === 'save-as' && res?.savedTo) {
+        actions.notice?.(t('Saved to {path}', { path: res.savedTo }))
+        return
+      }
+      if (okToast) actions.notice?.(okToast)
+      return
+    }
+    if (action === 'copy-path') { await navigator.clipboard?.writeText(cleanPath); if (okToast) actions.notice?.(okToast); return }
+    if (action === 'copy-name') { await navigator.clipboard?.writeText(fileName); if (okToast) actions.notice?.(okToast); return }
+    if (action === 'copy-dir') { await navigator.clipboard?.writeText(dirPath); if (okToast) actions.notice?.(okToast); return }
+    actions.notice?.(t('This desktop file action is unavailable in the current environment'))
+  }
+  const openPreview = () => {
+    if (typeof menu.openPreview === 'function') return menu.openPreview()
+    return actions.openLocalFile?.(menu.rawPath ?? cleanPath, menu.line === undefined ? undefined : { line: menu.line }, menu.sessionId)
+  }
+  const groups = [
+    [
+      [t('Show in File Explorer'), FolderIcon, () => runDesktop('reveal')],
+      [t('Open with default app'), ExternalOpenIcon, () => runDesktop('open')],
+      [isImage ? t('View full image') : t('Preview in sidebar'), PreviewEyeIcon, openPreview],
+    ],
+    [
+      [t('Copy full path'), CopyIcon, () => runDesktop('copy-path', t('Full path copied'))],
+      [t('Copy file name'), CopyIcon, () => runDesktop('copy-name', t('File name copied'))],
+      [t('Copy folder path'), CopyIcon, () => runDesktop('copy-dir', t('Folder path copied'))],
+      isImage ? [t('Copy image'), ImageFrameIcon, () => runDesktop('copy-image', t('Image copied'))] : null,
+    ],
+    [
+      [t('Save as…'), SaveDiskIcon, () => runDesktop('save-as')],
+      [t('Open folder in terminal'), TerminalPromptIcon, () => runDesktop('open-terminal')],
+    ],
+  ].map(group => group.filter(Boolean)).filter(group => group.length > 0)
+  return h('div', { ref, className: 'bt-menu', role: 'menu', 'aria-label': fileName, style: { ...place, zIndex: 9999 }, 'data-leaving': leaving || undefined },
+    groups.map((group, index) => h(Fragment, { key: index },
+      index > 0 ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
+      group.map(([label, Icon, run]) => h('button', {
+        key: label,
+        type: 'button',
+        role: 'menuitem',
+        onClick: () => {
+          actions.closeMenu()
+          void Promise.resolve(run()).catch(error => actions.reportError(error, 'menu'))
+        },
+      }, h(Icon), h('span', { className: 'bt-menu-label' }, label))))))
 }
 
 function SectionMenu({ menu, roster, actions, leaving }) {

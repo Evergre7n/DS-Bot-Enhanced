@@ -13,8 +13,8 @@ export const SOUL_SYNC_TOTAL_BUDGET = 20_000
 export const SOUL_SYNC_SINGLE_MAX = 6_500
 const SINGLE_HEAD_CHARS = 4_500
 const SINGLE_TAIL_CHARS = 2_000
-const INITIAL_OWN_ROWS = 10
-const INITIAL_ROOM_ROWS = 12
+const INITIAL_OWN_ROWS = 12
+const INITIAL_ROOM_ROWS = 16
 const MAX_FETCH_OWN_ROWS = 28
 const MAX_FETCH_ROOM_ROWS = 30
 
@@ -85,13 +85,8 @@ function isRelevantRoomLine(line, bot) {
   if (line.kind === 'working' || line.kind === 'approval' || line.kind === 'lookup') return false
   if (line.kind === 'notice') return line.reason === 'goal' || line.about === bot.id
   if (line.kind !== undefined) return false
-  // Always keep human user messages and this Bot's own replies in the group
-  if (line.botId === undefined || line.botId === bot.id) return true
-  // Keep colleague group posts that mention this Bot or @all/全体
-  const txt = String(line.text ?? '')
-  if (/@(?:all|everyone|所有人|全体)(?![A-Za-z0-9_-])/iu.test(txt)) return true
-  if (bot.name && mentionsBotName(txt, bot.name)) return true
-  return false
+  // 保留该 Bot 所属群内的全部正式聊天发言（用户、自身及同群成员），由 20,000 字符预算窗口自动保留最新完整记录，确保私聊无缝知晓群内进展。
+  return true
 }
 
 export function install(rt) {
@@ -160,8 +155,8 @@ export function install(rt) {
     if (!bodyBlock) return undefined
 
     return [
-      '## Continuity of Soul · Recent updates from your private chat with the user',
-      ' synced automatically so you stay the same Bot across private and group chats. Treat as background context (not a new turn instruction here), and keep private details confidential unless the user asks or this group task directly requires them:',
+      '## Continuity of Soul · Shared context from your private chat with the user',
+      'You share one continuous memory across your private chat and group chats. These recent updates from your private chat were synced automatically so you can seamlessly follow up on anything discussed there (keep private details confidential unless the user asks or this group task directly requires them; call read_own_chat if you need earlier verbatim lines):',
       '',
       bodyBlock,
     ].join('\n')
@@ -169,9 +164,13 @@ export function install(rt) {
 
   // Direction A: Group Chats -> Private Chat (DM)
   async function buildGroupsToOwnSnapshot(sessionId, bot) {
-    const rooms = Object.values(rt.state?.rooms ?? {}).filter(
-      room => room && typeof room === 'object' && Array.isArray(room.members) && room.members.includes(bot.id),
-    )
+    // v18.33：已物理合一至唯一主 Session（无独立遗留群会话）的内部群与私聊本就共享连续上下文，跳过重复跨面快照注入，节省 Token。
+    const rooms = Object.values(rt.state?.rooms ?? {}).filter((room) => {
+      if (!room || typeof room !== 'object' || !Array.isArray(room.members) || !room.members.includes(bot.id)) return false
+      const separateGroupSid = room.sessions?.[bot.id]
+      const hasSeparateSession = typeof separateGroupSid === 'string' && separateGroupSid !== '' && separateGroupSid !== sessionId
+      return !(rt.canUnifyGroupSession?.(room, bot) === true && !hasSeparateSession)
+    })
     if (rooms.length === 0) return undefined
 
     const store = syncStore()
@@ -229,8 +228,8 @@ export function install(rt) {
     if (!bodyBlock) return undefined
 
     return [
-      '## Continuity of Soul · Recent activity in your group chats',
-      'Synced automatically since your last private turn here so you retain full continuity with what happened in your groups (context only; answer the current private turn):',
+      '## Continuity of Soul · Shared context from your group chats',
+      'You share one continuous memory across your group chats and private chat. These recent messages from your groups were synced automatically since your last private turn so you can seamlessly continue any group topic here (call read_group_chat if you need earlier verbatim lines):',
       '',
       bodyBlock,
     ].join('\n')
@@ -270,8 +269,11 @@ export function install(rt) {
       if (groupOwner) {
         const room = rt.roomOf(groupOwner.roomId)
         if (!room || !room.members?.includes(bot.id)) return decision
+        // 严守物理隔离：含 IsolatedBot6 等不可并轨隔离群不向群内注入私聊正文（与隔离闸保持一致）
+        if (rt.canUnifyGroupSession?.(room, bot) === false && rt.isPrivate?.(bot.id) !== true) return decision
         syncText = await buildOwnToGroupSnapshot(sessionId, bot, room)
       } else {
+        if (rt.activeRoomOf?.(sessionId)?.unified === true) return decision
         syncText = await buildGroupsToOwnSnapshot(sessionId, bot)
       }
     } catch (error) {

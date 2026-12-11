@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Approvals. A member's group Session is hidden, so DSH's approval card never shows
 // there and the turn would wait forever: DS Bot answers those requests itself, from
 // the group chat. A Bot's own chat keeps DSH's card, but DS Bot can answer those too
@@ -50,7 +51,7 @@ export function install(rt) {
   // Ahead of DSH's own answerer, which would hold a hidden Session's request unseen.
   ctx.on('approval/request', (request, next) => {
     const sessionId = request.agent?.session?.id ?? request.agent?.id
-    const owner = sessionId === undefined ? undefined : rt.groupOwners.get(sessionId)
+    const owner = sessionId === undefined ? undefined : (rt.activeRoomOf?.(sessionId) ?? rt.groupOwners.get(sessionId))
     const taskOwner = sessionId === undefined ? undefined : rt.taskOwners?.get(sessionId)
     const botId = owner?.botId ?? taskOwner?.botId ?? (sessionId === undefined ? undefined : rt.chatOwners.get(sessionId))
     if (botId === undefined) return next()

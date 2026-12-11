@@ -19,7 +19,7 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
       text: [
         '[SCHEDULE REMINDER]',
         'Scheduled prompt.',
-        'schedule_id_json: "sched-lead-hourly-patrol"',
+        'schedule_id_json: "sched-opsbot1-hourly-patrol"',
         'occurrence_at: 2026-12-09T19:22:00Z',
         'reminder_prompt_json: "60min patrol"',
       ].join('\n'),
@@ -34,14 +34,14 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
       text: [
         '[SCHEDULE REMINDER]',
         'Scheduled prompt.',
-        'schedule_id_json: "sched-lead-hourly-patrol"',
+        'schedule_id_json: "sched-opsbot1-hourly-patrol"',
         'occurrence_at: 2026-12-09T20:22:00Z',
         'reminder_prompt_json: "60min patrol"',
       ].join('\n'),
     }],
   }
-  assert.equal(scheduleAudienceOf(tick1), 'schedule:task:sched-lead-hourly-patrol')
-  assert.equal(scheduleAudienceOf(tick2), 'schedule:task:sched-lead-hourly-patrol')
+  assert.equal(scheduleAudienceOf(tick1), 'schedule:task:sched-opsbot1-hourly-patrol')
+  assert.equal(scheduleAudienceOf(tick2), 'schedule:task:sched-opsbot1-hourly-patrol')
 
   // Batch framing stability regardless of order
   const batchTick = {
@@ -106,7 +106,7 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
     { seq: 11, type: 'user/message', surfaceOp: 'append', data: humanReply },
   ]
   const fakeSession = {
-    id: 'sess-lead1',
+    id: 'sess-opsbot1',
     surface: { nodes: [1, 2, 3, 4, 7, 8, 11] },
     snapshotEvents: (offset = 0) => events.filter(e => e.seq >= offset),
   }
@@ -115,7 +115,7 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
     return 'public'
   })
   aud.update()
-  assert.equal(aud.current(1), 'schedule:task:sched-lead-hourly-patrol')
+  assert.equal(aud.current(1), 'schedule:task:sched-opsbot1-hourly-patrol')
   assert.equal(aud.current(2), 'exchange:ex-secret')
   assert.equal(aud.current(3), 'human')
 
@@ -162,7 +162,7 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
   const u0 = { id: 'u-human-2010', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '早上好' }] }
   const a0 = { id: 'a-human-2010', role: 'assistant', content: [{ type: 'text', text: '早上好！' }] }
   for await (const _ of adapter.stream({
-    sessionId: 'sess-lead1',
+    sessionId: 'sess-opsbot1',
     provider: 'local-acp-agent-minimax1',
     model: 'm:minimax:MiniMax-M4:v:thinking',
     schedulerAudience: 'human',
@@ -174,7 +174,7 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
 
   // Turn 1: schedule report (a-sched-report-2022) happened at 20:22, user replies at 20:24
   for await (const _ of adapter.stream({
-    sessionId: 'sess-lead1',
+    sessionId: 'sess-opsbot1',
     provider: 'local-acp-agent-minimax1',
     model: 'm:minimax:MiniMax-M4:v:thinking',
     schedulerAudience: 'human',
@@ -191,7 +191,7 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
   const u2 = { id: 'u-human-2035', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '进展如何？' }] }
   const a1 = { id: 'a-human-2025', role: 'assistant', content: [{ type: 'text', text: '已派单执行。' }] }
   for await (const _ of adapter.stream({
-    sessionId: 'sess-lead1',
+    sessionId: 'sess-opsbot1',
     provider: 'local-acp-agent-minimax1',
     model: 'm:minimax:MiniMax-M4:v:thinking',
     schedulerAudience: 'human',
@@ -298,8 +298,8 @@ test('v18.14 Gate #3: MiniMax 0.7.4 formal mode question continuation succeeds w
     )
     engine.openCodeIsolated = true
     engine.minimaxScopeRoot = join(tmpdir(), 'mm-scope')
-    engine.openCodeContext = 'sess-lead1:queue:human1'
-    engine.nativeProjectMeta = { purpose: 'session', hostRoot: engine.minimaxScopeRoot, hostPid: process.pid, hostSessionId: 'sess-lead1', contextKey: engine.openCodeContext }
+    engine.openCodeContext = 'sess-opsbot1:queue:human1'
+    engine.nativeProjectMeta = { purpose: 'session', hostRoot: engine.minimaxScopeRoot, hostPid: process.pid, hostSessionId: 'sess-opsbot1', contextKey: engine.openCodeContext }
     engine.caps = { agentName: 'minimax-code', agentVersion: '0.7.4', image: true }
     engine.miniMaxPeerEpoch = 7
 
@@ -373,7 +373,7 @@ test('v18.14 Gate #3: MiniMax 0.7.4 formal mode question continuation succeeds w
       miniMaxQuestion: {
         readOnly: false,
         ask: async (q) => [...q.options.keys()][0],
-        completionOwner: { botId: 'Lead1', hostPart: 'sess-lead1', originalId: 'u-1', current: () => true },
+        completionOwner: { botId: 'OpsBot1', hostPart: 'sess-opsbot1', originalId: 'u-1', current: () => true },
       },
     })
     const done = events.find(e => e.type === 'done')
@@ -389,7 +389,7 @@ test('v18.14 Gate #3: MiniMax 0.7.4 formal mode question continuation succeeds w
       miniMaxQuestion: {
         readOnly: false,
         ask: async (q) => [...q.options.keys()][0],
-        completionOwner: { botId: 'Lead1', hostPart: 'sess-lead1', originalId: 'u-2', current: () => true },
+        completionOwner: { botId: 'OpsBot1', hostPart: 'sess-opsbot1', originalId: 'u-2', current: () => true },
       },
     })
     const err = events.find(e => e.type === 'error')
@@ -403,7 +403,7 @@ test('v18.14 Gate #3: MiniMax 0.7.4 formal mode question continuation succeeds w
       miniMaxQuestion: {
         readOnly: false,
         ask: async (q) => [...q.options.keys()][0],
-        completionOwner: { botId: 'Lead1', hostPart: 'sess-lead1', originalId: 'u-3', current: () => true },
+        completionOwner: { botId: 'OpsBot1', hostPart: 'sess-opsbot1', originalId: 'u-3', current: () => true },
       },
     })
     const err = events.find(e => e.type === 'error')
@@ -562,4 +562,455 @@ test('v18.18 Gate #4: Cross-audience report_to_user from colleague receipt / bac
   assert.equal(sentPrompts.length, 2)
   assert.match(sentPrompts[1], /修法三选一/, 'Warm native human session must receive intervening report_to_user choices before single-letter reply C')
   assert.match(sentPrompts[1], /\bC\b/, 'User single-letter reply C must follow the bridged report_to_user choices')
+})
+
+test('v18.20 Gate #6: Bidirectional Continuity-of-Soul snapshot reaches warm & cold Native CLI sessions (including unmentioned group colleague posts) and rotates over-budget pooled peer queues', async (t) => {
+  const { install: installSoulSync, SOUL_SYNC_SOURCE } = await import('../src/host/soul-sync.js')
+  const preStepHandlers = []
+  const fakeRt = {
+    state: {
+      rooms: {
+        'room-ops-core': {
+          id: 'room-ops-core',
+          name: 'Core Ops Room',
+          members: ['bot-opsbot1', 'bot-opsbot7'],
+          log: [
+            { seq: 774, time: 1796840000000, botId: 'bot-opsbot7', who: 'OpsBot7', text: '独审结论：计价包 42 行缓存价全绿放行' },
+            { seq: 778, time: 1796840100000, who: 'User', text: '刚才计价包第 20 项按私聊拍板执行了吗？' },
+          ],
+        },
+      },
+      soulSync: { toGroup: {}, toOwn: {} },
+    },
+    ctx: {
+      on: (evt, fn) => { if (evt === 'agent/pre-step') preStepHandlers.push(fn) },
+    },
+    load: async () => {},
+    save: async () => {},
+    clock: () => '02:35',
+    selfOf: sid => (sid === 'sess-opsbot1-own' || sid === 'sess-opsbot1-group' ? 'bot-opsbot1' : undefined),
+    botOf: id => (id === 'bot-opsbot1' ? { id: 'bot-opsbot1', name: 'OpsBot1' } : id === 'bot-opsbot7' ? { id: 'bot-opsbot7', name: 'OpsBot7' } : undefined),
+    roomOf: id => (id === 'room-ops-core' ? fakeRt.state.rooms['room-ops-core'] : undefined),
+    chatOwners: new Map([['sess-opsbot1-own', 'bot-opsbot1']]),
+    groupOwners: new Map([['sess-opsbot1-group', { botId: 'bot-opsbot1', roomId: 'room-ops-core' }]]),
+    recentOwnChatSince: async () => ({
+      latest: { partNumber: 20, seq: 11395 },
+      rows: [
+        { partNumber: 20, seq: 11392, time: 1796839900000, who: 'user', text: '19.要自托管。20.hy3下架 21.无需补退' },
+        { partNumber: 20, seq: 11395, time: 1796839950000, who: 'you', text: '三条都对上了，hy3 下架单已派发网关席' },
+      ],
+    }),
+  }
+  installSoulSync(fakeRt)
+  assert.equal(preStepHandlers.length, 1)
+
+  // 6a. Group -> Private snapshot includes unmentioned colleague group post (#774 OpsBot7) + user post (#778)
+  const dmUserTurn2 = {
+    id: 'u-dm-turn-2',
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '群里 OpsBot7 刚报的独审结果你看到了吗？' }],
+  }
+  const dmDecision = await preStepHandlers[0](
+    { agent: { id: 'sess-opsbot1-own' }, turn: 2, step: 1 },
+    async () => ({ kind: 'enter', messages: [dmUserTurn2] }),
+  )
+  assert.equal(dmDecision.messages.length, 2)
+  assert.equal(dmDecision.messages[0].source?.kind, SOUL_SYNC_SOURCE)
+  assert.match(dmDecision.messages[0].content[0].text, /OpsBot7: 独审结论：计价包 42 行缓存价全绿放行/)
+
+  // 6b. Private -> Group snapshot includes private user/Bot messages
+  const groupTurn2 = {
+    id: 'u-grp-turn-2',
+    role: 'user',
+    source: { kind: 'bot', roomId: 'room-ops-core', role: 'group' },
+    content: [{ type: 'text', text: '[Group chat "Core Ops Room"] User: 刚才计价包第 20 项按私聊拍板执行了吗？' }],
+  }
+  const grpDecision = await preStepHandlers[0](
+    { agent: { id: 'sess-opsbot1-group' }, turn: 2, step: 1 },
+    async () => ({ kind: 'enter', messages: [groupTurn2] }),
+  )
+  assert.equal(grpDecision.messages.length, 2)
+  assert.equal(grpDecision.messages[0].source?.kind, SOUL_SYNC_SOURCE)
+  assert.match(grpDecision.messages[0].content[0].text, /20\.hy3下架/)
+
+  // 6c. Warm Native CLI session MUST deliver the prepended ds-bot-soul-sync snapshot at index (start - 1) and NOT re-send on turn 3!
+  const sentPrompts = []
+  const openedResumeIds = []
+  const persisted = {}
+  const adapter = new LocalAgentAdapter({
+    rt: { state: { localAgents: { sessions: persisted } } },
+    customAgents: () => [{ id: 'agent-mm', name: 'MiniMax', command: 'node', args: [] }],
+    spawnEngine: () => ({
+      open: async (_key, args) => {
+        openedResumeIds.push(args.resumeId)
+        return {
+          acpSessionId: args.resumeId ?? `mvs_fresh_${openedResumeIds.length}`,
+          next: async () => new Promise(() => {}),
+        }
+      },
+      prompt: async (_session, blocks) => {
+        sentPrompts.push(blocks.map(b => b.text).join('\n'))
+        return { stopReason: 'end_turn' }
+      },
+      close: async () => {},
+      forget: () => {},
+    }),
+    record: k => persisted[k],
+    saveRecord: (k, v) => { persisted[k] = v },
+    presetFor: () => 'danger-full-access',
+    cwdFor: async () => mkdtempSync(join(tmpdir(), 'dsb-v1820-')),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+  adapter.sendInput = async (_live, text) => { sentPrompts.push(typeof text === 'string' ? text : JSON.stringify(text)); return false }
+  adapter.drain = async function* () { yield { type: 'finish', reason: { kind: 'stop' } } }
+
+  const dmTurn1 = { id: 'u-dm-turn-1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第一轮私聊暖机' }] }
+  const dmAsst1 = { id: 'a-dm-turn-1', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '收到' }] }
+  for await (const _ of adapter.stream({
+    sessionId: 'sess-opsbot1-own',
+    provider: 'local-acp-agent-mm',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    schedulerAudience: 'human',
+    schedulerLane: 'public',
+    nativeDelivery: { admittedIds: ['u-dm-turn-1'] },
+    messages: [dmTurn1],
+  })) {}
+  assert.equal(sentPrompts.length, 1)
+
+  // Turn 2 on warm CLI: snapshotMsg is at index 2 (start - 1), dmUserTurn2 is at index 3 (start)
+  for await (const _ of adapter.stream({
+    sessionId: 'sess-opsbot1-own',
+    provider: 'local-acp-agent-mm',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    schedulerAudience: 'human',
+    schedulerLane: 'public',
+    nativeDelivery: { admittedIds: ['u-dm-turn-2'] },
+    messages: [dmTurn1, dmAsst1, dmDecision.messages[0], dmUserTurn2],
+  })) {}
+  assert.equal(sentPrompts.length, 2)
+  assert.match(sentPrompts[1], /Continuity of Soul · Shared context from your group chats/, 'Warm Native CLI must receive Continuity of Soul snapshot prepended before admitted user input')
+  assert.match(sentPrompts[1], /OpsBot7: 独审结论：计价包 42 行缓存价全绿放行/)
+  assert.match(sentPrompts[1], /群里 OpsBot7 刚报的独审结果你看到了吗/)
+
+  // Turn 3 without new soul-sync must NOT re-send Turn 2's snapshot
+  const dmAsst2 = { id: 'a-dm-turn-2', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '看到了，42行全绿' }] }
+  const dmTurn3 = { id: 'u-dm-turn-3', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '好，继续' }] }
+  for await (const _ of adapter.stream({
+    sessionId: 'sess-opsbot1-own',
+    provider: 'local-acp-agent-mm',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    schedulerAudience: 'human',
+    schedulerLane: 'public',
+    nativeDelivery: { admittedIds: ['u-dm-turn-3'] },
+    messages: [dmTurn1, dmAsst1, dmDecision.messages[0], dmUserTurn2, dmAsst2, dmTurn3],
+  })) {}
+  assert.equal(sentPrompts.length, 3)
+  assert.doesNotMatch(sentPrompts[2], /独审结论：计价包 42 行缓存价全绿放行/, 'Prior turn soul-sync snapshot must not be re-sent once handed advances')
+
+  // 6d. Pooled peer-requests queue over 85% context window rotates cleanly to a fresh cliSessionId
+  const overBudgetKey = 'sess-peer-target:queue:peer-requests-deadbeef'
+  persisted[overBudgetKey] = {
+    route: 'local-acp-agent-mm',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    cliSessionId: 'mvs_bloated_560k',
+    handedId: 'u-old-peer',
+    schedulerAudience: 'exchange:ex-old-1',
+    pooledPeerReceipts: true,
+    context: { used: 560_523, size: 200_000 },
+  }
+  const peerMsg = {
+    id: 'u-new-peer',
+    role: 'user',
+    source: { kind: 'bot', role: 'request', exchangeId: 'ex-new-1', senderSessionId: 'sess-sender' },
+    content: [{ type: 'text', text: '[Message from GPT0] 查一下状态' }],
+  }
+  for await (const _ of adapter.stream({
+    sessionId: 'sess-peer-target',
+    provider: 'local-acp-agent-mm',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    schedulerContext: overBudgetKey,
+    schedulerAudience: 'exchange:ex-new-1',
+    schedulerLane: 'exchange:ex-new-1',
+    nativeDelivery: { admittedIds: ['u-new-peer'] },
+    messages: [peerMsg],
+  })) {}
+  assert.equal(openedResumeIds.at(-1), undefined, 'Over-budget pooled peer queue must rotate to a fresh cliSessionId instead of resuming bloated 560k session')
+})
+
+test('v18.21 Gate #7: pendingPeersOf & noteWorkProgressSent identify remaining open sub-works (excluding current replyTo) and deduplicate interim progress updates', async () => {
+  const { install: installHandoffs } = await import('../src/host/handoffs.js')
+  const fakeRt = {
+    home: mkdtempSync(join(tmpdir(), 'dsb-v1821-')),
+    state: {
+      bots: {
+        'b-opsbot1': { id: 'b-opsbot1', name: 'OpsBot1', sessionId: 's-opsbot1' },
+        'b-opsbot2': { id: 'b-opsbot2', name: 'OpsBot2', sessionId: 's-opsbot2' },
+        'b-chief': { id: 'b-chief', name: 'Chief', sessionId: 's-chief' },
+        'b-opsbot4': { id: 'b-opsbot4', name: 'OpsBot4', sessionId: 's-opsbot4' },
+      },
+      works: {},
+    },
+    live: new Map(),
+    groupOwners: new Map(),
+    readOnly: () => undefined,
+    save: async () => {},
+    botOf: id => fakeRt.state.bots[id],
+    chatOf: id => fakeRt.state.bots[id]?.sessionId,
+  }
+  installHandoffs(fakeRt)
+  fakeRt.openWork('w-parent', { from: 'b-opsbot2', to: 'b-opsbot1', summary: 'P1 crosscheck' })
+  fakeRt.openWork('w-child-chief', { from: 'b-opsbot1', to: 'b-chief', parent: 'w-parent', summary: 'TTFB check' })
+  fakeRt.openWork('w-child-opsbot4', { from: 'b-opsbot1', to: 'b-opsbot4', parent: 'w-parent', summary: 'SSH 2222 check' })
+
+  assert.deepEqual(fakeRt.pendingPeersOf('w-parent', 'w-child-chief'), ['OpsBot4'])
+  assert.deepEqual(fakeRt.pendingPeersOf('w-parent'), ['Chief', 'OpsBot4'])
+
+  const interimReport = '【OpsBot1 → OpsBot2｜批B2.0 P1 第 7 条收口：Chief 跨部门只读协查结果】近 1h 130 步零失败'
+  assert.equal(fakeRt.noteWorkProgressSent('w-parent', interimReport), true)
+  assert.equal(fakeRt.noteWorkProgressSent('w-parent', interimReport), false, 'Duplicate interim progress text must not be sent twice')
+  assert.equal(fakeRt.noteWorkProgressSent('w-parent', interimReport + '（补充新证据）'), true)
+})
+
+test('v18.22 Gate #8: All Local CLI Harnesses bridge built-in browser_* + computer_handoff + CUA tools cleanly, Antigravity stays <17.5KB/<19KB with zero core drops, Cursor workspace-write allows browser_*/computer_handoff, and IsolatedBot6 read-only remains 100% isolated', async () => {
+  const { install: installLocalAgents } = await import('../src/host/local-agents/index.js')
+  const { compactToolsForAntigravity, flattenSchema } = await import('../src/host/local-agents/mcp.js')
+  const { cursorAllowsHostTool, verifyCursorHook } = await import('../src/host/local-agents/cursor-policy.js')
+  const { toolDefs: browserRefsDefs } = await import('../src/host/browser/refs.js')
+  const { TEAM_TOOLS } = await import('../src/host/constants.js')
+
+  // 8a. Cursor policy allows all 12 browser_* + computer_handoff in workspace-write & danger-full-access, refuses in read-only
+  for (const bTool of [...browserRefsDefs.map(t => t.name), 'computer_handoff']) {
+    assert.equal(cursorAllowsHostTool('workspace-write', `mcp__dsbot__${bTool}`), true, `Cursor workspace-write must allow ${bTool}`)
+    assert.equal(cursorAllowsHostTool('danger-full-access', `mcp__dsbot__${bTool}`), true, `Cursor danger-full-access must allow ${bTool}`)
+    assert.equal(cursorAllowsHostTool('read-only', `mcp__dsbot__${bTool}`), false, `Cursor read-only must block ${bTool}`)
+  }
+  if (process.platform === 'win32' && process.env.DSBOT_LOCAL_HARNESS_ROOT) {
+    assert.doesNotThrow(() => verifyCursorHook(process.env.DSBOT_LOCAL_HARNESS_ROOT), 'Registered Cursor hook SHA verification must pass with updated cursor-policy.mjs')
+  }
+
+  // 8b. Install local-agents with realistic bots across Antigravity (Chief background, AGY0 off), MiniMax (OpsBot5 background), Codex (GPT0 background, IsolatedBot6 read-only), ZCode (OpsBot4 background), Cursor, OpenCode
+  let capturedAdapterOptions
+  const teamTools = [
+    ...TEAM_TOOLS.map(name => ({ name, description: `Team tool ${name}`, parameters: { type: 'object', properties: { q: { type: 'string' } } } })),
+    ...browserRefsDefs.map(def => ({ name: def.name, description: def.description, parameters: def.parameters })),
+  ]
+  const allRuntimeTools = [
+    ...teamTools,
+    { name: 'computer_handoff', description: 'Hand desktop app control to user', parameters: { type: 'object', properties: { reason: { type: 'string' } } } },
+    { name: 'cua_driver_native__list_windows', description: 'List desktop windows', parameters: { type: 'object', properties: {} } },
+    { name: 'cua_driver_native__launch_app', description: 'Launch desktop app', parameters: { type: 'object', properties: { app: { type: 'string' } } } },
+    { name: 'mcp__playwright__browser_navigate', description: 'Headless Edge navigate', parameters: { type: 'object', properties: { url: { type: 'string' } } } },
+  ]
+  const bots = {
+    chief: { id: 'chief', name: 'Chief', sessionId: 'sess-chief', permission: 'danger-full-access', computer: { level: 'background' } },
+    agy0: { id: 'agy0', name: 'AGY0', sessionId: 'sess-agy0', permission: 'danger-full-access', computer: { level: 'off' } },
+    opsbot5: { id: 'opsbot5', name: 'OpsBot5', sessionId: 'sess-opsbot5', permission: 'danger-full-access', computer: { level: 'background' } },
+    opsbot4: { id: 'opsbot4', name: 'OpsBot4', sessionId: 'sess-opsbot4', permission: 'danger-full-access', computer: { level: 'background' } },
+    gpt0: { id: 'gpt0', name: 'GPT0', sessionId: 'sess-gpt0', permission: 'danger-full-access', computer: { level: 'background' } },
+    isolatedbot6: { id: 'isolatedbot6', name: 'IsolatedBot6', sessionId: 'sess-isolatedbot6', permission: 'read-only', computer: { level: 'off' } },
+  }
+  const sidToBot = Object.fromEntries(Object.values(bots).map(b => [b.sessionId, b.id]))
+  const llmStub = {
+    registerAdapter: (_routes, adp) => {
+      capturedAdapterOptions = adp
+      return Object.assign(() => {}, { replace: () => {} })
+    },
+  }
+  const fakeRt = {
+    home: mkdtempSync(join(tmpdir(), 'dsb-v1822-')),
+    ctx: {
+      effect: () => {},
+      on: () => () => {},
+      llm: llmStub,
+      get: name => (name === 'llm' ? llmStub : undefined),
+    },
+    state: {
+      bots,
+      rooms: {},
+      mainBotIds: ['chief'],
+      connectors: { mail: { accounts: { m1: {} } } },
+      localAgents: {
+        custom: [
+          { id: 'minimax1', name: 'MiniMax Code', command: 'node', args: [] },
+          { id: 'zcode1', name: 'ZCode', command: 'node', args: [] },
+        ],
+        sessions: {},
+      },
+    },
+    teamTools,
+    groupOwners: new Map(),
+    taskOwners: new Map(),
+    selfOf: sid => sidToBot[sid],
+    botOf: id => bots[id],
+    roomOf: () => undefined,
+    isMain: id => id === 'chief',
+    isBotSession: sid => Boolean(sidToBot[sid]),
+    computerEnabled: () => true,
+    computerStatus: () => ({ state: 'ready' }),
+    computerLevelOf: bot => bot?.computer?.level ?? 'off',
+    connectorOffFor: botId => (botId === 'isolatedbot6' ? ['mcp__playwright__'] : []),
+    connectorsInternals: {
+      mounts: new Map([['playwright', { fiber: {} }]]),
+      statuses: new Map(),
+    },
+    permissionCatalog: () => ({ defaultPreset: 'workspace-write' }),
+    save: async () => {},
+    load: async () => {},
+    warn: () => {},
+  }
+  installLocalAgents(fakeRt)
+  const toolsFor = capturedAdapterOptions?.deps?.toolsFor ?? capturedAdapterOptions?.toolsFor
+  assert.ok(toolsFor, 'LocalAgentAdapter toolsFor must be registered')
+
+  // Verify Chief (Antigravity + computer.level=background, computerLevel=undefined!) receives all 12 browser_* + read_browser + computer_handoff + CUA tools!
+  const chiefTools = toolsFor({ sessionId: 'sess-chief', provider: 'local-antigravity', tools: allRuntimeTools })
+  const chiefNames = new Set(chiefTools.map(t => t.name))
+  for (const req of ['message_bot', 'post_to_group', 'report_to_user', 'read_browser', 'browser_open', 'browser_snapshot', 'browser_click', 'browser_type', 'browser_handoff', 'browser_resume', 'computer_handoff', 'cua_driver_native__list_windows', 'cua_driver_native__launch_app']) {
+    assert.equal(chiefNames.has(req), true, `Chief (Antigravity) must receive ${req}`)
+  }
+  const chiefCompacted = compactToolsForAntigravity(chiefTools.map(t => ({
+    name: t.name,
+    description: t.description ?? '',
+    inputSchema: flattenSchema(t.parameters ?? { type: 'object', properties: {} }),
+  })))
+  const chiefBytes = Buffer.byteLength(JSON.stringify(chiefCompacted), 'utf8')
+  assert.ok(chiefBytes <= 19_000, `Chief compacted tools (${chiefBytes} B) must stay within 19,000 B guard`)
+  assert.equal(chiefCompacted.some(t => t.name === 'browser_handoff'), true)
+  assert.equal(chiefCompacted.some(t => t.name === 'computer_handoff'), true)
+
+  // Verify AGY0 (Antigravity + computer.level=off) receives all 12 browser_* + headless mcp__playwright__* and NO CUA tools
+  const agy0Names = new Set(toolsFor({ sessionId: 'sess-agy0', provider: 'local-antigravity', tools: allRuntimeTools }).map(t => t.name))
+  assert.equal(agy0Names.has('browser_open'), true)
+  assert.equal(agy0Names.has('browser_handoff'), true)
+  assert.equal(agy0Names.has('mcp__playwright__browser_navigate'), true)
+  assert.equal(agy0Names.has('computer_handoff'), false)
+  assert.equal(agy0Names.has('cua_driver_native__launch_app'), false)
+
+  // Verify MiniMax (OpsBot5), ZCode (OpsBot4), Codex (GPT0), Cursor, OpenCode all receive browser_open + browser_handoff + computer_handoff + CUA + mcp__playwright__*
+  for (const [sid, route] of [
+    ['sess-opsbot5', 'local-acp-agent-minimax1'],
+    ['sess-opsbot4', 'local-acp-agent-zcode1'],
+    ['sess-gpt0', 'local-codex-cli'],
+    ['sess-gpt0', 'local-cursor-cli'],
+    ['sess-gpt0', 'local-opencode'],
+  ]) {
+    const tset = new Set(toolsFor({ sessionId: sid, provider: route, tools: allRuntimeTools }).map(t => t.name))
+    for (const req of ['browser_open', 'browser_handoff', 'browser_resume', 'computer_handoff', 'cua_driver_native__launch_app', 'mcp__playwright__browser_navigate']) {
+      assert.equal(tset.has(req), true, `Route ${route} (${sid}) must receive ${req}`)
+    }
+  }
+
+  // Verify IsolatedBot6 (read-only external seat) receives ZERO browser_*, ZERO read_browser, ZERO computer_handoff, ZERO CUA, ZERO playwright!
+  const isolatedbot6Names = new Set(toolsFor({ sessionId: 'sess-isolatedbot6', provider: 'local-codex-cli', tools: allRuntimeTools }).map(t => t.name))
+  for (const forbidden of ['read_browser', 'browser_open', 'browser_snapshot', 'browser_handoff', 'computer_handoff', 'cua_driver_native__list_windows', 'mcp__playwright__browser_navigate']) {
+    assert.equal(isolatedbot6Names.has(forbidden), false, `IsolatedBot6 (read-only isolated external seat) must NEVER receive ${forbidden}`)
+  }
+})
+
+test('v18.22 Gate #9: Zero-window synchronous pre-load route registration eliminates NO_ADAPTER on boot/hot-reload across all Harnesses, and turn-yielding preserves nativeReceiptOrigin durable routing under steer/cut & hot-reload', async () => {
+  const { writeFileSync } = await import('node:fs')
+  const { install: installLocalAgents } = await import('../src/host/local-agents/index.js')
+  const { install: installTurns } = await import('../src/host/turns.js')
+
+  // 9a. Simulate cold boot / Cordis hot-reload BEFORE async rt.load() resolves (state.bots={} and state.localAgents=undefined in memory, while state.json exists on disk)
+  const homeDir = mkdtempSync(join(tmpdir(), 'dsb-v1822-boot-'))
+  writeFileSync(join(homeDir, 'state.json'), JSON.stringify({
+    bots: {
+      m1: { id: 'm1', name: 'OpsBot1', model: 'local-acp-agent-minimax1/m:minimax:MiniMax-M4:v:thinking' },
+      m4: { id: 'm4', name: 'OpsBot4', model: 'local-acp-agent-zcode1/builtin:bigmodel-coding-plan\\GLM-5.4' },
+      g0: { id: 'g0', name: 'GPT0', model: 'local-codex-cli/gpt-6.1-terra' },
+      c0: { id: 'c0', name: 'Chief', model: 'local-antigravity/gemini-4-neon' },
+    },
+    localAgents: {
+      custom: [
+        { id: 'agent-minimax1', name: 'MiniMax Code', command: 'node', args: [] },
+        { id: 'agent-zcode1', name: 'ZCode', command: 'node', args: [] },
+      ],
+      sessions: {},
+    },
+  }), 'utf8')
+
+  let syncRegisteredRoutes = []
+  let registeredAdapter
+  let resolveLoad
+  const loadPromise = new Promise((r) => { resolveLoad = r })
+  const llmService = {
+    registerAdapter: (routes, adp) => {
+      syncRegisteredRoutes = [...routes]
+      registeredAdapter = adp
+      return Object.assign(() => {}, { replace: next => { syncRegisteredRoutes = [...next] } })
+    },
+  }
+  const bootRt = {
+    home: homeDir,
+    ctx: {
+      effect: () => {},
+      on: () => () => {},
+      llm: llmService,
+      get: name => (name === 'llm' ? llmService : undefined),
+    },
+    state: {}, // Empty pre-load state!
+    teamTools: [],
+    groupOwners: new Map(),
+    taskOwners: new Map(),
+    selfOf: () => undefined,
+    botOf: () => undefined,
+    load: () => loadPromise,
+    save: async () => {},
+    warn: () => {},
+  }
+  installLocalAgents(bootRt)
+  // IMMEDIATELY (t = 0.000 ms, before loadPromise resolves!), all custom & used routes MUST already be registered!
+  for (const expectedRoute of ['local-acp-agent-minimax1', 'local-acp-agent-zcode1', 'local-codex-cli', 'local-antigravity']) {
+    assert.equal(syncRegisteredRoutes.includes(expectedRoute), true, `Route ${expectedRoute} must be registered synchronously at t=0ms before rt.load() resolves`)
+  }
+  assert.equal(registeredAdapter.providerInfo('local-acp-agent-minimax1').name, 'MiniMax Code')
+  resolveLoad()
+
+  // 9b. Verify turns.js agent/turn-yielding ALWAYS returns { protocol: 1, routing } when nativeReceiptOrigin is present, even if entry.cut !== undefined, entry.switched === true, or live map lost entry during hot-reload!
+  const listeners = new Map()
+  const liveMap = new Map()
+  const turnsRt = {
+    home: homeDir,
+    ctx: {
+      effect: () => {},
+      on: (evt, fn) => { listeners.set(evt, fn); return () => {} },
+      get: () => undefined,
+    },
+    state: { bots: { m1: { id: 'm1', name: 'OpsBot1', sessionId: 'sess-m1' } }, rooms: {}, works: {}, questions: {}, views: {} },
+    live: liveMap,
+    chatOwners: new Map([['sess-m1', 'm1']]),
+    groupOwners: new Map(),
+    taskOwners: new Map(),
+    pastOwners: new Map(),
+    isBotSession: sid => sid === 'sess-m1',
+    roomOf: () => undefined,
+    agentOf: () => undefined,
+    selfOf: sid => (sid === 'sess-m1' ? 'm1' : undefined),
+    botOf: id => (id === 'm1' ? { id: 'm1', name: 'OpsBot1', sessionId: 'sess-m1' } : undefined),
+    nativeQueueContext: (id, _prov, lane) => `${id}:queue:${lane}`,
+    save: async () => {},
+    load: async () => {},
+    warn: () => {},
+  }
+  installTurns(turnsRt)
+  const onYielding = listeners.get('agent/turn-yielding')
+  assert.ok(onYielding, 'agent/turn-yielding listener must be registered')
+
+  // Case 1: Mid-turn steer/cut set entry.cut = 'steer' AND entry.switched = true -> ordinary yield returns undefined, BUT nativeReceiptOrigin MUST still return { protocol: 1, routing }!
+  liveMap.set('sess-m1', { turn: 515, originTurn: 515, cut: 'ds-bot/steer', switched: true, toolCount: 4 })
+  const normalYield = onYielding({ agent: { session: { id: 'sess-m1' } }, turn: 515, step: 1, lane: 'public' }, () => undefined)
+  assert.equal(normalYield, undefined, 'Ordinary step yield must still decline when entry.cut is set')
+  const receiptYieldOnCut = onYielding({ agent: { session: { id: 'sess-m1' }, model: { current: () => ({ provider: 'local-acp-agent-minimax1' }) } }, turn: 515, step: 1, lane: 'public', nativeReceiptOrigin: 515 }, () => undefined)
+  assert.equal(receiptYieldOnCut?.protocol, 1, 'nativeReceiptOrigin must succeed even when entry.cut/switched is set')
+  assert.equal(receiptYieldOnCut?.routing?.originTurn, 515)
+
+  // Case 2: Hot-reload cleared liveMap ('sess-m1' missing from liveMap) -> nativeReceiptOrigin===turn on valid Bot session still synthesizes { protocol: 1, routing }!
+  liveMap.clear()
+  const receiptYieldAfterReload = onYielding({ agent: { session: { id: 'sess-m1' }, model: { current: () => ({ provider: 'local-acp-agent-minimax1' }) } }, turn: 515, step: 1, lane: 'public', nativeReceiptOrigin: 515 }, () => undefined)
+  assert.equal(receiptYieldAfterReload?.protocol, 1, 'nativeReceiptOrigin must succeed even if liveMap entry was lost across hot-reload')
+  assert.equal(receiptYieldAfterReload?.routing?.originTurn, 515)
 })
