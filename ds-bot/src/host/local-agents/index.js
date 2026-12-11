@@ -101,7 +101,7 @@ export function pruneDeliveredQueueSessions(sessions, { now = Date.now(), isActi
   let removed = 0
   for (const [key, rec] of Object.entries(sessions)) {
     if (!key.includes(':queue:')) continue
-    if (key.includes(':queue:peer-receipts-') || key.includes(':queue:peer-requests-')) continue
+    if (key.includes(':queue:peer-receipts-') || key.includes(':queue:peer-requests-') || key.includes(':queue:unified-brain-')) continue
     if (isActiveKey?.(key)) continue
     if (!rec || typeof rec !== 'object') continue
     if (rec.startUncertain === true) continue

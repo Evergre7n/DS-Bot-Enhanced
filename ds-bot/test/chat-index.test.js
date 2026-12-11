@@ -42,7 +42,7 @@ test('v3 marks and content are rebuilt from logs on the first read', async t => 
   assert.equal(latest.length, 12)
   assert.equal(latest[0], '[#0 · 0] User: message 会议 0')
   const db = new DatabaseSync(path)
-  try { assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7) } finally { db.close() }
+  try { assert.equal(db.prepare('PRAGMA user_version').get().user_version, 8) } finally { db.close() }
 })
 
 test('FTS and indexed history agree, including subsequent catch-up and empty reads', async t => {

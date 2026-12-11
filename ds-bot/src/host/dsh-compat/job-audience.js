@@ -2,6 +2,7 @@
 // 后台任务的受众证明只由本会话的真实工具、注册、终态和通知账生成。
 export const JOB_NOTICE_RECORD = 'plugin:ds-bot/job-notice';
 const SCHEDULE_REPORT_IDS_KEY = Symbol.for('dsbot.cross-audience-schedule-report-ids');
+const UNIFY_SCHEDULE_SESSION_KEY = Symbol.for('dsbot.can-unify-schedule-session');
 const SCHEDULE_REPORT_IDS_MAX = 4096;
 export function crossAudienceScheduleReportIds() {
  let set = globalThis[SCHEDULE_REPORT_IDS_KEY];
@@ -248,13 +249,21 @@ export class InferenceAudience {
       if (scope?.version === 2 && scope.sessionId === this.session.id) return typeof scope.owner === 'string' ? scope.owner : 'unattributed-handoff:' + message.id
       return 'legacy-handoff:' + message.id
     }
-    if (source.kind === 'schedule') return scheduleAudienceOf(message)
+    if (source.kind === 'schedule') {
+      if (source.unifiedBrain === true) return 'human'
+      const canUnifySchedule = globalThis[UNIFY_SCHEDULE_SESSION_KEY]
+      if (typeof canUnifySchedule === 'function' && canUnifySchedule(this.session?.id) === true) return 'human'
+      return scheduleAudienceOf(message)
+    }
     if (source.kind === 'user' || source.kind === 'user-question-reply') return 'human'
     if (source.kind !== 'bot') return
     if (source.audience === 'user') return 'human'
+    // v18.43：非隔离内部 Bot 经宿主隔离闸签发 unifiedBrain: true 的同事往来/回执/内部群回合全部并入唯一 human 主大脑；
+    // UI 气泡隐藏与调度抢占仍由 sourceRoute / routeLane / jobVisibility 独立控制，隔离席位（IsolatedBot6/private/外群）不带该标记保持严格隔离。
+    if (source.unifiedBrain === true) return 'human'
     const lane = this.routeLane(message)
     if (lane !== 'public') return lane
-    if (source.roomId) return source.unifiedBrain === true ? 'human' : 'room:' + source.roomId
+    if (source.roomId) return 'room:' + source.roomId
     if (source.senderRoomId) return 'room-request:' + (source.exchangeId ?? message.id)
     return source.role === 'kickoff' ? 'human' : 'relay:' + (source.exchangeId ?? message.id)
   }

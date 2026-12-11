@@ -14,14 +14,14 @@ import { ANCHOR_LINE_MAX, HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, H
 import { excerpt } from './text.js'
 import { historyPolicy, ownChatHistoryEntry, recordHistoryOwner, resolveHistoryOwner } from './parts.js'
 
-const INDEX_VERSION = 7
+const INDEX_VERSION = 8
 const AROUND_LINES = 6
 const SEARCH_TERMS_MAX = 6
 const ANY_TERM_HITS = 50
 const INDEX_TIMEOUT_MS = 120_000
 // A part still gets a few events (a title, a late reply) just after it ends.
 const SEAL_AFTER_MS = 60_000
-const INDEXED_TOOL_CALLS = new Set(['report_to_user', 'ask_user', 'show_view'])
+const INDEXED_TOOL_CALLS = new Set(['report_to_user', 'ask_user', 'show_view', 'message_bot', 'post_to_group'])
 
 // Retains only events and fields that chat-index catchUp inspects, discarding bulky
 // tool outputs, checkpoints, reasoning blocks, and raw streams during backward paging.
@@ -443,13 +443,16 @@ export function install(rt) {
   }
 
   // 团队巡检使用相同的原生历史投影，逐段补齐后只返回所需的最近消息。
+  // v18.43：未显式指定 part/seq 时按最新分段在前（降序）返回，防止旧月份 part 占满 max_chars 截断今日记录。
   async function readBotChat(botId, { askingId, last = 2, chars = 900, query = '', part: partNumber, seq, fullTerms = [], ownChat = false } = {}) {
     const { index, parts, failures, hidden } = await indexedParts(botId, askingId)
     const terms = [...new Set(query.toLowerCase().split(/\s+/).filter(Boolean))].slice(0, SEARCH_TERMS_MAX)
+    const selectedParts = parts.filter(item => partNumber === undefined || item.number === partNumber)
+    const orderedParts = partNumber === undefined && seq === undefined ? [...selectedParts].reverse() : selectedParts
     if (index === null) {
       const result = { readAt: Date.now(), failures, parts: [] }
       const signal = AbortSignal.timeout(INDEX_TIMEOUT_MS)
-      for (const part of parts.filter(item => partNumber === undefined || item.number === partNumber)) {
+      for (const part of orderedParts) {
         const rows = []
         let through = null
         try {
@@ -475,7 +478,7 @@ export function install(rt) {
     return {
       readAt: Date.now(),
       failures,
-      parts: parts.filter(part => partNumber === undefined || part.number === partNumber).map(part => {
+      parts: orderedParts.map(part => {
         const below = hidden?.session === part.sessionId ? hidden.from : Number.MAX_SAFE_INTEGER
         const search = terms.length ? termQuery(terms, [part.sessionId], last, hidden, true, ownChat) : undefined
         const view = ownChat ? index.own : index

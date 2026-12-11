@@ -870,6 +870,28 @@ export function install(rt) {
     }
     return true
   }
+  // v18.43：单 Bot 内部同事往来与定时任务合一隔离闸（严格排除 IsolatedBot6 与 isPrivate 席位）。
+  // 同事往来要求收件席位与发件席位（如有）均非隔离/私密席位；定时任务要求所属席位非隔离/私密席位。
+  const canUnifyPeerBrain = (recipient, sender) => {
+    if (!recipient || isIsolatedForUnify(recipient)) return false
+    if (sender !== undefined && sender !== null && isIsolatedForUnify(sender)) return false
+    return true
+  }
+  const canUnifyScheduleBrain = (bot) => Boolean(bot && !isIsolatedForUnify(bot))
+  const UNIFY_SCHEDULE_SESSION_KEY = Symbol.for('dsbot.can-unify-schedule-session')
+  const scheduleUnifyProbe = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    if (groupOwners.has(sessionId) || taskOwners.has(sessionId)) return false
+    const botId = chatOwners.get(sessionId)
+    if (botId === undefined) return false
+    return canUnifyScheduleBrain(botOf(botId))
+  }
+  globalThis[UNIFY_SCHEDULE_SESSION_KEY] = scheduleUnifyProbe
+  ctx.effect?.(() => () => {
+    if (globalThis[UNIFY_SCHEDULE_SESSION_KEY] === scheduleUnifyProbe) {
+      delete globalThis[UNIFY_SCHEDULE_SESSION_KEY]
+    }
+  }, 'ds-bot: schedule unified-brain probe')
   const activeRoomOf = (sessionId, info) => {
     if (sessionId === undefined) return undefined
     const staticOwner = groupOwners.get(sessionId)
@@ -960,7 +982,7 @@ export function install(rt) {
     state, load, save, refresh, readOnly, hasLoaded, retireParts, isRetiring, syncReadOnly, own, onSaved, closeCard,
     botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession,
     chatOwners, taskOwners, groupOwners, roomOwners, pastOwners, isLegacyGroupContext, markScopedGroupContext,
-    canUnifyGroupSession, activeRoomOf, archiveUnifiedGroupSession,
+    canUnifyGroupSession, canUnifyPeerBrain, canUnifyScheduleBrain, isIsolatedForUnify, activeRoomOf, archiveUnifiedGroupSession,
     groupSessionsOf, dropGroupSession, retireGroupSession, findBot, findRooms, isAdminOf,
   })
 }

@@ -1,3 +1,4 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createHash } from 'node:crypto'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 
@@ -34,7 +35,7 @@ export function nativeCancellationCandidate(session, message, live, activeOrigin
     || activeOrigin === s.originTurn || s.routing?.originTurn !== s.originTurn || !privateRequest(info)
     || s.lane !== 'exchange:' + info.exchangeId || s.routing?.joined?.length || s.routing?.later?.length
     || live?.sessionId !== session.id || live.contextKey !== s.routing.nativeContext || live.schedulerLane !== s.lane
-    || live.schedulerAudience !== s.lane || !live.cliSessionId || owner?.version !== 1 || owner.sessionId !== session.id
+    || (live.schedulerAudience !== s.lane && live.schedulerAudience !== 'human') || !live.cliSessionId || owner?.version !== 1 || owner.sessionId !== session.id
     || owner.contextKey !== live.contextKey || owner.inputTurnId !== live.inputTurnId || !owner.originalInputId) return
   const turns = new Set([s.originTurn]); let turn, original, insertion
   for (const event of session.snapshotEvents()) {

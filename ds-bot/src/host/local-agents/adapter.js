@@ -543,7 +543,14 @@ export class LocalAgentAdapter extends LlmAdapter {
       ...(live.openCodeRecoveryDispatch ? { openCodeRecoveryDispatch: live.openCodeRecoveryDispatch } : {}),
       ...(live.dshRecoveryDispatch ? { dshRecoveryDispatch: live.dshRecoveryDispatch } : {}),
       ...(live.pooledPeerReceipts === true ? { pooledPeerReceipts: true } : {}),
+      ...(live.unifiedBrain === true ? { unifiedBrain: true } : {}),
+      ...(live.preemptedContinuations && Object.keys(live.preemptedContinuations).length > 0
+        ? { preemptedContinuations: structuredClone(live.preemptedContinuations) }
+        : {}),
       ...extra,
+    }
+    if (!live.preemptedContinuations || Object.keys(live.preemptedContinuations).length === 0) {
+      delete out.preemptedContinuations
     }
     if (live.defaultEffort !== undefined) out.defaultEffort = live.defaultEffort
     else delete out.defaultEffort
@@ -725,19 +732,22 @@ export class LocalAgentAdapter extends LlmAdapter {
       const checkpoint = record.nativeCheckpoint
       const receipt = checkpoint?.receipt
       const proof = checkpoint?.hostReceipt
+      const isUnifiedReceiptLane = receipt?.lane === 'public'
+        || record.unifiedBrain === true
+        || (typeof receipt?.lane === 'string' && (receipt.lane.startsWith('exchange:') || receipt.lane.startsWith('work:') || receipt.lane.startsWith('relay:')))
       if (checkpoint?.state !== 'delivered' || receipt?.sessionId !== sessionId || receipt.contextKey !== key
-          || receipt.lane !== 'public' || proof?.durable !== true || proof.receiptId !== receipt.id
+          || !isUnifiedReceiptLane || proof?.durable !== true || proof.receiptId !== receipt.id
           || !Number.isSafeInteger(proof.seq)) continue
       const owner = checkpoint.nativePermissionResult
       const ownerBound = owner?.version === 1 && owner.sessionId === sessionId && owner.contextKey === key
         && owner.inputTurnId === checkpoint.inputTurnId
       if (record.handedId !== receipt.handedId && !(ownerBound && record.handedId === owner.originalInputId)) continue
       const humanInputId = checkpoint.humanInputId ?? (ownerBound ? owner.originalInputId : undefined)
-      const human = allowResumeFallback || checkpoint.humanInputId === receipt.handedId || messages.some(message =>
+      const human = allowResumeFallback || record.unifiedBrain === true || checkpoint.humanInputId === receipt.handedId || messages.some(message =>
         (message.id === receipt.handedId || typeof humanInputId === 'string' && message.id === humanInputId)
           && message.role === 'user' && (
-            ['user', 'user-question-reply'].includes(message.source?.kind)
-            || (message.source?.kind === 'bot' && message.source.role === 'room' && message.source.unifiedBrain === true)
+            ['user', 'user-question-reply', 'schedule'].includes(message.source?.kind)
+            || (message.source?.kind === 'bot' && message.source.unifiedBrain === true)
           ))
       if (human && (!latest || proof.seq > latest.seq)) latest = { key, seq: proof.seq, record }
     }
@@ -1009,7 +1019,8 @@ export class LocalAgentAdapter extends LlmAdapter {
             value.events.length = 0
             value.drainingCancelled = false
           }
-          return value.sessionId === sessionId && value.schedulerAudience === audience && value.schedulerLane === (options.schedulerLane ?? 'public')
+          const laneMatch = audience === 'human' ? true : value.schedulerLane === (options.schedulerLane ?? 'public')
+          return value.sessionId === sessionId && value.schedulerAudience === audience && laneMatch
             && value.route === options.provider && !value.dead && (value.state === 'idle' || value.state === 'stopping')
             && !value.parked && !value.dshFailedPublic
             && value.pending.size === 0 && value.queue.length === 0
@@ -1023,13 +1034,18 @@ export class LocalAgentAdapter extends LlmAdapter {
         const isUnifiedRoomTurn = admitted?.source?.kind === 'bot'
           && admitted.source.role === 'room'
           && admitted.source.unifiedBrain === true
+        const isUnifiedPeerOrScheduleTurn = audience === 'human' && (
+          (admitted?.source?.kind === 'bot' && admitted.source.unifiedBrain === true)
+          || admitted?.source?.kind === 'schedule'
+        )
         const publicHuman = !aside && !isolateForApproval && audience === 'human' && (options.schedulerLane ?? 'public') === 'public'
           && (['user', 'user-question-reply'].includes(admitted?.source?.kind) || isHumanResume)
-        // v18.33：跨 7 种本地 CLI/ACP Harness（Antigravity/Codex/ZCode/MiniMax/Cursor/OpenCode/DSH）物理单大脑复用：
-        // 内部群 unifiedBrain 回合直接接续该主 Session 唯一的 human 主上下文，零新建第二 CLI 线程、零二次过门闩。
-        const publicHumanOrUnified = publicHuman || (!aside && !isolateForApproval && audience === 'human' && (options.schedulerLane ?? 'public') === 'public' && isUnifiedRoomTurn)
-        const completedKey = publicHumanOrUnified ? this.completedHumanContext(sessionId, options.provider, options.messages ?? [], { allowResumeFallback: isHumanResume || isUnifiedRoomTurn }) : undefined
-        const humanKey = publicHuman ? await this.openCodeHumanContext(sessionId, options, admitted, completedKey) : (isUnifiedRoomTurn ? completedKey : undefined)
+        // v18.43：跨 7 种本地 CLI/ACP Harness（Antigravity/Codex/ZCode/MiniMax/Cursor/OpenCode/DSH）全通道物理单大脑复用：
+        // 内部群、同事请求/回执与定时任务（unifiedBrain）全部接续该主 Session 唯一的 human 主上下文，
+        // 零新建 peer-requests/peer-receipts 裂解脑、零左右脑互搏失忆、零二次过门闩。
+        const publicHumanOrUnified = publicHuman || (!aside && !isolateForApproval && audience === 'human' && (isUnifiedRoomTurn || isUnifiedPeerOrScheduleTurn))
+        const completedKey = publicHumanOrUnified ? this.completedHumanContext(sessionId, options.provider, options.messages ?? [], { allowResumeFallback: isHumanResume || isUnifiedRoomTurn || isUnifiedPeerOrScheduleTurn }) : undefined
+        const humanKey = publicHuman ? await this.openCodeHumanContext(sessionId, options, admitted, completedKey) : (publicHumanOrUnified ? completedKey : undefined)
         const dshRecovery = publicHuman && options.provider?.startsWith('local-acp-')
           ? await this.managedDshRecovery(sessionId, options, admitted, completedKey)
           : undefined
@@ -1037,7 +1053,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         const persistedKey = !aside && !isolateForApproval && scoped && !dshRecovery && !humanKey && !reusable && options.provider !== 'local-opencode'
           ? this.resumableAudienceContext(sessionId, options.provider, audience)
           : undefined
-        contextKey = dshRecovery?.key ?? humanKey ?? reusable?.contextKey ?? persistedKey ?? (scoped
+        const defaultUnifiedKey = publicHumanOrUnified && scoped && options.provider !== 'local-opencode'
+          ? `${sessionId}:queue:unified-brain-${providerPoolHash}`
+          : undefined
+        contextKey = dshRecovery?.key ?? humanKey ?? reusable?.contextKey ?? persistedKey ?? defaultUnifiedKey ?? (scoped
           ? `${sessionId}:queue:${createHash('sha256').update(affinity).digest('hex').slice(0, 24)}` : sessionId)
       }
       this.inputContexts.set(affinity, contextKey)
@@ -1130,11 +1149,22 @@ export class LocalAgentAdapter extends LlmAdapter {
         && live.pending.size === 0
         && Number.isInteger(live.context?.used)
         && live.context.used >= Math.max(Math.floor((live.context?.size || DEFAULT_CONTEXT_WINDOW) * 0.85), 160_000)
+      const currentTurnIsHuman = ['user', 'user-question-reply'].includes(admitted?.source?.kind)
+        || (admitted?.source?.kind === 'bot' && admitted.source.role === 'resume' && admitted.source.resumed === true && admitted.source.audience === 'user')
+      const currentTurnIsUnified = audience === 'human' && (
+        admitted?.source?.unifiedBrain === true
+        || (options.schedulerLane ?? 'public') !== 'public'
+        || admitted?.source?.kind === 'schedule'
+      )
       if (live.model === options.model && !catalogChanged && !presetChanged && !agyAccountChanged && !pooledOverBudget) {
         if (pooledReuse && live.state === 'idle') {
           live.schedulerAudience = audience
           live.schedulerLane = options.schedulerLane ?? 'public'
           live.pooledPeerReceipts = true
+        } else if (audience === 'human' && live.schedulerAudience === 'human' && live.state === 'idle') {
+          live.schedulerLane = options.schedulerLane ?? 'public'
+          if (currentTurnIsUnified) live.unifiedBrain = true
+          live.activeTurnIsHuman = currentTurnIsHuman
         }
         return live
       }
@@ -1201,10 +1231,20 @@ export class LocalAgentAdapter extends LlmAdapter {
     // 保留最近 24 条（48KB）上下文历史注入新引擎首轮，绝不拆段归档。
     const hasPriorSessionHistory = (options.messages ?? []).filter(message => message.role === 'user' || message.role === 'assistant').length > 1
     const engineBridged = effectiveCliSessionId === undefined && (routeSwitched || frozenSmallerWindow || (hasPriorSessionHistory && !aside && (audience === 'human' || audience === 'public')))
+    const initialTurnIsHuman = ['user', 'user-question-reply'].includes(admitted?.source?.kind)
+      || (admitted?.source?.kind === 'bot' && admitted.source.role === 'resume' && admitted.source.resumed === true && admitted.source.audience === 'user')
+    const initialUnifiedBrain = effectiveRecord?.unifiedBrain === true || (audience === 'human' && (
+      admitted?.source?.unifiedBrain === true
+      || (options.schedulerLane ?? 'public') !== 'public'
+      || admitted?.source?.kind === 'schedule'
+    ))
     live = {
       sessionId, contextKey, route, spec, engine, dead: false,
       schedulerAudience: audience,
       pooledPeerReceipts: pooledReuse,
+      unifiedBrain: initialUnifiedBrain,
+      activeTurnIsHuman: initialTurnIsHuman,
+      preemptedContinuations: effectiveRecord?.preemptedContinuations ? structuredClone(effectiveRecord.preemptedContinuations) : {},
       engineBridged,
       approvalIsolation: options.approvalIsolation,
       dshIndependent,
@@ -1533,10 +1573,51 @@ export class LocalAgentAdapter extends LlmAdapter {
       yield { type: 'finish', reason: { kind: 'stop' } }
       return
     }
+    const findPreemptedContinuation = (targetLive, targetRecord, ctrl) => {
+      if (!ctrl?.source || ctrl.source.kind !== 'dsbot-continuation') return undefined
+      const maps = [targetLive?.preemptedContinuations, targetRecord?.preemptedContinuations].filter(Boolean)
+      const originKey = Number.isSafeInteger(ctrl.source.originTurn) ? String(ctrl.source.originTurn) : undefined
+      const laneKey = typeof ctrl.source.lane === 'string' && ctrl.source.lane !== '' ? `lane:${ctrl.source.lane}` : undefined
+      for (const map of maps) {
+        if (originKey !== undefined && map[originKey]?.state === 'preempted-idle') {
+          return { key: originKey, checkpoint: map[originKey] }
+        }
+      }
+      for (const map of maps) {
+        if (laneKey !== undefined && map[laneKey]?.state === 'preempted-idle') {
+          return { key: laneKey, checkpoint: map[laneKey] }
+        }
+      }
+      return undefined
+    }
+    const clearPreemptedContinuation = (targetLive, matched) => {
+      if (!matched) return
+      const ctxKey = targetLive.contextKey ?? sessionId
+      if (targetLive.preemptedContinuations) {
+        delete targetLive.preemptedContinuations[matched.key]
+        if (matched.checkpoint?.lane) delete targetLive.preemptedContinuations[`lane:${matched.checkpoint.lane}`]
+        if (Number.isSafeInteger(matched.checkpoint?.originTurn)) delete targetLive.preemptedContinuations[String(matched.checkpoint.originTurn)]
+      }
+      const curRec = this.deps.record(ctxKey)
+      if (curRec?.preemptedContinuations) {
+        const nextMap = { ...curRec.preemptedContinuations }
+        delete nextMap[matched.key]
+        if (matched.checkpoint?.lane) delete nextMap[`lane:${matched.checkpoint.lane}`]
+        if (Number.isSafeInteger(matched.checkpoint?.originTurn)) delete nextMap[String(matched.checkpoint.originTurn)]
+        const updated = { ...curRec }
+        if (Object.keys(nextMap).length > 0) updated.preemptedContinuations = nextMap
+        else delete updated.preemptedContinuations
+        this.deps.saveRecord(ctxKey, updated)
+      }
+    }
     let preemptedColdResume = false
+    let matchedPreemptedContinuation
     if (schedulerResume && live.engineSession === undefined) {
       const record = this.deps.record(live.contextKey ?? sessionId)
       const checkpoint = record?.nativeCheckpoint
+      matchedPreemptedContinuation = findPreemptedContinuation(live, record, control)
+      const effectivePreempt = matchedPreemptedContinuation?.checkpoint
+        ?? (checkpoint?.version === 2 && checkpoint.state === 'preempted-idle' ? checkpoint : undefined)
       if (checkpoint?.version === 2 && checkpoint.state === 'completed' && Array.isArray(checkpoint.events) && checkpoint.events.some(event => event.type === 'done' && !['aborted', 'cancelled'].includes(event.reason)) && (options.messages ?? []).some(message => message.id === checkpoint.handedId)) {
         live.events = structuredClone(checkpoint.events)
         live.inputTurnId = checkpoint.inputTurnId
@@ -1546,15 +1627,15 @@ export class LocalAgentAdapter extends LlmAdapter {
         yield* this.drain(live, options)
         return
       }
-      if (checkpoint?.version === 2 && checkpoint.state === 'preempted-idle'
+      if (effectivePreempt?.version === 2 && effectivePreempt.state === 'preempted-idle'
         && typeof record?.cliSessionId === 'string' && record.cliSessionId !== ''
-        && record.cliSessionId === checkpoint.cliSessionId
+        && record.cliSessionId === effectivePreempt.cliSessionId
         && record.hostSessionId === String(sessionId) && record.route === live.route) {
         live.cliSessionId = record.cliSessionId
-        live.handed = checkpoint.handedId
-        live.inputTurnId = checkpoint.inputTurnId
-        if (checkpoint.nativePermissionResult) this.restorePermissionResult(live, checkpoint.nativePermissionResult)
-        live.preemptedForHuman = checkpoint
+        live.handed = effectivePreempt.handedId
+        live.inputTurnId = effectivePreempt.inputTurnId
+        if (effectivePreempt.nativePermissionResult) this.restorePermissionResult(live, effectivePreempt.nativePermissionResult)
+        live.preemptedForHuman = effectivePreempt
         preemptedColdResume = true
       } else {
         const recovered = await this.recoverCodexContinuation(live, options, control, checkpoint)
@@ -1631,7 +1712,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const at = live.handed === undefined ? -1 : messages.findIndex(message => message.id === live.handed)
     const pooledWarmReuse = live.pooledPeerReceipts === true && live.cliSessionId !== undefined && !schedulerResume && control !== undefined && businessInput(control)
-    const hasNativeHistory = live.cliSessionId !== undefined && !schedulerResume && (admittedHere?.size > 0 || pooledWarmReuse)
+    const unifiedWarmReuse = live.schedulerAudience === 'human' && live.cliSessionId !== undefined && !schedulerResume && control !== undefined && businessInput(control)
+    const hasNativeHistory = live.cliSessionId !== undefined && !schedulerResume && (admittedHere?.size > 0 || pooledWarmReuse || unifiedWarmReuse)
     const fresh = !hasNativeHistory && (live.handed === undefined || at === -1)
     if (fresh && options[AGY_QUEUE_HISTORY_HELD]) {
       messages = messages.filter(message => message.role === 'system'
@@ -1718,7 +1800,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     const contextText = [...handedOffResults, ...unseenScheduleReports, ...delta.filter(nativeContextMessage)
       .map(message => textOf(message.content))].filter(text => text !== '').join('\n')
 
-    const preemptedCheckpoint = live.preemptedForHuman
+    const hotPreemptMatch = schedulerResume
+      ? (matchedPreemptedContinuation ?? findPreemptedContinuation(live, this.deps.record(live.contextKey ?? sessionId), control))
+      : undefined
+    const preemptedCheckpoint = hotPreemptMatch?.checkpoint
+      ?? live.preemptedForHuman
       ?? (this.deps.record(live.contextKey ?? sessionId)?.nativeCheckpoint?.state === 'preempted-idle'
         ? this.deps.record(live.contextKey ?? sessionId).nativeCheckpoint
         : undefined)
@@ -1744,8 +1830,11 @@ export class LocalAgentAdapter extends LlmAdapter {
         ?? live.nativePermissionResult?.originalInputId
         ?? preemptedCheckpoint.handedId
         ?? live.handed
+      clearPreemptedContinuation(live, hotPreemptMatch)
       live.preemptedForHuman = undefined
       live.parked = false
+      live.schedulerLane = options.schedulerLane ?? preemptedCheckpoint.lane ?? live.schedulerLane ?? 'public'
+      live.activeTurnIsHuman = false
       live.activeSliceStart = Date.now()
       if (resolvedToolMessage !== undefined) live.handed = resolvedToolMessage.id
       await this.sendInput(live, resumeText, options.signal, options.reasoningEffort, originalOwnerId, live.promptHash)
@@ -2699,12 +2788,16 @@ export class LocalAgentAdapter extends LlmAdapter {
     const { receipt, hostReceipt, humanInputId } = record?.nativeCheckpoint ?? {}
     const isZcode = provider === 'ZCode'
     const bound = isZcode ? live?.spec.nativeZcode === true : live?.codexProject !== undefined
+    const compactReceiptLaneOk = receipt?.lane === 'public'
+      || live?.unifiedBrain === true
+      || record?.unifiedBrain === true
+      || (typeof receipt?.lane === 'string' && (receipt.lane.startsWith('exchange:') || receipt.lane.startsWith('work:') || receipt.lane.startsWith('relay:')))
     if (!live || !bound || !live.engineSession || !humanInputId ||
         live.sessionId !== sessionId || live.route !== selected.provider || live.model !== selected.model ||
-        live.schedulerAudience !== 'human' || live.schedulerLane !== 'public' ||
+        live.schedulerAudience !== 'human' ||
         record?.hostSessionId !== sessionId || record.cliSessionId !== live.cliSessionId ||
         record.nativeCheckpoint?.state !== 'delivered' || receipt?.sessionId !== sessionId ||
-        receipt.contextKey !== contextKey || receipt.lane !== 'public' ||
+        receipt.contextKey !== contextKey || !compactReceiptLaneOk ||
         hostReceipt?.receiptId !== receipt.id || hostReceipt.durable !== true ||
         !Number.isSafeInteger(hostReceipt.seq) || record.startUncertain ||
         Object.keys(record.nativeOutbox ?? {}).length !== 0) {
@@ -2793,8 +2886,9 @@ export class LocalAgentAdapter extends LlmAdapter {
   queueContextOf(sessionId, provider, lane) {
     const key = this.activeContext.get(String(sessionId))
     const live = this.live.get(key)
+    const audienceMatchesLane = live.schedulerAudience === lane || (live.schedulerAudience === 'human' && live.schedulerLane === lane)
     if (!live || live.sessionId !== String(sessionId) || (provider !== undefined && live.route !== provider)
-        || (lane !== undefined && (live.schedulerLane !== lane || (lane !== 'public' && live.schedulerAudience !== lane)))) return undefined
+        || (lane !== undefined && (live.schedulerLane !== lane || (lane !== 'public' && !audienceMatchesLane)))) return undefined
     if (key !== undefined) {
       this.queueScoped.add(String(sessionId))
       // Never mark an actively executing mid-prompt native CLI turn as parked; only parkable/settled contexts park.
@@ -3277,7 +3371,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     const rt = this.deps.rt
     if (rt?.groupOwners?.has(sid) || rt?.taskOwners?.has(sid)) return false
     if (rt?.chatOwners && !rt.chatOwners.has(sid)) return false
-    if (live.schedulerAudience === undefined || live.schedulerAudience === 'human') return false
+    const runningHumanTurn = live.activeTurnIsHuman === true
+      || ((live.schedulerAudience === undefined || live.schedulerAudience === 'human')
+        && (live.schedulerLane ?? 'public') === 'public'
+        && live.activeTurnIsHuman !== false)
+    if (runningHumanTurn) return false
     if ((live.contextKey ?? sid) === sid) return false
     const allowMainBot = rt?.mainBotPreemptEnabled?.() === true && live.isMainBotPriorityTurn !== true
     if (typeof this.deps.hasQueuedInput === 'function') {
@@ -3304,7 +3402,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     })
   }
 
-  async preemptNativeTurnForHuman(live) {
+  async preemptNativeTurnForHuman(live, options) {
     const settleReason = 'Background turn paused so the Bot can answer a human message first; resume after the human turn.'
     const flushPending = () => {
       for (const [id, pending] of [...live.pending.entries()]) {
@@ -3357,9 +3455,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.engineSession.turnStatus === 'inProgress') live.engineSession.turnStatus = 'interrupted'
     }
     live.state = 'idle'
-    live.parked = true
+    // 物理单大脑在干净中断后台回合后立即让出主大脑（parked=false），使紧随其后的真人回合无需另起副脑；
+    // 被中断的后台续件按 originTurn/lane 保存在 preemptedContinuations，真人答完后无缝续跑。
+    live.parked = live.schedulerAudience !== 'human'
     live.activeSliceStart = undefined
     const key = live.contextKey ?? live.sessionId
+    const preemptOriginTurn = options?.nativeDelivery?.turn ?? options?.nativeDelivery?.control?.originTurn
+    const preemptLane = options?.schedulerLane ?? live.schedulerLane ?? 'public'
     const checkpoint = {
       version: 2,
       state: 'preempted-idle',
@@ -3369,10 +3471,24 @@ export class LocalAgentAdapter extends LlmAdapter {
       cursorVisibleTurn: live.cursorVisibleTurn,
       nativeProgress: live.nativeProgress === true,
       nativePermissionResult: snapshotNativePermissionResult(live),
+      ...(Number.isSafeInteger(preemptOriginTurn) ? { originTurn: preemptOriginTurn } : {}),
+      lane: preemptLane,
       events: [],
       pendingCalls: [],
       queuedInputs: 0,
       at: Date.now(),
+    }
+    live.preemptedContinuations ??= {}
+    if (Number.isSafeInteger(preemptOriginTurn)) {
+      live.preemptedContinuations[String(preemptOriginTurn)] = checkpoint
+    }
+    live.preemptedContinuations[`lane:${preemptLane}`] = checkpoint
+    const preemptKeys = Object.keys(live.preemptedContinuations)
+    if (preemptKeys.length > 32) {
+      const oldest = preemptKeys
+        .sort((a, b) => (live.preemptedContinuations[a]?.at ?? 0) - (live.preemptedContinuations[b]?.at ?? 0))
+        .slice(0, preemptKeys.length - 32)
+      for (const oldKey of oldest) delete live.preemptedContinuations[oldKey]
     }
     live.preemptedForHuman = checkpoint
     live.checkpointState = 'preempted-idle'
@@ -3383,6 +3499,8 @@ export class LocalAgentAdapter extends LlmAdapter {
       route: live.route,
       cliSessionId: live.cliSessionId,
       handedId: live.handed,
+      ...(live.unifiedBrain === true ? { unifiedBrain: true } : {}),
+      preemptedContinuations: structuredClone(live.preemptedContinuations),
       nativeCheckpoint: checkpoint,
     })
     await this.deps.flushRecords?.()
@@ -3547,7 +3665,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           && !live.events.some(event => ['done', 'error', 'permission'].includes(event.type))
           && this.hasUrgentHumanPreemption(live, options)) {
           yield* closeBlocks()
-          const pausedKey = await this.preemptNativeTurnForHuman(live)
+          const pausedKey = await this.preemptNativeTurnForHuman(live, options)
           yield { type: 'finish', reason: { kind: 'tool-calls' }, replayState: { dsbotSchedulerPause: { contextKey: pausedKey } } }
           return
         }

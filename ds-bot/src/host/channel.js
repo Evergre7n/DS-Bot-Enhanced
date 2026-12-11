@@ -1592,11 +1592,13 @@ export function install(rt) {
     const framedText = `[SCHEDULE REMINDER]\nreminder_prompt_json: ${JSON.stringify(summaryTitle)}\n\n${cleanText}`
     await rt.ensureCapabilities(sessionId)
     const agent = await rt.resolveAgent(sessionId)
+    const unifySchedule = rt.canUnifyScheduleBrain?.(rt.botOf(botId)) === true
     agent.followup(createUserMessage({
       content: [{ type: 'text', text: framedText }],
       source: {
         kind: 'schedule',
         via: 'platform-alert-outbox',
+        ...(unifySchedule ? { unifiedBrain: true } : {}),
         ...(alertId ? { alertId } : {}),
       },
     }))

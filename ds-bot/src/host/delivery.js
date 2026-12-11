@@ -231,14 +231,18 @@ export function install(rt) {
       && priorityCaller !== undefined && priorityCaller !== toId && rt.isMain?.(priorityCaller) === true
       && !deferred && !resumed && !retried && !abandoned && role !== 'reply'
     const targetSessionId = sessionId ?? rt.chatOf(toId)
-    // v18.38：凡向单大脑主 Session 投递内部非隔离群回合（含 deferred/resumed/retried 重投），
-    // 只要未显式指定 unifiedBrain=false 且通过 canUnifyGroupSession 隔离闸，一律自动补打 unifiedBrain: true，
-    // 防止延期重投丢失 unifiedBrain 导致分裂第二套 room: CLI 上下文与 Antigravity MCP 服务器名漂移失败。
-    const effectiveUnifiedBrain = unifiedBrain !== false
-      && role === 'room'
-      && room !== undefined
-      && targetSessionId === rt.chatOf(toId)
-      && rt.canUnifyGroupSession?.(room, to) === true
+    // v18.43：凡向单大脑主 Session 投递内部非隔离回合（含内部群、同事请求/回执/任务汇报，及 deferred/resumed/retried 重投），
+    // 只要未显式指定 unifiedBrain=false 且通过对应隔离闸（严格排除 IsolatedBot6 / 含 IsolatedBot6 外群 / isPrivate Bot），
+    // 一律自动补打 unifiedBrain: true，确保同 Bot 全 8 种 Harness 共享唯一连续主大脑，零左右脑分叉失忆。
+    const fromRoom = fromRoomId === undefined ? undefined : rt.roomOf(fromRoomId)
+    const isOwnMainTarget = targetSessionId === rt.chatOf(toId)
+    const effectiveUnifiedBrain = unifiedBrain !== false && isOwnMainTarget && (
+      (role === 'room' && room !== undefined && rt.canUnifyGroupSession?.(room, to) === true)
+      || (roomId === undefined && fromRoomId === undefined && rt.canUnifyPeerBrain?.(to, from) === true)
+      || (roomId === undefined && fromRoom !== undefined
+        && rt.canUnifyGroupSession?.(fromRoom, to) === true
+        && rt.canUnifyPeerBrain?.(to, from) === true)
+    )
     // Session events reject `undefined` members, so optional fields are omitted instead.
     const source = {
       kind: SOURCE_KIND,
