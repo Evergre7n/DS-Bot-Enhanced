@@ -535,8 +535,30 @@ test('v18.43.2-7: 让出续件回来时交接标记已被同会话后续回合�
   live.state = 'idle'
   live.parked = true // 模拟优先回合通过显式 context 接管后遗留的 parked 标记
 
-  adapter.sendInput = async (_l, text) => { sentPrompts.push(text); return false }
-  adapter.drain = async function* () { yield { type: 'finish', reason: { kind: 'stop' } } }
+  // 模拟真实多步续跑闭环（复现 MiniMax0 turn 1334 事故）：
+  // Step 1：续跑发 resumeText 后发起 tool/call (message_bot)，live.state='running', live.pending 挂起等待结果；
+  // Step 2：宿主执行完工具后携带 tool/result 回到 adapter.stream()，必须精准命中 live.handed === control.id、
+  // 解锁 live.pending 并完成最终回复，绝不再在 Step 2 误判 fresh=true 抛出 NATIVE_CONTINUATION_UNVERIFIED！
+  const resolvedToolResults = []
+  let drainStep = 0
+  adapter.sendInput = async (l, text) => {
+    sentPrompts.push(text)
+    l.state = 'running'
+    return false
+  }
+  adapter.drain = async function* (l) {
+    drainStep += 1
+    if (drainStep === 1) {
+      l.pending.set('call-mb-1', {
+        name: 'message_bot',
+        resolve: async res => { resolvedToolResults.push(res) },
+      })
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      return
+    }
+    l.state = 'idle'
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
 
   const continuationMsg = {
     id: `dsbot-yield:${sid}:1245`,
@@ -548,7 +570,8 @@ test('v18.43.2-7: 让出续件回来时交接标记已被同会话后续回合�
     },
     content: [{ type: 'text', text: 'Continue the yielded work.' }],
   }
-  const chunks = []
+  // Step 1: 续跑启动并发起 message_bot
+  const step1Chunks = []
   for await (const chunk of adapter.stream({
     sessionId: sid,
     provider: 'local-acp-agent-minimax1',
@@ -559,16 +582,51 @@ test('v18.43.2-7: 让出续件回来时交接标记已被同会话后续回合�
     schedulerContext: live.contextKey,
     nativeDelivery: { control: continuationMsg.source, admittedIds: [continuationMsg.id] },
     messages: [continuationMsg],
-  })) chunks.push(chunk)
+  })) step1Chunks.push(chunk)
 
-  assert.equal(chunks.at(-1)?.type, 'finish', 'continuation must not throw NATIVE_CONTINUATION_UNVERIFIED')
+  assert.equal(step1Chunks.at(-1)?.reason?.kind, 'tool-calls')
   assert.equal(sentPrompts.length, 1)
   assert.match(sentPrompts[0], /第 1245 回合/)
   assert.match(sentPrompts[0], /不要重复已完成的动作/)
+  assert.equal(live.handed, continuationMsg.id, 'Step 1 must advance live.handed to continuation control.id')
+  assert.equal(live.pending.size, 1)
   assert.equal(persisted[live.contextKey]?.continuationReview?.code, 'NATIVE_CONTINUATION_RESUMED_SAME_SESSION')
+
+  // Step 2: 宿主回填 message_bot 的 tool/result，必须解锁 live.pending 并完成最终交付！
+  const toolResultMsg = {
+    id: 'tr-mb-1',
+    role: 'tool',
+    toolCallId: 'call-mb-1',
+    isError: false,
+    content: [{ type: 'text', text: 'Sent to DS2.' }],
+  }
+  const step2Chunks = []
+  for await (const chunk of adapter.stream({
+    sessionId: sid,
+    provider: 'local-acp-agent-minimax1',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    schedulerQueued: true,
+    schedulerAudience: 'human',
+    schedulerLane: 'exchange:ex-yield',
+    schedulerContext: live.contextKey,
+    nativeDelivery: { control: continuationMsg.source, admittedIds: [continuationMsg.id] },
+    messages: [
+      continuationMsg,
+      { id: 'asst-tc-1', role: 'assistant', content: [{ type: 'tool-call', id: 'call-mb-1', name: 'message_bot', arguments: '{}' }] },
+      toolResultMsg,
+    ],
+  })) step2Chunks.push(chunk)
+
+  assert.equal(step2Chunks.at(-1)?.reason?.kind, 'stop', 'Step 2 must complete cleanly without NATIVE_CONTINUATION_UNVERIFIED')
+  assert.equal(resolvedToolResults.length, 1, 'Step 2 must deliver tool/result into live.pending')
+  assert.match(resolvedToolResults[0].text, /Sent to DS2/)
+  assert.equal(live.pending.size, 0)
+  assert.equal(live.handed, 'tr-mb-1', 'Step 2 must advance live.handed to resolvedToolMessage.id')
+  assert.equal(sentPrompts.length, 1, 'Step 2 must NOT re-send resumeText')
 
   // 有缓冲事件或挂起调用时不冒险续跑，保持原有的放弃保护
   live.handed = 'm-later-human'
+  live.state = 'idle'
   live.events.push({ type: 'text', text: 'stale' })
   await assert.rejects(async () => {
     for await (const _ of adapter.stream({

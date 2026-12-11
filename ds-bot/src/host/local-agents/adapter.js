@@ -1714,15 +1714,20 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     }
     const at = live.handed === undefined ? -1 : messages.findIndex(message => message.id === live.handed)
+    const resumeControlIdx = schedulerResume && at === -1 && control?.id !== undefined
+      && live.engineSession !== undefined && live.pending.size > 0
+      ? messages.findIndex(message => message.id === control.id)
+      : -1
+    const effectiveAt = at !== -1 ? at : resumeControlIdx
     const pooledWarmReuse = live.pooledPeerReceipts === true && live.cliSessionId !== undefined && !schedulerResume && control !== undefined && businessInput(control)
     const unifiedWarmReuse = live.schedulerAudience === 'human' && live.cliSessionId !== undefined && !schedulerResume && control !== undefined && businessInput(control)
     const hasNativeHistory = live.cliSessionId !== undefined && !schedulerResume && (admittedHere?.size > 0 || pooledWarmReuse || unifiedWarmReuse)
-    const fresh = !hasNativeHistory && (live.handed === undefined || at === -1)
+    const fresh = !hasNativeHistory && (live.handed === undefined || effectiveAt === -1)
     if (fresh && options[AGY_QUEUE_HISTORY_HELD]) {
       messages = messages.filter(message => message.role === 'system'
         || nativeUserInput(message) && (admittedHere?.has(message.id) ?? message === control))
     }
-    let delta = fresh ? [] : messages.slice(at + 1)
+    let delta = fresh ? [] : messages.slice(effectiveAt + 1)
     if (hasNativeHistory) {
       const firstOriginal = admittedHere?.size > 0
         ? messages.findIndex(message => admittedHere.has(message.id))
@@ -1839,7 +1844,10 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.schedulerLane = options.schedulerLane ?? control.source.lane ?? live.schedulerLane ?? 'public'
           live.activeTurnIsHuman = false
           live.activeSliceStart = Date.now()
-          if (resolvedToolMessage !== undefined) live.handed = resolvedToolMessage.id
+          // v18.43.4：发送续跑指令前必须将 live.handed 推进至 control.id（或已结算工具消息），
+          // 否则本轮 Step 1 发起工具调用后，Step 2 携带 tool/result 返回时 messages 中查不到旧 handedId，
+          // 会误判 fresh=true 导致 delta 为空、工具结果无法回填并抛出 NATIVE_CONTINUATION_UNVERIFIED。
+          live.handed = resolvedToolMessage?.id ?? control?.id ?? priorHanded
           await this.sendInput(live, resumeText, options.signal, options.reasoningEffort, live.nativePermissionResult?.originalInputId ?? priorHanded, live.promptHash)
           live.checkpointState = undefined
           this.persistNativeCheckpoint(live)
@@ -1872,7 +1880,8 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.schedulerLane = options.schedulerLane ?? preemptedCheckpoint.lane ?? live.schedulerLane ?? 'public'
       live.activeTurnIsHuman = false
       live.activeSliceStart = Date.now()
-      if (resolvedToolMessage !== undefined) live.handed = resolvedToolMessage.id
+      // v18.43.4：同步推进 live.handed 至 control.id，确保抢占续跑后的 Step 2+ 工具调用结果可精准定位 delta。
+      live.handed = resolvedToolMessage?.id ?? control?.id ?? live.handed
       await this.sendInput(live, resumeText, options.signal, options.reasoningEffort, originalOwnerId, live.promptHash)
       live.checkpointState = undefined
       this.persistNativeCheckpoint(live)
