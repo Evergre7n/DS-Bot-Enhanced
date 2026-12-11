@@ -256,6 +256,16 @@ export class AntigravityEngine {
     this.modelsInFlight = undefined
   }
 
+  // 清除引擎及其池内 worker 的模型目录缓存，确保 local-agent-refresh 与配置戳变化立即重新拉取最新目录。
+  clearModelCache() {
+    this.cachedModels = undefined
+    this.modelsInFlight = undefined
+    for (const worker of this.workers.values()) {
+      worker.cachedModels = undefined
+      worker.modelsInFlight = undefined
+    }
+  }
+
   async rotateAccount() {
     this.accountEpoch += 1
     this.cachedModels = undefined

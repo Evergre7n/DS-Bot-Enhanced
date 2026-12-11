@@ -5,9 +5,10 @@
 // adapter turns each request into a prompt for the CLI session the Session is
 // mapped to, and the CLI's output back into stream chunks.
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, realpathSync, rmSync } from 'node:fs'
 import { readFile, stat, realpath } from 'node:fs/promises'
-import { join, sep } from 'node:path'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { LlmAdapter, LlmError, offloadedImageText, resolveImageAttachmentAccess, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import * as hostPrompt from '../prompt.js'
@@ -59,6 +60,27 @@ export function isolatedCodexHomeFor(cwd) {
 }
 
 export const DEFAULT_CONTEXT_WINDOW = 200_000
+
+// 仅清理位于系统临时目录下且由 probeCwd 创建的 dsb-probe-* 临时探测目录，避免长期堆积。
+function cleanupProbeDir(dir) {
+  if (typeof dir !== 'string' || !dir) return
+  try {
+    const target = resolve(dir)
+    const parent = resolve(tmpdir())
+    const sameParent = process.platform === 'win32'
+      ? dirname(target).toLowerCase() === parent.toLowerCase()
+      : dirname(target) === parent
+    if (!sameParent || !basename(target).startsWith('dsb-probe-')) return
+    try {
+      rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    } catch {
+      // Windows 下刚终止的隔离探测子进程释放 cwd 句柄可能滞后数十毫秒，延时补删一次不阻塞主链。
+      setTimeout(() => {
+        try { rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch {}
+      }, 300).unref?.()
+    }
+  } catch {}
+}
 const windowKey = (route, model) => `${route}\u0000${model}`
 const REPLAY_MESSAGES = 12
 const REPLAY_BYTES = 24 * 1024
@@ -214,18 +236,23 @@ export class LocalAgentAdapter extends LlmAdapter {
     const spec = engineOf(route, this.deps.customAgents())
     if (spec === undefined) return { models: [] }
     const currentStamp = externalHarnessConfigStamp({ route, spec })
+    let stampChanged = false
     if (this.modelCache.has(route)) {
       const prevStamp = this.modelCacheStamps.get(route)
       if (currentStamp !== '' && prevStamp !== undefined && prevStamp !== currentStamp) {
         clearDesktopContextWindowCache()
-        this.dropModelCache(route)
+        stampChanged = true
+        // 清理精确能力与引擎内缓存以强制重探，但暂保留旧 modelCache 防止瞬态探测失败清空整个可选列表。
+        this.zcodeExactModels.delete(route)
+        this.engines.get(route)?.clearModelCache?.()
+        this.cancelExactZcodeProbes(route, new LlmError('The ZCode exact model capability lookup was invalidated. No model prompt was submitted.', 'LOCAL_AGENT_MODEL'))
       } else {
         return { models: await this.listModels(route) }
       }
     }
     let probe = this.probes.get(route)
     if (probe === undefined) {
-      probe = this.askModels(route).finally(() => this.probes.delete(route))
+      probe = this.askModels(route, { stampChanged }).finally(() => this.probes.delete(route))
       this.probes.set(route, probe)
     }
     const warning = await probe
@@ -233,13 +260,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     return warning === undefined ? { models } : { models, warning }
   }
 
-  async askModels(route) {
+  async askModels(route, { stampChanged = false } = {}) {
     const engine = this.engine(route)
+    const spec = engineOf(route, this.deps.customAgents())
+    const probeDir = this.deps.probeCwd()
     let warning
     try {
-      const models = await engine.listModels({ cwd: this.deps.probeCwd(), mcp: undefined })
+      const models = await engine.listModels({ cwd: probeDir, mcp: undefined })
       if (models?.some(model => model.id !== 'default')) {
-        const spec = engineOf(route, this.deps.customAgents())
         this.modelCacheStamps.set(route, externalHarnessConfigStamp({ route, spec }))
         this.modelCache.set(route, models.filter(model => model.id !== 'default')
           .map(model => ({
@@ -249,15 +277,29 @@ export class LocalAgentAdapter extends LlmAdapter {
             ...(model.reasoning ? { reasoning: model.reasoning } : {}),
             ...(route === 'local-cursor-cli' && model.cursorConfigOptions ? { cursorConfigOptions: model.cursorConfigOptions } : {}),
           })))
+      } else if (stampChanged) {
+        // 配置戳已变且引擎明确返回空列表，撤除过期目录缓存并清理旧戳。
+        this.modelCache.delete(route)
+        this.modelCacheStamps.delete(route)
       }
     } catch (error) {
       const code = error?.code
+      this.deps.rt?.warn?.(
+        'ds-bot: local agent %s model discovery failed (%s): %s',
+        route,
+        String(code ?? error?.name ?? 'error'),
+        String(error?.message ?? error).slice(0, 240),
+      )
       warning = {
         kind: 'native-model-discovery-failed',
         ...(Number.isInteger(code) && code >= -32768 && code <= -32000 ? { nativeCode: code } : {}),
       }
     }
-    if (!this.engineInUse(engine, route)) await engine.close?.().catch(() => {})
+    const engineKeptAlive = this.engineInUse(engine, route)
+    if (!engineKeptAlive) await engine.close?.().catch(() => {})
+    if (engine.usesIsolatedCatalogWorker?.() === true || spec?.cwdPerProcess === true || !engineKeptAlive) {
+      cleanupProbeDir(probeDir)
+    }
     return warning
   }
 
@@ -266,10 +308,12 @@ export class LocalAgentAdapter extends LlmAdapter {
       this.modelCache.clear()
       this.modelCacheStamps.clear()
       this.zcodeExactModels.clear()
+      for (const driver of this.engines.values()) driver?.clearModelCache?.()
     } else {
       this.modelCache.delete(route)
       this.modelCacheStamps.delete(route)
       this.zcodeExactModels.delete(route)
+      this.engines.get(route)?.clearModelCache?.()
     }
     this.cancelExactZcodeProbes(route, new LlmError('The ZCode exact model capability lookup was invalidated. No model prompt was submitted.', 'LOCAL_AGENT_MODEL'))
   }
@@ -435,12 +479,13 @@ export class LocalAgentAdapter extends LlmAdapter {
   async readExactZcodeCapabilities(route, model, probe) {
     const { controller, engine } = probe
     const signal = controller.signal
+    const probeDir = this.deps.probeCwd()
     const timer = setTimeout(() => {
       controller.abort(new LlmError('ZCode exact thinking-level capability lookup timed out. The original input is retained; no model prompt was submitted.', 'LOCAL_AGENT_MODEL'))
     }, 90_000)
     try {
       const catalog = await this.waitForExactZcodeProbe(
-        engine.listModels({ cwd: this.deps.probeCwd(), selectedModel: model, signal }),
+        engine.listModels({ cwd: probeDir, selectedModel: model, signal }),
         signal,
       )
       await this.waitForExactZcodeProbe(this.closeExactZcodeProbe(probe), signal)
@@ -453,6 +498,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       return exact
     } finally {
       clearTimeout(timer)
+      cleanupProbeDir(probeDir)
     }
   }
 

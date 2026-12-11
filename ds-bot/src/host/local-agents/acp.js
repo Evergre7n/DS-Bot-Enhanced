@@ -436,6 +436,36 @@ export class AcpEngine {
       || this.caps?.agentName === 'deepseek-harness-acp'
   }
 
+  // 业务会话采用 per-context 隔离子进程的 ACP 路由，目录探测也走一次性隔离 worker，
+  // 避免顶级 peer 永久钉死首次 probeCwd 导致重探 scope.dir !== cwd 拒绝并消除探测进程泄露。
+  usesIsolatedCatalogWorker() {
+    return (this.engine.nativeZcode === true && !this.openCodeIsolated)
+      || (this.engine.nativeMiniMax === true && !this.openCodeIsolated)
+      || (this.route === 'local-opencode' && !this.openCodeIsolated)
+      || (this.route === 'local-cursor-cli' && !this.cursorIsolated)
+  }
+
+  spawnCatalogWorker(cwd) {
+    const worker = new AcpEngine(
+      this.route,
+      { ...this.engine, cwdPerProcess: false, ...(cwd ? { spawnCwd: cwd } : {}) },
+      {
+        findExecutable: this.findExecutable,
+        harnessRoot: this.harnessRoot,
+        miniMaxReadback: this.miniMaxReadback,
+        defaultEfforts: new Map(this.defaultEfforts),
+        sessionEfforts: this.sessionEfforts,
+        cancelAckTimeoutMs: this.cancelAckTimeoutMs,
+      },
+    )
+    if (this.route === 'local-cursor-cli') worker.cursorIsolated = true
+    else worker.openCodeIsolated = true
+    if (cwd && existsSync(cwd)) {
+      try { worker.openCodeWorkspace = fsRealDirectory(cwd) } catch {}
+    }
+    return worker
+  }
+
   activeWorker() {
     let fallback
     for (const worker of this.workers.values()) {
@@ -2361,10 +2391,37 @@ export class AcpEngine {
         await temp.close().catch(() => {})
       }
     }
+    if (this.usesIsolatedCatalogWorker()) {
+      if (this.engine.nativeZcode && (!this.projectScopeRoot || mcp)) throw unverifiedProject()
+      if (this.engine.nativeMiniMax && !this.minimaxScopeRoot) throw unverifiedMiniMaxProject()
+      const worker = this.spawnCatalogWorker(cwd)
+      this.probeWorkers.add(worker)
+      const onAbort = () => { void worker.close().catch(() => {}) }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      try {
+        const models = await worker.listModels({ cwd, mcp, selectedModel, signal })
+        this.caps.image = worker.caps.image
+        if (worker.hasModelConfig) this.hasModelConfig = true
+        this.listed = worker.listed
+        for (const [key, value] of worker.defaultEfforts) {
+          if (!this.defaultEfforts.has(key)) this.defaultEfforts.set(key, value)
+        }
+        return models
+      } finally {
+        signal?.removeEventListener('abort', onAbort)
+        this.probeWorkers.delete(worker)
+        await worker.close().catch(() => {})
+      }
+    }
     if (this.engine.nativeZcode) {
       if (!this.projectScopeRoot || mcp) throw unverifiedProject()
       this.nativeProjectMeta = { purpose: 'catalog', hostRoot: this.projectScopeRoot, hostPid: process.pid }
       this.openCodeWorkspace = fsRealDirectory(cwd)
+    } else if (this.engine.nativeMiniMax || this.route === 'local-opencode') {
+      if (this.engine.nativeMiniMax && !this.minimaxScopeRoot) throw unverifiedMiniMaxProject()
+      if (cwd && existsSync(cwd)) {
+        try { this.openCodeWorkspace = fsRealDirectory(cwd) } catch {}
+      }
     }
     if (this.route === 'local-cursor-cli') {
       return (await this.cursorModels()).map(entry => ({
@@ -2385,48 +2442,53 @@ export class AcpEngine {
     } else {
       probe = await this.newSession(peer, { cwd, mcp })
     }
-    signal?.throwIfAborted()
-    this.remember(probe)
-    if (this.engine.nativeZcode) {
-      const option = configOptionsOf(probe?.configOptions ?? [], 'model')
-      const choices = modelChoices(option?.options ?? [])
-      if (selectedModel === undefined || !choices.some(choice => choice.id === selectedModel)) return choices
-      let catalogue = exactZcodeThoughtCatalogue(option, selectedModel)
-      if (catalogue === undefined) {
-        if (!probe?.sessionId || !option?.id) throw new Error('ZCode did not return a model selector session.')
-        const reply = await peer.request('session/set_config_option',
-          { sessionId: probe.sessionId, configId: option.id, value: selectedModel }, { timeout: 90_000 })
-        signal?.throwIfAborted()
-        catalogue = exactZcodeThoughtCatalogue(configOptionsOf(reply?.configOptions ?? [], 'model'), selectedModel)
+    try {
+      signal?.throwIfAborted()
+      this.remember(probe)
+      if (this.engine.nativeZcode) {
+        const option = configOptionsOf(probe?.configOptions ?? [], 'model')
+        const choices = modelChoices(option?.options ?? [])
+        if (selectedModel === undefined || !choices.some(choice => choice.id === selectedModel)) return choices
+        let catalogue = exactZcodeThoughtCatalogue(option, selectedModel)
+        if (catalogue === undefined) {
+          if (!probe?.sessionId || !option?.id) throw new Error('ZCode did not return a model selector session.')
+          const reply = await peer.request('session/set_config_option',
+            { sessionId: probe.sessionId, configId: option.id, value: selectedModel }, { timeout: 90_000 })
+          signal?.throwIfAborted()
+          catalogue = exactZcodeThoughtCatalogue(configOptionsOf(reply?.configOptions ?? [], 'model'), selectedModel)
+        }
+        if (catalogue === undefined) return choices
+        return choices.map(choice => (choice.id === selectedModel ? {
+          ...choice,
+          reasoning: catalogue.length ? { efforts: modelChoices(catalogue) } : undefined,
+          nativeZcodeExactModel: true,
+        } : choice))
       }
-      if (catalogue === undefined) return choices
-      return choices.map(choice => (choice.id === selectedModel ? {
-        ...choice,
-        reasoning: catalogue.length ? { efforts: modelChoices(catalogue) } : undefined,
-        nativeZcodeExactModel: true,
-      } : choice))
-    }
-    const perModelConfigs = new Map()
-    const currentProbeModel = probe?.models?.currentModelId ?? configOptionsOf(probe?.configOptions ?? [], 'model')?.currentValue
-    if (currentProbeModel && Array.isArray(probe?.configOptions)) {
-      perModelConfigs.set(String(currentProbeModel), probe.configOptions)
-    }
-    const modelOption = configOptionsOf(probe?.configOptions ?? [], 'model')
-    const rawAvailable = probe?.models?.availableModels ?? []
-    if (!this.isStrictManagedRoute() && probe?.sessionId !== undefined && modelOption === undefined && rawAvailable.length > 1 && rawAvailable.length <= 12) {
-      for (const entry of rawAvailable) {
-        const mid = String(entry?.modelId ?? entry?.id ?? '')
-        if (!mid || perModelConfigs.has(mid)) continue
-        const switched = await peer.request('session/set_model', { sessionId: probe.sessionId, modelId: mid }, { timeout: 10_000 }).catch(() => undefined)
-        if (!switched) break
-        if (Array.isArray(switched.configOptions)) perModelConfigs.set(mid, switched.configOptions)
+      const perModelConfigs = new Map()
+      const currentProbeModel = probe?.models?.currentModelId ?? configOptionsOf(probe?.configOptions ?? [], 'model')?.currentValue
+      if (currentProbeModel && Array.isArray(probe?.configOptions)) {
+        perModelConfigs.set(String(currentProbeModel), probe.configOptions)
+      }
+      const modelOption = configOptionsOf(probe?.configOptions ?? [], 'model')
+      const rawAvailable = probe?.models?.availableModels ?? []
+      if (!this.isStrictManagedRoute() && probe?.sessionId !== undefined && modelOption === undefined && rawAvailable.length > 1 && rawAvailable.length <= 12) {
+        for (const entry of rawAvailable) {
+          const mid = String(entry?.modelId ?? entry?.id ?? '')
+          if (!mid || perModelConfigs.has(mid)) continue
+          const switched = await peer.request('session/set_model', { sessionId: probe.sessionId, modelId: mid }, { timeout: 10_000 }).catch(() => undefined)
+          if (!switched) break
+          if (Array.isArray(switched.configOptions)) perModelConfigs.set(mid, switched.configOptions)
+        }
+      }
+      return modelsFromProbe(probe, perModelConfigs)
+    } finally {
+      if (probe?.sessionId !== undefined) {
+        this.commands.delete(probe.sessionId)
+        if (this.caps.close || this.caps.sessionClose) {
+          await peer.request('session/close', { sessionId: probe.sessionId }, { timeout: 15_000 }).catch(() => {})
+        }
       }
     }
-    if (probe?.sessionId !== undefined) {
-      this.commands.delete(probe.sessionId)
-      if (this.caps.close) await peer.request('session/close', { sessionId: probe.sessionId }, { timeout: 15_000 }).catch(() => {})
-    }
-    return modelsFromProbe(probe, perModelConfigs)
   }
 
   async cursorModels() {
