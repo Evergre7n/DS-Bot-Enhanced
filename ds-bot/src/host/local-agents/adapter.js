@@ -1810,6 +1810,38 @@ export class LocalAgentAdapter extends LlmAdapter {
         : undefined)
     if (schedulerResume && !preemptedColdResume && preemptedCheckpoint === undefined) {
       if (fresh) {
+        // v18.43.2：同一原生会话在本续件让出后又处理了其他回合，原交接标记已被覆盖。
+        // 原生会话本身仍完整保留这段工作的上下文：会话空闲、无挂起调用、无缓冲事件时，
+        // 改为在同一会话里发续跑指令，而不是直接放弃这段后台工作。
+        const canResumeOnSameBrain = !aside && !live.dead && live.engineSession !== undefined
+          && typeof live.cliSessionId === 'string' && live.cliSessionId !== ''
+          && live.state === 'idle' && !live.parked
+          && live.pending.size === 0 && live.events.length === 0 && live.queue.length === 0
+          && Number.isSafeInteger(control?.source?.originTurn)
+        if (canResumeOnSameBrain) {
+          const originTurn = control.source.originTurn
+          const laneText = typeof control.source.lane === 'string' && control.source.lane !== '' ? `（${control.source.lane}）` : ''
+          const resumeText = [
+            contextText,
+            `[Host note] 这是第 ${originTurn} 回合${laneText}让出后的续跑。之后这个会话处理过其他消息，但那段工作的完整过程仍在你当前的上下文里。`
+              + '请先核对哪些步骤已经完成（尤其已发出的消息和已写入的文件），只继续未完成的部分，不要重复已完成的动作。若已全部完成，直接给出结果；无需再做事时只回复 [PASS]。',
+            textOf(control.content),
+          ].filter(Boolean).join('\n\n')
+          const priorHanded = live.handed
+          this.deps.saveRecord(live.contextKey ?? sessionId, {
+            ...this.deps.record(live.contextKey ?? sessionId),
+            continuationReview: { messageId: control.id, originTurn, previousTurn: control.source.previousTurn, contextKey: live.contextKey, handedId: priorHanded, code: 'NATIVE_CONTINUATION_RESUMED_SAME_SESSION', at: Date.now() },
+          })
+          live.schedulerLane = options.schedulerLane ?? control.source.lane ?? live.schedulerLane ?? 'public'
+          live.activeTurnIsHuman = false
+          live.activeSliceStart = Date.now()
+          if (resolvedToolMessage !== undefined) live.handed = resolvedToolMessage.id
+          await this.sendInput(live, resumeText, options.signal, options.reasoningEffort, live.nativePermissionResult?.originalInputId ?? priorHanded, live.promptHash)
+          live.checkpointState = undefined
+          this.persistNativeCheckpoint(live)
+          yield* this.drain(live, options)
+          return
+        }
         const reason = `Native continuation ${control.id} lost its handed input marker; verify the original native turn. No business was replayed.`
         this.deps.saveRecord(live.contextKey ?? sessionId, {
           ...this.deps.record(live.contextKey ?? sessionId),

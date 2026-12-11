@@ -12,7 +12,7 @@ import { mkdir, stat, unlink } from 'node:fs/promises'
 import { join, resolve, relative, isAbsolute, sep } from 'node:path'
 import { ANCHOR_LINE_MAX, HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, OWN_CHAT_BRIEF, OWN_CHAT_LINE_MAX, OWN_CHAT_READ, OWN_CHAT_SEARCH } from './constants.js'
 import { excerpt } from './text.js'
-import { historyPolicy, ownChatHistoryEntry, recordHistoryOwner, resolveHistoryOwner } from './parts.js'
+import { historyPolicy, outboundToolCallText, ownChatHistoryEntry, recordHistoryOwner, resolveHistoryOwner } from './parts.js'
 
 const INDEX_VERSION = 8
 const AROUND_LINES = 6
@@ -290,11 +290,17 @@ export function install(rt) {
 
   // Adds what a part said since its mark. Reads of one part wait for each other, so no
   // line is added twice.
+  // v18.43.1：全局串行写锁 + 分片让出事件循环，防止索引重建时多分段并发整段加载与同步 FTS 写入长时间阻塞宿主（前端卡死）。
   const catchingUp = new Map()
+  let indexWriteChain = Promise.resolve()
+  const INDEX_YIELD_EVERY = 300
+  const yieldLoop = () => new Promise(resolve => setImmediate(resolve))
   function catchUp(index, part) {
     const running = catchingUp.get(part.sessionId)
     if (running) return running
+    const prior = indexWriteChain
     const job = (async () => {
+      await prior.catch(() => {})
       const mark = index.mark.get(part.sessionId)
       if (mark?.sealed) return
       const through = mark?.through ?? -1
@@ -327,7 +333,14 @@ export function install(rt) {
       const seal = part.endedAt !== undefined && Date.now() - part.endedAt > SEAL_AFTER_MS && rt.isRetiring?.(part.sessionId) !== true
       index.db.exec('BEGIN')
       try {
+        let processed = 0
         for (const event of events) {
+          if (++processed % INDEX_YIELD_EVERY === 0) await yieldLoop()
+          if (event.type === 'tool/call' && (call0Name(event) === 'message_bot' || call0Name(event) === 'post_to_group')) {
+            const outbound = outboundToolCallText(event.data.name, event.data.arguments)
+            if (outbound !== '') index.insert(outbound, part.sessionId, event.seq, event.time ?? 0, 'you', origin)
+            continue
+          }
           if (event.type === 'turn/start') {
             turn = event.seq
             active = event.data?.turn ?? -1
@@ -389,8 +402,12 @@ export function install(rt) {
         throw error
       }
     })().finally(() => catchingUp.delete(part.sessionId))
+    indexWriteChain = job.catch(() => {})
     catchingUp.set(part.sessionId, job)
     return job
+  }
+  function call0Name(event) {
+    return typeof event?.data?.name === 'string' ? event.data.name : ''
   }
 
   const partsFor = (botId, askingId) => (askingId === undefined || typeof rt.partsOfThread !== 'function'

@@ -228,9 +228,9 @@ function recoveredHuman(event) {
     && note.inputId === message.id && note.rpcId === source.rpcId && note.originalSeq < event.seq ? note : undefined
 }
 
-// v18.43：将 Bot 外发的 message_bot / post_to_group 工具调用转为可检索的审计摘要，
-// 仅入全量审计索引（messages/lines），经 ownChatHistoryEntry 严格排除出真人聊天视图（own_messages）。
-const OUTBOUND_TOOL_TEXT_MAX = 16_000
+// v18.43.1：将 Bot 外发的 message_bot / post_to_group 工具调用转为可检索的审计摘要（截断 2,000 字）。
+// 仅由 chat-index.js 直接写入全量审计表（messages/lines）；不进入 historyEntry，从而不影响交接包、早期分页与真人聊天视图。
+const OUTBOUND_TOOL_TEXT_MAX = 2_000
 export function outboundToolCallText(name, rawArgs) {
   let args = rawArgs
   if (typeof args === 'string') {
@@ -260,7 +260,7 @@ export function historyPolicy(event, entry, sessionId, active) {
     return { input: true, policy: historyOrigin(event.data.source, sessionId, active, false) }
   }
   if (!entry) return undefined
-  if (entry.userReport === true || entry.peerOutbound === true) return { input: false, policy: true }
+  if (entry.userReport === true) return { input: false, policy: true }
   if (!entry.answer) return { input: true, policy: entry.keepAnswers, id: event.data?.id }
   const delivery = event.data?.message?.source?.replayState?.dsbotNativeDelivery
   return delivery ? { input: false, policy: historyOrigin(delivery, sessionId, active, true) } : { input: false }
@@ -301,10 +301,6 @@ export function historyEntry(event, group) {
     const text = named === 'ask_user' ? cardText(event.data.arguments) : viewCardText(event.data.arguments)
     return text === '' ? undefined : { answer: true, text }
   }
-  if ((named === 'message_bot' || named === 'post_to_group') && !group) {
-    const text = outboundToolCallText(named, event.data.arguments)
-    return text === '' ? undefined : { answer: true, peerOutbound: true, text }
-  }
   const source = event.data?.source
   if (event.type === 'user/message' && source?.kind === REPLY_KIND) {
     return { answer: false, who: 'user', text: replyText(textOf(event.data.content)), keepAnswers: true }
@@ -323,7 +319,6 @@ export function ownChatHistoryEntry(event, entry, reportCalls = []) {
       ? { answer: true, userReport: true, text: event.data.meta.dsbotUserReport.message }
       : undefined
   }
-  if (entry?.peerOutbound === true) return undefined
   if (!entry || entry.answer) return entry
   const source = event.data?.source
   if (source?.kind === 'user' || source?.kind === REPLY_KIND ||

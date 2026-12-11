@@ -428,11 +428,11 @@ test('v18.43-5: chat-index 索引 message_bot / post_to_group 供审计全量可
   t.after(() => { for (const close of dispose) close(); rmSync(home, { recursive: true, force: true }) })
   installChatIndex(rt)
 
-  // 1) outboundToolCallText 与 ownChatHistoryEntry 严格隔离验证
+  // 1) outboundToolCallText 截断与 historyEntry 零泄漏验证（外呼只由 chat-index 直写审计表，不进交接包/早期分页/真人视图）
   assert.match(outboundToolCallText('message_bot', { to: 'DS3', message: 'hello' }), /\[Sent via message_bot → DS3\] hello/)
-  const rawEntry = historyEntry(part24Events[5], false)
-  assert.equal(rawEntry.peerOutbound, true)
-  assert.equal(ownChatHistoryEntry(part24Events[5], rawEntry), undefined, 'message_bot tool call must NEVER enter own_messages human chat view')
+  assert.ok(outboundToolCallText('message_bot', { to: 'DS3', message: 'x'.repeat(5000) }).length < 2_100, 'outbound audit text must be capped')
+  assert.equal(historyEntry(part24Events[5], false), undefined, 'message_bot tool call must NEVER enter historyEntry consumers')
+  assert.equal(ownChatHistoryEntry(part24Events[5], undefined), undefined)
 
   // 2) readBotChat 搜 req=mm0-ds3-daemon-switch-2237 与定时外发 post_to_group 100% 命中，且默认最新 part (24) 在前！
   const allRecent = await rt.readBotChat('bot-mm0', { last: 5, chars: 1000 })
@@ -483,4 +483,103 @@ test('v18.43-6: peer-cancellation 兼容单大脑（schedulerAudience=human 且 
   }, 2)
   assert.ok(row, 'Single-brain peer continuation must remain eligible for verified cancellation')
   assert.equal(row.lane, 'exchange:ex-c1')
+})
+
+test('v18.43.2-7: 让出续件回来时交接标记已被同会话后续回合覆盖，热会话下改为同一原生会话续跑而不是放弃', async (t) => {
+  const sid = 'own-yield-reused'
+  const persisted = {}
+  const sentPrompts = []
+  const fakeEngine = {
+    open: async (_k, args) => ({ acpSessionId: args.resumeId ?? 'cli-yield-reused', running: false }),
+    cancel: () => {},
+    close: async () => {},
+    forget: () => {},
+  }
+  const adapter = new LocalAgentAdapter({
+    rt: {
+      state: { localAgents: { sessions: persisted } },
+      groupOwners: new Map(),
+      taskOwners: new Map(),
+      chatOwners: new Map([[sid, 'bot-1']]),
+      isBotSession: () => true,
+      selfOf: () => 'bot-1',
+      resolveAgent: async () => ({ session: { snapshotEvents: () => [] } }),
+    },
+    customAgents: () => [{ id: 'agent-minimax1', name: 'MiniMax', command: 'node', args: [] }],
+    spawnEngine: () => fakeEngine,
+    record: k => persisted[k],
+    saveRecord: (k, v) => { persisted[k] = v },
+    flushRecords: async () => {},
+    presetFor: () => 'danger-full-access',
+    cwdFor: async () => tmpdir(),
+    probeCwd: () => tmpdir(),
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+  adapter.engines.set('local-acp-agent-minimax1', fakeEngine)
+
+  const live = await adapter.liveFor({
+    sessionId: sid,
+    provider: 'local-acp-agent-minimax1',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    schedulerQueued: true,
+    schedulerAudience: 'human',
+    schedulerLane: 'exchange:ex-yield',
+    messages: [{ id: 'm-peer-yield', role: 'user', source: { kind: 'bot', role: 'request', exchangeId: 'ex-yield', unifiedBrain: true }, content: [{ type: 'text', text: '后台长任务' }] }],
+  })
+  // 模拟：第 1245 回合让出后，同一会话又处理了一条真人消息，交接标记已指向那条后续消息
+  live.cliSessionId = 'cli-yield-reused'
+  live.engineSession = { acpSessionId: 'cli-yield-reused', running: false }
+  live.cursorToolNames = '[]'
+  live.handed = 'm-later-human'
+  live.state = 'idle'
+
+  adapter.sendInput = async (_l, text) => { sentPrompts.push(text); return false }
+  adapter.drain = async function* () { yield { type: 'finish', reason: { kind: 'stop' } } }
+
+  const continuationMsg = {
+    id: `dsbot-yield:${sid}:1245`,
+    role: 'user',
+    source: {
+      kind: 'dsbot-continuation', version: 1, sessionId: sid,
+      originTurn: 1245, previousTurn: 1245, lane: 'exchange:ex-yield',
+      routing: { nativeContext: live.contextKey, originTurn: 1245 },
+    },
+    content: [{ type: 'text', text: 'Continue the yielded work.' }],
+  }
+  const chunks = []
+  for await (const chunk of adapter.stream({
+    sessionId: sid,
+    provider: 'local-acp-agent-minimax1',
+    model: 'm:minimax:MiniMax-M4:v:thinking',
+    schedulerQueued: true,
+    schedulerAudience: 'human',
+    schedulerLane: 'exchange:ex-yield',
+    schedulerContext: live.contextKey,
+    nativeDelivery: { control: continuationMsg.source, admittedIds: [continuationMsg.id] },
+    messages: [continuationMsg],
+  })) chunks.push(chunk)
+
+  assert.equal(chunks.at(-1)?.type, 'finish', 'continuation must not throw NATIVE_CONTINUATION_UNVERIFIED')
+  assert.equal(sentPrompts.length, 1)
+  assert.match(sentPrompts[0], /第 1245 回合/)
+  assert.match(sentPrompts[0], /不要重复已完成的动作/)
+  assert.equal(persisted[live.contextKey]?.continuationReview?.code, 'NATIVE_CONTINUATION_RESUMED_SAME_SESSION')
+
+  // 有缓冲事件或挂起调用时不冒险续跑，保持原有的放弃保护
+  live.handed = 'm-later-human'
+  live.events.push({ type: 'text', text: 'stale' })
+  await assert.rejects(async () => {
+    for await (const _ of adapter.stream({
+      sessionId: sid,
+      provider: 'local-acp-agent-minimax1',
+      model: 'm:minimax:MiniMax-M4:v:thinking',
+      schedulerQueued: true,
+      schedulerAudience: 'human',
+      schedulerLane: 'exchange:ex-yield',
+      schedulerContext: live.contextKey,
+      nativeDelivery: { control: continuationMsg.source, admittedIds: [continuationMsg.id] },
+      messages: [continuationMsg],
+    })) {}
+  }, err => err?.code === 'NATIVE_CONTINUATION_UNVERIFIED' || err?.failure?.code === 'NATIVE_CONTINUATION_UNVERIFIED' || /handed input marker/.test(String(err?.message)))
 })
