@@ -20797,7 +20797,8 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 [data-composer-card] button[class*="_primary"]:active:not(:disabled){scale:.9}
 @keyframes bt-icon-swap{from{opacity:0;transform:scale(.5) rotate(-30deg)}}
 [data-composer-card] button[class*="_primary"] svg{width:14px;height:14px}
-[data-composer-card] button[class*="_primary"]:disabled{display:none!important}
+[data-composer-card]:not(:has(> [data-slot="conversation.input.attachments"] *)) button[class*="_primary"]:disabled{display:none!important}
+[data-composer-card]:has(> [data-slot="conversation.input.attachments"] *) button[class*="_primary"]:disabled{background:color-mix(in srgb,var(--bt-accent) 42%,transparent)!important;cursor:not-allowed!important}
 [data-composer-dock]{display:none!important}
 .bt-mic,.bt-voice{flex:none;width:28px;height:28px;border-radius:50%;border:0;padding:0;display:inline-grid;place-items:center;cursor:pointer;transition:background-color .15s ease,color .15s ease,${spring(SPRING_TAP, "scale")}}
 .bt-mic{background:color-mix(in srgb,var(--bt-ink) 5%,transparent);box-shadow:inset 0 0 0 .5px var(--bt-line);color:var(--bt-ink-2)}
@@ -20825,9 +20826,9 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
   .bt-utools button{width:44px;height:44px}
   [data-chat-flow-kind=user] [class*="_actions"] button{width:44px;height:44px}
 }
-[data-composer-card]:has(button[class*="_primary"]:disabled) .bt-voice{display:inline-grid}
+[data-composer-card]:not(:has(> [data-slot="conversation.input.attachments"] *)):has(button[class*="_primary"]:disabled) .bt-voice{display:inline-grid}
 :is(body[data-bt-room],[data-bt-room]) .bt-voice{display:none!important}
-:is(body[data-bt-room],[data-bt-room]) [data-composer-card]:has(button[class*="_primary"]:disabled) .bt-mic:not([aria-pressed=true]){background:var(--bt-accent);color:var(--bt-accent-ink,#fff)}
+:is(body[data-bt-room],[data-bt-room]) [data-composer-card]:not(:has(> [data-slot="conversation.input.attachments"] *)):has(button[class*="_primary"]:disabled) .bt-mic:not([aria-pressed=true]){background:var(--bt-accent);color:var(--bt-accent-ink,#fff)}
 .bt-mic-note{position:absolute;right:12px;bottom:calc(100% + 8px);padding:5px 10px;border-radius:8px;background:var(--bt-user);color:var(--bt-user-ink);font-size:12px;line-height:16px;white-space:nowrap;pointer-events:none;animation:bt-rise .16s ease-out}
 [data-chain-overlay-fallback="conversation.composer"]:has(~ .bt-q){display:block!important;order:2}
 .bt-q{order:1}
@@ -49886,6 +49887,181 @@ function DraftKeeper({ sessionId, inputActions, useInput, useRoster, actions }) 
   return null;
 }
 
+// src/client/direct-file-upload.js
+var DEFAULT_UPLOAD_TIMEOUT_MS = 3e4;
+var MIN_CONCURRENT_FILE_UPLOADS = 6;
+function createAbortError() {
+  if (typeof DOMException === "function") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+function resolveUploadUrl(path2, baseURI) {
+  if (/^https?:\/\//i.test(path2)) return path2;
+  const base = baseURI ?? (typeof document !== "undefined" ? document.baseURI : void 0) ?? (typeof location !== "undefined" ? location.href : "http://127.0.0.1/");
+  return new URL(path2, base).href;
+}
+async function postViaFetch(url, request, { fetchImpl, timeoutMs }) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => controller.abort();
+  if (request.signal?.aborted === true) throw createAbortError();
+  request.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    const isStream = typeof ReadableStream === "function" && request.body instanceof ReadableStream;
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers: request.headers ?? {},
+      credentials: "include",
+      body: request.body,
+      ...isStream ? { duplex: "half" } : {},
+      signal: controller.signal
+    });
+    return {
+      status: response.status,
+      body: await response.text()
+    };
+  } catch (error) {
+    if (request.signal?.aborted === true) throw createAbortError();
+    if (timedOut) throw new Error(`file upload timed out after ${timeoutMs}ms`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    request.signal?.removeEventListener("abort", onCallerAbort);
+  }
+}
+function postBlobViaXhr(url, request, { createXhr, timeoutMs }) {
+  return new Promise((resolve2, reject) => {
+    if (request.signal?.aborted === true) {
+      reject(createAbortError());
+      return;
+    }
+    const xhr = createXhr();
+    let settled = false;
+    const cleanup = () => {
+      request.signal?.removeEventListener("abort", onCallerAbort);
+    };
+    const finishResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve2(value);
+    };
+    const finishReject = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onCallerAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+      }
+      finishReject(createAbortError());
+    };
+    request.signal?.addEventListener("abort", onCallerAbort, { once: true });
+    try {
+      xhr.open("POST", url);
+      xhr.withCredentials = true;
+      xhr.timeout = timeoutMs;
+      for (const [name, value] of Object.entries(request.headers ?? {})) {
+        xhr.setRequestHeader(name, value);
+      }
+      if (xhr.upload) {
+        xhr.upload.onprogress = (progress) => {
+          if (settled) return;
+          request.onProgress?.({
+            loaded: progress.loaded,
+            ...progress.lengthComputable ? { total: progress.total } : {}
+          });
+        };
+      }
+      xhr.onload = () => {
+        finishResolve({
+          status: xhr.status,
+          body: xhr.responseText
+        });
+      };
+      xhr.onerror = () => {
+        finishReject(new Error("direct upload XHR transport failed"));
+      };
+      xhr.ontimeout = () => {
+        finishReject(new Error(`direct upload XHR timed out after ${timeoutMs}ms`));
+      };
+      xhr.onabort = () => {
+        if (request.signal?.aborted === true) {
+          finishReject(createAbortError());
+        } else {
+          finishReject(new Error("direct upload XHR was aborted unexpectedly"));
+        }
+      };
+      xhr.send(request.body);
+    } catch (error) {
+      finishReject(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+}
+function createDirectUploadTransport({
+  timeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS,
+  createXhr = typeof XMLHttpRequest === "function" ? () => new XMLHttpRequest() : void 0,
+  fetchImpl = typeof fetch === "function" ? (input, init) => fetch(input, init) : void 0,
+  baseURI
+} = {}) {
+  return {
+    async post(request) {
+      const url = resolveUploadUrl(request.path, baseURI);
+      const isBlob = typeof Blob === "function" && request.body instanceof Blob;
+      if (isBlob && typeof createXhr === "function") {
+        try {
+          return await postBlobViaXhr(url, request, { createXhr, timeoutMs });
+        } catch (error) {
+          if (request.signal?.aborted === true || error?.name === "AbortError") throw error;
+          if (typeof fetchImpl === "function") {
+            return await postViaFetch(url, request, { fetchImpl, timeoutMs });
+          }
+          throw error;
+        }
+      }
+      if (typeof fetchImpl === "function") {
+        return await postViaFetch(url, request, { fetchImpl, timeoutMs });
+      }
+      throw new Error("direct file upload requires XMLHttpRequest or fetch support");
+    }
+  };
+}
+function installDirectFileUpload(ctx, options = {}) {
+  if (!ctx || typeof ctx.inject !== "function") return;
+  const minConcurrency = options.minConcurrency ?? MIN_CONCURRENT_FILE_UPLOADS;
+  ctx.inject(["fileUpload"], (scope) => {
+    const svc = scope.fileUpload;
+    if (!svc || typeof svc !== "object") return;
+    const original = svc.transport;
+    const direct = createDirectUploadTransport(options);
+    svc.transport = direct;
+    scope.effect(() => () => {
+      if (svc.transport === direct) svc.transport = original;
+    }, "ds-bot: direct file upload transport");
+  });
+  ctx.inject(["conversation"], (scope) => {
+    const conv = scope.conversation;
+    if (!conv || typeof conv !== "object") return;
+    const prevMax = conv.maxConcurrentFileUploads;
+    if (typeof prevMax === "number" && prevMax < minConcurrency) {
+      conv.maxConcurrentFileUploads = minConcurrency;
+      scope.effect(() => () => {
+        if (conv.maxConcurrentFileUploads === minConcurrency) conv.maxConcurrentFileUploads = prevMax;
+      }, "ds-bot: file upload concurrency floor");
+    }
+  });
+}
+
 // src/client/at-menu.js
 var BOTS_SOURCE = "ds-bot";
 var CHATS_SOURCE = "ds-bot-chats";
@@ -58711,6 +58887,7 @@ function apply(ctx) {
   ctx.inject(["shortcuts"], (scope) => {
     scope.effect(() => holdShellShortcuts(scope.shortcuts), "ds-bot: settings shortcut");
   });
+  installDirectFileUpload(ctx);
   let openReview;
   ctx.inject(["sidebarRight"], (scope) => {
     openReview = (changes) => scope.sidebarRight.openResource(`dsh-resource://changes-review/session/${encodeURIComponent(changes.sessionId)}/${changes.seq}/${changes.turn}`);

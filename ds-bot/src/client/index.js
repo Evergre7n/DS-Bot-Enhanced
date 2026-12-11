@@ -17,6 +17,7 @@ import { installFrameWatch } from './frame-watch.js'
 import { HeaderPill } from './header.js'
 import { watchAgentTerminals } from './agent-terminals.js'
 import { ComposerPlus, ComposerVoice, DraftKeeper, menuIcons } from './composer.js'
+import { installDirectFileUpload } from './direct-file-upload.js'
 import { CHATS_SOURCE, atSources } from './at-menu.js'
 import { BtwDock, BtwTurnTail } from './btw.js'
 import { SIDE_CSS, sideSource } from './side-chat.js'
@@ -547,6 +548,7 @@ export function apply(ctx) {
   }, 'ds-bot: registry')
 
   ctx.inject(['shortcuts'], scope => { scope.effect(() => holdShellShortcuts(scope.shortcuts), 'ds-bot: settings shortcut') })
+  installDirectFileUpload(ctx)
 
   // DSH's own changes-review tab opens by resource address in the right column. A window
   // without that column never provides the service; the change row then says it cannot

@@ -1606,7 +1606,8 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 [data-composer-card] button[class*="_primary"]:active:not(:disabled){scale:.9}
 @keyframes bt-icon-swap{from{opacity:0;transform:scale(.5) rotate(-30deg)}}
 [data-composer-card] button[class*="_primary"] svg{width:14px;height:14px}
-[data-composer-card] button[class*="_primary"]:disabled{display:none!important}
+[data-composer-card]:not(:has(> [data-slot="conversation.input.attachments"] *)) button[class*="_primary"]:disabled{display:none!important}
+[data-composer-card]:has(> [data-slot="conversation.input.attachments"] *) button[class*="_primary"]:disabled{background:color-mix(in srgb,var(--bt-accent) 42%,transparent)!important;cursor:not-allowed!important}
 [data-composer-dock]{display:none!important}
 .bt-mic,.bt-voice{flex:none;width:28px;height:28px;border-radius:50%;border:0;padding:0;display:inline-grid;place-items:center;cursor:pointer;transition:background-color .15s ease,color .15s ease,${spring(SPRING_TAP, 'scale')}}
 .bt-mic{background:color-mix(in srgb,var(--bt-ink) 5%,transparent);box-shadow:inset 0 0 0 .5px var(--bt-line);color:var(--bt-ink-2)}
@@ -1634,9 +1635,9 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
   .bt-utools button{width:44px;height:44px}
   [data-chat-flow-kind=user] [class*="_actions"] button{width:44px;height:44px}
 }
-[data-composer-card]:has(button[class*="_primary"]:disabled) .bt-voice{display:inline-grid}
+[data-composer-card]:not(:has(> [data-slot="conversation.input.attachments"] *)):has(button[class*="_primary"]:disabled) .bt-voice{display:inline-grid}
 :is(body[data-bt-room],[data-bt-room]) .bt-voice{display:none!important}
-:is(body[data-bt-room],[data-bt-room]) [data-composer-card]:has(button[class*="_primary"]:disabled) .bt-mic:not([aria-pressed=true]){background:var(--bt-accent);color:var(--bt-accent-ink,#fff)}
+:is(body[data-bt-room],[data-bt-room]) [data-composer-card]:not(:has(> [data-slot="conversation.input.attachments"] *)):has(button[class*="_primary"]:disabled) .bt-mic:not([aria-pressed=true]){background:var(--bt-accent);color:var(--bt-accent-ink,#fff)}
 .bt-mic-note{position:absolute;right:12px;bottom:calc(100% + 8px);padding:5px 10px;border-radius:8px;background:var(--bt-user);color:var(--bt-user-ink);font-size:12px;line-height:16px;white-space:nowrap;pointer-events:none;animation:bt-rise .16s ease-out}
 [data-chain-overlay-fallback="conversation.composer"]:has(~ .bt-q){display:block!important;order:2}
 .bt-q{order:1}
