@@ -1249,6 +1249,8 @@ export function install(rt) {
       var midToolNote = open.size > 0
         ? ' One or more tool calls were interrupted before recording a final result; verify on-disk files and team state before re-running any side-effecting tool.'
         : ''
+      // v18.40：在 segment 作用域内提取 role==='room' 源消息（与 var midToolNote 同步提升，杜绝 ReferenceError: segment is not defined）
+      var segmentRoomSource = segment.find(ev => ev.type === 'user/message' && ev.data?.source?.kind === SOURCE_KIND && ev.data.source.role === 'room' && typeof ev.data.source.roomId === 'string')?.data?.source
       const human = await recoverPrivateNativeHuman(sessionId, record, agent, events[start], segment, later)
       if (human !== undefined) return human
     }
@@ -1266,9 +1268,8 @@ export function install(rt) {
     const bot = rt.botOf(record.botId)
     if (bot === undefined) return true
     const text = resumeText(record) + (typeof midToolNote === 'string' ? midToolNote : '')
-    // v18.39：物理单大脑在主 Session 执行内部群回合被重启打断时，turn/start 阶段 record.roomId 尚未落盘，
+    // v18.39/v18.40：物理单大脑在主 Session 执行内部群回合被重启打断时，turn/start 阶段 record.roomId 尚未落盘，
     // 需兜底读取 record.trigger.roomId 或中断段内首条 role==='room' 源消息的 roomId，避免退化为无归属 DM resume 黑洞。
-    const segmentRoomSource = segment.find(ev => ev.type === 'user/message' && ev.data?.source?.kind === SOURCE_KIND && ev.data.source.role === 'room' && typeof ev.data.source.roomId === 'string')?.data?.source
     const effectiveRoomId = record.roomId ?? (record.trigger?.role === 'room' ? record.trigger.roomId : undefined) ?? segmentRoomSource?.roomId
     if (effectiveRoomId !== undefined) {
       const room = rt.roomOf(effectiveRoomId)

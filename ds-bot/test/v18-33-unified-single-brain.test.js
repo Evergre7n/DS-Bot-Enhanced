@@ -268,6 +268,7 @@ test('v18.33-5: 静态回归守卫 — groups.js / turns.js / tools.js / deliver
   assert.match(toolsSrc, /liveTurnEntry\?\.info\?\.role === 'room'/)
   assert.match(toolsSrc, /activeRoom !== undefined && activeRoom\.unified !== true/)
   assert.match(deliverySrc, /const effectiveUnifiedBrain = unifiedBrain !== false/)
+  assert.match(resumeSrc, /var segmentRoomSource = segment\.find/)
   assert.match(resumeSrc, /const effectiveRoomId = record\.roomId \?\?/)
   assert.match(resumeSrc, /record\.roomId === undefined && info\.role === 'room' && info\.roomId/)
 })
