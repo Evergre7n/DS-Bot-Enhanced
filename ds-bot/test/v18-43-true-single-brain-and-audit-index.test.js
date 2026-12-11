@@ -533,6 +533,7 @@ test('v18.43.2-7: 让出续件回来时交接标记已被同会话后续回合�
   live.cursorToolNames = '[]'
   live.handed = 'm-later-human'
   live.state = 'idle'
+  live.parked = true // 模拟优先回合通过显式 context 接管后遗留的 parked 标记
 
   adapter.sendInput = async (_l, text) => { sentPrompts.push(text); return false }
   adapter.drain = async function* () { yield { type: 'finish', reason: { kind: 'stop' } } }

@@ -1538,6 +1538,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     const live = await this.liveFor(options)
     if (!schedulerResume) {
       live.isMainBotPriorityTurn = control?.source?.mainBotPriority === true
+      // v18.43.3：新的非续件回合（如主 Bot 优先插队或无缝接续）通过显式 schedulerContext 接管该会话时，
+      // 清除上一个让出回合遗留的 parked 标记，确保活动状态与当前回合一致，且不影响后续续件的同脑恢复。
+      if (live.state === 'idle' && live.pending.size === 0 && live.events.length === 0) live.parked = false
     }
     this.captureApprovalOriginals(live, options)
     const journalDelivery = options.nativeDelivery?.resume
@@ -1815,10 +1818,11 @@ export class LocalAgentAdapter extends LlmAdapter {
         // 改为在同一会话里发续跑指令，而不是直接放弃这段后台工作。
         const canResumeOnSameBrain = !aside && !live.dead && live.engineSession !== undefined
           && typeof live.cliSessionId === 'string' && live.cliSessionId !== ''
-          && live.state === 'idle' && !live.parked
+          && live.state === 'idle'
           && live.pending.size === 0 && live.events.length === 0 && live.queue.length === 0
           && Number.isSafeInteger(control?.source?.originTurn)
         if (canResumeOnSameBrain) {
+          live.parked = false
           const originTurn = control.source.originTurn
           const laneText = typeof control.source.lane === 'string' && control.source.lane !== '' ? `（${control.source.lane}）` : ''
           const resumeText = [
