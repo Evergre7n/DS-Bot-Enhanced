@@ -218,7 +218,7 @@ export function install(rt) {
   // result that came back goes on with. `merged`: a request that takes in an earlier
   // one its recipient had not read, under that one's exchange. `fromPart`: the Session
   // of the sending Bot, which a reply comes back to when that is a background part.
-  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, unifiedBrain = false, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
+  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, unifiedBrain, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw new Error(`Unknown Bot ${toId}`)
@@ -231,8 +231,10 @@ export function install(rt) {
       && priorityCaller !== undefined && priorityCaller !== toId && rt.isMain?.(priorityCaller) === true
       && !deferred && !resumed && !retried && !abandoned && role !== 'reply'
     const targetSessionId = sessionId ?? rt.chatOf(toId)
-    // 二次兜底校验：仅非隔离内部群且目标确为该席主 Session 时，才允许打 unifiedBrain 标记并入统一大脑上下文。
-    const effectiveUnifiedBrain = unifiedBrain === true
+    // v18.38：凡向单大脑主 Session 投递内部非隔离群回合（含 deferred/resumed/retried 重投），
+    // 只要未显式指定 unifiedBrain=false 且通过 canUnifyGroupSession 隔离闸，一律自动补打 unifiedBrain: true，
+    // 防止延期重投丢失 unifiedBrain 导致分裂第二套 room: CLI 上下文与 Antigravity MCP 服务器名漂移失败。
+    const effectiveUnifiedBrain = unifiedBrain !== false
       && role === 'room'
       && room !== undefined
       && targetSessionId === rt.chatOf(toId)

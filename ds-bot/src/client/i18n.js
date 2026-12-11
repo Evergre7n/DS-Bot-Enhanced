@@ -1977,6 +1977,7 @@ const ZH = {
   "Visible result text": "当前可见的结果文本",
   "No visible result text": "无可见结果文本",
   "Background note": "后台小结",
+  "Group post · {name}": "群发言 · {name}",
   "Background note · {text}": "后台小结 · {text}",
   "Has summary": "含小结",
   "{count} summaries": "含 {count} 条小结",

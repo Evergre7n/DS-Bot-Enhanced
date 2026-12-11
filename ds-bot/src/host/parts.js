@@ -411,13 +411,17 @@ function audienceContextSource(source) {
     || (source?.kind === SOURCE_KIND && source.role === 'task-handoff')
 }
 
-const EXPLICIT_USER_REPORT_RE = /^\s*(?:\[TO_USER\]|【向用户汇报】)(?:\s*[:：—–-]\s*|\s*\r?\n|\s+)/u
+const EXPLICIT_USER_REPORT_RE = /^\s*(?:#{1,3}\s*)?(?:\*{1,2}|_{1,2})?(?:\[TO_USER\]|【(?:向用户汇报|给用户|致用户|回复用户|向老板汇报|给老板)】|(?:给用户|向用户汇报|致用户|回复用户|向老板汇报|给老板|To\s+user|For\s+the\s+user))(?:\*{1,2}|_{1,2})?(?:\s*[:：—–-]\s*(?:\*{1,2}|_{1,2})?|\s*\r?\n|\s+)/iu
+const EXPLICIT_USER_SPLIT_RE = /\r?\n[ \t]*(?:---+|\*\*\*+|===+)[ \t]*\r?\n|\r?\n[ \t]*\r?\n(?=[ \t]*(?:#{1,3}[ \t]*)?(?:\*{1,2}|_{1,2})?(?:【|\[)(?!向用户汇报|给用户|致用户|回复用户|向老板汇报|给老板|TO_USER))/u
 
 function extractExplicitUserReport(text) {
   if (typeof text !== 'string') return null
   const match = EXPLICIT_USER_REPORT_RE.exec(text)
   if (!match) return null
-  const body = text.slice(match[0].length).trim()
+  const rest = text.slice(match[0].length).trim()
+  if (rest === '' || rest === '[PASS]') return null
+  const split = EXPLICIT_USER_SPLIT_RE.exec(rest)
+  const body = split ? rest.slice(0, split.index).trim() : rest
   return body === '' || body === '[PASS]' ? null : body
 }
 
@@ -464,7 +468,11 @@ function sourceAudienceForTurn(turn, readInputs, sessionId, through = Infinity, 
       const prefix = 'resume:' + sessionId + ':'
       const suffix = typeof source.exchangeId === 'string' && source.exchangeId.startsWith(prefix) ? source.exchangeId.slice(prefix.length) : ''
       const parent = /^\d+$/.test(suffix) ? Number(suffix) : undefined
-      states.push(Number.isSafeInteger(parent) && parent > 0 && parent < turn && sourceAudienceForTurn(parent, readInputs, sessionId, Infinity, path, memo) === 'public' ? 'public' : 'private'); continue
+      const parentAud = Number.isSafeInteger(parent) && parent > 0 && parent < turn ? sourceAudienceForTurn(parent, readInputs, sessionId, Infinity, path, memo) : 'private'
+      const orphanUnifiedResume = parentAud !== 'public' && !source.work && !source.roomId && !source.senderSessionId
+        && Number.isSafeInteger(parent) && parent > 0 && parent < turn
+        && (readInputs(parent) ?? []).some(row => row?.source?.kind === 'bot' && row.source.role === 'room' && row.source.unifiedBrain === true)
+      states.push(parentAud === 'public' || orphanUnifiedResume ? 'public' : 'private'); continue
     }
     if (source?.kind === 'schedule') { states.push('quiet'); continue }
     if (source?.kind === 'dsbot-continuation') {

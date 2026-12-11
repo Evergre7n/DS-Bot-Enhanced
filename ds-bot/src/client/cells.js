@@ -583,7 +583,8 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
           bgLines = [`${t('Replied to')} ${replyBot.name} · ${clipped}`]
         } else {
           const noteTime = Number.isFinite(step?.time) ? step.time : (Number.isFinite(step?.finalNode?.time) ? step.finalNode.time : undefined)
-          bgNotes = [{ text: fullText, preview: clipped, time: noteTime }]
+          const roomNote = roomNoteInfoOf(inputs, roster)
+          bgNotes = [{ text: fullText, preview: clipped, time: noteTime, ...(roomNote ?? {}) }]
         }
       }
     }
@@ -805,7 +806,8 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
           return { lines: [`${t('Replied to')} ${peerReplyBot.name} · ${clipped}`], notes: [] }
         }
         const noteTime = Number.isFinite(data?.time) ? data.time : (Number.isFinite(data?.finalNode?.time) ? data.finalNode.time : undefined)
-        return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime }] }
+        const roomNote = roomNoteInfoOf(inputs, roster)
+        return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime, ...(roomNote ?? {}) }] }
       })()
     : { lines: [], notes: [] }
   const bgSummaryLines = bgSummaryData.lines
@@ -1154,6 +1156,19 @@ function ensureOwnChatStepObserver(rawFlow) {
 
 const MAX_INITIAL_EXPANDED_ACT_LINES = 150
 
+// v18.38：识别单大脑主 Session 中已真实发往内部群的群回合，在私聊折叠卡上清晰标为「群发言 · <群名>」，避免误认作未发出的后台小结
+function roomNoteInfoOf(inputs, roster) {
+  for (let i = (inputs?.length ?? 0) - 1; i >= 0; i -= 1) {
+    const raw = inputs[i]?.source
+    const src = raw?.kind === 'dsbot-continuation' ? raw.routing?.info : raw
+    if (src?.kind === 'bot' && src.role === 'room' && typeof src.roomId === 'string' && src.roomId !== '') {
+      const roomName = roster?.roomsById?.[src.roomId]?.name
+      if (roomName) return { roomId: src.roomId, roomName }
+    }
+  }
+  return null
+}
+
 // 后台小结独立 Markdown 卡片：不使用 .bt-astack，避免被 STEP_ANCHOR_SEL 误识别为正文气泡锚点
 function BackgroundNoteCard({ note, roster, selfId, sessionId, actions, mentions }) {
   const [copied, setCopied] = useState(false)
@@ -1189,7 +1204,15 @@ function BackgroundNoteCard({ note, roster, selfId, sessionId, actions, mentions
   return h('div', { className: 'bt-bg-note', 'data-bg-note': '', onClickCapture: onClickMention },
     h('div', { className: 'bt-bg-note-head' },
       h('span', { className: 'bt-bg-note-meta' },
-        h('span', { className: 'bt-bg-note-tag' }, t('Background note')),
+        note?.roomName && note?.roomId
+          ? h('button', {
+              type: 'button',
+              className: 'bt-bg-note-tag',
+              style: { cursor: 'pointer', border: 'none', background: 'transparent', padding: 0, font: 'inherit' },
+              title: t('Open {name}', { name: note.roomName }),
+              onClick: (event) => { event.stopPropagation(); actions?.openSession?.(note.roomId) },
+            }, t('Group post · {name}', { name: note.roomName }))
+          : h('span', { className: 'bt-bg-note-tag' }, t('Background note')),
         Number.isFinite(note?.time) ? h('span', { className: 'bt-bg-note-time', title: clockLabel(note.time) }, messageClock(note.time)) : null),
       h('button', {
         type: 'button',

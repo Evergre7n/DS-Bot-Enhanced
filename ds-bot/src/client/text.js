@@ -430,7 +430,13 @@ export function sourceAudienceForTurn(turn, readInputs, sessionId, through = Inf
       const prefix = `resume:${sessionId}:`
       const suffix = typeof source.exchangeId === 'string' && source.exchangeId.startsWith(prefix) ? source.exchangeId.slice(prefix.length) : ''
       const parent = /^\d+$/.test(suffix) ? Number(suffix) : undefined
-      states.push(Number.isSafeInteger(parent) && parent > 0 && parent < turn && sourceAudienceForTurn(parent, readInputs, sessionId, Infinity, path, memo) === 'public' ? 'public' : 'private')
+      const parentAud = Number.isSafeInteger(parent) && parent > 0 && parent < turn ? sourceAudienceForTurn(parent, readInputs, sessionId, Infinity, path, memo) : 'private'
+      // v18.39：兼容主 Session 中已生成的孤儿 own-chat resume 回合（无 work/roomId/senderSessionId，父回合为 unifiedBrain 内部群），
+      // 其在私聊已挂出「重启后接着做之前的工作」分隔条且未回群，须按 public 展示给用户，不再落入后台小结黑洞。
+      const orphanUnifiedResume = parentAud !== 'public' && !source.work && !source.roomId && !source.senderSessionId
+        && Number.isSafeInteger(parent) && parent > 0 && parent < turn
+        && (readInputs(parent) ?? []).some(row => row?.source?.kind === 'bot' && row.source.role === 'room' && row.source.unifiedBrain === true)
+      states.push(parentAud === 'public' || orphanUnifiedResume ? 'public' : 'private')
       continue
     }
     if (source?.kind === 'schedule') {
@@ -605,15 +611,28 @@ export function isBotOwnChat(roster, sessionId) {
   return Boolean(sessionId && roster?.byId?.[sessionId] && !roster?.roomsById?.[sessionId])
 }
 
-// 显式直通前台正文的纯文本前缀标记（用于 MCP 断连或工具不可用时的直报兜底）
-const EXPLICIT_USER_REPORT_RE = /^\s*(?:\[TO_USER\]|【向用户汇报】)(?:\s*[:：—–-]\s*|\s*\r?\n|\s+)/u
+// 显式直通前台正文的纯文本前缀标记（兼容 [TO_USER] / 【向用户汇报】 / **给用户**： / 给用户： / 【给用户】 / 【致用户】 等）
+const EXPLICIT_USER_REPORT_RE = /^\s*(?:#{1,3}\s*)?(?:\*{1,2}|_{1,2})?(?:\[TO_USER\]|【(?:向用户汇报|给用户|致用户|回复用户|向老板汇报|给老板)】|(?:给用户|向用户汇报|致用户|回复用户|向老板汇报|给老板|To\s+user|For\s+the\s+user))(?:\*{1,2}|_{1,2})?(?:\s*[:：—–-]\s*(?:\*{1,2}|_{1,2})?|\s*\r?\n|\s+)/iu
+const EXPLICIT_USER_SPLIT_RE = /\r?\n[ \t]*(?:---+|\*\*\*+|===+)[ \t]*\r?\n|\r?\n[ \t]*\r?\n(?=[ \t]*(?:#{1,3}[ \t]*)?(?:\*{1,2}|_{1,2})?(?:【|\[)(?!向用户汇报|给用户|致用户|回复用户|向老板汇报|给老板|TO_USER))/u
 
-export function extractExplicitUserReport(text) {
+export function splitExplicitUserReport(text) {
   if (typeof text !== 'string') return null
   const match = EXPLICIT_USER_REPORT_RE.exec(text)
   if (!match) return null
-  const body = text.slice(match[0].length).trim()
-  return body === '' || body === '[PASS]' ? null : body
+  const rest = text.slice(match[0].length).trim()
+  if (rest === '' || rest === '[PASS]') return null
+  const split = EXPLICIT_USER_SPLIT_RE.exec(rest)
+  if (split) {
+    const userPart = rest.slice(0, split.index).trim()
+    const remainder = rest.slice(split.index + split[0].length).trim()
+    if (userPart === '' || userPart === '[PASS]') return null
+    return { userPart, remainder }
+  }
+  return { userPart: rest, remainder: '' }
+}
+
+export function extractExplicitUserReport(text) {
+  return splitExplicitUserReport(text)?.userPart ?? null
 }
 
 export function isPeerRequestInputs(inputs) {
@@ -643,19 +662,20 @@ export function isOwnGroupReportInputs(inputs, sessionId) {
   return hasReport
 }
 
-export function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false }) {
+export function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
   if (!isNonUserOwnTurn) return { visibleTexts: rawTexts, bgTexts: [] }
   if (!ownBotChat) return { visibleTexts: [], bgTexts: rawTexts }
   const nonPass = (rawTexts ?? []).filter(text => text.trim() !== '[PASS]')
   if (isPeerRequestReply) return { visibleTexts: [], bgTexts: nonPass }
   const peerReq = isPeerRequestInputs(inputs)
-  const isGroupReport = !peerReq && isOwnGroupReportInputs(inputs, sessionId)
+  const isGroupReport = !onlyExplicit && !peerReq && isOwnGroupReportInputs(inputs, sessionId)
   const visibleTexts = []
   const bgTexts = []
   for (const text of nonPass) {
-    const explicit = !peerReq ? extractExplicitUserReport(text) : null
-    if (explicit !== null) {
-      visibleTexts.push(explicit)
+    const split = !peerReq && !turnHasUserReport ? splitExplicitUserReport(text) : null
+    if (split !== null) {
+      visibleTexts.push(split.userPart)
+      if (split.remainder !== '') bgTexts.push(split.remainder)
     } else if (isGroupReport && !turnHasUserReport && !running) {
       visibleTexts.push(text)
     } else {
@@ -703,7 +723,7 @@ export function publicTurnContent(chat, turn, roster, sessionId) {
     if (pieces.length === 0) continue
     if (isPublic) {
       visible.push({ seq: stepSeq, text: pieces.join('\n\n') })
-    } else if (ownBotChat && !hiddenTurn) {
+    } else if (ownBotChat) {
       const { visibleTexts } = promoteOwnTurnTexts({
         rawTexts: pieces,
         isNonUserOwnTurn: true,
@@ -713,6 +733,7 @@ export function publicTurnContent(chat, turn, roster, sessionId) {
         isPeerRequestReply: false,
         turnHasUserReport,
         running: step.status === 'running',
+        onlyExplicit: hiddenTurn,
       })
       if (visibleTexts.length > 0) visible.push({ seq: stepSeq, text: visibleTexts.join('\n\n') })
     }

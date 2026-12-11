@@ -59,3 +59,72 @@ test('v18.34-4: 单大脑重复群胶囊去重 — turns.js 标记 unified:true�
   assert.match(cliSrc, /const unifiedRoomName = useWork\?\.\(\(work\) =>/)
   assert.match(cliSrc, /unifiedRoomName \? `\$\{t\("in \{name\}", \{ name: unifiedRoomName \}\)\} · \$\{shown\.text\}…`/)
 })
+
+test('v18.37-5: 显式「**给用户**：…」前缀自动剥离上浮前台正文，分隔线后内部群/同事段留在后台小结，且不与 report_to_user 重复', async () => {
+  const { splitExplicitUserReport, promoteOwnTurnTexts } = await import('../src/client/text.js')
+  const mixed = [
+    '**给用户**：你朋友尾号 **`d226`** 的钥匙已经全部办妥——有效期已免重启免费延长 **1 年（到 2027 年 12 月 11 日）**。',
+    '',
+    '---',
+    '',
+    '**【OpsBot1 14:47 单飞裁定与账务同步】**',
+    '1. 内部裁定内容不应该混进用户私聊前台。',
+  ].join('\n')
+
+  const split = splitExplicitUserReport(mixed)
+  assert.ok(split !== null)
+  assert.match(split.userPart, /^你朋友尾号/)
+  assert.ok(!split.userPart.includes('单飞裁定与账务同步'))
+  assert.match(split.remainder, /单飞裁定与账务同步/)
+
+  // 1) 未调 report_to_user 时：仅用户段直出前台，内部段保留在后台小结
+  const res = promoteOwnTurnTexts({
+    rawTexts: [mixed],
+    isNonUserOwnTurn: true,
+    ownBotChat: true,
+    inputs: [{ source: { kind: 'bot', role: 'room', unifiedBrain: true } }],
+    sessionId: 'sess-own',
+    turnHasUserReport: false,
+  })
+  assert.equal(res.visibleTexts.length, 1)
+  assert.match(res.visibleTexts[0], /^你朋友尾号/)
+  assert.equal(res.bgTexts.length, 1)
+  assert.match(res.bgTexts[0], /单飞裁定与账务同步/)
+
+  // 2) 若本轮已显式调用 report_to_user，不重复上浮纯文本
+  const dedup = promoteOwnTurnTexts({
+    rawTexts: [mixed],
+    isNonUserOwnTurn: true,
+    ownBotChat: true,
+    inputs: [{ source: { kind: 'bot', role: 'room', unifiedBrain: true } }],
+    sessionId: 'sess-own',
+    turnHasUserReport: true,
+  })
+  assert.equal(dedup.visibleTexts.length, 0)
+  assert.equal(dedup.bgTexts.length, 1)
+
+  // 3) 同事派单（role: 'request'）绝不误上浮
+  const peerBlocked = promoteOwnTurnTexts({
+    rawTexts: [mixed],
+    isNonUserOwnTurn: true,
+    ownBotChat: true,
+    inputs: [{ source: { kind: 'bot', role: 'request' } }],
+    sessionId: 'sess-own',
+    turnHasUserReport: false,
+  })
+  assert.equal(peerBlocked.visibleTexts.length, 0)
+})
+
+test('v18.39-6: sourceAudienceForTurn 将孤儿 own-chat resume（父回合为 unifiedBrain 群回合）判为 public，同时仍隔离同事 request/reply 的 resume', async () => {
+  const { sourceAudienceForTurn } = await import('../src/client/text.js')
+  const sid = 'session-opsbot1-demo'
+  const byTurn = {
+    1145: [{ seq: 100, source: { kind: 'bot', role: 'room', roomId: 'room-core', unifiedBrain: true } }],
+    1146: [{ seq: 110, source: { kind: 'bot', role: 'resume', exchangeId: `resume:${sid}:1145`, resumed: true } }],
+    1200: [{ seq: 200, source: { kind: 'bot', role: 'request', senderSessionId: 'bot-peer', work: 'w-1' } }],
+    1201: [{ seq: 210, source: { kind: 'bot', role: 'resume', exchangeId: `resume:${sid}:1200`, resumed: true, work: 'w-1' } }],
+  }
+  const read = t => byTurn[t] ?? []
+  assert.equal(sourceAudienceForTurn(1146, read, sid), 'public')
+  assert.equal(sourceAudienceForTurn(1201, read, sid), 'private')
+})

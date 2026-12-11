@@ -1847,6 +1847,11 @@ export function install(rt) {
           entry.patrolQuiet = false
           unmarkExchangeTurn(id, entry.turn)
         }
+        // v18.36 兜底红线：真人直接私聊消息落入主 Session 时，绝不允许沿用单大脑群路由或留在 exchangeTurns 隐藏进后台小结。
+        if ((source?.kind === 'user' || source?.kind === REPLY_KIND) && rt.chatOwners.has(id) && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)) {
+          if (entry.info?.role === 'room' && entry.info.unifiedBrain === true) entry.info = undefined
+          if (entry.turn !== undefined) unmarkExchangeTurn(id, entry.turn)
+        }
         if (source === undefined || source?.kind === 'user' || source?.kind === REPLY_KIND
           || (source?.kind === SOURCE_KIND && source.audience === 'user')) {
           exposePeerReceipt(id, entry)
@@ -2089,7 +2094,8 @@ export function install(rt) {
         const steerCut = cut !== undefined && event.data?.reason?.kind === 'aborted'
           && event.data.reason.reason?.kind === 'hook' && event.data.reason.reason.reason === STEER_CUT
         if (steerCut) {
-          entry.carry = { since: entry.since, patrolQuiet: entry.patrolQuiet === true, opened: entry.opened === true, info: entry.info, joined: entry.joined ?? [], later: entry.later ?? [], texts: entry.texts.slice(0, cut.texts), shown: entry.shown, answers: entry.answers, toolCount: entry.toolCount ?? 0, peerReceiptPublic: entry.peerReceiptPublic === true }
+          const carryInfo = entry.info?.role === 'room' && entry.info.unifiedBrain === true ? undefined : entry.info
+          entry.carry = { since: entry.since, patrolQuiet: entry.patrolQuiet === true, opened: entry.opened === true, info: carryInfo, joined: entry.joined ?? [], later: entry.later ?? [], texts: entry.texts.slice(0, cut.texts), shown: entry.shown, answers: entry.answers, toolCount: entry.toolCount ?? 0, peerReceiptPublic: entry.peerReceiptPublic === true }
         }
         // 失败不解封自由正文。无正文的结构化诊断与原生 repair/approval 卡保留。
         if (entry.peerReceiptQuiet === true && !steerCut && event.data?.reason?.kind !== 'completed') {
@@ -2169,6 +2175,7 @@ export function install(rt) {
             replyTo: result.info.replyTo,
             work: result.info.work,
             ...(result.info.roomId ? { roomId: result.info.roomId } : {}),
+            ...(result.info.unifiedBrain === true ? { unifiedBrain: true } : {}),
             ...(result.info.taskId ? { taskId: result.info.taskId } : {}),
             ...(result.info.imOrigin ? { imOrigin: result.info.imOrigin } : {}),
             deferred: true,

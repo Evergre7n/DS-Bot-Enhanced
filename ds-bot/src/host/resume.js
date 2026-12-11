@@ -796,7 +796,12 @@ export function install(rt) {
         // turns.js, installed earlier, has already claimed the turn's trigger.
         const info = rt.live.get(id)?.info
         update(id, record => (record === undefined || record.trigger !== undefined || info === undefined ? record
-          : { ...record, trigger: triggerOf(info), ...(info.resumed ? { resumed: true } : {}) }))
+          : {
+              ...record,
+              ...(record.roomId === undefined && info.role === 'room' && info.roomId ? { roomId: info.roomId } : {}),
+              trigger: triggerOf(info),
+              ...(info.resumed ? { resumed: true } : {}),
+            }))
         break
       }
       case 'turn/end': {
@@ -1261,14 +1266,19 @@ export function install(rt) {
     const bot = rt.botOf(record.botId)
     if (bot === undefined) return true
     const text = resumeText(record) + (typeof midToolNote === 'string' ? midToolNote : '')
-    if (record.roomId !== undefined) {
-      const room = rt.roomOf(record.roomId)
+    // v18.39：物理单大脑在主 Session 执行内部群回合被重启打断时，turn/start 阶段 record.roomId 尚未落盘，
+    // 需兜底读取 record.trigger.roomId 或中断段内首条 role==='room' 源消息的 roomId，避免退化为无归属 DM resume 黑洞。
+    const segmentRoomSource = segment.find(ev => ev.type === 'user/message' && ev.data?.source?.kind === SOURCE_KIND && ev.data.source.role === 'room' && typeof ev.data.source.roomId === 'string')?.data?.source
+    const effectiveRoomId = record.roomId ?? (record.trigger?.role === 'room' ? record.trigger.roomId : undefined) ?? segmentRoomSource?.roomId
+    if (effectiveRoomId !== undefined) {
+      const room = rt.roomOf(effectiveRoomId)
       if (room === undefined || !room.members.includes(bot.id)) return true
       await rt.postToRoom(room, bot, '', { resumed: true, quiet: true, ...(record.resumed ? { again: true } : {}) })
       if (record.resumed) return false
       const unified = rt.canUnifyGroupSession?.(room, bot) === true
       const targetSid = unified ? rt.chatOf(bot.id) : (room.sessions?.[bot.id] ?? sessionId)
-      await rt.deliver({ toId: bot.id, sessionId: targetSid, role: 'room', roomId: room.id, note: 'picking up after a restart', resumed: true, ...(unified ? { unifiedBrain: true } : {}), text, ...(record.trigger?.askedBy ? { askedBy: record.trigger.askedBy } : {}) })
+      const askedBy = record.trigger?.askedBy ?? segmentRoomSource?.askedBy
+      await rt.deliver({ toId: bot.id, sessionId: targetSid, role: 'room', roomId: room.id, note: 'picking up after a restart', resumed: true, ...(unified ? { unifiedBrain: true } : {}), text, ...(askedBy ? { askedBy } : {}) })
       return true
     }
     if (record.resumed) return false

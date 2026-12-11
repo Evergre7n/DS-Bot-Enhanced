@@ -1277,7 +1277,10 @@ export function install(rt) {
     async execute(args, exec) {
       await rt.load()
       const id = exec.agent?.id
-      if (!rt.chatOwners.has(id) || rt.groupOwners.has(id) || rt.activeRoomOf?.(id) !== undefined || rt.taskOwners?.has(id)) throw new Error('report_to_user only publishes from your own Bot chat.')
+      // v18.35：物理单大脑在主 Session 执行内部非隔离群回合（unified: true）时允许调 report_to_user 向用户主聊汇报；
+      // 独立隔离群（groupOwners.has(id)）与后台任务（taskOwners.has(id)）仍严格禁止。
+      const activeRoom = rt.activeRoomOf?.(id)
+      if (!rt.chatOwners.has(id) || rt.groupOwners.has(id) || (activeRoom !== undefined && activeRoom.unified !== true) || rt.taskOwners?.has(id)) throw new Error('report_to_user only publishes from your own Bot chat.')
       if (rt.live.get(id)?.turn === undefined) throw new Error('report_to_user requires an active turn.')
       const message = typeof args.message === 'string' ? args.message : ''
       if (message.trim() === '' || message.length > 20000) throw new Error('Give a non-empty report up to 20000 characters.')

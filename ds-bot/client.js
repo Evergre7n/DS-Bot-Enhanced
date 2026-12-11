@@ -16331,6 +16331,7 @@ var ZH = {
   "Visible result text": "当前可见的结果文本",
   "No visible result text": "无可见结果文本",
   "Background note": "后台小结",
+  "Group post · {name}": "群发言 · {name}",
   "Background note · {text}": "后台小结 · {text}",
   "Has summary": "含小结",
   "{count} summaries": "含 {count} 条小结",
@@ -18368,7 +18369,9 @@ function sourceAudienceForTurn(turn, readInputs, sessionId, through = Infinity, 
       const prefix = `resume:${sessionId}:`;
       const suffix = typeof source.exchangeId === "string" && source.exchangeId.startsWith(prefix) ? source.exchangeId.slice(prefix.length) : "";
       const parent = /^\d+$/.test(suffix) ? Number(suffix) : void 0;
-      states.push(Number.isSafeInteger(parent) && parent > 0 && parent < turn && sourceAudienceForTurn(parent, readInputs, sessionId, Infinity, path2, memo2) === "public" ? "public" : "private");
+      const parentAud = Number.isSafeInteger(parent) && parent > 0 && parent < turn ? sourceAudienceForTurn(parent, readInputs, sessionId, Infinity, path2, memo2) : "private";
+      const orphanUnifiedResume = parentAud !== "public" && !source.work && !source.roomId && !source.senderSessionId && Number.isSafeInteger(parent) && parent > 0 && parent < turn && (readInputs(parent) ?? []).some((row) => row?.source?.kind === "bot" && row.source.role === "room" && row.source.unifiedBrain === true);
+      states.push(parentAud === "public" || orphanUnifiedResume ? "public" : "private");
       continue;
     }
     if (source?.kind === "schedule") {
@@ -18514,13 +18517,25 @@ function quietPeerPass(inputs, data, roster, sessionId) {
 function isBotOwnChat(roster, sessionId) {
   return Boolean(sessionId && roster?.byId?.[sessionId] && !roster?.roomsById?.[sessionId]);
 }
-var EXPLICIT_USER_REPORT_RE = /^\s*(?:\[TO_USER\]|【向用户汇报】)(?:\s*[:：—–-]\s*|\s*\r?\n|\s+)/u;
-function extractExplicitUserReport(text) {
+var EXPLICIT_USER_REPORT_RE = /^\s*(?:#{1,3}\s*)?(?:\*{1,2}|_{1,2})?(?:\[TO_USER\]|【(?:向用户汇报|给用户|致用户|回复用户|向老板汇报|给老板)】|(?:给用户|向用户汇报|致用户|回复用户|向老板汇报|给老板|To\s+user|For\s+the\s+user))(?:\*{1,2}|_{1,2})?(?:\s*[:：—–-]\s*(?:\*{1,2}|_{1,2})?|\s*\r?\n|\s+)/iu;
+var EXPLICIT_USER_SPLIT_RE = /\r?\n[ \t]*(?:---+|\*\*\*+|===+)[ \t]*\r?\n|\r?\n[ \t]*\r?\n(?=[ \t]*(?:#{1,3}[ \t]*)?(?:\*{1,2}|_{1,2})?(?:【|\[)(?!向用户汇报|给用户|致用户|回复用户|向老板汇报|给老板|TO_USER))/u;
+function splitExplicitUserReport(text) {
   if (typeof text !== "string") return null;
   const match = EXPLICIT_USER_REPORT_RE.exec(text);
   if (!match) return null;
-  const body = text.slice(match[0].length).trim();
-  return body === "" || body === "[PASS]" ? null : body;
+  const rest = text.slice(match[0].length).trim();
+  if (rest === "" || rest === "[PASS]") return null;
+  const split = EXPLICIT_USER_SPLIT_RE.exec(rest);
+  if (split) {
+    const userPart = rest.slice(0, split.index).trim();
+    const remainder = rest.slice(split.index + split[0].length).trim();
+    if (userPart === "" || userPart === "[PASS]") return null;
+    return { userPart, remainder };
+  }
+  return { userPart: rest, remainder: "" };
+}
+function extractExplicitUserReport(text) {
+  return splitExplicitUserReport(text)?.userPart ?? null;
 }
 function isPeerRequestInputs(inputs) {
   return (inputs ?? []).some((input) => {
@@ -18545,19 +18560,20 @@ function isOwnGroupReportInputs(inputs, sessionId) {
   }
   return hasReport;
 }
-function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false }) {
+function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
   if (!isNonUserOwnTurn) return { visibleTexts: rawTexts, bgTexts: [] };
   if (!ownBotChat) return { visibleTexts: [], bgTexts: rawTexts };
   const nonPass = (rawTexts ?? []).filter((text) => text.trim() !== "[PASS]");
   if (isPeerRequestReply) return { visibleTexts: [], bgTexts: nonPass };
   const peerReq = isPeerRequestInputs(inputs);
-  const isGroupReport = !peerReq && isOwnGroupReportInputs(inputs, sessionId);
+  const isGroupReport = !onlyExplicit && !peerReq && isOwnGroupReportInputs(inputs, sessionId);
   const visibleTexts = [];
   const bgTexts = [];
   for (const text of nonPass) {
-    const explicit = !peerReq ? extractExplicitUserReport(text) : null;
-    if (explicit !== null) {
-      visibleTexts.push(explicit);
+    const split = !peerReq && !turnHasUserReport ? splitExplicitUserReport(text) : null;
+    if (split !== null) {
+      visibleTexts.push(split.userPart);
+      if (split.remainder !== "") bgTexts.push(split.remainder);
     } else if (isGroupReport && !turnHasUserReport && !running) {
       visibleTexts.push(text);
     } else {
@@ -18598,7 +18614,7 @@ function publicTurnContent(chat, turn, roster, sessionId) {
     if (pieces.length === 0) continue;
     if (isPublic) {
       visible.push({ seq: stepSeq, text: pieces.join("\n\n") });
-    } else if (ownBotChat && !hiddenTurn) {
+    } else if (ownBotChat) {
       const { visibleTexts } = promoteOwnTurnTexts({
         rawTexts: pieces,
         isNonUserOwnTurn: true,
@@ -18607,7 +18623,8 @@ function publicTurnContent(chat, turn, roster, sessionId) {
         sessionId,
         isPeerRequestReply: false,
         turnHasUserReport,
-        running: step.status === "running"
+        running: step.status === "running",
+        onlyExplicit: hiddenTurn
       });
       if (visibleTexts.length > 0) visible.push({ seq: stepSeq, text: visibleTexts.join("\n\n") });
     }
@@ -33784,7 +33801,8 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
           bgLines = [`${t("Replied to")} ${replyBot.name} · ${clipped}`];
         } else {
           const noteTime = Number.isFinite(step?.time) ? step.time : Number.isFinite(step?.finalNode?.time) ? step.finalNode.time : void 0;
-          bgNotes = [{ text: fullText, preview: clipped, time: noteTime }];
+          const roomNote = roomNoteInfoOf(inputs, roster);
+          bgNotes = [{ text: fullText, preview: clipped, time: noteTime, ...roomNote ?? {} }];
         }
       }
     }
@@ -33971,7 +33989,8 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
       return { lines: [`${t("Replied to")} ${peerReplyBot.name} · ${clipped}`], notes: [] };
     }
     const noteTime = Number.isFinite(data?.time) ? data.time : Number.isFinite(data?.finalNode?.time) ? data.finalNode.time : void 0;
-    return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime }] };
+    const roomNote = roomNoteInfoOf(inputs, roster);
+    return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime, ...roomNote ?? {} }] };
   })() : { lines: [], notes: [] };
   const bgSummaryLines = bgSummaryData.lines;
   const rawBgNotes = bgSummaryData.notes;
@@ -34299,6 +34318,17 @@ function ensureOwnChatStepObserver(rawFlow) {
   }
 }
 var MAX_INITIAL_EXPANDED_ACT_LINES = 150;
+function roomNoteInfoOf(inputs, roster) {
+  for (let i = (inputs?.length ?? 0) - 1; i >= 0; i -= 1) {
+    const raw = inputs[i]?.source;
+    const src = raw?.kind === "dsbot-continuation" ? raw.routing?.info : raw;
+    if (src?.kind === "bot" && src.role === "room" && typeof src.roomId === "string" && src.roomId !== "") {
+      const roomName = roster?.roomsById?.[src.roomId]?.name;
+      if (roomName) return { roomId: src.roomId, roomName };
+    }
+  }
+  return null;
+}
 function BackgroundNoteCard({ note, roster, selfId, sessionId, actions, mentions }) {
   const [copied, setCopied] = (0, import_react35.useState)(false);
   const text = String(note?.text ?? "").trim();
@@ -34339,7 +34369,16 @@ function BackgroundNoteCard({ note, roster, selfId, sessionId, actions, mentions
       (0, import_react35.createElement)(
         "span",
         { className: "bt-bg-note-meta" },
-        (0, import_react35.createElement)("span", { className: "bt-bg-note-tag" }, t("Background note")),
+        note?.roomName && note?.roomId ? (0, import_react35.createElement)("button", {
+          type: "button",
+          className: "bt-bg-note-tag",
+          style: { cursor: "pointer", border: "none", background: "transparent", padding: 0, font: "inherit" },
+          title: t("Open {name}", { name: note.roomName }),
+          onClick: (event) => {
+            event.stopPropagation();
+            actions?.openSession?.(note.roomId);
+          }
+        }, t("Group post · {name}", { name: note.roomName })) : (0, import_react35.createElement)("span", { className: "bt-bg-note-tag" }, t("Background note")),
         Number.isFinite(note?.time) ? (0, import_react35.createElement)("span", { className: "bt-bg-note-time", title: clockLabel(note.time) }, messageClock(note.time)) : null
       ),
       (0, import_react35.createElement)("button", {

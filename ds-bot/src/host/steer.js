@@ -60,7 +60,7 @@ export function install(rt) {
   const privateOf = (sessionId) => sessionId !== undefined && rt.chatOwners.has(sessionId) && !rt.groupOwners.has(sessionId)
   const liveAgent = (sessionId) => ctx.get('agents')?.get(sessionId)
 
-  // 同事/巡检回合中暂存真人输入，保留原工作到安全边界，再由独立真人回合消费。
+  // 同事/巡检/物理单大脑内部群回合中暂存真人输入，保留原工作到安全边界，再由独立真人回合消费。
   const isIndependentTurn = (entry, agent) => {
     if (entry === undefined) return false
     const source = entry.info
@@ -68,6 +68,8 @@ export function install(rt) {
     const patrolTurn = entry.patrolQuiet === true || source?.kind === 'schedule'
       || (routed && agent.inbox?.turnSourceClass === 'schedule')
     if (patrolTurn) return true
+    const roomTurn = source?.kind === 'bot' && source.role === 'room'
+    if (roomTurn) return true
     const peerTurn = routed && agent.inbox?.turnLane !== 'public'
     const privateTrigger = source?.kind === 'bot' && source.audience !== 'user'
       && ['request', 'reply', 'stopped'].includes(source.role)
@@ -148,6 +150,10 @@ export function install(rt) {
     const entry = rt.live.get(id)
     const agent = liveAgent(id)
     if (!privateOf(id) || rt.readOnly?.() !== undefined || entry === undefined || agent === undefined) return
+    // v18.36：物理单大脑在主 Session 执行内部群回合时，绝不因私聊真人消息触发 STEER_CUT，
+    // 防止把群路由 carry 到真人私聊回合导致私聊回复折叠进后台小结并误发进群；
+    // DSH 调度器按 sourceClass('peer' vs 'human') 安全隔离排队，本群回合结束即刻以独立真人回合消费。
+    if (entry.info?.kind === 'bot' && entry.info.role === 'room') return
     if (isIndependentTurn(entry, agent) && !rt.hasUnparkableNativeTurn?.(id)) return
     if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id) || (!checkedHandoff && rt.shouldMoveForeground?.(rt.botOf(rt.chatOwners.get(id)), id))) return
     if ([...(rt.switchJobs?.() ?? [])].some(job => job?.botId === rt.chatOwners.get(id) && job.roomId === undefined)) return
