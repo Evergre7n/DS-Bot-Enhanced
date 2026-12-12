@@ -1,0 +1,41 @@
+# DS Bot Enhanced 18.44.0 for Windows x64
+
+[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
+
+## Install and remove
+
+This is an unsigned, per-user Windows x64 installer. Download both files from the release and use Windows PowerShell to check the file before opening it.
+
+    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe
+
+The expected SHA-256 for this build is `09487444658f922779fe1c9f8eb6c1709f678def989047139129735facd3e0f9`. Stop if it differs. The installed files require about 1.24 GB plus space for user data. Launch **DS Bot Enhanced** from the Start menu and configure a model under Settings.
+
+| Location | Default |
+| --- | --- |
+| Application | `%LOCALAPPDATA%\Programs\DS Bot Enhanced` |
+| Window settings and Chromium profile | `%APPDATA%\DS Bot Enhanced` |
+| Bot data | `%USERPROFILE%\.ds-bot-enhanced` |
+| Workspace | `%USERPROFILE%\DS Bot Enhanced` |
+
+The first-run location picker can change the last two locations. An upstream team is copied only through an explicit import. Enhanced ignores inherited upstream data and update overrides. Test runs can set `DS_BOT_ENHANCED_HOME`, `DS_BOT_ENHANCED_WORKSPACE` and `DS_BOT_ENHANCED_SHELL_DATA` to separate temporary directories.
+
+Use **Quit after current turns** in the tray, wait for the application to close and uninstall through Windows Installed apps. The uninstaller targets the installed files and keeps the workspace, conversations and profile. The installer refuses to overwrite a nonempty destination. Install future builds manually from this fork's Releases. No automatic update feed is published for this installer.
+
+## Rebuild the Windows distribution
+
+This is an overlay build. It starts from the published Windows runtime of [Fei-Craft/DS-Bot v0.3.10](https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.3.10) and uses this fork's tracked plugin, generated client, desktop modules and selected runtime modules. The pinned upstream executable is extracted without running its installer. This preserves the matching runtime and native libraries along with their notices. The source under `app/` is also used for development. Its older standalone builder alone does not assemble the Enhanced overlays.
+
+Use a clean checkout of this tag, Git, Python 3.11 or newer, 7-Zip, and [NSIS 3.0.4.1 from electron-builder](https://github.com/electron-userland/electron-builder-binaries/releases/tag/nsis-3.0.4.1). On Windows, adjust the paths to your tools and choose a short, new staging directory. The checked-in client can be verified with Node 24 by running `npm ci` and `node scripts/build-client.mjs --check` in `ds-bot/` before assembly.
+
+    python scripts/windows/assemble.py --installer .\DS-Bot-0.3.10-win-x64.exe --sevenzip .\7z.exe --stage .\build\payload
+    python scripts/windows/installer.py --stage .\build\payload --compiler .\nsis\Bin\makensis.exe --out .\build\release
+
+The assembler verifies the base installer SHA-256 `b07772b7057ada254092c33e163da4f5dda9b6e3f295343e72fb6a634a5054b4`. It checks ASAR offsets and file digests, rewrites integrity data for changed modules and records their hashes in `Enhanced.json`. The installer uses an explicit file list generated from the upstream distribution plus the fork notices and manifest. Check the resulting hash for each build. Timestamps and tool versions can change binary hashes.
+
+## Release checks and scope
+
+- Tested extraction to a fresh temporary directory with the installer in silent extraction mode. Compared 6,779 installed files against staging and tested refusal to overwrite a nonempty directory.
+- Started the extracted Electron application with empty test directories, verified the host, team window and unauthenticated HTTP rejection, and confirmed normal process exit.
+- Tested profile separation, release metadata, placement, tray behavior, history pagination, scheduled work recovery and the Codex executable path. No model credentials or live team data are required.
+- This build uses the Electron host. It does not include a separately installed 12 GiB Node host, private launchers, local automations, third-party model CLIs, or credentials. The upstream release workflow is disabled on this fork. No npm or container image publication is required.
+- Windows shortcut and uninstall registry changes are outside the extraction test. The installer has not been tested on every Windows build or under every enterprise policy.

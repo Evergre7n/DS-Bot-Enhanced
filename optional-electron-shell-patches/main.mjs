@@ -84,6 +84,14 @@ const trayIconFile = () => join(assets, process.platform === 'win32' ? 'tray.ico
 // Windows 11 draws Mica behind the page and macOS its sidebar vibrancy; material.css lets it
 // through the sidebar.
 const material = materialOf(process.platform, release())
+// Inherited settings from another distribution must not select its data or updater.
+if (app.isPackaged) {
+  for (const name of ['HOME', 'WORKSPACE', 'SHELL_DATA', 'ALLOW_SELF_UPDATE', 'UPDATE_URL']) {
+    const own = process.env['DS_BOT_ENHANCED_' + name]
+    if (own) process.env['DS_BOT_' + name] = own
+    else delete process.env['DS_BOT_' + name]
+  }
+}
 configureIdentity(app)
 if (process.env.DS_BOT_SHELL_DATA) app.setPath('userData', process.env.DS_BOT_SHELL_DATA)
 const frameFile = join(app.getPath('userData'), 'start-frame.json')
@@ -494,7 +502,7 @@ async function loadTeamLoopbackWithRetry(win, engineUrl, mine) {
     if (win.isDestroyed()) return false
     const outcome = await Promise.race([
       win.loadURL(targetUrl).then(() => 'loaded', () => 'failed'),
-      sleep(6500).then(() => 'timeout'),
+      sleep([12000, 4000, 3000][tryIdx]).then(() => 'timeout'),
     ])
     if (outcome === 'loaded') {
       if (mine === attempt) {
@@ -1584,7 +1592,7 @@ function createWindow() {
     // The window never squeezes the chat: RAIL_WIDTH + MIN_CHAT from ds-bot's
     // src/client/frame-layout.js is the avatar rail plus the smallest chat column.
     ...startWindow.mainBounds(), minWidth: 508, minHeight: 480,
-    title: 'DS Bot', show: false, icon: windowIcon,
+    title: 'DS Bot Enhanced', show: false, icon: windowIcon,
     backgroundColor: material ? '#00000000' : dark ? '#1b1b1c' : '#ffffff',
     // Frameless as in DSH Desktop: the window controls overlay the page's band. On Windows the
     // caption buttons keep the sidebar's colors until the page sends the colors of the surface

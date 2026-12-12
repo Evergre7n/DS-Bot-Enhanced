@@ -185,7 +185,7 @@ export function hostRootFromExecutable(execPath = process.env.DS_BOT_APP_EXEC ||
     return dirname(installed)
   }
   // Windows / Linux desktop binary: `DS Bot.exe`, `DS Bot`, or `ds-bot`
-  if (base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot') {
+  if (base === 'ds bot enhanced.exe' || base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot') {
     return isHostAppDirName(basename(installed)) && basename(dirname(installed)).toLowerCase() === 'app'
       ? dirname(dirname(installed))
       : installed
@@ -202,7 +202,7 @@ export function preferredNodeExecutable(execPath = process.env.DS_BOT_APP_EXEC |
   const base = basename(execPath).toLowerCase()
   return {
     command: execPath,
-    isElectron: Boolean(process.versions.electron) && (base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot'),
+    isElectron: Boolean(process.versions.electron) && (base === 'ds bot enhanced.exe' || base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot'),
   }
 }
 

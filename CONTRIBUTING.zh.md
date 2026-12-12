@@ -1,5 +1,7 @@
 # 参与 DS Bot 开发
 
+> 为增强版贡献代码时，请从本仓库的 main 创建分支并向本仓库发起拉取请求。下文关于上游 dev 和 npm 发布的流程仅适用于上游贡献。
+
 [English](CONTRIBUTING.md) | 中文
 
 感谢参与。本文说明团队怎么协作、怎么搭环境、怎么测试改动，以及改动必须遵守的规则。插件做什么、用户怎么安装，见 [README.zh.md](README.zh.md)。
@@ -84,7 +86,7 @@
 - 仅测试台需要：pnpm `11`，以及插件测试所用 DSH 版本的 DeepSeek Harness 源码。
 
 ```sh
-git clone https://github.com/Fei2411/DS-Bot.git ds-bot-repo
+git clone https://github.com/Evergre7n/DS-Bot-Enhanced.git ds-bot-repo
 cd ds-bot-repo/ds-bot
 
 # 插件自己的构建工具（只有 esbuild）。

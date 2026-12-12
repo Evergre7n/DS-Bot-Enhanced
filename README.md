@@ -4,6 +4,8 @@
 
 **7×24 Reliability Fork for 20+ Persistent Agents Across Heterogeneous API & CLI Backends**
 
+[**Windows x64 · Download v18.44.0**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.0)
+
 English | [中文](README.zh.md) · [Modifications Ledger](MODIFICATIONS.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md)
 
 ![license](https://img.shields.io/badge/license-Apache_2.0-green) ![upstream](https://img.shields.io/badge/upstream-Fei--Craft%2FDS--Bot-blue)
@@ -65,23 +67,13 @@ An independently maintained Apache-2.0 fork of [Fei-Craft/DS-Bot](https://github
 
 ## Install
 
-**Desktop app (Windows, macOS, Linux)**
+[**Windows x64 · Download v18.44.0**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.0) · [Build and verification](docs/windows-release.md)
 
-The desktop app brings its own DSH, so you don't need to install DSH first. Download the installer for your system from [Releases](https://github.com/Fei2411/DS-Bot/releases/latest), open it, and set up a model in Settings (it can also copy your existing bot team from DSH).
+1. Get the installer and `SHA256SUMS.txt` from the same release. Check the SHA-256 before opening the unsigned installer.
+2. Install for your Windows account. The Start menu and desktop shortcuts are named **DS Bot Enhanced**. Electron, DSH and the Enhanced plugin are included.
+3. Open Settings and connect a model. Enhanced has its own profile. Import a team only if you want to copy it.
 
-If your system warns about an unsigned app: on Windows select **More info** → **Run anyway**; on macOS open **System Settings** → **Privacy & Security** and select **Open Anyway**.
-
-**As a plugin in DSH**
-
-First install DSH and set up at least one model in it. DS Bot uses the models from DSH.
-
-- **DSH Desktop**: In the sidebar, select **Plugins** → **Add plugin**, enter `ds-bot` (in mainland China, set **Registry** to **Mainland China mirror**), then select **Install** and **Enable now**.
-- **DSH Web** (needs Node.js `22.19` or later, and pnpm):
-
-```sh
-npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile web add ds-bot
-npx @deepseek-ai/dsh@0.2.2-rc.1 web
-```
+Quit from the tray before uninstalling. User data stays on disk. This release provides a Windows x64 installer only. For other systems, use the source checkout. The upstream npm package `ds-bot` does not include these fork changes.
 
 **Docker (NAS, Linux server)**
 

@@ -70,7 +70,7 @@ export function minimaxSpec(spec, { execPath = process.env.DS_BOT_APP_EXEC || pr
     let root
     if (base === 'node.exe' && path.basename(installed).toLowerCase() === 'runtime') {
       root = path.dirname(installed)
-    } else if (base === 'ds bot.exe') {
+    } else if (base === 'ds bot.exe' || base === 'ds bot enhanced.exe') {
       root = isHostAppDirName(path.basename(installed)) && path.basename(path.dirname(installed)).toLowerCase() === 'app'
         ? path.dirname(path.dirname(installed))
         : installed

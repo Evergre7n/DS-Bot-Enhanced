@@ -586,6 +586,12 @@ export class StartWindow {
     this.#later('teamView', TEAM_VIEW_MS, () => { this.#teamViewLate() })
   }
 
+  viewFailed() {
+    if (!this.#open() || this.#readyHeld) return
+    this.#clear('teamView')
+    this.#teamViewLate()
+  }
+
   #teamViewLate() {
     if (!['boot', 'card'].includes(this.#state.view)) return
     // A dialog or a card is up: the verdict waits for the answer (#resume).

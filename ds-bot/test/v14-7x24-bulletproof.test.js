@@ -1763,7 +1763,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     else process.env.DSBOT_AGY_MAX_MCP_OPENS = prevMaxMcpOpens
     await adapter20.dispose()
     for (const eng of spawned20) await eng.close().catch(() => {})
-    rmSync(tmp20, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 })
+    // Windows can retain a worker handle until the next event loop turn.
+    const { rm } = await import('node:fs/promises')
+    await rm(tmp20, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 })
 

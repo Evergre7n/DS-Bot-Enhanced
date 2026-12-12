@@ -1,7 +1,7 @@
-appId: io.github.fei2411.dsbot
-productName: DS Bot
+appId: io.github.evergre7n.dsbotenhanced
+productName: DS Bot Enhanced
 copyright: Copyright 2026 Fei2411 and the DS Bot contributors
-artifactName: DS-Bot-${version}-${os}-${arch}.${ext}
+artifactName: DS-Bot-Enhanced-${version}-${os}-${arch}.${ext}
 directories:
   output: dist-pack
 files:
@@ -61,8 +61,8 @@ win:
       arch: [x64]
   icon: assets/icon.ico
 nsis:
-  # Preserve the GUID derived from the legacy appId so installed copies upgrade in place.
-  guid: 32c46dfc-ed78-5d41-85a4-a3c7f083f2e0
+  # Keep Enhanced installations separate from the upstream product.
+  guid: 43ddb220-d0a7-4bd4-b3d1-e7b714e54e93
   oneClick: false
   perMachine: false
   allowElevation: false
@@ -112,5 +112,5 @@ deb:
 # so the build itself never publishes (--publish never).
 publish:
   provider: github
-  owner: Fei2411
-  repo: DS-Bot
+  owner: Evergre7n
+  repo: DS-Bot-Enhanced

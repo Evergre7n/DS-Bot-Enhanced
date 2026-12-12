@@ -1,4 +1,4 @@
-// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0). See MODIFICATIONS.md.
+// Modified from upstream Fei-Craft/DS-Bot v0.3.10 (Apache-2.0). See MODIFICATIONS.md.
 // The window and the tray share one life: closing the window hides it, the tray is the way
 // back to it, and the tray's Quit is the one ordinary way out. The app itself decides when
 // a close really ends it: an update, a data move, a failed start and the end of the
@@ -29,6 +29,72 @@ export const SHELL_TEXT = {
     cancel: '取消',
     stopAll: '全部停止',
   },
+  'zh-TW': {
+    tooltip: 'DS Bot',
+    open: '打開 DS Bot',
+    quit: '結束 DS Bot',
+    quiet: { start: '完成目前回合後結束', pending: '正在等候回合完成（按一下取消）', failed: '未能安全結束（按一下重試）' },
+    notice: 'DS Bot 會留在系統匣裡繼續運行，關掉視窗時 Bot 們照常工作。',
+    noticeConfirm: '好',
+    fallback: '系統匣不可用，DS Bot 不能留在背景。要結束它嗎？',
+    cancel: '取消',
+    stopAll: '全部停止',
+  },
+  ja: {
+    tooltip: 'DS Bot',
+    open: 'DS Bot を開く',
+    quit: 'DS Bot を終了',
+    quiet: { start: '現在のターンが完了したら終了', pending: '完了を待機中（クリックでキャンセル）', failed: '終了できませんでした（再試行）' },
+    notice: 'DS Bot はシステムトレイで動作し続けます。ウィンドウを閉じても Bot は作業を続けます。',
+    noticeConfirm: 'OK',
+    fallback: 'システムトレイが利用できないため、DS Bot をバックグラウンドに残せません。終了しますか？',
+    cancel: 'キャンセル',
+    stopAll: 'すべて停止',
+  },
+  ko: {
+    tooltip: 'DS Bot',
+    open: 'DS Bot 열기',
+    quit: 'DS Bot 종료',
+    quiet: { start: '현재 작업 후 종료', pending: '작업 완료 대기 중 — 취소', failed: '종료하지 못했습니다 — 다시 시도' },
+    notice: 'DS Bot은 시스템 트레이에서 계속 실행됩니다. 창을 닫아도 Bot은 계속 작업합니다.',
+    noticeConfirm: '확인',
+    fallback: '시스템 트레이를 사용할 수 없어 DS Bot을 백그라운드에 유지할 수 없습니다. 종료할까요?',
+    cancel: '취소',
+    stopAll: '모두 중지',
+  },
+  es: {
+    tooltip: 'DS Bot',
+    open: 'Abrir DS Bot',
+    quit: 'Salir de DS Bot',
+    quiet: { start: 'Salir al finalizar los turnos', pending: 'Esperando los turnos — cancelar', failed: 'No se pudo salir — reintentar' },
+    notice: 'DS Bot sigue ejecutándose en la bandeja del sistema. Sus Bots continúan trabajando mientras la ventana está cerrada.',
+    noticeConfirm: 'Aceptar',
+    fallback: 'La bandeja del sistema no está disponible, por lo que DS Bot no puede permanecer en segundo plano. ¿Quieres cerrarlo?',
+    cancel: 'Cancelar',
+    stopAll: 'Detener todo',
+  },
+  fr: {
+    tooltip: 'DS Bot',
+    open: 'Ouvrir DS Bot',
+    quit: 'Quitter DS Bot',
+    quiet: { start: 'Quitter à la fin des tours', pending: 'En attente des tours — annuler', failed: 'Échec de la fermeture — réessayer' },
+    notice: 'DS Bot continue de fonctionner dans la barre d’état système. Ses Bots continuent de travailler lorsque la fenêtre est fermée.',
+    noticeConfirm: 'OK',
+    fallback: 'La barre d’état système n’est pas disponible, DS Bot ne peut donc pas rester en arrière-plan. Voulez-vous l’arrêter ?',
+    cancel: 'Annuler',
+    stopAll: 'Tout arrêter',
+  },
+  de: {
+    tooltip: 'DS Bot',
+    open: 'DS Bot öffnen',
+    quit: 'DS Bot beenden',
+    quiet: { start: 'Nach den aktuellen Aufgaben beenden', pending: 'Warten auf Abschluss — abbrechen', failed: 'Beenden fehlgeschlagen — erneut versuchen' },
+    notice: 'DS Bot läuft im Systembereich weiter. Seine Bots arbeiten weiter, während das Fenster geschlossen ist.',
+    noticeConfirm: 'OK',
+    fallback: 'Der Systembereich ist nicht verfügbar, daher kann DS Bot nicht im Hintergrund bleiben. Möchtest du es beenden?',
+    cancel: 'Abbrechen',
+    stopAll: 'Alle stoppen',
+  },
 }
 
 /**
@@ -37,7 +103,7 @@ export const SHELL_TEXT = {
  * @param {{
  *   electron: { app: any, Menu: any, Tray: any, powerMonitor: any },
  *   platform: string,
- *   messages: () => { tooltip: string, open: string, quit: string, quiet?: { start: string, pending: string, failed: string }, notice: string, noticeConfirm: string, fallback: string, cancel: string },
+ *   messages: () => { tooltip: string, open: string, quit: string, notice: string, noticeConfirm: string, fallback: string, cancel: string },
  *   trayImage: () => any,
  *   window: () => any,
  *   build: () => any,

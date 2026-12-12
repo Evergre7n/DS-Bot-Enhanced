@@ -1,5 +1,7 @@
 # Contributing to DS Bot
 
+> For Enhanced, branch from main and submit pull requests to this fork. The dev branch and npm publishing instructions below apply only to upstream contributions.
+
 English | [中文](CONTRIBUTING.zh.md)
 
 Thank you for helping. This file explains how the team works, how to set up the plugin, how to test a change and which rules a change must follow. For what the plugin does and how users install it, see [README.md](README.md).
@@ -84,7 +86,7 @@ You need:
 - For the test bench only: pnpm `11` and a checkout of DeepSeek Harness at the DSH version that the plugin is tested with.
 
 ```sh
-git clone https://github.com/Fei2411/DS-Bot.git ds-bot-repo
+git clone https://github.com/Evergre7n/DS-Bot-Enhanced.git ds-bot-repo
 cd ds-bot-repo/ds-bot
 
 # The plugin's own build tool (esbuild only).

@@ -1,4 +1,4 @@
-name: Release
+name: Upstream release (disabled for Enhanced)
 
 # Publishes ds-bot to npm when a GitHub release is published, then attaches the desktop app's
 # Windows installer, macOS zips and Linux packages to the release. Windows and the Linux
@@ -39,6 +39,7 @@ concurrency:
 
 jobs:
   publish:
+    if: github.repository == 'Fei2411/DS-Bot' || github.repository == 'Fei-Craft/DS-Bot'
     name: Check and publish
     runs-on: ubuntu-latest
     timeout-minutes: 20

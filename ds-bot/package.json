@@ -1,6 +1,6 @@
 {
   "name": "ds-bot",
-  "version": "0.3.10",
+  "version": "18.44.0",
   "description": "DS Bot: a team of long-lived Bots for DeepSeek Harness, with Main Bots, Bot-to-Bot messages and group chats",
   "keywords": [
     "dsh-plugin",
@@ -11,13 +11,13 @@
     "multi-agent",
     "agents"
   ],
-  "homepage": "https://github.com/Fei2411/DS-Bot#readme",
+  "homepage": "https://github.com/Evergre7n/DS-Bot-Enhanced#readme",
   "bugs": {
-    "url": "https://github.com/Fei2411/DS-Bot/issues"
+    "url": "https://github.com/Evergre7n/DS-Bot-Enhanced/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Fei2411/DS-Bot.git",
+    "url": "git+https://github.com/Evergre7n/DS-Bot-Enhanced.git",
     "directory": "ds-bot"
   },
   "license": "Apache-2.0",
@@ -91,5 +91,6 @@
   "bin": {
     "ds-bot": "./bin/ds-bot-doctor.mjs",
     "ds-bot-mcp": "./bin/ds-bot-mcp.mjs"
-  }
+  },
+  "private": true
 }

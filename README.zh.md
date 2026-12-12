@@ -4,6 +4,8 @@
 
 **面向 20+ 长驻智能体跨多后端混合接入的 7×24 协作增强版**
 
+[**Windows x64 · 下载 v18.44.0**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.0)
+
 [English](README.md) | 中文 · [修改台账](MODIFICATIONS.md) · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md)
 
 ![许可](https://img.shields.io/badge/许可-Apache_2.0-green) ![上游基线](https://img.shields.io/badge/上游-Fei--Craft%2FDS--Bot-blue)
@@ -65,23 +67,13 @@
 
 ## 安装
 
-**桌面应用（Windows、macOS、Linux）**
+[**Windows x64 · 下载 v18.44.0**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.0) · [构建与验证](docs/windows-release.md)
 
-桌面应用自带 dsh，不用先装 dsh。直接在 [Releases](https://github.com/Fei2411/DS-Bot/releases/latest) 下载对应系统的安装包，打开后在设置里配好模型就能用（也可以直接复制你原来在 dsh 里的 bot 团队）。
+1. 从同一版本下载安装程序和 `SHA256SUMS.txt`。安装包未签名，打开前请核对 SHA-256。
+2. 安装到当前 Windows 账户。开始菜单和桌面的快捷方式均为 **DS Bot Enhanced**，已内置 Electron、DSH 和增强插件。
+3. 打开设置接入模型。增强版与原版使用独立数据目录。需要复制已有团队时，再选择导入。
 
-如果安装或打开时提示未签名拦截：Windows 点 **更多信息** → **仍要运行**；macOS 在 **系统设置** → **隐私与安全性** 里点 **仍要打开**。
-
-**作为 dsh 插件**
-
-先装好 dsh，并在 dsh 里配好至少一个模型。ds bot 直接使用 dsh 里的模型。
-
-- **dsh Desktop**：侧栏点 **插件** → **添加插件**，包名填 `ds-bot`（在中国大陆，安装源选 **中国大陆镜像源**），点 **安装** 并 **立即启用**。
-- **dsh Web**（需要 Node.js `22.19` 以上和 pnpm）：
-
-```sh
-npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile web add ds-bot
-npx @deepseek-ai/dsh@0.2.2-rc.1 web
-```
+卸载前请从托盘退出。卸载会保留数据和工作区。本次提供 Windows x64 安装包，其他平台可使用源码。npm 上的同名 `ds-bot` 包不包含本仓库的增强改动。
 
 **Docker（NAS、Linux 服务器）**
 
@@ -93,7 +85,7 @@ npx @deepseek-ai/dsh@0.2.2-rc.1 web
 
 ### 网页搜索
 
-DS Bot 会把 `auto` 搜索 provider 选为整个 profile 的后端。禁用 `web-search-auto` 时，也要为该 profile 选择另一个已注册的搜索 provider。详见[网页搜索说明](ds-bot/README.md#web-search)和[恢复步骤](docs/known-issues.zh.md#关掉-web-search-auto-后所有会话的网页搜索都失败)。
+DS Bot 会把 `auto` 搜索 provider 选为整个 profile 的后端。禁用 `web-search-auto` 时，也要为该 profile 选择另一个已注册的搜索 provider。详见[网页搜索说明](ds-bot/README.md#web-search)和[恢复步骤](docs/known-issues.zh.md#关掉web-search-auto后所有会话的网页搜索都失败)。
 
 ## 功能
 
