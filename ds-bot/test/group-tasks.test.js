@@ -38,6 +38,7 @@ async function startEnv({ roomWorkDir, roomPermission, botPermission } = {}) {
         admin: 'a',
         mode: 'admin',
         sessions: { a: 'grp-r1-a', b: 'grp-r1-b', c: 'grp-r1-c' },
+        scopedGroupContexts: { 'grp-r1-a': true, 'grp-r1-b': true, 'grp-r1-c': true },
         log: [],
         seen: {},
         seq: 0,
@@ -141,7 +142,7 @@ async function startEnv({ roomWorkDir, roomPermission, botPermission } = {}) {
   for (const id of ['grp-r1-a', 'grp-r1-b', 'grp-r1-c']) makeAgent(id, groupDir ?? workDir)
 
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { ...ctx.llm, listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
       get: () => ({ id: 'w1', path: workDir }),
       list: () => [{ id: 'w1', path: workDir }],
@@ -178,6 +179,8 @@ async function startEnv({ roomWorkDir, roomPermission, botPermission } = {}) {
   Object.assign(ctx, { get: name => (name === 'agents' ? agentMap : origGet(name)) })
 
   const rt = createRuntime(ctx, { home })
+  // 独立群会话用例使用预置的成员会话。共享会话迁移用例单独启用合并。
+  rt.canUnifyGroupSession = () => false
   await rt.load()
   const origDeliver = rt.deliver
   rt.deliver = async (opts) => {

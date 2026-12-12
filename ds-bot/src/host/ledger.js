@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto'
 // queue per book. A window that only reads the team follows the file another host
 // writes: it reads a book again when the file has grown.
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { appendFile, mkdir, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, rm, unlink, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { searchTextFor } from './search-text.js'

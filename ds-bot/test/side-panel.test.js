@@ -8,7 +8,7 @@ import { drawerMenuKeys, panelHasStrip, stripMenuKeys } from '../src/client/side
 // The `···` popover, bundled once and rendered with a minimal React stand-in;
 // the useState for `open` starts true so the items are on the tree.
 const bundle = await build({
-  entryPoints: [fileURLToPath(new URL('../src/client/browser-pane.js', import.meta.url))],
+  entryPoints: [fileURLToPath(new URL('../src/client/panel-menu.js', import.meta.url))],
   bundle: true, format: 'cjs', platform: 'node', write: false,
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })

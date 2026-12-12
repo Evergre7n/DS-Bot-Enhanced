@@ -1,8 +1,9 @@
 import { createElement as h, Fragment, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import { currentPart, isBotOwnChat, isHiddenTurn, patrolInputs, contentSourceAudience, toolName } from './text.js'
+import { currentPart, isBotOwnChat, isHiddenTurn, patrolInputs, contentSourceAudience, toolName, userReports } from './text.js'
 import { Bubbles, LocalAgentFailureNotice, callTree } from './cells.js'
 import { CheckIcon, CopyIcon } from './icons.js'
 import { ModelKeyCard, manageModels } from './model-menu.js'
+import { contentReviewCode } from '../shared/content-review.js'
 import { knownFailure } from './diagnostics.js'
 import { hostText, t } from './i18n.js'
 
@@ -26,16 +27,19 @@ const KEY_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH'])
 const CREDENTIAL_CODES = new Set([...KEY_CODES, ...SIGNED_OUT])
 
 // The sentence for one failure. `status` is the HTTP status, when the host has it.
+const contentBlocked = code => contentReviewCode({ code }) !== undefined
+const projectBlocked = code => code === 'LOCAL_AGENT_PROJECT_TOOL_DENIED' || code === 'LOCAL_AGENT_PROJECT_TOOL_RECOVERY_UNVERIFIED'
+
 export function failureText(code, { name, provider, status }) {
+  if (contentBlocked(code)) return t('The provider blocked this request during content review.')
   switch (code) {
+    case 'LOCAL_AGENT_PROJECT_TOOL_DENIED': return t('Codex blocked a tool call.')
+    case 'LOCAL_AGENT_PROJECT_TOOL_RECOVERY_UNVERIFIED': return t('A blocked tool call remains unconfirmed.')
     case 'MISSING_CREDENTIAL': return t("{name}'s model has no API key yet.", { name })
     case 'INVALID_CREDENTIAL': return t('This API key is not in the right format.')
     case 'AUTH': return status === undefined
       ? t('{provider} did not accept the current API key.', { provider })
       : t('{provider} did not accept the current API key ({status}).', { provider, status })
-    case 'CONTENT_POLICY': return status === undefined
-      ? t('{provider} blocked this request with its content filter. The API key is not the problem; edit the input or start a new chat.', { provider })
-      : t('{provider} blocked this request with its content filter ({status}). The API key is not the problem; edit the input or start a new chat.', { provider, status })
     case 'QUOTA': return status === undefined
       ? t('{provider} is out of balance or quota.', { provider })
       : t('{provider} is out of balance or quota ({status}).', { provider, status })
@@ -63,8 +67,6 @@ export function fixesFor(code, { canSignIn, official, topUp, onAccount = false }
     case 'MISSING_CREDENTIAL': return ['key', canSignIn ? 'sign-in' : null, 'model'].filter(Boolean)
     case 'INVALID_CREDENTIAL': return ['rekey', 'model']
     case 'AUTH': return ['rekey', canSignIn ? 'use-account' : null, 'model'].filter(Boolean)
-    // A content audit is about the input, not the credentials; no key action helps.
-    case 'CONTENT_POLICY': return []
     case 'QUOTA': return official ? ['top-up'] : []
     case 'ACCOUNT_QUOTA': return topUp ? ['top-up'] : []
     case 'MODEL_SWITCH_COMPACTION_FAILED': return ['model', 'model-settings']
@@ -72,7 +74,8 @@ export function fixesFor(code, { canSignIn, official, topUp, onAccount = false }
   }
 }
 
-export const retryShown = (code, blocked) => code !== 'DIRECT_RECOVERY_REVIEW_REQUIRED' && (!CREDENTIAL_CODES.has(code) || blocked === undefined)
+export const retryShown = (code, blocked) => !contentBlocked(code) && !projectBlocked(code)
+  && code !== 'DIRECT_RECOVERY_REVIEW_REQUIRED' && (!CREDENTIAL_CODES.has(code) || blocked === undefined)
 
 const FIX_LABELS = {
   key: () => t('Enter API key'),
@@ -326,10 +329,13 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, useTurnT
       toolResults,
       h(TechnicalDetails, { facts }))
   }
-  if (needsReview) {
+  if (needsReview || projectBlocked(data.code) || contentBlocked(data.code)) {
+    // 只认本回合的送达回执，不从续跑历史推断本次投递结果。
+    const delivered = showReceipts && tools?.some(row => row?.root && (row.turn ?? turn) === turn
+      && userReports(callTree(row.root).filter(call => (call.turn ?? turn) === turn)).length > 0)
     return h('div', { className: 'bt-fail', role: 'status', 'data-effect-review': '' },
-      h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)),
-      h('div', { className: 'bt-fail-text' }, t('Final reply unavailable. Review the recorded tool results and verify any changes before continuing.')),
+      h('div', { className: 'bt-fail-head' },
+        h('span', { className: 'bt-fail-text' }, delivered ? t('Report delivered.') + ' ' : '', text)),
       toolResults,
       h(TechnicalDetails, { facts }))
   }

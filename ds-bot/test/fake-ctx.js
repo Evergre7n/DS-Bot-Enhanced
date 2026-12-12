@@ -163,3 +163,36 @@ export function fakeContext({ services = {} } = {}) {
   }
   return ctx
 }
+
+export function fakeSessionEvents(ctx) {
+  const sessions = new Map()
+  const sessionOf = id => {
+    if (!sessions.has(id)) {
+      const events = []
+      sessions.set(id, { id, snapshotEvents: () => [...events], events })
+    }
+    return sessions.get(id)
+  }
+  const lastTurn = session => session.events.findLast(event => event.type === 'turn/start')?.data.turn
+  const emit = (id, type, data) => {
+    const session = sessionOf(id)
+    const event = { type, seq: session.events.length, data: { turn: lastTurn(session), ...data } }
+    if (type === 'user/message') event.surfaceOp = 'append'
+    session.events.push(event)
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener(session, event)
+    }
+  }
+  const nextTurn = (id, message) => {
+    const session = sessionOf(id)
+    emit(id, 'turn/start', { turn: (lastTurn(session) ?? 0) + 1 })
+    emit(id, 'user/message', { id: `${id}-input-${session.events.length}`, ...message })
+    return message
+  }
+  const toolExecution = (agent, name, args) => {
+    const callId = `${agent.id}-call-${agent.session.events.length}`
+    emit(agent.id, 'tool/call', { name, callId, arguments: JSON.stringify(args) })
+    return { callId, agent }
+  }
+  return { sessionOf, emit, nextTurn, toolExecution }
+}

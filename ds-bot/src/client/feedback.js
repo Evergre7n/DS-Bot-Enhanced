@@ -3,11 +3,10 @@
 // in, see the latest errors, and download the log. Also the toast for actions that
 // fail away from any form (menus, the palette).
 import { createElement as h, useEffect, useState } from 'react'
-import { clearClientErrors, clientErrors, clientFacts, failureLabel, issueUrl, WHAT_MAX } from './diagnostics.js'
+import { clearClientErrors, clientErrors, clientFacts, failureLabel, WHAT_MAX } from './diagnostics.js'
 import { dateLocale, t } from './i18n.js'
 import { CloseIcon } from './icons.js'
 import { SPRING_SHAPE } from './motion.js'
-import { reserveWindow } from './open-window.js'
 
 export const FeedbackIcon = () => h('svg', { width: 15, height: 15, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
   h('path', { d: 'M4 4.5h12a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H9l-3.5 3v-3H4a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1z' }), h('path', { d: 'M10 7v2.6M10 11.4h.01' }))
@@ -40,9 +39,6 @@ function entrySummary(entry) {
 }
 
 const SOURCES = { turn: 'Model call', host: 'DS Bot', api: 'DS Bot', browser: 'This window' }
-
-// Where the new issue opens; `go(url)` tells whether it did.
-const issueWindow = reserveWindow
 
 export function FeedbackPage({ actions, run, Section, Row }) {
   const [what, setWhat] = useState('')

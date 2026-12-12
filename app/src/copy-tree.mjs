@@ -1,18 +1,10 @@
 // Copying a folder of the user's whole, with its links, for the first-run import and the data move.
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { disk, real, within } from './canonical-path.mjs'
 
-// Electron's fs takes every path that ends in .asar for an archive: a file that is none cannot be
-// read, one that is looks like a folder and stays locked on Windows, and a name that is not there
-// yet is an error that fs.cp stops at. original-fs is the disk as it is, but for a recursive
-// readdir, which still goes through Electron; plain Node has only fs.
-export const disk = process.getBuiltinModule('original-fs') ?? process.getBuiltinModule('node:fs')
-const { existsSync, realpathSync } = disk
+export { disk, real, within }
+
 const { cp, lstat, readlink, realpath, stat, symlink } = disk.promises
-
-export const within = (inner, outer) => {
-  const path = relative(resolve(outer), resolve(inner))
-  return path === '' || (!path.startsWith('..') && !path.startsWith(sep) && !/^[a-z]:/iu.test(path))
-}
 
 /**
  * Why a copy failed, in the words of the start page's cards (reason.copy.*); the rest goes into
@@ -27,20 +19,6 @@ export function copyReason(error) {
   return 'other'
 }
 
-// The path as the file system has it: through links and junctions, from the deepest part that
-// exists. A link can make a path that looks apart from a folder lead into it.
-export function real(path) {
-  const rest = []
-  let at = resolve(path)
-  while (!existsSync(at)) {
-    const up = dirname(at)
-    if (up === at) return resolve(path)
-    rest.unshift(basename(at))
-    at = up
-  }
-  return join(realpathSync.native(at), ...rest)
-}
-
 // A link that leads inside the copied folder leads to the same place inside the copy: a relative
 // one keeps its text, an absolute one is moved over. One that leads outside keeps leading
 // there, as an absolute link. Windows gives a junction's target with \\?\, and makes only
@@ -53,8 +31,9 @@ async function relink(source, path, roots, to) {
   const direct = roots.some(folder => within(written, folder))
   const target = direct ? written : physical
   const root = roots.find(folder => within(target, folder))
-  const folder = (await stat(source).catch(() => undefined))?.isDirectory() === true
   const windows = process.platform === 'win32'
+  // A missing Windows junction cannot be recreated as a file link.
+  const folder = windows && (await stat(source)).isDirectory()
   const inside = root === undefined ? written : join(to, relative(root, target))
   await symlink(direct && !isAbsolute(text) && !(windows && folder) ? text : inside, path, folder ? (windows ? 'junction' : 'dir') : 'file')
 }

@@ -4,7 +4,6 @@
 // open works, or recent segments.
 
 const TWO_HOURS_MS = 2 * 3_600_000
-const THREE_HOURS_MS = 3 * 3_600_000
 const SIX_HOURS_MS = 6 * 3_600_000
 const ONE_DAY_MS = 24 * 3_600_000
 const SEVEN_DAYS_MS = 7 * ONE_DAY_MS

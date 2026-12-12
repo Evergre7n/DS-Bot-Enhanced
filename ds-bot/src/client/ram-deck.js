@@ -1,29 +1,11 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
-// Full-Team 30-Slot RAM Preloader & Two-Phase Offscreen Keep-Alive Deck (v7)
-// - Capacity: MAX_DECK_SLOTS = 30 in RAM (covers all 21 Bots + 3 Rooms + 6 spare parts).
-// - Eliminates "载入历史…" (chat.loadingHistory) and blank screens across ALL sessions
-//   (including Main Bots, specialist Bots, and Group Rooms):
-//   1. Retains every active team session in priority order (Main Bots, pinned Bots & Group Rooms first, then rest)
-//   2. Waits for `ref.ready` (`session.openState === 'open'`) AND calls `conv.activate('chat')`
-//      so the full chat history window and markdown/tool turn nodes are materialized in RAM.
-//   3. Mounts each session's DOM subtree into the 30-slot Keep-Alive Deck:
-//      In `ConversationPanel`, newly mounted inactive slots spend 2 rAF frames (~50 ms) in
-//      offscreen `visibility: hidden` layout so `<ChatView>` / `useChatScroll` measures real
-//      viewport dimensions, renders visible virtualized message bubbles, and anchors to bottom,
-//      then immediately transitions to `display: none; content-visibility: hidden` (`frozen` in RAM)
-//      so steady-state DWM / GPU / Renderer CPU = 0.0%!
+// Keep recently visited sessions. Only a click or sustained hover loads another history.
 
 const INACTIVE_DECK_SEL = '[data-dsbot-deck-inactive="true"]'
 const ACTIVE_DECK_SEL = '[data-dsbot-deck-active="true"]'
 const SOURCE_TAG = 'ds-bot:ram-warm'
-const INITIAL_DELAY_MS = 800
-const PRIORITY_INTERVAL_MS = 260
-const NORMAL_INTERVAL_MS = 320
-const OPEN_TIMEOUT_MS = 15000
 export const MAX_DECK_SLOTS = 6
 export const MAX_DOM_MOUNTED_SLOTS = 4
-const USER_IDLE_WAIT_MS = 1800
-
 function ensureInactiveFreezeStyle() {
   if (typeof document === 'undefined' || !document.head) return
   if (document.getElementById('dsbot-ram-deck-freeze-css')) return
@@ -70,34 +52,21 @@ export function queryAllActiveDeck(selector) {
   return Array.from(document.querySelectorAll(selector)).filter(node => !isInsideInactiveDeck(node))
 }
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-
 export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjectionsRefreshed, maxSlots = MAX_DECK_SLOTS, maxDomSlots = MAX_DOM_MOUNTED_SLOTS }) {
   ensureInactiveFreezeStyle()
   const slotCap = Number.isInteger(maxSlots) && maxSlots > 0 ? maxSlots : MAX_DECK_SLOTS
   const domCap = Math.min(slotCap, Number.isInteger(maxDomSlots) && maxDomSlots > 0 ? maxDomSlots : MAX_DOM_MOUNTED_SLOTS)
   const listeners = new Set()
-  const mounted = new Map() // sessionId -> { id, ref } (up to MAX_DECK_SLOTS = 12 warm data slots in RAM)
+  const mounted = new Map() // sessionId -> { id, ref }
   const staging = new Map() // sessionId -> { id, ref } (currently opening history in background)
   const openingImmediate = new Set() // Re-entrancy guard when ctx.sessions.retain synchronously fires sync()!
-  const mruOrder = []       // sessionId[] (oldest -> newest, for 12-slot RAM data eviction)
+  const mruOrder = []       // sessionId[] (oldest -> newest)
   const domMruOrder = []    // sessionId[] (ONLY explicitly visited/clicked sessions mount into the 6-slot DOM!)
   let disposed = false
   let version = 0
   let lastMainId
   let snapshotCache = null
-  let pumpRunning = false
-  let pumpTimer = null
   let dwellPrewarmTimer = null
-  let initialDelayDone = false
-  let lastUserActivityAt = 0
-
-  const onUserInput = () => { lastUserActivityAt = Date.now() }
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('keydown', onUserInput, { passive: true, capture: true })
-    window.addEventListener('wheel', onUserInput, { passive: true, capture: true })
-    window.addEventListener('pointerdown', onUserInput, { passive: true, capture: true })
-  }
 
   const isRefValid = (ref) => {
     if (!ref || ref.released === true || ref.binding?.disposed === true) return false
@@ -126,41 +95,16 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     return byId[id] !== undefined
   }
 
-  // Ordered priority list of all active team sessions:
-  // 1. Main Bots  2. Pinned Bots  3. Group Rooms  4. Remaining Bots
-  const prioritizedTeamSessions = () => {
-    const snap = roster.getSnapshot()
-    if (!snap?.ready) return { all: [], highPriority: new Set() }
-    const all = []
-    const highPriority = new Set()
-    const seen = new Set()
-    const push = (id, high = false) => {
-      if (typeof id === 'string' && id.length > 0 && !seen.has(id) && isListed(id)) {
-        seen.add(id)
-        all.push(id)
-        if (high) highPriority.add(id)
-      }
+  const teamSessionIds = (snap) => {
+    const ids = new Set()
+    if (!snap?.ready) return ids
+    for (const bot of snap.bots ?? []) ids.add(currentPart(bot))
+    for (const room of snap.rooms ?? []) ids.add(room.sessionId ?? room.id)
+    for (const id of snap.mainBotIds ?? []) {
+      if (snap.byId?.[id]) ids.add(currentPart(snap.byId[id]))
     }
-    const mainIds = new Set([
-      ...(Array.isArray(snap.mainBotIds) ? snap.mainBotIds : []),
-      ...(snap.mainBotId ? [snap.mainBotId] : []),
-    ])
-    for (const id of mainIds) {
-      if (snap.byId?.[id]) push(currentPart(snap.byId[id]), true)
-    }
-    for (const bot of snap.bots ?? []) {
-      const name = String(bot?.name ?? '')
-      if (bot?.isMain === true || mainIds.has(bot?.id) || bot?.pinned === true || name === 'Chief') {
-        push(currentPart(bot), true)
-      }
-    }
-    for (const room of snap.rooms ?? []) {
-      push(room.sessionId ?? room.id, true)
-    }
-    for (const bot of snap.bots ?? []) {
-      push(currentPart(bot), false)
-    }
-    return { all, highPriority }
+    if (snap.byId?.[snap.mainBotId]) ids.add(currentPart(snap.byId[snap.mainBotId]))
+    return ids
   }
 
   const isTeamRelatedSession = (id) => {
@@ -168,7 +112,7 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     const snap = roster.getSnapshot()
     if (!snap?.ready) return false
     if (snap.byId?.[id] !== undefined || snap.roomsById?.[id] !== undefined) return true
-    return prioritizedTeamSessions().all.includes(id)
+    return teamSessionIds(snap).has(id)
   }
 
   const isOpen = (id) => {
@@ -299,7 +243,7 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     }
   }
 
-  // Data-only prefetch (used by hover dwell & startup background pump):
+  // A hover loads data without mounting the conversation.
   // Retains session data in RAM so history is open in 0ms on click, WITHOUT mounting
   // or unmounting any React ConversationPanel DOM subtree during pointer hover!
   function prefetchDataOnly(id) {
@@ -384,14 +328,11 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
 
   const pruneInvalidAndRotated = () => {
     if (disposed) return false
-    const activeTeam = new Set(prioritizedTeamSessions().all)
+    const activeTeam = teamSessionIds(roster.getSnapshot())
     const mainId = readMainId()
     let changed = false
     const toRelease = []
 
-    // If a Bot rotated to a new part, drop its old part unless user is currently viewing it
-    // or we still have plenty of room? Better: release rotated-out parts so active parts stay fresh,
-    // while allowing visited extra sessions up to MAX_DECK_SLOTS (30).
     for (const [id, item] of [...mounted.entries()]) {
       if (!isRefValid(item.ref) || (!activeTeam.has(id) && id !== mainId && !isListed(id))) {
         mounted.delete(id)
@@ -426,82 +367,6 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     return changed
   }
 
-  const schedulePump = (delayMs = 150) => {
-    if (disposed || pumpRunning || pumpTimer !== null) return
-    pumpTimer = setTimeout(() => {
-      pumpTimer = null
-      void runWarmPump()
-    }, delayMs)
-  }
-
-  const runWarmPump = async () => {
-    if (disposed || pumpRunning) return
-    const snap = roster.getSnapshot()
-    if (!snap?.ready || surface.getSnapshot().mode !== 'bot') return
-    pumpRunning = true
-    try {
-      const mainId = readMainId()
-      if (mainId && isTeamRelatedSession(mainId)) {
-        ensureImmediate(mainId)
-        const mainItem = mounted.get(mainId)
-        if (mainItem?.ref?.ready) {
-          await Promise.race([Promise.resolve(mainItem.ref.ready).catch(() => {}), sleep(INITIAL_DELAY_MS)])
-        }
-      } else if (!initialDelayDone) {
-        await sleep(INITIAL_DELAY_MS)
-      }
-      initialDelayDone = true
-
-      // Only background-prefetch high-priority hub sessions (Chief, Main Bots, Group Rooms, up to 6)
-      // instead of subscribing the Renderer to 20+ concurrent background streaming sessions!
-      const warmHubCap = Math.min(6, slotCap)
-      while (!disposed && surface.getSnapshot().mode === 'bot' && mounted.size < warmHubCap) {
-        while (!disposed && Date.now() - lastUserActivityAt < USER_IDLE_WAIT_MS) {
-          await sleep(350)
-        }
-        if (disposed) break
-        pruneInvalidAndRotated()
-        const { highPriority } = prioritizedTeamSessions()
-        const hubCandidates = [...highPriority]
-        const nextId = hubCandidates.find((id) => {
-          const cur = mounted.get(id)
-          return !cur || !isRefValid(cur.ref)
-        })
-        if (!nextId) break
-
-        const item = retainInternal(nextId)
-        if (!item) {
-          await sleep(PRIORITY_INTERVAL_MS)
-          continue
-        }
-        if (!mounted.has(nextId)) staging.set(nextId, item)
-
-        // Wait until history is completely loaded (`openState === 'open'`) so "载入历史…" never appears!
-        if (item.ref?.ready) {
-          await Promise.race([Promise.resolve(item.ref.ready).catch(() => {}), sleep(OPEN_TIMEOUT_MS)])
-        }
-        if (disposed) break
-        activateChatTarget(item.ref, nextId)
-
-        if (!mounted.has(nextId) && isRefValid(item.ref)) {
-          staging.delete(nextId)
-          mounted.set(nextId, item)
-          if (!mruOrder.includes(nextId)) mruOrder.unshift(nextId)
-          const evicted = enforceSlotCap()
-          snapshotCache = buildSnapshot()
-          for (const r of evicted) releaseLater(r)
-        } else if (!mounted.has(nextId)) {
-          staging.delete(nextId)
-          releaseLater(item.ref)
-        }
-
-        await sleep(PRIORITY_INTERVAL_MS)
-      }
-    } finally {
-      pumpRunning = false
-    }
-  }
-
   const sync = () => {
     if (disposed) return
     const mainId = readMainId()
@@ -521,9 +386,6 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     if (mainChanged && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
       try { window.dispatchEvent(new CustomEvent('dsbot-deck-switch', { detail: { sessionId: mainId } })) } catch { /* ignore */ }
     }
-    // NOTE: Background auto-pump (`runWarmPump`) is intentionally disabled so oversized
-    // background sessions (e.g. 10-12 MB compressed .zstd / 1,000+ step CLI sessions) are
-    // NEVER pulled into the Renderer V8 heap unless the user hovers (>=140ms) or clicks them!
   }
 
   const onListChange = () => {
@@ -580,18 +442,9 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     dispose() {
       if (disposed) return
       disposed = true
-      if (pumpTimer !== null) {
-        clearTimeout(pumpTimer)
-        pumpTimer = null
-      }
       if (dwellPrewarmTimer !== null) {
         clearTimeout(dwellPrewarmTimer)
         dwellPrewarmTimer = null
-      }
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('keydown', onUserInput, { capture: true })
-        window.removeEventListener('wheel', onUserInput, { capture: true })
-        window.removeEventListener('pointerdown', onUserInput, { capture: true })
       }
       offMainSource?.()
       offMainSource = null

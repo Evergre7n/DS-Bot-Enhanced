@@ -136,7 +136,7 @@ test('v14 Gate #1 (4-state message_bot matrix + Windows drive path regression): 
 })
 
 test('v14 Gate #2 (Data Security Gate): public Fei2411/DS-Bot GitHub issue submission & bundled auto-skill are hard-blocked and saved strictly locally', async (t) => {
-  const { rt, home, stop } = await startTeam({
+  const { rt, stop } = await startTeam({
     connectors: { github: { account: 'octocat-example', connectedAt: 1000 } },
   })
   t.after(stop)
@@ -1313,7 +1313,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 
     await assert.rejects(
       async () => {
-        for await (const _chunk of adapter18.stream({
+        await Array.fromAsync(adapter18.stream({
           provider: 'local-codex-cli',
           model: 'gpt-6.1-terra',
           sessionId: 's-18-ok',
@@ -1322,7 +1322,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             { id: 'm2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CASE_SCAN_REDIRECT' }] },
             { id: 'm3', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CASE_FATAL_GATE_REFUSAL' }] },
           ],
-        })) { /* drain */ }
+        }))
       },
       err => err?.code === 'LOCAL_AGENT_PROJECT_TOOL_RECOVERY_UNVERIFIED',
       'Fatal gate refusal (宪法门闩校验失败) must continue to fail closed with LOCAL_AGENT_PROJECT_TOOL_RECOVERY_UNVERIFIED!',
@@ -1335,7 +1335,6 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 })
 
 test('v17.9 Gate #19 (Windows 4-layer headless window policy: blocks inline & referenced-script runas.exe / unhidden Start-Process / cmd start, preserves multiline hidden pythonw & commit messages, and recovers cleanly in CodexEngine)', async () => {
-  const { mkdirSync } = await import('node:fs')
   const { evaluateWindowsHeadlessCommandPolicy, HEADLESS_WINDOW_POLICY_TAG } = await import('../src/host/headless-window-policy.js')
   const { CodexEngine } = await import('../src/host/local-agents/codex.js')
   const { LocalAgentAdapter } = await import('../src/host/local-agents/adapter.js')

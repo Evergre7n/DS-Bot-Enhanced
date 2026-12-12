@@ -3,9 +3,9 @@
 // start-window §6). No Electron here, so the tests run without it.
 import { homedir } from 'node:os'
 import { basename, dirname, join, parse, resolve, sep } from 'node:path'
-import { disk, real, within } from './copy-tree.mjs'
+import { disk, overlaps, real, within } from './canonical-path.mjs'
 
-const { existsSync, mkdirSync, readdirSync, rmdirSync, rmSync, statfsSync, statSync, writeFileSync } = disk
+const { existsSync, lstatSync, mkdirSync, readdirSync, rmdirSync, rmSync, statfsSync, statSync, writeFileSync } = disk
 
 export const DATA_DIR = 'data'
 export const WORKSPACE_DIR = 'workspace'
@@ -91,10 +91,10 @@ export function currentRootOf(dataDir, workspace) {
 /** The picker starts from the current data folder's parent (windows-onboarding §3). */
 export const pickFrom = dataDir => dirname(resolve(dataDir))
 
-/** A folder with nothing but empty folders in it. */
+/** A folder with nothing but empty folders in it. A link is an entry in its own right. */
 export function isEmptyTree(folder) {
   try {
-    if (!statSync(folder).isDirectory()) return false
+    if (!lstatSync(folder).isDirectory()) return false
     return readdirSync(folder).every(name => isEmptyTree(join(folder, name)))
   } catch {
     return false
@@ -162,12 +162,9 @@ export function rootOf(picked, { dshHome, program, env = process.env, probe = tr
     if (added && existsSync(root) && (!statSync(root).isDirectory() || (readdirSync(root).length > 0 && !ownEmpty(root)))) return reject('foreign')
     // The checks look through links and junctions at the folder as the file system has it.
     const physical = real(root)
-    if (now.some(path => within(physical, path) || within(path, physical))) return reject('nested', chosen)
+    if (now.some(path => overlaps(physical, path))) return reject('nested', chosen)
     if (inOneDrive(physical, env)) return reject('onedrive', chosen)
-    if (dshHome !== undefined && existsSync(dshHome)) {
-      const dsh = real(dshHome)
-      if (within(physical, dsh) || within(dsh, physical)) return reject('dsh', chosen)
-    }
+    if (dshHome !== undefined && existsSync(dshHome) && overlaps(physical, real(dshHome))) return reject('dsh', chosen)
     if (program !== undefined && within(physical, real(program))) return reject('program', chosen)
     if (probe && !canWrite(result.dataDir)) return reject('permission', chosen)
     return result

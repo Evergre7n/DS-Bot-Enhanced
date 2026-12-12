@@ -8,7 +8,7 @@ import { replaceFileSync } from './files.js'
 // (capabilities + inflight durability), integrates with handoff works and IM origins,
 // bubbles approvals to the foreground/mobile/IM, and exposes hooks for v0.4.0 events.
 import { randomBytes, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'

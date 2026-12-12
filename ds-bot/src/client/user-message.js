@@ -1,7 +1,7 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
 import * as ui from './dsh-primitives.js'
-import { imPlatform } from '../shared/im-platforms.js'
+import { ViaTag } from './via-tag.js'
 import { mentionSpans } from '../shared/mentions.js'
 import { BotMark } from './mark.js'
 import { CellEmpty } from './cell-empty.js'
@@ -154,7 +154,6 @@ const clock = time => (typeof time === 'number' ? new Date(time).toLocaleTimeStr
 
 // A message that came in over IM names its platform: "via Telegram" by the time.
 export const viaOf = source => (typeof source?.rpcId === 'string' && source.rpcId.startsWith('im:') ? source.rpcId.split(':')[1] : undefined)
-export const ViaTag = ({ via }) => h('span', { className: 'bt-uvia' }, t('via {platform}', { platform: t(imPlatform(via)?.name ?? via) }))
 
 // Before DSH 0.2.1-alpha.3: DS Bot draws the attachments, the text and the other blocks.
 function ProjectedContent({ data, text, shown, folded, control, roster, sessionId, actions, renderMessageImages, openFile, openSkill, onClick }) {
@@ -194,12 +193,10 @@ function HostContent({ data, prepared, shown, folded, control, loadImage, render
 // A sent message, or one that joined a running turn ("steering").
 export function UserMessageCell({ node, sessionId, useRoster, useSessions, actions, renderMessageImages, openFile, openSkill, loadImage, renderFactorySlot }) {
   const roster = useRoster(value => value)
-  const order = typeof useSessions === 'function'
-    ? useSessions((list) => {
-      const outline = list?.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list?.byId?.[sessionId]?.projectionValues?.turnOutline
-      return Array.isArray(outline) ? outline.map(entry => entry.turn).join(',') : ''
-    })
-    : ''
+  const order = useSessions?.(list => {
+    const outline = list?.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list?.byId?.[sessionId]?.projectionValues?.turnOutline
+    return Array.isArray(outline) ? outline.map(entry => entry.turn).join(',') : ''
+  }) ?? ''
   const data = node.data ?? {}
   const turn = node.location?.turn?.turn ?? data.turn
   const prepared = projects ? undefined : hostContent(data.content, data)

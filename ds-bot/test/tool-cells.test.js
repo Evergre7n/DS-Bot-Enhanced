@@ -9,7 +9,7 @@ import { build } from 'esbuild'
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { AssistantCell, ToolCell, TriggerCell, PatrolContextCell, callTree, CellEmpty, Bubbles } from './src/client/cells.js'",
+      "export { AssistantCell, ToolCell, TriggerCell, callTree, CellEmpty, Bubbles } from './src/client/cells.js'",
       "export { stackReplies } from './src/shared/group-replies.js'",
       "export { QuestionDock, SettledQuestion } from './src/client/questions.js'",
       "export { SecretDock } from './src/client/secret-card.js'",
@@ -70,7 +70,7 @@ runInNewContext(outputFiles[0].text, {
     throw new Error(`Unexpected platform module ${name}`)
   },
 })
-const { AssistantCell, ToolCell, TriggerCell, PatrolContextCell, callTree, stackReplies, CellEmpty, Bubbles, QuestionDock, SettledQuestion, SecretDock, countCards, ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } = module.exports
+const { AssistantCell, ToolCell, TriggerCell, callTree, stackReplies, CellEmpty, Bubbles, QuestionDock, SettledQuestion, SecretDock, countCards, ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } = module.exports
 
 // Runs the effects collected since the last render; returns the cleanups.
 const mount = () => {
@@ -1000,13 +1000,13 @@ test('a group hidden-turn card floats in the dock while pending, while own-chat 
   assert.ok(find(show(call('show_view', 'same-call', { args: pick }), { roster: carriedRoster }), each => each.props?.className === 'bt-q-gone') !== undefined)
 })
 
-test('every system-woken, peer-woken, and scheduled Bot own-chat step renders activity, thinking, tools, and replies by default', () => {
-  const roster = team({ exchangeTurns: { [chief.id]: [98] }, prefs: { thinking: true } })
+test('expanded Bot work shows peer, system and scheduled activity, tools and replies', () => {
+  const roster = team({ exchangeTurns: { [chief.id]: [98] }, prefs: { thinking: true, expandSteps: true } })
   const stepData = {
     turn: 98, step: 1, seq: 100, status: 'settled', time: 1700000000000,
     finalNode: { seq: 100, messageId: 'm100' },
     blocks: [
-      { kind: 'reasoning', text: '▸ Read C:\\dsbot-app\\workspace\\relay-ops\\OpsBot2\\2026-11-27.md\n▸ Run mcp_dsbot_list_bots\nVerifying system-resumed peer state.' },
+      { kind: 'reasoning', text: '▸ Read C:\\workspace\\example\\notes.md\n▸ Run mcp_dsbot_list_bots\nVerifying system-resumed peer state.' },
       { kind: 'text', text: '重启恢复收口完成，所有指标正常。' },
     ],
   }
@@ -1024,7 +1024,7 @@ test('every system-woken, peer-woken, and scheduled Bot own-chat step renders ac
     actions: { noteLive() {} },
   }))
   const rendered = text(acOut)
-  assert.match(rendered, /Read C:\\dsbot-app\\workspace\\relay-ops\\OpsBot2\\2026-11-27\.md/)
+  assert.match(rendered, /Read C:\\workspace\\example\\notes\.md/)
   assert.match(rendered, /Run mcp_dsbot_list_bots/)
   assert.match(rendered, /Thought it through/)
   assert.match(rendered, /重启恢复收口完成，所有指标正常。/)

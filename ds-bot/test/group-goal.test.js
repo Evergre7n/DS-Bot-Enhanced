@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { afterRound } from './relay-rows.js'
 import { createRuntime } from '../index.js'
-import { fakeContext } from './fake-ctx.js'
+import { fakeContext, fakeSessionEvents } from './fake-ctx.js'
 import { ROOM_WORK_GRACE_MS } from '../src/host/constants.js'
 
 // Chief, the admin of group 'r1', speaks there from 'ga'; Writer from 'gb'; Tester from 'gc'.
@@ -17,7 +17,7 @@ const seed = (room = {}, extraRooms = {}) => ({
     b: { id: 'b', name: 'Writer', role: 'Write', sessionId: 'b', createdAt: 2 },
     c: { id: 'c', name: 'Tester', role: 'Test', sessionId: 'c', createdAt: 3 },
   },
-  rooms: { r1: { id: 'r1', name: 'Ops', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true, sessions: { a: 'ga', b: 'gb', c: 'gc' }, log: [], seq: 0, seen: {}, ...room }, ...extraRooms },
+  rooms: { r1: { id: 'r1', name: 'Ops', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true, sessions: { a: 'ga', b: 'gb', c: 'gc' }, scopedGroupContexts: { ga: true, gb: true, gc: true }, log: [], seq: 0, seen: {}, ...room }, ...extraRooms },
   agents: {},
   exchanges: [],
   exchangeTurns: {},
@@ -31,6 +31,7 @@ async function start(t, room, services, extraRooms) {
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed(room, extraRooms)))
   const ctx = fakeContext({ services })
   const agents = new Map()
+  const { sessionOf, emit, toolExecution, nextTurn } = fakeSessionEvents(ctx)
   const agentOf = (sessionId) => {
     if (!agents.has(sessionId)) {
       const calls = []
@@ -49,12 +50,12 @@ async function start(t, room, services, extraRooms) {
         },
       }
       const keep = list => message => { calls.push(message); list.push(message) }
-      agents.set(sessionId, { session: { id: sessionId }, calls, cancelled, inbox, followup: keep(held), steer: keep(nextStep), cancel(reason) { cancelled.push(reason) } })
+      agents.set(sessionId, { id: sessionId, session: sessionOf(sessionId), calls, cancelled, inbox, followup: keep(held), steer: keep(nextStep), cancel(reason) { cancelled.push(reason) } })
     }
     return agents.get(sessionId)
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { ...ctx.llm, listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
     sessionController: { create: async () => ({ sessionId: 's1' }), resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }), selectModel: async () => {} },
     sessionTitle: { rename: async () => {} },
@@ -64,32 +65,25 @@ async function start(t, room, services, extraRooms) {
   const register = ctx.connection.fetch.register
   ctx.connection.fetch.register = (options) => { route = options; return register(options) }
   const rt = createRuntime(ctx, { home })
+  // 独立群会话用例使用预置的成员会话。共享会话迁移用例单独启用合并。
+  rt.canUnifyGroupSession = () => false
   t.after(async () => {
     await ctx.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
-  let seq = 0
-  const turns = new Map()
-  const emit = (id, type, data) => {
-    for (const listener of ctx.listeners.get('session/event') ?? []) {
-      if (listener.length >= 2) listener({ id }, { type, seq: ++seq, data })
-    }
-  }
-  const tool = (name, args, sessionId, exec = {}) => (rt.teamTools.find(d => d.name === name) ?? ctx.registeredTools.get(name)).execute(args, { agent: { id: sessionId }, ...exec })
+  const tool = (name, args, sessionId, exec = {}) => (rt.teamTools.find(d => d.name === name) ?? ctx.registeredTools.get(name)).execute(args, {
+    ...(name === 'post_to_group' ? toolExecution(agentOf(sessionId), name, args) : { agent: { id: sessionId } }),
+    ...exec,
+  })
   const call = async (endpoint, payload) => (await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))).json()
-  const begin = (sessionId) => {
-    const message = agentOf(sessionId).calls.at(-1)
+  const begin = (sessionId, message = agentOf(sessionId).calls.at(-1)) => {
     agentOf(sessionId).inbox.nextTurn.length = 0
     agentOf(sessionId).inbox.nextStep.length = 0
-    const turn = (turns.get(sessionId) ?? 0) + 1
-    turns.set(sessionId, turn)
-    emit(sessionId, 'turn/start', { turn })
-    emit(sessionId, 'user/message', { content: message.content, source: message.source })
-    return message
+    return nextTurn(sessionId, message)
   }
   const finish = (sessionId, reply) => {
     emit(sessionId, 'assistant/message', { message: { content: [{ type: 'text', text: reply }] } })
-    emit(sessionId, 'turn/end', { turn: turns.get(sessionId), reason: { kind: 'completed' } })
+    emit(sessionId, 'turn/end', { reason: { kind: 'completed' } })
   }
   const round = (callId, message) => {
     emit('r1', 'user/message', message)
@@ -372,6 +366,7 @@ test('a paused goal and a room at work do not get a goal check', async (t) => {
   const host = await start(t)
   await startGoal(host)
   assert.equal((await host.call('goal-control', { roomId: 'r1', goalId: goal(host).id, action: 'pause' })).ok, true)
+  host.begin('b', host.say('Post this update in the group.'))
   assert.match(await host.tool('post_to_group', { group: 'Ops', message: 'checking in' }, 'b'), /Nobody answers it/)
   const paused = host.round('c1', host.takePost())
   await settle(() => paused() !== undefined)
@@ -385,6 +380,7 @@ test('a paused goal and a room at work do not get a goal check', async (t) => {
   await settle(() => wake() !== undefined)
   host.agentOf('r1').calls.length = 0
   host.emit('gb', 'turn/start', { turn: 9 })
+  host.begin('c', host.say('Post this update in the group.'))
   assert.match(await host.tool('post_to_group', { group: 'Ops', message: 'more news' }, 'c'), /Nobody answers it/)
   const busy = host.round('c3', host.takePost())
   await settle(() => busy() !== undefined)
@@ -615,6 +611,7 @@ test('a member call while the goal waits brings it back', async (t) => {
   await settle(() => two() !== undefined)
   assert.equal(goal(host).idle, true)
   // The admin's own post calling a member clears the wait through the task hook.
+  host.begin('a', host.say('Ask the named member in the group to take a look.'))
   await host.tool('post_to_group', { group: 'Ops', message: '@Writer write the draft' }, 'a')
   const third = host.round('c4', host.takePost())
   await settle(() => host.agentOf('gb').calls.length === 1)

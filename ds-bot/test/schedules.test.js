@@ -478,3 +478,41 @@ test('on DSH 0.2.2 a one-time task whose time has come cannot be paused', async 
     assert.equal(schedule.tasks.get(id).status, 'active')
   }
 })
+
+test('a partial schedule move blocks archival and retries only the remaining tasks', async t => {
+  const schedule = hostSchedule()
+  const { ctx, home, rt } = setup({ schedule })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const create = title => schedule.create({ title, prompt: 'Test', timing: { kind: 'every', every_seconds: 1800 }, target: { kind: 'session', sessionId: 'w2' } })
+  const { id: busy } = await create('Busy')
+  const { id: changed } = await create('Reassigned')
+  const { id: paused } = await create('Paused')
+  schedule.touch(paused, { status: 'paused' })
+  const edit = schedule.edit.bind(schedule)
+  schedule.edit = request => {
+    if (request.id === busy) throw new Error('Temporary failure')
+    if (request.id === changed) schedule.touch(changed, { target: { kind: 'session', sessionId: 'm1' } })
+    return edit(request)
+  }
+  await assert.rejects(rt.moveSchedules('w2', 's9'), /schedule/i)
+  assert.equal(schedule.tasks.get(busy).target.sessionId, 'w2')
+  assert.equal(schedule.tasks.get(changed).target.sessionId, 'm1')
+  assert.equal(schedule.tasks.get(paused).target.sessionId, 's9')
+  assert.equal(schedule.tasks.get(paused).status, 'paused')
+  schedule.edits.length = 0
+  schedule.edit = edit
+  await rt.moveSchedules('w2', 's9')
+  await rt.moveSchedules('w2', 's9')
+  assert.deepEqual(schedule.edits.map(entry => entry.id), [busy])
+})
+
+test('a conflict that leaves the same target must keep the part for retry', async t => {
+  const schedule = hostSchedule()
+  const { ctx, home, rt } = setup({ schedule })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const { id } = await schedule.create({ title: 'One', prompt: 'Test', timing: { kind: 'every', every_seconds: 1800 }, target: { kind: 'session', sessionId: 'w2' } })
+  schedule.edit = async () => ({ id, code: 'schedule_conflict' })
+  await assert.rejects(rt.moveSchedules('w2', 's9'), /schedule/i)
+  schedule.edit = async () => { schedule.tasks.delete(id); return { id, code: 'schedule_not_found' } }
+  await rt.moveSchedules('w2', 's9')
+})

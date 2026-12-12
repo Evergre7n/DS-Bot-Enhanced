@@ -519,7 +519,6 @@ export function install(rt) {
   }
   rt.bindNativeApprovalStop = (sessionId, callId) => adapter.bindApprovalStop(sessionId, callId)
   const disposeCancelled = ctx.on('agent/cancelled', payload => adapter.stopHostSession(payload.agent?.session?.id, 'the host session was stopped'))
-  const disposeHostToolResult = ctx.on('tools/result', (exec, result) => adapter.onHostToolResult(exec, result))
   const recoverNativePeerFinality = installNativePeerFinality(rt, ctx, store, absoluteLinks, writesToolCall, stripWrittenCalls)
   const recoverNativePeerCancellation = installNativePeerCancellation(rt, ctx, store, adapter)
 
@@ -572,7 +571,6 @@ export function install(rt) {
     disposed = true
     agyAccounts.dispose()
     disposeCancelled?.()
-    disposeHostToolResult?.()
     miniMaxSettings.dispose()
     registration?.()
     await Promise.all([initialScan, adapter.dispose()])

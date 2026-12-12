@@ -1,5 +1,4 @@
-import { replaceFile, replaceFileSync } from './files.js'
-import { mkdir, unlink, writeFile } from 'node:fs/promises'
+import { replaceFileSync } from './files.js'
 // MCP access: other agents on this computer (Claude Desktop, Cursor, Codex, a script)
 // reach the Bot team through a small MCP server on 127.0.0.1. They come in as a channel
 // the user authorized, like IM or the phone app, not as team members: each client has
@@ -361,20 +360,6 @@ export function install(rt) {
       try { unlinkSync(temp) } catch {}
       throw err
     }
-  }
-  let asyncWriteChain = Promise.resolve()
-  const writeAsync = () => {
-    const payload = `${JSON.stringify(data, null, 2)}\n`
-    asyncWriteChain = asyncWriteChain.then(async () => {
-      await mkdir(rt.home, { recursive: true })
-      const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
-      try {
-        await writeFile(temp, payload, { mode: 0o600 })
-        await replaceFile(temp, path)
-      } catch {
-        await unlink(temp).catch(() => {})
-      }
-    })
   }
   const usedSavedAt = new Map()
   const authorize = (token) => {

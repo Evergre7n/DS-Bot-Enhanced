@@ -10,13 +10,14 @@ import { BotMark } from './mark.js'
 import { STORAGE } from './storage.js'
 import { MIN_CHAT } from './frame-layout.js'
 import { chatRoom } from './frame-watch.js'
-import { SPRING_LEAD, SPRING_SHAPE, SPRING_TRAIL, reducedMotion, stepMenuFocus, useLinger } from './motion.js'
+import { SPRING_LEAD, SPRING_SHAPE, SPRING_TRAIL, reducedMotion } from './motion.js'
 import { FLIGHT_ENDS, INTENT_MS, createFlight, flightEnd, flightStart, planFlight, uniqueIds } from './mark-flight.js'
+import { Favicon, GlobeIcon, PanelMenu, PlusTabIcon, icon, menuItemFor } from './panel-menu.js'
 import { DetailsDrawer } from './details-drawer.js'
 import { SideChatView } from './side-chat.js'
 import { TaskReaderView } from './bot-tasks.js'
 import { panelHasStrip, sideChatsOf, stripMenuKeys } from './side-model.js'
-import { DotsIcon, FolderIcon, SideIcon, TerminalIcon } from './icons.js'
+import { SideIcon } from './icons.js'
 import { t } from './i18n.js'
 import { rectsOverlap } from './browser-overlap.js'
 import { useEscape } from './overlay-hooks.js'
@@ -36,17 +37,11 @@ const READ_FLASH_MS = 2400
 const EMPTY_PAGE = { url: '', title: '', favicon: null, loading: false, canGoBack: false, canGoForward: false, error: null, excerpt: '' }
 const EMPTY_TABS = { ids: [], active: null }
 
-const icon = paths => function BrowserIcon() {
-  return h('svg', { width: 16, height: 16, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
-    paths.map((d, index) => h('path', { key: index, d })))
-}
-export const GlobeIcon = icon(['M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M3 10h14', 'M10 3c2 2.2 2.9 4.5 2.9 7S12 14.8 10 17c-2-2.2-2.9-4.5-2.9-7S8 5.2 10 3z'])
 const BackIcon = icon(['M12.5 4.5L7 10l5.5 5.5'])
 const ForwardIcon = icon(['M7.5 4.5L13 10l-5.5 5.5'])
 const ReloadIcon = icon(['M15.5 10a5.5 5.5 0 1 1-1.6-3.9', 'M15.5 3.5v3.5H12'])
 const StopIcon = icon(['M5.5 5.5l9 9M14.5 5.5l-9 9'])
 const CloseIcon = icon(['M5.5 5.5l9 9M14.5 5.5l-9 9'])
-const PlusTabIcon = icon(['M10 5v10M5 10h10'])
 const LockIcon = icon(['M6.5 9V7a3.5 3.5 0 0 1 7 0v2', 'M5.5 9h9v7h-9z'])
 const ImportIcon = icon(['M10 3.5v8.5', 'M6 8.5l4 4 4-4', 'M4.5 14v1.5a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5V14'])
 const FileIcon = icon(['M6 3.5h5.5L14.5 6.5v10H6z', 'M11 3.5v3.5h3.5'])
@@ -86,13 +81,6 @@ export function orderImportSources(sources, lastId) {
   return [sources[index], ...sources.slice(0, index), ...sources.slice(index + 1)]
 }
 
-/** A page's favicon, or the globe while there is none or it fails to load. */
-export function Favicon({ src, className }) {
-  const [failed, setFailed] = useState(null)
-  if (!src || failed === src) return h('span', { className: `${className} bt-ptab-globe` }, h(GlobeIcon))
-  return h('img', { className, src, alt: '', 'aria-hidden': true, onError: () => setFailed(src) })
-}
-
 // null until the user sets a width: the Bot page then opens at DETAILS_WIDTH and the
 // browser at DEFAULT_WIDTH.
 const savedWidth = () => {
@@ -112,52 +100,6 @@ const fitWidth = (width, [low, high]) => Math.round(Math.max(low, Math.min(width
 const shortAddress = url => String(url ?? '').replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/$/, '')
 
 const tabLabel = page => page.title || shortAddress(page.url) || t('New tab')
-
-// The `···` popover anchored to its button. `items` holds {key, icon, label,
-// onPick} and {sep:true} entries; Escape or a click outside closes it. The
-// callers hide the button when the list is empty.
-export function PanelMenu({ items, className, 'aria-label': label }) {
-  const [open, setOpen] = useState(false)
-  const [shown, leaving] = useLinger(open, 120)
-  const wrap = useRef(null)
-  const button = useRef(null)
-  useEscape(() => { setOpen(false); button.current?.focus() }, open)
-  useEffect(() => {
-    if (!open) return undefined
-    const onDown = (event) => { if (wrap.current && !wrap.current.contains(event.target)) setOpen(false) }
-    const onKey = (event) => { stepMenuFocus(wrap.current, event, button.current) }
-    window.addEventListener('pointerdown', onDown)
-    window.addEventListener('keydown', onKey)
-    return () => { window.removeEventListener('pointerdown', onDown); window.removeEventListener('keydown', onKey) }
-  }, [open])
-  if (items.length === 0) return null
-  return h('span', { className: 'bt-pmenu', ref: wrap },
-    h('button', {
-      ref: button, type: 'button', className, 'aria-label': label, title: label,
-      'aria-haspopup': 'menu', 'aria-expanded': open, onClick: () => setOpen(value => !value),
-    }, h(DotsIcon)),
-    shown ? h('div', { className: 'bt-pmenu-pop', role: 'menu', 'data-leaving': leaving || undefined },
-      items.map((item, index) => (item.sep
-        ? h('span', { key: `sep-${index}`, className: 'bt-pmenu-sep', role: 'separator' })
-        : h('button', {
-          key: item.key, type: 'button', role: 'menuitem', className: 'bt-pmenu-item',
-          onClick: () => { setOpen(false); item.onPick() },
-        }, h(item.icon), h('span', null, item.label))))) : null)
-}
-
-// The menu builders in side-model.js give keys; each maps to an icon, a label
-// and the action it runs. A rejected action surfaces through reportError.
-export function menuItemFor(key, actions, subject) {
-  const report = run => () => { void Promise.resolve(run()).catch(error => actions.reportError(error, 'panel-menu')) }
-  switch (key) {
-    case 'browser': return { key, icon: GlobeIcon, label: t('Browser'), onPick: report(() => actions.openBrowser(subject)) }
-    case 'new-tab': return { key, icon: PlusTabIcon, label: t('New browser tab'), onPick: report(() => actions.browserNewTab(subject)) }
-    case 'side': return { key, icon: SideIcon, label: t('Side chat'), onPick: report(() => actions.newSideChat(subject)) }
-    case 'terminal': return { key, icon: TerminalIcon, label: t('Terminal'), onPick: report(() => actions.newTerminal()) }
-    case 'files': return { key, icon: FolderIcon, label: t('Files'), onPick: report(() => actions.openFiles()) }
-    default: return { sep: true }
-  }
-}
 
 // A side chat tab names itself after its first question.
 const sideTitle = chat => chat?.entries?.[0]?.question?.trim() || t('Side chat')

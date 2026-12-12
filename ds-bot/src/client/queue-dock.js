@@ -98,7 +98,7 @@ function RowButton({ label, title, disabled, onClick, children }) {
 // disabled actions until their queue rows arrive.
 export function QueueDock({ sessionId, useRoster, hooks, useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
   const inbox = useProjection?.('inbox')
-  const roster = typeof useRoster === 'function' ? useRoster(v => v) : hooks?.roster?.getSnapshot?.()
+  const roster = useRoster?.(v => v) ?? hooks?.roster?.getSnapshot?.()
   const isOwnBotChat = sessionId !== undefined
     ? (roster ? Boolean(roster.byId?.[sessionId] && !roster.roomsById?.[sessionId]) : true)
     : false

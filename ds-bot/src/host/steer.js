@@ -10,6 +10,7 @@
 //    detaches after a short grace window with an isolated AbortController;
 //  - a running model call is cancelled (hook reason) and the steer is moved to
 //    the front of next-turn, so a fresh turn claims it at once.
+import { mainBotPreemptEnabled } from './main-priority.js'
 import { isAbsolute, resolve } from 'node:path'
 import { boundContextSummary, createUserMessage, HarnessError } from '@deepseek-ai/dsh-llm'
 import { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
@@ -131,7 +132,7 @@ export function install(rt) {
 
   const isUserSteer = (event) => event?.data?.target === 'next-step'
     && (event.data.inserted ?? []).some(message => message?.source?.kind === 'user')
-  const isMainBotPrioritySteer = (event, entry) => (rt.mainBotPreemptEnabled?.() === true || rt.state?.prefs?.mainBotPreempt === true)
+  const isMainBotPrioritySteer = (event, entry) => mainBotPreemptEnabled(rt)
     && event?.data?.target === 'next-step'
     && entry?.info?.kind !== 'user' && entry?.info?.mainBotPriority !== true
     && (event.data.inserted ?? []).some(message => message?.source?.mainBotPriority === true)

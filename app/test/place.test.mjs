@@ -143,6 +143,20 @@ test('an empty root of the app\'s own is used again; someone else\'s layer is re
   assert.equal(rootOf(file, noProbe).reason, 'foreign')
 })
 
+test('a linked data entry does not count as an app-created empty root', (t) => {
+  const dir = temp(t)
+  const picked = join(dir, 'picked')
+  const other = join(dir, 'other')
+  mkdirSync(picked)
+  mkdirSync(other)
+  symlinkSync(other, join(picked, DATA_DIR), win32 ? 'junction' : 'dir')
+  assert.equal(isEmptyTree(picked), false)
+  const result = rootOf(picked, noProbe)
+  assert.equal(result.reason, undefined)
+  assert.equal(result.root, join(picked, LAYER))
+  assert.equal(result.added, true)
+})
+
 test('the place the data is in now is no change, and a place inside it is refused', (t) => {
   const dir = temp(t)
   const current = { dataDir: join(dir, 'R', DATA_DIR), workspace: join(dir, 'R', WORKSPACE_DIR) }
@@ -152,6 +166,7 @@ test('the place the data is in now is no change, and a place inside it is refuse
   const inside = rootOf(join(current.dataDir, 'old'), { ...noProbe, current })
   assert.equal(inside.reason, 'nested')
   assert.equal(inside.at, join(current.dataDir, 'old'))
+  assert.equal(rootOf(join(current.dataDir, '..notes'), { ...noProbe, current }).reason, 'nested')
   // The team workspace with something in it is a place too; an empty one, just made, is free.
   writeFileSync(join(current.workspace, 'notes.md'), '')
   assert.equal(rootOf(join(current.workspace, 'sub'), { ...noProbe, current }).reason, 'nested')

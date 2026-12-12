@@ -63,10 +63,10 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     && typeof selectView === 'function'
   const title = useSessions(list => list.byId[sessionId]?.displayTitle ?? list.byId[sessionId]?.title ?? '')
   const directMainId = useSyncExternalStore(subscribeActiveMainSource, readActiveMainSourceKey, readActiveMainSourceKey)
-  const listMainId = useSessions ? useSessions((list) => {
+  const listMainId = useSessions((list) => {
     const byId = list?.byId ?? {}
     return Object.values(byId).find(s => (s?.retainedBy?.mainView ?? 0) > 0)?.id
-  }) : undefined
+  })
   const resolvedMainId = directMainId ?? listMainId
   const isActiveMain = resolvedMainId === undefined ? true : resolvedMainId === sessionId
   const firstTurns = useSessions((list) => {

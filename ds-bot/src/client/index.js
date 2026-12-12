@@ -70,7 +70,8 @@ import { BOT_MENTION_ID, installBotMentionRule } from './user-text-rule.js'
 import { QueueDock, QUEUE_CSS } from './queue-dock.js'
 import { PASTE_CSS, PasteDock, PasteGuard } from './paste-card.js'
 import { pruneDrafts } from './draft-keep.js'
-import { OPENING_CSS, bindOpeningWait } from './opening.js'
+import { OPENING_CSS } from './opening.js'
+import { bindOpeningWait } from './opening-state.js'
 import { noticeApprovals } from './approval-notices.js'
 import { listedOpener } from './open-listed.js'
 import { needsIdleSample, pollDelay } from './polling.js'
@@ -627,6 +628,7 @@ export function apply(ctx) {
   const ramDeck = installRamDeck({ ctx, roster, surface, currentPart, ensureProjectionsRefreshed })
   ctx.effect(() => () => ramDeck.dispose(), 'ds-bot: ram deck')
   const show = listedOpener({ list: ctx.sessions.list, refresh: () => Promise.resolve(ctx.sessions.refresh?.()).catch(quietly('refresh sessions')), open: (target) => { expected = target; ramDeck.ensureImmediate(target); ctx.uiWorkspace.openSession(target) }, current: mainView, begin: beginOpening, done: endOpening })
+  ctx.effect(() => show.cancel, 'ds-bot: Session opening')
   // Whether the open Bot panel is folded away for lack of room: its opener then
   // means "show it" (the column yields), not "close it". A panel shown because
   // the column already yielded is not folded, so its opener closes it.

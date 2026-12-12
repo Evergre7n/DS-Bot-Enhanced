@@ -5,7 +5,7 @@ import { HEADER, currentPart, indexedUserReports, runStatsOf, stripHeader, usage
 import { HandoffReviewList, PatrolHistoryList } from './cells.js'
 import { PlusIcon, ShareIcon, CloseIcon, ChevronLeftIcon, GearIcon } from './icons.js'
 import { botState, BotMark, BotAvatar } from './mark.js'
-import { GlobeIcon, Favicon, PanelMenu, menuItemFor } from './browser-pane.js'
+import { GlobeIcon, Favicon, PanelMenu, menuItemFor } from './panel-menu.js'
 import { drawerMenuKeys } from './side-model.js'
 import { BotSettingsForm, InlineText } from './bot-settings.js'
 import { GroupSettingsForm, GroupTodos, ROOM_MODES, roomSubtitle, shownMode } from './group-settings.js'

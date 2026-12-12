@@ -12,7 +12,8 @@ import { PANEL_LINGER_MS, BotPanel } from './browser-pane.js'
 import { frameLayout, FALLBACK_SIDEBAR_WIDTH } from './frame-layout.js'
 import { MemoryDialog } from './memory-panel.js'
 import { reducedMotion, useLinger } from './motion.js'
-import { OpeningCover, openingModel } from './opening.js'
+import { OpeningCover } from './opening.js'
+import { openingModel } from './opening-state.js'
 import { OverlayBoundary } from './overlay-boundary.js'
 
 // How long a closing dialog or menu stays for its exit (see their [data-leaving] CSS).

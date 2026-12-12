@@ -3,7 +3,7 @@
 // this one (app/ui/src/primitives.js), which must export the same names. The settings
 // icons and controls come first, then what a user message's text and files are drawn with.
 export {
-  FishLogo, MarkdownText, writeClipboard,
+  FishLogo, MarkdownText, writeClipboard, ImageLightbox, MarkdownDelegateProvider,
   IconAgentPresetOutlineMedium, IconArchiveOutlineMedium, IconPersonalizationOutlineMedium, IconSettingsOutlineMedium, IconUserOutlineMedium,
   IconDownloadOutlineRegular, IconLoadingOutlineRegular, RiskConfirmation, Button, ConnectionIndicator, Modal, Tooltip,
   FileTypeIcon, JsonBlock, fileExtension, fileSizeText, projectUserText,

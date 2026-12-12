@@ -580,15 +580,6 @@ function flattenPost(content, botOpenId, mentionNames) {
   return { text, imageKeys }
 }
 
-function imageMediaType(bytes) {
-  if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png'
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
-  const header = bytes.toString('latin1', 0, 6)
-  if (header === 'GIF87a' || header === 'GIF89a') return 'image/gif'
-  if (bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.toString('latin1', 8, 12) === 'WEBP') return 'image/webp'
-  throw new Error('Feishu returned an unsupported image format')
-}
-
 async function postAppCredentials(env, url, payload, headers = {}) {
   const response = await env.fetch(url, {
     method: 'POST',

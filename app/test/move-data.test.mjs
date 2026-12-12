@@ -48,6 +48,7 @@ test('the new data location is an empty or new folder apart from the data, the t
   assert.equal(problem(parse(root).root), 'drive')
   assert.equal(problem(from), 'nested')
   assert.equal(problem(join(from, 'inside')), 'nested')
+  assert.equal(problem(join(from, '..notes')), 'nested')
   assert.equal(problem(root), 'nested')
   assert.equal(problem(join(root, 'work', 'data')), 'workspace')
   assert.equal(moveProblem({ ...places, workspace: join(root, 'new', 'work'), to: join(root, 'new') }), 'workspace')
@@ -155,13 +156,11 @@ test('links in the data lead inside the copy, not back into the old folder', asy
   assert.equal(readFileSync(join(to, 'bot', 'absolute', 'g', 's1', 'log.jsonl'), 'utf8'), 'chat')
 })
 
-// Windows makes a link to nothing that is not a folder only with special rights, which the
-// tests do not have, so there it is a link the copy cannot make again.
-test('a link the move cannot make again stops the move; the import skips it', { skip: process.platform !== 'win32' }, async (t) => {
+test('a broken junction stops a move and is reported by import', { skip: process.platform !== 'win32' }, async (t) => {
   const { root, from } = setup(t)
   symlinkSync(join(root, 'gone'), join(from, 'lost'), 'junction')
   const to = join(root, 'new')
-  await assert.rejects(copyData(from, to), { code: 'EPERM' })
+  await assert.rejects(copyData(from, to), { code: 'ENOENT' })
   assert.equal(existsSync(to), false)
   assert.deepEqual(readdirSync(root).filter(name => name.includes('.moving-')), [])
   assert.deepEqual(await copyTree(from, join(root, 'files'), { skip: true }), ['lost'])

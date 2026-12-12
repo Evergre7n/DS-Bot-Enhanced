@@ -4,15 +4,29 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
+import re
 import struct
-import subprocess
 import tempfile
 
-BASE_HASH = 'b07772b7057ada254092c33e163da4f5dda9b6e3f295343e72fb6a634a5054b4'
-PRODUCT = 'DS Bot Enhanced'
+from release_inputs import (ARCHIVE, BASE_HASH, BASE_VERSION, NOTICES, PRODUCT, STAMP,
+                            fingerprint_payload, payload_files, read_source, run, sha)
+
 SLUG = 'Evergre7n/DS-Bot-Enhanced'
 MODULES = 'node_modules/@deepseek-ai/dsh-'
 PLUGIN = 'node_modules/ds-bot/'
+SHELL = 'optional-electron-shell-patches/'
+SHELL_VARIANTS = ('host-process.mjs', 'host.mjs', 'main.mjs', 'preload.cjs',
+                  'shell.mjs', 'start-window.mjs', 'tray.mjs')
+SHELL_COMMON = ('canonical-path.mjs', 'copy-tree.mjs', 'first-run.mjs', 'legacy.mjs',
+                'move-data.mjs', 'place.mjs')
+SOURCE_PATHS = ('app/package.json', 'app/src', 'ds-bot', 'optional-dsh-runtime-patches',
+                SHELL.rstrip('/'), *NOTICES)
+SHELL_IMPORT = re.compile(
+    r'''^[ \t]*(?:import\s+|(?:import|export)\s+[\w$*,{}\s]+?\s+from\s*)["'](\.{1,2}/[^"'\s]+)["']'''
+    r'''|\b(?:import|require|new\s+URL)\s*\(\s*["'](\.{1,2}/[^"'\s]+)["']''',
+    re.MULTILINE,
+)
 RUNTIME = {
     'patched-agent-loop': 'agent-loop',
     'patched-api-session-controller-server': 'api-session-controller',
@@ -24,9 +38,6 @@ RUNTIME = {
     'patched-util-values': 'util-values',
 }
 
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
-
 def read_asar(file):
     raw = file.read_bytes()
     u, n, t, h = struct.unpack_from('<4I', raw)
@@ -34,12 +45,12 @@ def read_asar(file):
         raise ValueError('Unsupported ASAR header')
     return json.loads(raw[16:16+h]), memoryview(raw)[8+n:]
 
-def entries(tree, prefix=''):
+def entries(tree, prefix='', *, packed_only=True):
     for key, info in tree['files'].items():
         path = prefix + key
         if 'files' in info:
-            yield from entries(info, path + '/')
-        elif 'offset' in info:
+            yield from entries(info, path + '/', packed_only=packed_only)
+        elif 'offset' in info or not packed_only:
             yield path, info
 
 def get(blob, info):
@@ -54,12 +65,12 @@ def integrity(data):
 def encode(obj):
     return (json.dumps(obj, ensure_ascii=False, indent=2) + '\n').encode()
 
-def replace_files(file, changes):
+def replace_files(file, changes, *, shell_additions=()):
     header, blob = read_asar(file)
     known = dict(entries(header))
     external = set()
     for key in sorted(changes.keys() - known.keys()):
-        if not key.startswith((PLUGIN+'src/host/', PLUGIN+'src/shared/', MODULES+'agent-loop/lib/', MODULES+'api-session-controller/lib/')):
+        if key not in shell_additions and not key.startswith((PLUGIN+'src/host/', PLUGIN+'src/shared/', MODULES+'agent-loop/lib/', MODULES+'api-session-controller/lib/')):
             raise ValueError('Unexpected addition: ' + key)
         parent = header
         *dirs, leaf = key.split('/')
@@ -118,50 +129,72 @@ def replace_files(file, changes):
     os.replace(staging, file)
     print('Verified ASAR entries:', len(dict(entries(check))), 'overlays:', len(changes))
 
-def run(cmd, cwd):
-    return subprocess.run(cmd, check=True, capture_output=True, cwd=cwd,
-                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=85).stdout
+def module_bytes(source):
+    return source.replace(b'\r\n', b'\n')
 
-def overlay(repo, target):
-    archive = target/'resources/app.asar'
+
+def shell_overlays(source, base_files, read_base):
+    changes = {f'src/{name}': module_bytes(source[SHELL + name]) for name in SHELL_VARIANTS}
+    changes.update({f'src/{name}': module_bytes(source[f'app/src/{name}']) for name in SHELL_COMMON})
+    changes['src/updates.mjs'] = read_base('src/updates.mjs').replace(b'Fei2411/DS-Bot', SLUG.encode())
+    queue = list(changes)
+    visited = set()
+    while queue:
+        key = queue.pop()
+        if key in visited or not key.endswith(('.mjs', '.cjs', '.js')):
+            continue
+        visited.add(key)
+        data = changes[key] if key in changes else read_base(key)
+        for match in SHELL_IMPORT.finditer(data.decode('utf-8')):
+            request = (match[1] or match[2]).split('?', 1)[0].split('#', 1)[0]
+            dependency = posixpath.normpath(posixpath.join(posixpath.dirname(key), request))
+            if dependency not in changes and dependency not in base_files:
+                if dependency.startswith('src/') and f'app/{dependency}' in source:
+                    changes[dependency] = module_bytes(source[f'app/{dependency}'])
+                elif dependency.startswith('src/') and SHELL + dependency[4:] in source:
+                    changes[dependency] = module_bytes(source[SHELL + dependency[4:]])
+                else:
+                    raise ValueError(f'Missing desktop dependency: {key} -> {dependency}')
+            if dependency in changes or dependency.startswith('src/'):
+                queue.append(dependency)
+    return changes
+
+
+def overlay(source, revision, target, listing):
+    archive = target / ARCHIVE
     head, data = read_asar(archive)
-    records = dict(entries(head))
+    records = dict(entries(head, packed_only=False))
+
     def before(key):
+        if records[key].get('unpacked'):
+            return archive.with_suffix('.asar.unpacked').joinpath(key).read_bytes()
         return bytes(get(data, records[key]))
+
     package = json.loads(before('package.json'))
-    if package['version'] != '0.3.10':
-        raise ValueError('Expected the clean 0.3.10 base')
-    manifest = json.loads((repo/'app/package.json').read_bytes())
+    if package['version'] != BASE_VERSION:
+        raise ValueError(f'Expected the clean {BASE_VERSION} base')
+    manifest = json.loads(source['app/package.json'])
     version = manifest['version']
     for key in ['version', 'name', 'productName', 'author', 'homepage', 'desktopName']:
         package[key] = manifest[key]
     changes = {'package.json': encode(package)}
-    tracked = run(['git','ls-files','-z','--','ds-bot','optional-dsh-runtime-patches','optional-electron-shell-patches'],repo)
-    for name in sorted(tracked.decode().split('\0')):
-        if not name:
-            continue
-        q = repo/name
-        if q.is_symlink() or not q.resolve().is_relative_to(repo):
-            raise ValueError(name)
+    shell_changes = shell_overlays(source, records, before)
+    changes.update(shell_changes)
+    for name in sorted(source):
+        q = Path(name)
         if name.startswith('ds-bot/'):
             rel = name[7:]
             if not (rel.startswith(('src/host/', 'src/shared/', 'bin/')) or rel in
                     ['client.js','cordis.patch.yml','index.js','link.js','package.json','plugin.js','web-search.js']):
                 continue
             key = PLUGIN + rel
-        elif name.startswith('optional-electron-shell-patches/') and q.suffix in ('.mjs','.cjs'):
-            key = 'src/' + q.name
         elif name.startswith('optional-dsh-runtime-patches/') and q.parent.name in RUNTIME and q.suffix == '.js':
             key = MODULES + RUNTIME[q.parent.name] + '/lib/' + q.name
         else:
             continue
         if key in changes:
             raise ValueError(key)
-        changes[key] = q.read_bytes().replace(b'\r\n',b'\n')
-    for name in ['legacy','place','first-run']:
-        key = 'src/'+name+'.mjs'
-        changes[key] = (repo/'app'/key).read_bytes().replace(b'\r\n',b'\n')
-    changes['src/updates.mjs'] = before('src/updates.mjs').replace(b'Fei2411/DS-Bot', SLUG.encode())
+        changes[key] = module_bytes(source[name])
     if json.loads(changes[PLUGIN+'package.json'])['version'] != version:
         raise ValueError('Plugin version mismatch')
     for key in [PLUGIN+'client.js', PLUGIN+'src/host/resume.js', 'src/tray.mjs',
@@ -169,17 +202,21 @@ def overlay(repo, target):
         if key not in changes or changes[key] == before(key):
             raise ValueError('Missing Enhanced overlay: '+key)
     office = target/'resources/app.asar.unpacked/node_modules/ds-bot/office.js'
-    if office.read_bytes().replace(b'\r\n',b'\n') != (repo/'ds-bot/office.js').read_bytes().replace(b'\r\n',b'\n'):
+    if module_bytes(office.read_bytes()) != module_bytes(source['ds-bot/office.js']):
         raise ValueError('Unexpected Office helper version')
-    replace_files(archive, changes)
+    data.release()
+    replace_files(archive, changes, shell_additions=shell_changes.keys() - records.keys())
     (target/'resources/app-update.yml').write_text(
         'provider: github\nowner: Evergre7n\nrepo: DS-Bot-Enhanced\nupdaterCacheDirName: dsbot-enhanced-updater\n',
         encoding='utf8',newline='\n')
-    for name in ['LICENSE','NOTICE','MODIFICATIONS.md']:
-        (target/(name+'.txt' if '.' not in name else name)).write_bytes((repo/name).read_bytes())
+    for name, installed_name in NOTICES.items():
+        (target / installed_name).write_bytes(source[name])
     (target/'DS Bot.exe').rename(target/(PRODUCT+'.exe'))
-    (target/'Enhanced.json').write_bytes(encode(dict(product=PRODUCT, version=version, base='0.3.10',
-        installerSHA256=BASE_HASH, overlays={k:sha(v) for k,v in sorted(changes.items())})))
+    installed = payload_files(listing)
+    fingerprint, _ = fingerprint_payload(target, installed)
+    (target / STAMP).write_bytes(encode(dict(product=PRODUCT, version=version, base=BASE_VERSION,
+        installerSHA256=BASE_HASH, sourceRevision=revision, listingSHA256=sha(listing),
+        payloadSHA256=fingerprint, overlays={k:sha(v) for k,v in sorted(changes.items())})))
     return version
 
 def main():
@@ -188,6 +225,7 @@ def main():
     parser.add_argument('--sevenzip',type=Path,required=True)
     parser.add_argument('--stage',type=Path,required=True)
     args = parser.parse_args()
+    revision, source = read_source(Path(__file__).resolve().parents[2], SOURCE_PATHS)
     with args.installer.open('rb') as src:
         if hashlib.file_digest(src,'sha256').hexdigest()!=BASE_HASH:
             raise ValueError('Incorrect upstream installer')
@@ -199,7 +237,7 @@ def main():
         run([tool,'x','-y','-o'+str(stage),'app-64.7z'],work)
         listing = run([tool,'l','-slt','-ba','-sccUTF-8','app-64.7z'],work)
         (stage.parent/(stage.name+'.files')).write_bytes(listing)
-    print('Ready', overlay(Path(__file__).resolve().parents[2],stage))
+    print('Ready', overlay(source, revision, stage, listing), 'from', revision)
 
 if __name__=='__main__':
     main()

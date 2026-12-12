@@ -629,7 +629,7 @@ test('v18.43.2-7: 让出续件回来时交接标记已被同会话后续回合�
   live.state = 'idle'
   live.events.push({ type: 'text', text: 'stale' })
   await assert.rejects(async () => {
-    for await (const _ of adapter.stream({
+    await Array.fromAsync(adapter.stream({
       sessionId: sid,
       provider: 'local-acp-agent-minimax1',
       model: 'm:minimax:MiniMax-M4:v:thinking',
@@ -639,6 +639,6 @@ test('v18.43.2-7: 让出续件回来时交接标记已被同会话后续回合�
       schedulerContext: live.contextKey,
       nativeDelivery: { control: continuationMsg.source, admittedIds: [continuationMsg.id] },
       messages: [continuationMsg],
-    })) {}
+    }))
   }, err => err?.code === 'NATIVE_CONTINUATION_UNVERIFIED' || err?.failure?.code === 'NATIVE_CONTINUATION_UNVERIFIED' || /handed input marker/.test(String(err?.message)))
 })

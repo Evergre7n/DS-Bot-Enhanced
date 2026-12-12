@@ -8,7 +8,7 @@ import { readFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
+import { JsonRpcPeer, wireProcess, EventQueue, writeJsonRpcMessage } from './jsonrpc.js'
 import { cleanEnv, findEngineExecutable, isStoreCodex, spawnAgent } from './discover.js'
 
 const EFFORT_LABELS = Object.freeze({
@@ -320,10 +320,7 @@ export class CodexEngine {
     let stopping = false
     let stopPromise
     let killTimer
-    const peer = new JsonRpcPeer((line) => {
-      if (ended || child.stdin.destroyed) throw new Error(`${this.engine.name} connection is closed`)
-      child.stdin.write(`${JSON.stringify(line)}\n`)
-    })
+    const peer = new JsonRpcPeer((line, completed) => writeJsonRpcMessage(child.stdin, line, completed))
     const finish = (error) => {
       if (ended) return
       ended = true

@@ -1,4 +1,5 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
+import { mainBotPreemptEnabled } from './main-priority.js'
 import { humanPeerReplyIntent, requireHumanPeerReplyIntent } from './human-reply-intent.js'
 import { capturePeerOrigin } from './peer-origin.js'
 import { privateReplyAttachmentTarget, privateReplyStageSource, requireGroupPostAudience, requireUserReplyAudience } from './peer-audience.js'
@@ -304,7 +305,7 @@ export function install(rt) {
       if (Object.keys(state.bots).length === 0) return 'No Bots yet.'
       const { bots, rooms, none, error } = listScope(args, self)
       if (error !== undefined) return error
-      const mainPreemptOn = rt.isMain(self) && (rt.mainBotPreemptEnabled?.() === true || state.prefs?.mainBotPreempt === true)
+      const mainPreemptOn = rt.isMain(self) && mainBotPreemptEnabled(rt)
       return [
         ...(mainPreemptOn ? ['[Main Bot queue-jump switch: ON — as a Main Bot, pass priority: true on message_bot or post_to_group when you choose to jump ahead of ordinary colleague messages and scheduled tasks; omit or pass priority: false for normal queue order.]', ''] : []),
         'Bots:',
@@ -541,7 +542,7 @@ export function install(rt) {
       if (groupOwner !== undefined && room === undefined) refuse('Not sent: the original group binding is unavailable. No message was sent outside it.')
       const requestedPriority = args.priority === true
       const isSenderMain = rt.isMain(sender.id)
-      const switchOn = rt.mainBotPreemptEnabled?.() === true || state.prefs?.mainBotPreempt === true
+      const switchOn = mainBotPreemptEnabled(rt)
       const effectivePriority = requestedPriority && isSenderMain && switchOn
       const priorityIgnoredNote = requestedPriority && isSenderMain && !switchOn
         ? ' (Note: priority=true was not applied because "Allow Main Bot messages to jump the queue" is currently OFF in Settings → General → Advanced.)'
@@ -1239,7 +1240,7 @@ export function install(rt) {
       if (sub !== undefined) rt.openWork(sub, { from: self, room: room.id, ...(work !== undefined ? { parent: work } : {}), ...callerPart(exec) })
       const missingFiles = folder === undefined ? [] : missingFileRefs(text, folder)
       const claims = missingFiles.length > 0 ? { missingFiles } : undefined
-      const groupPriorityOn = args.priority === true && rt.isMain(self) && (rt.mainBotPreemptEnabled?.() === true || state.prefs?.mainBotPreempt === true)
+      const groupPriorityOn = args.priority === true && rt.isMain(self) && mainBotPreemptEnabled(rt)
       const groupPriorityIgnored = args.priority === true && rt.isMain(self) && !groupPriorityOn
         ? ' (Note: priority=true was not applied because "Allow Main Bot messages to jump the queue" is currently OFF in Settings → General → Advanced.)'
         : ''
@@ -1272,7 +1273,7 @@ export function install(rt) {
     parameters: { message: { type: 'string', required: true, description: 'The complete user-facing report or alert, up to 20000 characters. Do not put colleague-directed instructions here.' }, images: IMAGE_IDS_PARAM },
     output: {
       ...output,
-      presentationMeta: (args, _value) => ({ dsbotUserReport: { version: 1, audience: 'user', message: args.message, ...(reportedImages.get(args)?.length ? { images: reportedImages.get(args) } : {}) } }),
+      presentationMeta: args => ({ dsbotUserReport: { version: 1, audience: 'user', message: args.message, ...(reportedImages.get(args)?.length ? { images: reportedImages.get(args) } : {}) } }),
     },
     async execute(args, exec) {
       await rt.load()

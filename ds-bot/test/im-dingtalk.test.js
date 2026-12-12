@@ -31,7 +31,7 @@ async function fakeDingtalk() {
       }
       if (req.url === '/v1.0/gateway/connections/open') {
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ endpoint: wss.url.replace('ws://', 'http://').replace(/:\d+$/, ''), ticket: 'tk1', endpoint: `${wss.url}` }))
+        res.end(JSON.stringify({ endpoint: wss.url, ticket: 'tk1' }))
         return
       }
       if (req.url.startsWith('/webhook/')) {

@@ -90,7 +90,7 @@ async function settle(live, handoff, report, graceMs, cancelMs) {
   const read = async ms => {
     const timeout = AbortSignal.timeout(ms)
     try { return await terminalEvent(live, handoff, timeout) }
-    catch (error) { return { kind: timeout.aborted ? 'timeout' : 'native-error' } }
+    catch { return { kind: timeout.aborted ? 'timeout' : 'native-error' } }
   }
   let result = await read(graceMs)
   let askedCancel = false

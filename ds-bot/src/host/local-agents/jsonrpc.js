@@ -12,16 +12,20 @@ export class JsonRpcPeer {
     this.requestHandler = undefined
     this.notificationHandler = undefined
     this.closed = undefined
+    this.closeError = undefined
   }
 
   // The process ended: every request still waiting fails.
   close(error = new Error('the connection closed')) {
+    if (this.closeError !== undefined) return
+    this.closeError = error
     for (const [, call] of this.pending) call.reject(error)
     this.pending.clear()
     this.closed?.()
   }
 
   handleLine(line) {
+    if (this.closeError !== undefined) return
     let message
     try { message = JSON.parse(line) } catch { return }
     if (message === null || typeof message !== 'object') return
@@ -30,14 +34,24 @@ export class JsonRpcPeer {
       if (call === undefined) return
       this.pending.delete(message.id)
       try { call.onReply?.(message.id, message.error === undefined) } catch {}
-      if (message.error !== undefined) call.reject(Object.assign(new Error(rpcErrorText(message.error.message)), { code: message.error.code, data: message.error.data }))
-      else call.resolve(message.result)
+      if (message.error !== undefined) {
+        const { message: detail, code, data } = message.error ?? {}
+        call.reject(Object.assign(new Error(rpcErrorText(detail)), { code, data }))
+      } else call.resolve(message.result)
       return
     }
     if (typeof message.method !== 'string') return
     if (message.id !== undefined) {
-      const respond = (result) => this.write({ jsonrpc: '2.0', id: message.id, result })
-      const refuse = (error) => this.write({ jsonrpc: '2.0', id: message.id, error: typeof error === 'object' && error !== null ? { code: error.code ?? -32603, message: String(error.message ?? error) } : { code: -32603, message: String(error) } })
+      const send = (payload) => {
+        if (this.closeError !== undefined) return
+        try {
+          this.write({ jsonrpc: '2.0', id: message.id, ...payload })
+        } catch (error) {
+          this.close(error)
+        }
+      }
+      const respond = (result) => send({ result })
+      const refuse = (error) => send({ error: { code: error?.code ?? -32603, message: String(error?.message ?? error) } })
       try {
         const answer = this.requestHandler?.(message.method, message.params, message)
         if (answer === undefined) { refuse({ code: -32601, message: `method not found: ${message.method}` }); return }
@@ -50,6 +64,7 @@ export class JsonRpcPeer {
 
   request(method, params, { signal, timeout = 120_000, onWritten, onReply } = {}) {
     if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
+    if (this.closeError !== undefined) return Promise.reject(inputClosedBeforeWrite(this.closeError))
     const id = ++this.nextId
     return new Promise((resolve, reject) => {
       let timer
@@ -82,6 +97,7 @@ export class JsonRpcPeer {
   }
 
   notify(method, params) {
+    if (this.closeError !== undefined) throw this.closeError
     this.write({ jsonrpc: '2.0', method, ...(params === undefined ? {} : { params }) })
   }
 }
@@ -90,10 +106,13 @@ const CLOSED_BEFORE_WRITE = Symbol('closed JSON-RPC input before writing')
 
 export function rpcInputWasClosed(error) { return error?.[CLOSED_BEFORE_WRITE] === true }
 
+function inputClosedBeforeWrite(cause) {
+  return Object.assign(new Error('the native input pipe had already closed', { cause }), { [CLOSED_BEFORE_WRITE]: true })
+}
+
 export function writeJsonRpcMessage(stream, line, onWriteComplete) {
-  if (onWriteComplete !== undefined
-      && (stream.destroyed || stream.writableEnded || stream.writableFinished || stream.writable === false)) {
-    throw Object.assign(new Error('the native input pipe had already closed'), { [CLOSED_BEFORE_WRITE]: true })
+  if (stream.destroyed || stream.writableEnded || stream.writableFinished || stream.writable === false) {
+    throw inputClosedBeforeWrite()
   }
   const data = `${JSON.stringify(line)}\n`
   // The return value indicates backpressure. Only the callback confirms a
@@ -101,7 +120,7 @@ export function writeJsonRpcMessage(stream, line, onWriteComplete) {
   return onWriteComplete === undefined ? stream.write(data) : stream.write(data, onWriteComplete)
 }
 
-// Feeds stdout into a peer line by line; resolves when the process ends.
+// Feeds stdout into a peer line by line.
 export function wireProcess(child, peer) {
   // A write that meets a process on its way out fails with EPIPE. Its exit already
   // ends what waits on it; an unheard stream error would take DS Bot down.

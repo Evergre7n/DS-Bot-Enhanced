@@ -15,7 +15,9 @@ import { absoluteLinks } from './links.js'
 import { splitRef, stripLegacyUserReportFooter, textOf } from './text.js'
 import { sameConversation, threadCurrentOfPart } from './threads.js'
 import { viaOf } from '../shared/im-platforms.js'
+import { contentReviewCode } from '../shared/content-review.js'
 import { reminderText } from './schedules.js'
+import { cancelRoomAgent } from './room-stop.js'
 import { usageChunk } from './usage.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
@@ -59,7 +61,6 @@ export function parseQuotaResetAtMs(message, nowMs = Date.now()) {
 // DSH maps every HTTP 403 to AUTH, but an upstream also uses 403 for a content audit,
 // and the body says which one it is. A rekey cannot fix an audit, so it keeps its own
 // code; the audit body and request id stay for the card and the diagnostics.
-const CONTENT_POLICY = /content[\s_-]?polic|content[\s_-]?violation|content[\s_-]?filter|内容审计|内容安全|风险规则/i
 const REQUEST_ID = /(?:request[-_ ]?id|x-request-id)["'\s:=]+([A-Za-z0-9._:-]{6,})/i
 
 const requestIdOf = (message) => {
@@ -70,8 +71,7 @@ const requestIdOf = (message) => {
 export function turnFailure(error) {
   const rawCode = typeof error?.code === 'string' && error.code !== '' ? error.code : 'UNKNOWN'
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
-  const contentPolicy = rawCode === 'AUTH' && error?.status === 403 && CONTENT_POLICY.test(raw)
-  const code = contentPolicy ? 'CONTENT_POLICY' : rawCode
+  const code = contentReviewCode(error) ?? rawCode
   const message = code === 'AUTH' || raw === '' ? '' : cleanText(raw).slice(0, 500)
   const requestId = typeof error?.requestId === 'string' && error.requestId !== '' ? error.requestId : requestIdOf(raw)
   return {
@@ -751,9 +751,10 @@ export function install(rt) {
   async function stopRoomTurn(sessionId, exchangeId) {
     rememberStopped(stoppedRoomTurns, exchangeId)
     const entryBefore = live.get(sessionId)
-    const ownsThisTurn = rt.groupOwners.has(sessionId) || entryBefore?.info?.exchangeId === exchangeId
+    const dedicated = rt.groupOwners.get(sessionId)
+    const ownsThisTurn = entryBefore?.info?.exchangeId === exchangeId || (dedicated !== undefined && entryBefore?.turn === undefined)
+    const groupOwner = ownsThisTurn ? (rt.activeRoomOf?.(sessionId) ?? dedicated) : undefined
     if (ownsThisTurn) await stopSubagents(sessionId)
-    const groupOwner = ownsThisTurn ? (rt.activeRoomOf?.(sessionId) ?? rt.groupOwners.get(sessionId)) : rt.groupOwners.get(sessionId)
     if (groupOwner !== undefined) {
       await rt.stopMemberRoomTasks?.(groupOwner.roomId, groupOwner.botId, 'group round stopped')
     }
@@ -761,7 +762,12 @@ export function install(rt) {
     if (agent === undefined) return
     const entry = live.get(sessionId)
     if (entry?.turn !== undefined && entry.info?.exchangeId === exchangeId) {
-      agent.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })
+      try {
+        cancelRoomAgent(agent, { kind: 'hook', reason: 'ds-bot/stopped' }, !rt.groupOwners.has(sessionId), entry.info.roomId, exchangeId)
+      } catch (error) {
+        stoppedRoomTurns.delete(exchangeId)
+        throw error
+      }
       return
     }
     for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
@@ -1390,6 +1396,8 @@ export function install(rt) {
   // answers the user's last message, which is not sent again. A greeting on its way, or
   // a turn under way in the Bot's chat, answers already: a turn on top answers twice.
   async function resumeBot(bot) {
+    const review = contentReviewCode(bot.failures?.[rt.chatOf(bot.id)])
+    if (review) throw Object.assign(new Error('Content review blocked this request.'), { code: review })
     if (await rt.releaseKickoff(bot)) return
     if (rt.greetingOut?.(bot.id) || live.get(rt.chatOf(bot.id))?.turn !== undefined) return
     const code = bot.blocked?.code

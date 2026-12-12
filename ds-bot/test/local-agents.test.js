@@ -1167,6 +1167,9 @@ test('codex app-server: a late notice for an earlier turn keeps the running turn
   t.after(() => { engine.close?.() })
   const thread = await engine.open('s1', { cwd: mkdtempSync(join(tmpdir(), 'dsb-late-cwd-')), mode: 'workspace-write' })
   const first = await engine.prompt(thread, [{ type: 'text', text: 'hold' }], {})
+  await assert.rejects(engine.prompt(thread, [{ type: 'text', text: 'overlap' }]), /already active/)
+  await engine.steer(thread, 'finish held turn')
+  assert.equal((await thread.next()).type, 'done')
   const second = await engine.prompt(thread, [{ type: 'text', text: 'hold' }], {})
   assert.notEqual(first, second)
   // The turn a steer replaced finishes late: its notice must not clear the live turn.
@@ -1214,7 +1217,7 @@ test('codex app-server: a steer names the turn it steers, and a finished turn ca
   assert.equal(steer.params.expectedTurnId, turnId, 'the steer names the turn it steers')
   assert.equal(steer.params.input[0].text, 'steer me')
   // A turn the CLI ends has nothing to steer: it says so instead of dropping the input.
-  await engine.prompt(thread, [{ type: 'text', text: 'bye' }], {})
+  await engine.steer(thread, 'finish held turn')
   // The CLI's own turn/completed is the signal: read until it arrives, not for a clock.
   const deadline = Date.now() + 30_000
   for (;;) {
@@ -1231,7 +1234,7 @@ test('codex app-server: a steer names the turn it steers, and a finished turn ca
     await new Promise(resolve => setTimeout(resolve, 10))
   }
   assert.equal(engine.canSteer(thread), false, 'turn/completed cleared the live turn')
-  await assert.rejects(() => engine.steer(thread, 'too late'), /already ended/)
+  await assert.rejects(() => engine.steer(thread, 'too late'), /no active turn/)
 })
 
 
@@ -1244,6 +1247,8 @@ test('Codex completion in the same JSON-RPC batch cannot resurrect a live turn',
     peer.handleLine(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thread', turn: { id: 'completed', status: 'completed' } } }))
   })
   peer.notificationHandler = (method, params) => engine.onNotice(method, params)
+  thread.peer = peer
+  thread.permission = { sandbox: 'read-only', approvalPolicy: 'never' }
   engine.ensure = async () => peer
   assert.equal(await engine.prompt(thread, [{ type: 'text', text: 'go' }], {}), 'completed')
   assert.equal(engine.canSteer(thread), false)
@@ -1742,9 +1747,7 @@ function makeMemoryAttachments(entries = {}) {
       if (entry instanceof Error) throw entry
       return { ref: { ...ref, mediaType: entry.mediaType ?? ref.mediaType }, data: entry.data }
     },
-    imageHostPath(ref) {
-      return entries[ref.attachmentId]?.hostPath
-    },
+    ...(Object.values(entries).some(entry => entry.hostPath) && { imageHostPath: ref => entries[ref.attachmentId]?.hostPath }),
   }
 }
 

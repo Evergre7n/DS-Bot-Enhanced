@@ -1,4 +1,5 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
+import { mainBotPreemptEnabled } from './main-priority.js'
 import { absoluteLinks } from './links.js'
 import { privateReplyAttachmentTarget, privateReplyActorFromStage, stagedPrivateReplyAttachments, stagedReplyCanceled, stagedReplyTerminal } from './peer-audience.js'
 import { peerOriginContext, peerOriginForReply } from './peer-origin.js'
@@ -194,9 +195,9 @@ export function install(rt) {
           const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
           if (type === 'image') await storage.readImage(attachment, signal)
           else {
-            for await (const _chunk of storage.readFileStream(attachment, signal)) {
-              // Consume without retaining chunks.
-            }
+            let size = 0
+            for await (const chunk of storage.readFileStream(attachment, signal)) size += chunk.byteLength
+            if (Number.isSafeInteger(attachment.bytes) && size !== attachment.bytes) throw unavailable()
           }
         }
       } catch { throw unavailable() }
@@ -227,7 +228,7 @@ export function install(rt) {
     const asker = work === undefined ? undefined : rt.botOf(state.works?.[work]?.from)?.name
     const priorityCaller = fromId ?? (role === 'room' ? askedBy : undefined)
     const mainBotPriority = priority === true
-      && (rt.mainBotPreemptEnabled?.() === true || rt.state?.prefs?.mainBotPreempt === true)
+      && mainBotPreemptEnabled(rt)
       && priorityCaller !== undefined && priorityCaller !== toId && rt.isMain?.(priorityCaller) === true
       && !deferred && !resumed && !retried && !abandoned && role !== 'reply'
     const targetSessionId = sessionId ?? rt.chatOf(toId)

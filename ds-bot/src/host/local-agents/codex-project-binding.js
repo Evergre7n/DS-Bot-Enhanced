@@ -1,12 +1,28 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { readFileSync, realpathSync, statSync } from 'node:fs'
-import { basename, isAbsolute } from 'node:path'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { basename, isAbsolute, join, sep } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { canonicalDirectory, projectScopeError } from './native-project-identity.js'
 import { bindConversationScope } from './native-conversation-scope.js'
 
 const digest = value => createHash('sha256').update(value).digest('hex')
+
+// 仅使用工作区内的配置，避免隔离席位继承宿主 Codex 数据。
+export function isolatedCodexHomeFor(cwd) {
+  if (typeof cwd !== 'string' || cwd.trim() === '') return undefined
+  const candidate = join(cwd, '.codex-home')
+  if (!existsSync(join(candidate, 'config.toml'))) return undefined
+  try {
+    const realCwd = realpathSync.native(cwd)
+    const realHome = realpathSync.native(candidate)
+    const norm = value => (process.platform === 'win32' ? value.toLowerCase() : value)
+    if (!norm(realHome).startsWith(norm(realCwd) + sep)) return undefined
+    return realHome
+  } catch {
+    return undefined
+  }
+}
 
 const hookSHAs = new Set([
   '93defa5d3808304a4ea05da79d95f40824c25fb2c78a9d9b23ffff70f5e876ff',
@@ -238,7 +254,6 @@ export async function bindCodexProject(rt, live, cwd) {
     : [scope.dir]
 
   let nativeId = live.cliSessionId
-  let confirmed = false
   let closed = false
 
   const sab = new SharedArrayBuffer(512)
@@ -329,7 +344,6 @@ export async function bindCodexProject(rt, live, cwd) {
       writeNativeId(id)
       Atomics.store(state, STATE_CONFIRMED, 1)
       nativeId = id
-      confirmed = true
     },
     close() {
       if (closed) return

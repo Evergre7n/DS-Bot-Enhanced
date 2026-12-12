@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import { ENGINES } from '../src/host/local-agents/engines.js'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
@@ -32,6 +33,7 @@ const hook = (make) => {
 }
 const effects = []
 const react = {
+  createContext: value => ({ value }),
   createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), Fragment: Symbol('Fragment'),
   useState(initial) {
     const slot = hook(() => ({ v: typeof initial === 'function' ? initial() : initial }))
@@ -98,7 +100,7 @@ const models = [
 // the failed one; `account` is the shell account snapshot's view, which a test may change
 // between renders; `asked` marks the failed turn, or the turns listed, as ones another
 // Bot asked for.
-function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, later = false, signIn = true, account, sessionId = 'chief-part', bot: botPatch = {}, catalog = models, defaultModel = null, asked = false } = {}) {
+function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, later = false, signIn = true, account, sessionId = 'chief-part', bot: botPatch = {}, catalog = models, defaultModel = null, asked = false, tools = [] } = {}) {
   slots.clear()
   effects.length = 0
   const calls = []
@@ -120,7 +122,7 @@ function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, la
   const clock = later ? { [sessionId]: { [turn]: { first: 1 }, [turn + 1]: { first: 2 } } } : { [sessionId]: { [turn]: { first: 1 } } }
   const props = {
     node: { data: { kind: 'turn-error', seq: 9, time: 5, turn, step: 0, message, ...(code ? { code } : {}) } },
-    sessionId, actions,
+    sessionId, actions, useTurnTools: () => tools,
     useRoster: pick => pick(roster), useTurnClock: pick => pick(clock),
   }
   const render = () => {
@@ -356,7 +358,7 @@ test('a failed turn another Bot asked for offers its fixes but no Retry', () => 
 test('connection, rate and server failures retry; other codes keep a short line, not the raw text', () => {
   const cases = [
     ['TRANSPORT', 'Could not reach the model service.'],
-    ['TIMEOUT', 'Could not reach the model service.'],
+    ['TIMEOUT', 'The model took too long to answer.'],
     ['RATE_LIMIT', 'Too many requests. Wait a moment, then try again.'],
     ['SERVER', 'The model service failed.'],
     ['CONTEXT_WINDOW_EXCEEDED', 'The conversation is too long for the model'],
@@ -440,10 +442,12 @@ test('the copy and fix tables go by code alone', () => {
 })
 
 test('a content audit keeps its own copy and facts, and offers no key action', () => {
-  assert.equal(failureText('CONTENT_POLICY', { provider: 'Router' }), 'Router blocked this request with its content filter. The API key is not the problem; edit the input or start a new chat.')
-  assert.equal(failureText('CONTENT_POLICY', { provider: 'Router', status: 403 }), 'Router blocked this request with its content filter (403). The API key is not the problem; edit the input or start a new chat.')
+  for (const code of ['CONTENT_POLICY', 'content_policy_rejected', 'ACP_CONTENT_REVIEW_BLOCKED']) {
+    assert.equal(failureText(code, { provider: 'Router', status: 403 }), 'The provider blocked this request during content review.')
+    assert.equal(retryShown(code, undefined), false)
+    assert.doesNotMatch(textOf(cell({ code }).render()), /Retry|Pick another model|Enter API key/)
+  }
   assert.deepEqual(Array.from(fixesFor('CONTENT_POLICY', { canSignIn: true, official: true })), [])
-  assert.equal(retryShown('CONTENT_POLICY', undefined), true)
   const facts = Array.from(failureFacts({ code: 'CONTENT_POLICY', message: '内容审计命中风险规则', status: 403, requestId: 'req-1' }, undefined), entry => Array.from(entry))
   assert.deepEqual(facts, [
     ['Code', 'Code', 'CONTENT_POLICY'],
@@ -460,7 +464,7 @@ test('the host correction reaches the card for the failed turn', () => {
     bot: { id: 'b', model: 'alt/other', failures: { 'chief-part': { turn: 3, code: 'CONTENT_POLICY', message: body, status: 403, requestId: 'req-7', provider: 'gateway', at: 1 } } },
   })
   const tree = side.render()
-  assert.match(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), /gateway blocked this request with its content filter \(403\)/)
+  assert.match(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), /The provider blocked this request during content review/)
   assert.equal(side.buttons(tree).some(entry => /Enter the key again|Use a DeepSeek account|Pick another model/.test(entry.label)), false)
   assert.ok(side.tech(tree).includes(body))
   assert.ok(side.tech(tree).includes('req-7'))
@@ -515,4 +519,39 @@ test('a provider that is not in the catalog yet keeps a readable name in the key
   const [card] = walk(side.render(), node => node.props?.model !== undefined)
   assert.equal(card.props.model.provider, 'deepseek-official')
   assert.equal(card.props.model.providerName, 'DeepSeek')
+})
+
+test('a delivered report and an unconfirmed operation have separate outcomes', () => {
+  const code = 'LOCAL_AGENT_PROJECT_TOOL_RECOVERY_UNVERIFIED'
+  const root = {
+    kind: 'tool-result', callId: 'report', turn: 3, seq: 7, call: { name: 'report_to_user' },
+    meta: { dsbotUserReport: { version: 1, audience: 'user', message: 'Report text' } },
+  }
+  const side = cell({ code, tools: [{ root }], later: true })
+  const view = side.render()
+  assert.match(textOf(view), /Report delivered/)
+  assert.match(textOf(view), /unconfirmed/)
+  assert.doesNotMatch(textOf(view), /Report text|Final reply unavailable|This turn failed|Retry/)
+  assert.ok(side.tech(view).includes(code))
+  for (const patch of [{ isError: true }, { turn: 2 }, { meta: {} }, { error: { code: 'TIMEOUT' } }]) {
+    const failed = cell({ code, tools: [{ root: { ...root, ...patch } }] })
+    assert.doesNotMatch(textOf(failed.render()), /Report delivered|Retry/)
+  }
+  const denied = cell({ code: 'LOCAL_AGENT_PROJECT_TOOL_DENIED' })
+  assert.match(textOf(denied.render()), /blocked/)
+  assert.doesNotMatch(textOf(denied.render()), /Report delivered|Retry/)
+})
+
+test('report receipts survive terminal errors across provider routes', () => {
+  const report = { version: 1, audience: 'user', message: 'sent' }
+  const root = { kind: 'tool-result', turn: 3, callId: 'report', meta: { dsbotUserReport: report } }
+  const routes = ['direct', 'local-acp-zcode', 'local-acp-dsh', 'local-acp-minimax', ...Object.keys(ENGINES)]
+  for (const route of routes) {
+    const code = route === 'local-acp-minimax' ? 'ACP_CONTENT_REVIEW_BLOCKED' : 'TIMEOUT'
+    const side = cell({ code, model: route + '/test', tools: [{ root }] })
+    const view = side.render()
+    assert.match(textOf(view), /Report delivered/, route)
+    assert.doesNotMatch(textOf(view), /Retry|Final reply unavailable/, route)
+    if (code === 'ACP_CONTENT_REVIEW_BLOCKED') assert.match(textOf(view), /content review/)
+  }
 })

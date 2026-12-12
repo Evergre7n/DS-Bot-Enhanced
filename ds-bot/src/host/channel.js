@@ -1173,7 +1173,7 @@ export function install(rt) {
     }
     const query = ctx.get('sessionQuery')
     const stop = clientPromptRecoveryStop.signal
-    let complete = false
+    const errors = []
     try {
       const pending = []
       for (const [sessionId, owner] of sessions) {
@@ -1247,16 +1247,20 @@ export function install(rt) {
           for (const read of reads) if (read.status === 'fulfilled') read.value?.[Symbol.dispose]()
         }
       }
-      complete = true
-    } finally {
-      ledger.complete = complete
-      state.clientPromptClaims = ledger
-      try { await rt.save({ required: true }) } catch (error) {
-        ledger.complete = false
-        throw error
-      }
-      if (state.clientPromptClaims !== ledger) throw promptUnverified()
+    } catch (error) {
+      errors.push(error)
     }
+    ledger.complete = errors.length === 0
+    state.clientPromptClaims = ledger
+    try {
+      await rt.save({ required: true })
+      if (state.clientPromptClaims !== ledger) throw promptUnverified()
+    } catch (error) {
+      ledger.complete = false
+      errors.push(error)
+    }
+    if (errors.length === 1) throw errors[0]
+    if (errors.length > 1) throw new AggregateError(errors, 'Could not recover or save prompt history')
     return ledger
   }
 

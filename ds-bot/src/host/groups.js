@@ -35,6 +35,8 @@ import { GROUP_REF, output } from './tools.js'
 import { searchGroupBook } from './group-search.js'
 import { threadCurrentOfPart } from './threads.js'
 import { failureLine } from './turns.js'
+import { mainBotPreemptEnabled } from './main-priority.js'
+import { cancelRoomAgent } from './room-stop.js'
 import { parseBook } from './ledger.js'
 
 const ROOM_LOG_MAX = 60
@@ -830,24 +832,26 @@ export function install(rt) {
 
   // Group member prompts start from this room's log and carry only this room's lines.
   async function groupSessionFor(room, member) {
+    const known = room.sessions?.[member.id]
+    const gone = () => rt.roomOf(room.id) !== room || !room.members.includes(member.id)
+      || rt.botOf(member.id) !== member
+    const sameBinding = () => room.sessions?.[member.id] === known
     // v18.33：内部非隔离群物理合入该成员唯一主 Session（严守 IsolatedBot6 与 isPrivate 物理隔离红线）。
     if (rt.canUnifyGroupSession?.(room, member) === true) {
       const ownId = rt.chatOf(member.id)
       if (ownId !== undefined) {
-        const oldGroupSid = room.sessions?.[member.id]
-        if (oldGroupSid !== undefined && oldGroupSid !== ownId) {
-          const oldLive = rt.live.get(oldGroupSid)
-          if (oldLive?.turn === undefined && rt.hasSubagents?.(oldGroupSid) !== true) {
-            if (rt.archiveUnifiedGroupSession?.(room, member.id)) {
-              void rt.save().catch(() => {})
-            }
-          }
+        if (known !== undefined && known !== ownId) {
+          const earlier = await rt.resolveAgent(known).catch(() => undefined)
+          if (gone()) return undefined
+          if (!sameBinding() || rt.chatOf(member.id) !== ownId || !rt.canUnifyGroupSession(room, member)) return groupSessionFor(room, member)
+          if (canReplace(earlier) && rt.archiveUnifiedGroupSession?.(room, member.id)) await rt.save({ required: true })
         }
         await rt.ensureCapabilities(ownId)
+        if (gone()) return undefined
+        if (rt.chatOf(member.id) !== ownId || !rt.canUnifyGroupSession(room, member)) return groupSessionFor(room, member)
         return { id: ownId, unified: true }
       }
     }
-    const known = room.sessions?.[member.id]
     if (known !== undefined && !rt.isLegacyGroupContext(known)) {
       await rt.ensureCapabilities(known)
       return { id: known }
@@ -856,18 +860,16 @@ export function install(rt) {
     function canReplace(earlier) {
       const live = rt.live.get(known)
       return earlier?.status === 'idle' && earlier.phase?.kind === 'idle' && earlier.inbox?.hasPending === false
+        && !(earlier.directRequests?.size > 0)
         && live?.turn === undefined && rt.hasSubagents?.(known) !== true
         && rt.hasRoomTasks?.(room.id, member.id) !== true
         && !(rt.approvalsView?.() ?? []).some(card => card.sessionId === known)
         && !rt.pendingGroupContextReview(known)
     }
-    const gone = () => rt.roomOf(room.id) !== room || !room.members.includes(member.id)
-      || rt.botOf(member.id) !== member
     const changed = () => new Error('Group member settings changed while the conversation was being prepared. Check the settings before continuing.')
     const configuredModel = member.model
     const configuredEffort = member.effort
     const sameSettings = () => member.model === configuredModel && member.effort === configuredEffort
-    const sameBinding = () => room.sessions?.[member.id] === known
     let earlier
     if (known !== undefined) {
       if (rt.pendingGroupContextReview(known)) throw new Error('An earlier group turn needs context review before this member can take new group work.')
@@ -1252,7 +1254,7 @@ export function install(rt) {
     if (signal.aborted) return null
     const startedAt = Date.now()
     const exchangeId = randomUUID()
-    const turn = { botId: member.id, sessionId, exchangeId }
+    const turn = { botId: member.id, sessionId, exchangeId, unified: sessionId === rt.chatOf(member.id) }
     const { started } = round
     started.push(turn)
     // The read position is the one of this turn's start, and moves only when the
@@ -1373,7 +1375,7 @@ export function install(rt) {
     round.batches = (round.batches ?? 0) + 1
     const batchKey = registerBatch(round.roomId, by, callees)
     const mainPriority = priority === true && by !== undefined && rt.isMain?.(by) === true
-      && (rt.mainBotPreemptEnabled?.() === true || state.prefs?.mainBotPreempt === true)
+      && mainBotPreemptEnabled(rt)
     let last
     for (const peer of callees) {
       const waiting = round.slots.findIndex(slot => slot.id === peer.id && slot.status === 'waiting' && (by === undefined || slot.by === undefined || slot.by === by || mainPriority))
@@ -1936,7 +1938,7 @@ export function install(rt) {
     const draftPost = posts.find(post => post.goal === 'draft' && post !== opener)
     if (draftPost !== undefined && admin !== undefined && !speakers.some(member => member.id === admin.id)) speakers.push(admin)
     const openerMainPriority = opener.priority === true && opener.botId !== undefined && rt.isMain?.(opener.botId) === true
-      && (rt.mainBotPreemptEnabled?.() === true || state.prefs?.mainBotPreempt === true)
+      && mainBotPreemptEnabled(rt)
     const round = {
       roomId: room.id,
       members: room.members,
@@ -2005,7 +2007,8 @@ export function install(rt) {
     try {
       if (signal.aborted) {
         for (const turn of round.started) {
-          void rt.stopRoomTurn?.(room.sessions?.[turn.botId] ?? turn.sessionId, turn.exchangeId)
+          const sessionId = turn.unified ? rt.chatOf(turn.botId) : room.sessions?.[turn.botId]
+          void rt.stopRoomTurn?.(sessionId ?? turn.sessionId, turn.exchangeId)
             ?.catch(error => rt.warn('ds-bot: stopping a turn of the round in %s failed: %s', room.name, error))
         }
       } else if (rt.goalDrive !== undefined) {
@@ -2601,34 +2604,47 @@ export function install(rt) {
 
   // The user stops a member's work in this group from the group's details, including
   // any running DSH subagents (#701) or group background tasks (#783) it spawned.
+  async function stopMemberSession(room, botId, sessionId, shared) {
+    const owns = () => shared
+      ? rt.chatOf(botId) === sessionId && rt.activeRoomOf?.(sessionId)?.roomId === room.id
+      : room.sessions?.[botId] === sessionId
+    const current = rt.live.get(sessionId)
+    const turn = owns() ? current?.turn : undefined
+    const exchange = current?.info?.exchangeId
+    const hasTurn = () => turn !== undefined && owns() && rt.live.get(sessionId)?.turn === turn
+      && rt.live.get(sessionId)?.info?.exchangeId === exchange
+    const subRunning = owns() && rt.hasSubagents?.(sessionId) === true
+    const agent = await rt.resolveAgent(sessionId)
+    let stopped = false
+    for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
+      if (message.source?.role === 'room' && message.source.roomId === room.id && agent.inbox.remove(message.id)) stopped = true
+    }
+    if (hasTurn() || (!shared && owns() && subRunning)) stopped = (await rt.stopSubagents(sessionId)) || stopped
+    if (hasTurn()) {
+      cancelRoomAgent(agent, { kind: 'user' }, shared, room.id)
+      stopped = true
+    }
+    return stopped
+  }
+
   async function stopMemberWork(roomId, botId) {
     await rt.load()
     const room = rt.roomOf(roomId)
     const member = rt.botOf(botId)
     if (room === undefined || member === undefined) return false
     const legacySid = rt.own(room?.sessions, botId)
-    const unified = legacySid === undefined && rt.canUnifyGroupSession?.(room, member) === true
-    const sessionId = legacySid ?? (unified ? rt.chatOf(botId) : undefined)
-    const liveMatchesRoom = sessionId !== undefined && rt.live.get(sessionId)?.turn !== undefined
-      && (!unified || rt.activeRoomOf?.(sessionId)?.roomId === roomId)
-    const subRunning = sessionId !== undefined && (!unified || liveMatchesRoom) && rt.hasSubagents?.(sessionId) === true
+    const ownSid = rt.chatOf(botId)
     const taskRunning = rt.hasRoomTasks?.(roomId, botId) === true
-    let removedQueued = false
-    if (unified && sessionId !== undefined) {
-      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
-      for (const message of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
-        if (message?.source?.role === 'room' && message?.source?.roomId === roomId && agent.inbox.remove(message.id)) {
-          removedQueued = true
-        }
-      }
+    const stops = []
+    if (legacySid !== undefined && legacySid !== ownSid) stops.push(stopMemberSession(room, botId, legacySid, false))
+    if (ownSid !== undefined && (rt.canUnifyGroupSession?.(room, member) || rt.activeRoomOf?.(ownSid)?.roomId === roomId)) {
+      stops.push(stopMemberSession(room, botId, ownSid, true))
     }
-    if (!liveMatchesRoom && !subRunning && !taskRunning && !removedQueued) return false
-    if (sessionId !== undefined && (!unified || liveMatchesRoom)) await rt.stopSubagents?.(sessionId)
-    if (taskRunning) await rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group')
-    if (liveMatchesRoom && sessionId !== undefined) {
-      const agent = await rt.resolveAgent(sessionId)
-      agent.cancel({ kind: 'user' })
-    }
+    if (taskRunning) stops.push(rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group'))
+    const results = await Promise.allSettled(stops)
+    const failed = results.find(result => result.status === 'rejected')
+    if (failed) throw failed.reason
+    if (!taskRunning && !results.some(result => result.value === true)) return false
     dropMemberFromBatch(room, botId)
     rt.goalTaskReset?.(roomId, botId, 'Stopped by the user')
     rt.blockTasks?.(roomId, botId, { cause: 'stopped' })

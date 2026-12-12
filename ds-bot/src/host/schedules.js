@@ -7,6 +7,7 @@
 // the group like a message from the user (see reminderText). DSH 0.2.0 mounts the service only with its Automation tasks bundle on, so
 // the service is optional and every endpoint reports whether it is there.
 
+import { hostWide, moveSchedules as transfer, sessionOf } from './schedule-transfer.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 
 const MAX_TITLE = 120
@@ -33,22 +34,6 @@ export function reminderText(text) {
   return lines.length === 0 ? text : lines.map(prompt => `[Scheduled task] ${prompt}`).join('\n')
 }
 
-// The create request that gives a stored record its timing again, for a move.
-function requestOf(record) {
-  const base = { title: record.title, prompt: record.prompt }
-  if (record.kind === 'after' || record.kind === 'at') return { ...base, at: record.scheduledAt }
-  if (record.kind === 'every') return { ...base, every_seconds: record.everySeconds }
-  if (record.kind === 'daily') return { ...base, daily: { time: record.time, time_zone: record.timeZone } }
-  if (record.kind === 'weekly') return { ...base, weekly: { time: record.time, time_zone: record.timeZone, weekdays: record.weekdays } }
-  if (record.kind === 'cron') return { ...base, cron: { expression: record.expression, time_zone: record.timeZone } }
-  return null
-}
-
-// DSH 0.2.2 keeps tasks Host-wide, each with a delivery target, and changes them through
-// edit(); DSH 0.2.1 keeps them by Session. Both are served.
-const hostWide = service => typeof service.edit === 'function'
-// The existing Session a task delivers to; a task that opens new Sessions has none.
-const sessionOf = entry => entry.target === undefined ? entry.sessionId : entry.target.kind === 'session' ? entry.target.sessionId : undefined
 const TIMING_KINDS = { at: 'at', every_seconds: 'every', daily: 'daily', weekly: 'weekly' }
 const OWN_TASK_TOOLS = ['schedule_edit', 'schedule_view']
 // DSH 0.2.2's list page: 100 by default, at most 500.
@@ -290,38 +275,7 @@ export function install(rt) {
     },
   }
 
-  // A fresh part takes over the earlier part's active tasks: each is created again on
-  // the fresh Session before the old one goes, so a failure leaves it where it was.
-  async function moveSchedules(fromId, toId) {
-    if (service === null) return
-    // A Host-wide task changes its target in place and keeps its next firing; a
-    // paused one moves too, so it resumes in the Bot's current part.
-    if (hostWide(service)) {
-      for (const entry of await service.catalog()) {
-        if (entry.status === 'ended' || sessionOf(entry) !== fromId) continue
-        try {
-          await service.edit({ id: entry.id, action: 'update', patch: { target: { kind: 'session', sessionId: toId } } })
-        } catch (error) {
-          rt.warn?.('ds-bot: moving schedule %s (%s -> %s) deferred: %s', entry.id, fromId, toId, error?.message ?? error)
-        }
-      }
-      return
-    }
-    const records = await service.list({ sessionId: fromId })
-    for (const record of records) {
-      const request = requestOf(record)
-      if (request === null || (request.at !== undefined && Date.parse(request.at) <= Date.now())) continue
-      // A failed read or copy must prevent stopActivity from deleting an unmoved
-      // task. Equal requests can be separate tasks; copy each source record.
-      await service.create(toId, request)
-      try {
-        await service.delete({ sessionId: fromId, id: record.id })
-      } catch (error) {
-        // The copy is safe; archiving the earlier part will remove its old task.
-        rt.warn('ds-bot: earlier copy of task %s not removed: %s', record.title, error?.message ?? error)
-      }
-    }
-  }
+  const moveSchedules = (fromId, toId) => transfer(service, fromId, toId, rt.warn)
 
   // DSH 0.2.2's task ids are Host-wide, so a Bot's schedule tools reach only the tasks
   // that deliver to its own chat, or to the same group place, in any of its parts.

@@ -4,30 +4,44 @@
 // elsewhere — drops the wait. `begin`/`done` report that wait, so the caller can show the
 // Session it asked for instead of leaving the previous one on screen.
 export function listedOpener({ list, open, refresh, current, begin, done }) {
-  let drop = () => {}
-  return (target) => {
-    drop()
-    drop = () => {}
+  let latest = null
+  let waiting = null
+  const finish = (request) => {
+    waiting = null
+    request.unsubscribe?.()
+    done?.(request.target)
+  }
+  const show = (target) => {
+    const request = { target, unsubscribe: null }
+    latest = request
+    if (waiting) finish(waiting)
+    if (latest !== request) return
+
     const listed = () => list.getSnapshot().byId?.[target] !== undefined
     if (listed()) { open(target); return }
     const from = current?.()
+    waiting = request
     begin?.(target)
-    let waiting = true
-    // The wait ends either way: it opened, or a newer navigation took it over.
-    const settle = () => {
-      if (!waiting) return
-      waiting = false
-      drop = () => {}
-      done?.(target)
-    }
-    const off = list.subscribe(() => {
-      if (current?.() !== from) { off(); settle(); return }
+    if (waiting !== request) return
+
+    const check = () => {
+      // 订阅方可能已经复制了监听器列表，取消订阅也挡不住那一轮的回调。
+      if (waiting !== request) return
+      if (current?.() !== from) { finish(request); return }
       if (!listed()) return
-      off()
-      settle()
-      open(target)
-    })
-    drop = () => { off(); settle() }
-    refresh?.()
+      finish(request)
+      if (latest === request) open(target)
+    }
+    const unsubscribe = list.subscribe(check)
+    if (waiting !== request) { unsubscribe(); return }
+    request.unsubscribe = unsubscribe
+    // begin 发布遮罩时，列表也可能已经更新。
+    check()
+    if (waiting === request) refresh?.()
   }
+  show.cancel = () => {
+    latest = null
+    if (waiting) finish(waiting)
+  }
+  return show
 }

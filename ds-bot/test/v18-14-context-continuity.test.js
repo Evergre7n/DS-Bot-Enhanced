@@ -161,7 +161,7 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
   // Turn 0: initial human turn establishes warm mvs_warm_human_1
   const u0 = { id: 'u-human-2010', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '早上好' }] }
   const a0 = { id: 'a-human-2010', role: 'assistant', content: [{ type: 'text', text: '早上好！' }] }
-  for await (const _ of adapter.stream({
+  await Array.fromAsync(adapter.stream({
     sessionId: 'sess-opsbot1',
     provider: 'local-acp-agent-minimax1',
     model: 'm:minimax:MiniMax-M4:v:thinking',
@@ -169,11 +169,11 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
     schedulerLane: 'public',
     nativeDelivery: { admittedIds: ['u-human-2010'] },
     messages: [u0],
-  })) {}
+  }))
   assert.equal(sentPrompts.length, 1)
 
   // Turn 1: schedule report (a-sched-report-2022) happened at 20:22, user replies at 20:24
-  for await (const _ of adapter.stream({
+  await Array.fromAsync(adapter.stream({
     sessionId: 'sess-opsbot1',
     provider: 'local-acp-agent-minimax1',
     model: 'm:minimax:MiniMax-M4:v:thinking',
@@ -181,7 +181,7 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
     schedulerLane: 'public',
     nativeDelivery: { admittedIds: ['u-human-2024'] },
     messages: [u0, a0, schedFinalReport, humanReply],
-  })) {}
+  }))
   assert.equal(sentPrompts.length, 2)
   assert.match(sentPrompts[1], /\[Scheduled report shown earlier in this chat\]/, 'Warm native human session must receive intervening public schedule report')
   assert.match(sentPrompts[1], /19、官网字体自托管/, 'Schedule report items 19/20/21 must be visible to warm native CLI')
@@ -190,7 +190,7 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
   // Turn 2: subsequent human message does NOT re-inject the old 20:22 schedule report a second time
   const u2 = { id: 'u-human-2035', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '进展如何？' }] }
   const a1 = { id: 'a-human-2025', role: 'assistant', content: [{ type: 'text', text: '已派单执行。' }] }
-  for await (const _ of adapter.stream({
+  await Array.fromAsync(adapter.stream({
     sessionId: 'sess-opsbot1',
     provider: 'local-acp-agent-minimax1',
     model: 'm:minimax:MiniMax-M4:v:thinking',
@@ -198,7 +198,7 @@ test('v18.14 Gate #1: Schedule stable audience reuse & cross-audience public sch
     schedulerLane: 'public',
     nativeDelivery: { admittedIds: ['u-human-2035'] },
     messages: [u0, a0, schedFinalReport, humanReply, a1, u2],
-  })) {}
+  }))
   assert.equal(sentPrompts.length, 3)
   assert.doesNotMatch(sentPrompts[2], /\[Scheduled report shown earlier in this chat\]/, 'Already-crossed schedule report must NOT be duplicated on later turns')
 })
@@ -539,7 +539,7 @@ test('v18.18 Gate #4: Cross-audience report_to_user from colleague receipt / bac
   adapter.sendInput = async (_live, text) => { sentPrompts.push(typeof text === 'string' ? text : JSON.stringify(text)); return false }
   adapter.drain = async function* () { yield { type: 'finish', reason: { kind: 'stop' } } }
 
-  for await (const _ of adapter.stream({
+  await Array.fromAsync(adapter.stream({
     sessionId: 'sess-lead-bot',
     provider: 'local-acp-agent-mm',
     model: 'm:minimax:MiniMax-M4:v:thinking',
@@ -547,10 +547,10 @@ test('v18.18 Gate #4: Cross-audience report_to_user from colleague receipt / bac
     schedulerLane: 'public',
     nativeDelivery: { admittedIds: ['u-human-open'] },
     messages: [humanOpen],
-  })) {}
+  }))
   assert.equal(sentPrompts.length, 1)
 
-  for await (const _ of adapter.stream({
+  await Array.fromAsync(adapter.stream({
     sessionId: 'sess-lead-bot',
     provider: 'local-acp-agent-mm',
     model: 'm:minimax:MiniMax-M4:v:thinking',
@@ -558,7 +558,7 @@ test('v18.18 Gate #4: Cross-audience report_to_user from colleague receipt / bac
     schedulerLane: 'public',
     nativeDelivery: { admittedIds: ['u-human-choice-c'] },
     messages: visibleToHuman,
-  })) {}
+  }))
   assert.equal(sentPrompts.length, 2)
   assert.match(sentPrompts[1], /修法三选一/, 'Warm native human session must receive intervening report_to_user choices before single-letter reply C')
   assert.match(sentPrompts[1], /\bC\b/, 'User single-letter reply C must follow the bridged report_to_user choices')
@@ -669,7 +669,7 @@ test('v18.20 Gate #6: Bidirectional Continuity-of-Soul snapshot reaches warm & c
 
   const dmTurn1 = { id: 'u-dm-turn-1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第一轮私聊暖机' }] }
   const dmAsst1 = { id: 'a-dm-turn-1', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '收到' }] }
-  for await (const _ of adapter.stream({
+  await Array.fromAsync(adapter.stream({
     sessionId: 'sess-opsbot1-own',
     provider: 'local-acp-agent-mm',
     model: 'm:minimax:MiniMax-M4:v:thinking',
@@ -677,11 +677,11 @@ test('v18.20 Gate #6: Bidirectional Continuity-of-Soul snapshot reaches warm & c
     schedulerLane: 'public',
     nativeDelivery: { admittedIds: ['u-dm-turn-1'] },
     messages: [dmTurn1],
-  })) {}
+  }))
   assert.equal(sentPrompts.length, 1)
 
   // Turn 2 on warm CLI: snapshotMsg is at index 2 (start - 1), dmUserTurn2 is at index 3 (start)
-  for await (const _ of adapter.stream({
+  await Array.fromAsync(adapter.stream({
     sessionId: 'sess-opsbot1-own',
     provider: 'local-acp-agent-mm',
     model: 'm:minimax:MiniMax-M4:v:thinking',
@@ -689,7 +689,7 @@ test('v18.20 Gate #6: Bidirectional Continuity-of-Soul snapshot reaches warm & c
     schedulerLane: 'public',
     nativeDelivery: { admittedIds: ['u-dm-turn-2'] },
     messages: [dmTurn1, dmAsst1, dmDecision.messages[0], dmUserTurn2],
-  })) {}
+  }))
   assert.equal(sentPrompts.length, 2)
   assert.match(sentPrompts[1], /Continuity of Soul · Shared context from your group chats/, 'Warm Native CLI must receive Continuity of Soul snapshot prepended before admitted user input')
   assert.match(sentPrompts[1], /OpsBot7: 独审结论：计价包 42 行缓存价全绿放行/)
@@ -698,7 +698,7 @@ test('v18.20 Gate #6: Bidirectional Continuity-of-Soul snapshot reaches warm & c
   // Turn 3 without new soul-sync must NOT re-send Turn 2's snapshot
   const dmAsst2 = { id: 'a-dm-turn-2', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '看到了，42行全绿' }] }
   const dmTurn3 = { id: 'u-dm-turn-3', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '好，继续' }] }
-  for await (const _ of adapter.stream({
+  await Array.fromAsync(adapter.stream({
     sessionId: 'sess-opsbot1-own',
     provider: 'local-acp-agent-mm',
     model: 'm:minimax:MiniMax-M4:v:thinking',
@@ -706,7 +706,7 @@ test('v18.20 Gate #6: Bidirectional Continuity-of-Soul snapshot reaches warm & c
     schedulerLane: 'public',
     nativeDelivery: { admittedIds: ['u-dm-turn-3'] },
     messages: [dmTurn1, dmAsst1, dmDecision.messages[0], dmUserTurn2, dmAsst2, dmTurn3],
-  })) {}
+  }))
   assert.equal(sentPrompts.length, 3)
   assert.doesNotMatch(sentPrompts[2], /独审结论：计价包 42 行缓存价全绿放行/, 'Prior turn soul-sync snapshot must not be re-sent once handed advances')
 
@@ -727,7 +727,7 @@ test('v18.20 Gate #6: Bidirectional Continuity-of-Soul snapshot reaches warm & c
     source: { kind: 'bot', role: 'request', exchangeId: 'ex-new-1', senderSessionId: 'sess-sender' },
     content: [{ type: 'text', text: '[Message from GPT0] 查一下状态' }],
   }
-  for await (const _ of adapter.stream({
+  await Array.fromAsync(adapter.stream({
     sessionId: 'sess-peer-target',
     provider: 'local-acp-agent-mm',
     model: 'm:minimax:MiniMax-M4:v:thinking',
@@ -736,7 +736,7 @@ test('v18.20 Gate #6: Bidirectional Continuity-of-Soul snapshot reaches warm & c
     schedulerLane: 'exchange:ex-new-1',
     nativeDelivery: { admittedIds: ['u-new-peer'] },
     messages: [peerMsg],
-  })) {}
+  }))
   assert.equal(openedResumeIds.at(-1), undefined, 'Over-budget pooled peer queue must rotate to a fresh cliSessionId instead of resuming bloated 560k session')
 })
 

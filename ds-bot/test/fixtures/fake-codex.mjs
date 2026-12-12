@@ -181,6 +181,13 @@ process.stdin.on('data', (chunk) => {
         reply(id, { thread: { id: params.threadId } })
         break
       }
+      case 'thread/read': {
+        const thread = threads.get(params.threadId)
+        if (!thread) { replyError(id, 'unknown thread'); break }
+        const turns = thread.latest ? [{ id: thread.latest, status: thread.turn ? 'inProgress' : 'completed' }] : []
+        reply(id, { thread: { id: thread.id, turns } })
+        break
+      }
       case 'thread/inject_items': reply(id, {}); break
       case 'turn/start': {
         record('turn/start', params)
@@ -190,7 +197,7 @@ process.stdin.on('data', (chunk) => {
         const images = input.filter(item => item.type === 'image').map(item => ({ type: item.type, url: item.url }))
         const thread = threads.get(params.threadId)
         const turnId = `turn-${++nextId}`
-        if (thread !== undefined) thread.turn = turnId
+        if (thread !== undefined) thread.latest = thread.turn = turnId
         reply(id, { turn: { id: turnId } })
         const text = input.filter(item => item.type === 'text').map(item => item.text ?? '').join('\n')
         setImmediate(() => runTurn(thread ?? { id: params.threadId }, turnId, text, params.effort, images))
@@ -213,6 +220,12 @@ process.stdin.on('data', (chunk) => {
         if (typeof params.expectedTurnId !== 'string') { replyError(id, 'missing field expectedTurnId'); break }
         if (thread?.turn === undefined || thread.turn !== params.expectedTurnId) { replyError(id, `no live turn ${params.expectedTurnId}`); break }
         const text = (params.input ?? []).map(item => item.text ?? '').join('\n')
+        if (text === 'finish held turn') {
+          thread.turn = undefined
+          reply(id, {})
+          notice('turn/completed', { threadId: thread.id, turn: { id: params.expectedTurnId, status: 'completed' } })
+          break
+        }
         // A late notice for an earlier turn: the turn this thread runs now stays live.
         if (text.startsWith('emit-stale ')) {
           notice('turn/completed', { threadId: thread.id, turn: { id: text.slice('emit-stale '.length), status: 'completed' } })

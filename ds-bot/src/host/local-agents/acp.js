@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from '
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
+import { JsonRpcPeer, wireProcess, EventQueue, writeJsonRpcMessage } from './jsonrpc.js'
 import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
 import { acpMode } from './engines.js'
 import { ensureCursorOpening } from './cursor-opening.js'
@@ -33,6 +33,8 @@ import {
 import { bindOpenCodeOpening, openCodeOpeningOnce } from './opencode-opening-policy.js'
 import { bindOpenCodeProject } from './opencode-project.js'
 import { loadOpenCodeSession } from './opencode-resume.js'
+
+import { contentReviewCode } from '../../shared/content-review.js'
 
 const CLIENT = { name: 'ds-bot', version: '1' }
 const MCP_SERVER = 'dsbot'
@@ -66,6 +68,7 @@ function extractAcpErrorDetail(error) {
 
 // 判断 MiniMax Code 原生 ACP 报错是否属于可安全重试的瞬态网络/上游 5xx 中断（严格排除 2056 额度、风控与鉴权错误）
 export function isRetriableMiniMaxTransportError(error) {
+  if (contentReviewCode(error)) return false
   const detail = extractAcpErrorDetail(error)
   if (!detail) return false
   if (MINIMAX_NON_RETRIABLE_RE.test(detail)) return false
@@ -74,7 +77,7 @@ export function isRetriableMiniMaxTransportError(error) {
 
 // 判断 MiniMax Code 原生 ACP 是否命中上一轮刚收尾时的瞬态会话忙（仅允许零进展时退避重放原输入）
 export function isMiniMaxTransientBusyError(error) {
-  if (!error) return false
+  if (!error || contentReviewCode(error)) return false
   if (error?.code === 'ACP_SESSION_BUSY') return true
   const detail = extractAcpErrorDetail(error)
   if (!detail) return false
@@ -84,6 +87,7 @@ export function isMiniMaxTransientBusyError(error) {
 
 // 判断 ZCode 原生 ACP 报错是否属于可安全重试的瞬态断连/流读器中断（严格排除 TLS 校验、额度与鉴权错误）
 export function isRetriableZcodeTransportError(error) {
+  if (contentReviewCode(error)) return false
   const detail = extractAcpErrorDetail(error)
   if (!detail) return false
   if (ZCODE_NON_RETRIABLE_RE.test(detail)) return false
@@ -92,6 +96,7 @@ export function isRetriableZcodeTransportError(error) {
 
 // 判断 Cursor CLI 抛出的传输异常是否可安全重试
 export function isRetriableCursorTransportError(error) {
+  if (contentReviewCode(error)) return false
   const detail = extractAcpErrorDetail(error)
   if (!detail) return false
   if (CURSOR_NON_RETRIABLE_RE.test(detail)) return false
@@ -583,9 +588,9 @@ export class AcpEngine {
       windowsHide: true,
     })
     this.child = child
-    const peer = this.peer = new JsonRpcPeer(line => (this.engine.nativeMiniMax
+    const peer = this.peer = new JsonRpcPeer((line, completed) => (this.engine.nativeMiniMax
       ? this.writeMiniMaxFrame(child, line)
-      : child.stdin.write(`${JSON.stringify(line)}\n`)))
+      : writeJsonRpcMessage(child.stdin, line, completed)))
     wireProcess(child, peer)
     const gone = (error) => {
       peer.close(error)
@@ -1807,6 +1812,8 @@ export class AcpEngine {
             : null
           if (streamErr) {
             nativeToolOutcome = this.cursorPolicy.finishPrompt(session.acpSessionId, turnId)
+            const reviewCode = contentReviewCode({ message: streamErr[0] })
+            if (reviewCode) throw Object.assign(new Error('The upstream service blocked this response during content review.'), { code: reviewCode })
             const cleanPrefix = joinedCursorText.slice(0, streamErr.index).trim()
             const unsettledTools = [...(session.toolCalls?.values() ?? [])].some(
               call => !['completed', 'failed', 'cancelled'].includes(call.status),

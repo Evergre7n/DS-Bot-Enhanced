@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { afterRound } from './relay-rows.js'
 import { createRuntime } from '../index.js'
-import { fakeAttachments, fakeContext } from './fake-ctx.js'
+import { fakeAttachments, fakeContext, fakeSessionEvents } from './fake-ctx.js'
 import { LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS } from '../src/host/constants.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { promisesWork } from '../src/host/turns.js'
@@ -22,7 +22,7 @@ const seed = (room = {}, extraRooms = {}, bots = {}, top = {}) => ({
     c: { id: 'c', name: 'Tester', role: 'Test', sessionId: 'c', createdAt: 3, ...bots.c },
     ...(bots.d ? { d: { id: 'd', name: 'Reviewer', role: 'Review', sessionId: 'd', createdAt: 4, ...bots.d } } : {}),
   },
-  rooms: { r1: { id: 'r1', name: 'Ops', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true, sessions: { a: 'ga', b: 'gb', c: 'gc' }, log: [], seq: 0, seen: {}, ...room }, ...extraRooms },
+  rooms: { r1: { id: 'r1', name: 'Ops', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true, sessions: { a: 'ga', b: 'gb', c: 'gc' }, scopedGroupContexts: { ga: true, gb: true, gc: true }, log: [], seq: 0, seen: {}, ...room }, ...extraRooms },
   agents: {},
   exchanges: [],
   exchangeTurns: {},
@@ -39,6 +39,7 @@ async function start(t, room, services, extraRooms, bots, llm, top, files = {}) 
   const selected = []
   const ctx = fakeContext({ services })
   const agents = new Map()
+  const { sessionOf, emit, toolExecution, nextTurn } = fakeSessionEvents(ctx)
   const agentOf = (sessionId) => {
     if (!agents.has(sessionId)) {
       const calls = []
@@ -57,52 +58,54 @@ async function start(t, room, services, extraRooms, bots, llm, top, files = {}) 
         },
       }
       const keep = list => message => { calls.push(message); list.push(message) }
-      agents.set(sessionId, { session: { id: sessionId }, calls, cancelled, inbox, followup: keep(held), steer: keep(nextStep), cancel(reason) { cancelled.push(reason) } })
+      agents.set(sessionId, { id: sessionId, session: sessionOf(sessionId), calls, cancelled, inbox, followup: keep(held), steer: keep(nextStep), cancel(reason) { cancelled.push(reason) } })
     }
     return agents.get(sessionId)
   }
   Object.assign(ctx, {
-    llm: llm ?? { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { ...ctx.llm, listModels: async () => [], resolveModelInfo: async () => ({}), ...llm },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
     sessionController: { create: async () => ({ sessionId: 's1' }), resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }), selectModel: async (request) => { selected.push(request) } },
     sessionTitle: { rename: async () => {} },
     sessions: { flush: async () => {} },
   })
+  if (top?.roomBatches !== undefined) {
+    const recovery = {
+      agents,
+      sessions: ctx.sessions,
+      sessionQuery: { observeSession: async id => ({ events: sessionOf(id).snapshotEvents(), [Symbol.dispose]() {} }) },
+    }
+    const get = ctx.get
+    ctx.get = name => get(name) ?? recovery[name]
+  }
   let route
   const register = ctx.connection.fetch.register
   ctx.connection.fetch.register = (options) => { route = options; return register(options) }
   rt = createRuntime(ctx, { home })
+  // 独立群会话用例使用预置的成员会话。共享会话迁移用例单独启用合并。
+  rt.canUnifyGroupSession = () => false
   t.after(async () => {
     await ctx.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
-  let seq = 0
-  const turns = new Map()
-  const emit = (id, type, data) => {
-    for (const listener of ctx.listeners.get('session/event') ?? []) {
-      if (listener.length >= 2) listener({ id }, { type, seq: ++seq, data })
-    }
-  }
   const emitScoped = (parentId, name, info) => {
     const carrier = scopeTarget({}, agentOf(parentId))
     for (const listener of ctx.listeners.get(name) ?? []) listener.call(carrier, info)
   }
-  const tool = (name, args, sessionId, exec = {}) => rt.teamTools.find(d => d.name === name).execute(args, { agent: { id: sessionId }, ...exec })
+  const tool = (name, args, sessionId, exec = {}) => rt.teamTools.find(d => d.name === name).execute(args, {
+    ...(name === 'post_to_group' ? toolExecution(agentOf(sessionId), name, args) : { agent: { id: sessionId } }),
+    ...exec,
+  })
   const call = async (endpoint, payload) => (await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))).json()
   // A Session takes up the newest message it was sent, as a new turn.
-  const begin = (sessionId) => {
-    const message = agentOf(sessionId).calls.at(-1)
+  const begin = (sessionId, message = agentOf(sessionId).calls.at(-1)) => {
     agentOf(sessionId).inbox.nextTurn.length = 0
     agentOf(sessionId).inbox.nextStep.length = 0
-    const turn = (turns.get(sessionId) ?? 0) + 1
-    turns.set(sessionId, turn)
-    emit(sessionId, 'turn/start', { turn })
-    emit(sessionId, 'user/message', { content: message.content, source: message.source })
-    return message
+    return nextTurn(sessionId, message)
   }
   const finish = (sessionId, reply) => {
     emit(sessionId, 'assistant/message', { message: { content: [{ type: 'text', text: reply }] } })
-    emit(sessionId, 'turn/end', { turn: turns.get(sessionId), reason: { kind: 'completed' } })
+    emit(sessionId, 'turn/end', { reason: { kind: 'completed' } })
   }
   // The user's message in the group, or a Bot's post the group Session took up, and the
   // round it starts.
@@ -206,7 +209,7 @@ test('a group Session made before the member\'s level applied gets it on the nex
   // The group Session gets the member's level once; the own chat is not re-selected.
   // The group's own Session is selected on its own, and may reach the list before or
   // after 'gb': the order between the two is not what this test is about.
-  await settle(() => host.selected.some(entry => entry.sessionId === 'gb'))
+  await until(() => host.selected.some(entry => entry.sessionId === 'gb'), 6000)
   assert.deepEqual(host.selected.filter(entry => entry.sessionId === 'gb'), [{ sessionId: 'gb', provider: 'deepseek', model: 'v4-flash', reasoningEffort: 'low' }])
   assert.ok(host.selected.every(entry => entry.sessionId !== 'ga'))
 })
@@ -270,7 +273,7 @@ test('ordinary group admins keep the guidance to edit their own group', async (t
 
 test('a Bot a post called by name gets no message_bot in that turn', async (t) => {
   const host = await start(t)
-  host.emit('a', 'turn/start', { turn: 1 })
+  host.begin('a', host.say('Ask Writer in Ops to organize the documents.'))
   await host.tool('post_to_group', { group: 'Ops', message: '@Writer 整理文档' }, 'a')
   await assert.rejects(host.tool('message_bot', { to: 'Writer', message: '整理文档' }, 'a'), /^Error: Not sent: you called Writer in "Ops" in this turn/)
   assert.deepEqual(host.agentOf('b').calls, [])
@@ -396,7 +399,9 @@ test('replies a post waits for are work handed on: the answer to the Bot that as
   assert.match(text(report), /^\[Group chat "Ops" · replies to your post · for the work Tester asked you for; your answer goes to Tester once everything you handed on is back\]/)
   host.finish('a', 'Writer 看过了，没问题。')
   await settle(() => host.agentOf('c').calls.length === 1)
-  assert.equal(text(host.agentOf('c').calls[0]), '[Reply from Chief]\nWriter 看过了，没问题。\n\n[Handed back to Chief for this work]\n\nGroup "Ops":\nReplies to your post (oldest first):\nWriter: 文档没问题。')
+  const [heading, ...body] = text(host.agentOf('c').calls[0]).split('\n')
+  assert.match(heading, /^\[Internal peer receipt from Chief · the original exchange is closed\./)
+  assert.equal(body.join('\n'), 'Writer 看过了，没问题。\n\n[Handed back to Chief for this work]\n\nGroup "Ops":\nReplies to your post (oldest first):\nWriter: 文档没问题。')
 })
 
 // A group post's report comes back even after the user gave up the wait: it is the
@@ -424,7 +429,9 @@ test('replies that arrive after the wait for a group was given up come back mark
   await settle(() => done() !== undefined)
   await settle(() => host.agentOf('a').calls.length === 3)
   const report = host.agentOf('a').calls.at(-1)
-  assert.match(text(report), /^\[Group chat "Ops" · replies to your post\]\n\[Late answer: the user had already given up waiting for this work/)
+  const [heading, late] = text(report).split('\n')
+  assert.match(heading, /^\[Group chat "Ops" · replies to your post\]/)
+  assert.equal(late, '[Late answer: the user had already given up waiting for this work; its result was settled then.]')
   assert.match(text(report), /Writer: 文档没问题。/)
   assert.equal(report.source.work, undefined)
   // The note that told the late answer apart is used up, and it stays that way.
@@ -436,23 +443,34 @@ test('replies that arrive after the wait for a group was given up come back mark
   assert.equal((await host.call('state', {})).value.work.waiting.a, undefined)
 })
 
-// Chief speaks in "Design" from 'da'; its post there came from "Ops" ('ga'), so the
-// replies to the post come back to 'ga', not to its own chat 'a'.
-test('a report-back post a Bot wrote from another group comes back to that conversation', async (t) => {
-  const design = { id: 'r2', name: 'Design', members: ['a', 'b'], mode: 'admin', admin: 'b', named: true, sessions: { a: 'da', b: 'db' }, log: [], seq: 0, seen: {} }
+test('a report-back post stays within its originating group and returns to its conversation', async (t) => {
+  const design = { id: 'r2', name: 'Design', members: ['a', 'b'], mode: 'admin', admin: 'b', named: true, sessions: { a: 'da', b: 'db' }, scopedGroupContexts: { da: true, db: true }, log: [], seq: 0, seen: {} }
   const host = await start(t, {}, undefined, { r2: design })
-  const posted = await host.tool('post_to_group', { group: 'Design', message: '@Writer 看一下文档', report_back: true }, 'ga')
-  assert.match(posted, /Posted in "Design"/)
-  const post = host.agentOf('r2').calls.shift()
-  const done = host.round('d1', { content: post.content, source: post.source }, 'r2')
-  await settle(() => host.agentOf('db').calls.length === 1)
-  host.begin('db')
-  host.finish('db', '文档没问题。')
-  await settle(() => done() !== undefined)
-  // The report arrives in the "Ops" conversation the post was written from.
+  const origin = host.round('ops-request', host.say('@Chief 看一下文档'))
   await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await assert.rejects(host.tool('post_to_group', { group: 'Design', message: '@Writer 看一下文档', report_back: true }, 'ga'),
+    /does not authorize publishing colleague text into that group/)
+  assert.deepEqual(host.agentOf('r2').calls, [])
+  assert.deepEqual(rt.roomOf('r2').log, [])
+  host.finish('ga', '[PASS]')
+  await settle(() => origin() !== undefined)
+
+  await rt.deliver({ toId: 'a', sessionId: 'ga', role: 'report', roomId: 'r1', text: 'Please review the revised document.' })
+  host.begin('ga')
+  const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档', report_back: true }, 'ga')
+  assert.match(posted, /Posted in "Ops"/)
+  host.finish('ga', '[PASS]')
+  const done = host.round('ops-post', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', '文档没问题。')
+  await settle(() => done() !== undefined)
+  await settle(() => host.agentOf('ga').calls.length === 3)
   assert.equal(host.agentOf('a').calls.length, 0)
-  assert.match(text(host.agentOf('ga').calls[0]), /^\[Group chat "Design" · replies to your post\]/)
+  const report = text(host.agentOf('ga').calls[2])
+  assert.match(report, /^\[Group chat "Ops" · replies to your post\]/)
+  assert.match(report, /Writer: 文档没问题。/)
 })
 
 test('a report-back post whose origin background task has settled falls back to the current foreground chat', async (t) => {
@@ -463,6 +481,7 @@ test('a report-back post whose origin background task has settled falls back to 
   rt.botOf('a').tasks = [task]
   rt.chatOwners.set('a-task', 'a')
   rt.taskOwners.set('a-task', { botId: 'a', taskId: 't1' })
+  host.begin('a-task', { ...host.say('Review the documents'), source: { kind: 'bot', role: 'task' } })
   await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档', report_back: true }, 'a-task')
   const post = host.takePost()
   // Simulate the background task settling before the group round finishes.
@@ -504,6 +523,7 @@ test('a steered group call keeps the later caller when the earlier work ends', a
   t.mock.timers.tick(ROOM_WORK_GRACE_MS)
   await settle(() => first() !== undefined)
 
+  host.begin('a', host.say('Ask the named member in the group to take a look.'))
   await host.tool('post_to_group', { group: 'Ops', message: '@Writer 改用新模板' }, 'a')
   const second = host.round('c2', host.takePost())
   await settle(() => second() !== undefined)
@@ -597,7 +617,8 @@ test('work the user asked for is left for the user to read', async (t) => {
   assert.deepEqual([post.source.late, post.source.askedBy, post.source.quiet], [true, undefined, undefined])
   const second = host.round('c2', post)
   await settle(() => second() !== undefined)
-  assert.deepEqual(second().replies, [])
+  assert.deepEqual(second().replies.map(row => [row.botId, row.text]), [['b', '好了。']])
+  assert.equal(host.agentOf('gb').calls.length, 1)
   assert.deepEqual([host.agentOf('ga').calls.length, host.agentOf('gc').calls.length], [0, 0])
 })
 
@@ -638,6 +659,7 @@ const busyRound = async (t, room, services) => {
 
 test('a post during a running round is in the log at once, calls its members in that round, and queues no extra relay post (#663)', async (t) => {
   const { host, first } = await busyRound(t)
+  host.begin('a', host.say('Ask the named member in the group to take a look.'))
   await host.tool('post_to_group', { group: 'Ops', message: '@Tester 看一下文档' }, 'a')
   const logged = logLines(host).at(-1)
   assert.deepEqual([logged.who, logged.botId, logged.text], ['Chief', 'a', '@Tester 看一下文档'])
@@ -658,6 +680,7 @@ test('a post during a running round is in the log at once, calls its members in 
 
 test('a post during a running round with report_back gets the replies of the members it called', async (t) => {
   const { host, first } = await busyRound(t)
+  host.begin('a', host.say('Ask the named member in the group to take a look.'))
   await host.tool('post_to_group', { group: 'Ops', message: '@Tester 看一下文档', report_back: true }, 'a')
   assert.deepEqual(host.agentOf('r1').calls, [])
   await settle(() => host.agentOf('gc').calls.length === 1)
@@ -728,6 +751,7 @@ test('a Main Bot outside the group posts into its running round, and a long post
     { members: ['b', 'c'], admin: 'b', sessions: { b: 'gb', c: 'gc' } },
     { attachments: fakeAttachments() })
   const long = '很长的一段。'.repeat(MESSAGE_INLINE_MAX)
+  host.begin('a', host.say('Post this update in the group.'))
   await host.tool('post_to_group', { group: 'Ops', message: long }, 'a')
   const line = logLines(host).at(-1)
   assert.deepEqual([line.who, line.botId], ['Chief', 'a'])
@@ -760,6 +784,7 @@ test('a long post calls a member named past the preview, and the preview stays t
   const message = `${filler(LONG_HEAD)}@Tester 看一下${filler(MESSAGE_INLINE_MAX)}`
   assert.equal(message.indexOf('@Tester'), LONG_HEAD)
   assert.ok(message.length > MESSAGE_INLINE_MAX)
+  host.begin('a', host.say('Post this update in the group.'))
   await host.tool('post_to_group', { group: 'Ops', message }, 'a')
   await assert.rejects(host.tool('message_bot', { to: 'Tester', message: '再看一眼' }, 'a'), /^Error: Not sent: you called Tester in "Ops" in this turn/)
   const post = host.takePost()
@@ -792,6 +817,7 @@ test('a long post still calls a member named in its opening', async (t) => {
   const message = `@Tester ${filler(MESSAGE_INLINE_MAX)}`
   assert.ok(message.indexOf('@Tester') < LONG_HEAD)
   assert.ok(message.length > MESSAGE_INLINE_MAX)
+  host.begin('a', host.say('Post this update in the group.'))
   await host.tool('post_to_group', { group: 'Ops', message }, 'a')
   const post = host.takePost()
   assert.deepEqual(post.source.mentions, { ids: ['c'], all: false })
@@ -809,6 +835,7 @@ test('an ordinary member\'s long post calls the member it names past the preview
   const store = fakeAttachments()
   const host = await start(t, {}, { attachments: store })
   const message = `${filler(LONG_HEAD)}@Tester 看一下${filler(MESSAGE_INLINE_MAX)}`
+  host.begin('b', host.say('Post this update in the group.'))
   const posted = await host.tool('post_to_group', { group: 'Ops', message }, 'b')
   assert.match(posted, /^Posted in "Ops"\. Members reply there/)
   assert.doesNotMatch(posted, /Nobody answers/)
@@ -829,6 +856,7 @@ test('an ordinary member\'s long post calls the member it names past the preview
 test('an ordinary member\'s long post that names nobody still calls nobody', async (t) => {
   const host = await start(t, {}, { attachments: fakeAttachments() })
   const message = filler(MESSAGE_INLINE_MAX + 1)
+  host.begin('b', host.say('Post this update in the group.'))
   const posted = await host.tool('post_to_group', { group: 'Ops', message }, 'b')
   assert.match(posted, /Nobody answers it: your post only calls the members you name with @Name\./)
   const post = host.takePost()
@@ -844,6 +872,7 @@ test('an ordinary member\'s long @all past the preview still calls nobody', asyn
   const host = await start(t, {}, { attachments: fakeAttachments() })
   const message = `${filler(LONG_HEAD)}@all 看一下${filler(MESSAGE_INLINE_MAX)}`
   assert.ok(message.indexOf('@all') >= LONG_HEAD)
+  host.begin('b', host.say('Post this update in the group.'))
   const posted = await host.tool('post_to_group', { group: 'Ops', message }, 'b')
   assert.match(posted, /Nobody answers it/)
   const post = host.takePost()
@@ -859,6 +888,7 @@ test('a long post does not call a name that sits in code past the preview', asyn
   const message = `${filler(LONG_HEAD)}\n\`@Tester\`\n${filler(MESSAGE_INLINE_MAX)}`
   assert.ok(message.indexOf('@Tester') > LONG_HEAD)
   assert.ok(message.length > MESSAGE_INLINE_MAX)
+  host.begin('b', host.say('Post this update in the group.'))
   const posted = await host.tool('post_to_group', { group: 'Ops', message }, 'b')
   assert.match(posted, /Nobody answers it/)
   const post = host.takePost()
@@ -872,6 +902,7 @@ test('a long post does not call a name that sits in code past the preview', asyn
 test('a long @all past the preview calls every other member at once', async (t) => {
   const host = await start(t, { admin: 'b' }, { attachments: fakeAttachments() })
   const message = `${filler(LONG_HEAD)}@all 看一下${filler(MESSAGE_INLINE_MAX)}`
+  host.begin('a', host.say('Post this update in the group.'))
   await host.tool('post_to_group', { group: 'Ops', message }, 'a')
   const post = host.takePost()
   assert.deepEqual(post.source.mentions, { ids: [], all: true })
@@ -893,6 +924,7 @@ test('a post between the preview and the file limit still calls who it names', a
   const message = `${filler(3000)}@Tester @Writer 看一下`
   assert.ok(message.length > LONG_HEAD && message.length <= MESSAGE_INLINE_MAX)
   assert.ok(message.indexOf('@Tester') > LONG_HEAD)
+  host.begin('a', host.say('Post this update in the group.'))
   await host.tool('post_to_group', { group: 'Ops', message }, 'a')
   const post = host.takePost()
   assert.deepEqual(post.source.mentions, { ids: ['c', 'b'], all: false })
@@ -915,6 +947,7 @@ test('a plain post between the preview and the file limit still calls the other 
   const host = await start(t)
   const message = filler(1500)
   assert.ok(message.length > LONG_HEAD && message.length <= MESSAGE_INLINE_MAX)
+  host.begin('a', host.say('Post this update in the group.'))
   await host.tool('post_to_group', { group: 'Ops', message }, 'a')
   const post = host.takePost()
   assert.deepEqual(post.source.mentions, { ids: [], all: false })
@@ -932,6 +965,7 @@ test('a plain post between the preview and the file limit still calls the other 
 
 test('a post with no round running keeps the old way: queued, no logged mark', async (t) => {
   const host = await start(t)
+  host.begin('a', host.say('Ask the named member in the group to take a look.'))
   await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档' }, 'a')
   const post = host.takePost()
   assert.equal(post.source.logged, undefined)
@@ -946,6 +980,7 @@ test('a post with no round running keeps the old way: queued, no logged mark', a
 // A member posts into a group it is in; nobody answers a post that names nobody.
 test('an ordinary member posts into its group from its own chat; nobody answers', async (t) => {
   const host = await start(t)
+  host.begin('b', host.say('Post this update in the group.'))
   const posted = await host.tool('post_to_group', { group: 'Ops', message: '文档有了新进展' }, 'b')
   assert.match(posted, /Nobody answers it: your post only calls the members you name with @Name\.$/)
   assert.equal(host.agentOf('r1').calls.length, 1)
@@ -962,6 +997,7 @@ test('an ordinary member posts into its group from its own chat; nobody answers'
 
 test('a member post calls only the members it names', async (t) => {
   const host = await start(t)
+  host.begin('b', host.say('Ask the named member in the group to take a look.'))
   await host.tool('post_to_group', { group: 'Ops', message: '@Tester 看一下文档' }, 'b')
   const first = host.round('c1', host.takePost())
   await settle(() => host.agentOf('gc').calls.length === 1)
@@ -977,6 +1013,7 @@ test('a post from a Bot with brackets in its name reaches the group and its memb
   const host = await start(t)
   assert.equal((await host.call('update-bot', { id: 'b', name: 'A[B]C' })).ok, true)
   const body = '@Tester Check [notes](https://example.test)\n[Keep this line]'
+  host.begin('b', host.say('Post this update in the group.'))
   await host.tool('post_to_group', { group: 'Ops', message: body }, 'b')
   const post = host.takePost()
   assert.equal(post.source.senderName, 'A[B]C')
@@ -993,6 +1030,7 @@ test('a post from a Bot with brackets in its name reaches the group and its memb
 
 test('a member post that names only itself calls nobody', async (t) => {
   const host = await start(t)
+  host.begin('b', host.say('Ask the named member in the group to take a look.'))
   const rejected = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 记一下', report_back: true }, 'b')
   assert.match(rejected, /Nobody would answer: your post only calls the members you name/)
   assert.equal(host.agentOf('r1').calls.length, 0)
@@ -1009,6 +1047,7 @@ test('a member post that names only itself calls nobody', async (t) => {
 
 test('a member post with @all calls nobody', async (t) => {
   const host = await start(t)
+  host.begin('b', host.say('Ask the named member in the group to take a look.'))
   await host.tool('post_to_group', { group: 'Ops', message: '@all 看一下文档' }, 'b')
   const first = host.round('c1', host.takePost())
   await settle(() => first() !== undefined)
@@ -1019,6 +1058,7 @@ test('a member post with @all calls nobody', async (t) => {
 
 test('a member post that names nobody is rejected with report_back', async (t) => {
   const host = await start(t)
+  host.begin('b', host.say('Post this update in the group.'))
   const posted = await host.tool('post_to_group', { group: 'Ops', message: '快看文档', report_back: true }, 'b')
   assert.match(posted, /Nobody would answer: your post only calls the members you name/)
   assert.equal(host.agentOf('r1').calls.length, 0)
@@ -1028,6 +1068,7 @@ test('a member post that names nobody is rejected with report_back', async (t) =
 
 test('a member post during a running round is logged at once and calls nobody next', async (t) => {
   const { host, first } = await busyRound(t)
+  host.begin('b', host.say('Post this update in the group.'))
   await host.tool('post_to_group', { group: 'Ops', message: '群里的进展' }, 'b')
   const during = logLines(host)
   const logged = during.at(-1)
@@ -1042,6 +1083,7 @@ test('a member post during a running round is logged at once and calls nobody ne
 
 test('a member post that calls nobody does not pick the speakers over a user message', async (t) => {
   const host = await start(t)
+  host.begin('b', host.say('Post this update in the group.'))
   await host.tool('post_to_group', { group: 'Ops', message: '让群里注意' }, 'b')
   // Both land in the same relay; the user's message picks the speakers.
   host.emit('r1', 'user/message', host.takePost())
@@ -1058,6 +1100,7 @@ test('a member cannot post into a group it is not in', async (t) => {
   const host = await start(t, {}, undefined, {
     r2: { id: 'r2', name: 'Lab', members: ['a', 'c'], mode: 'admin', admin: 'a', named: true, sessions: {}, log: [], seq: 0, seen: {} },
   })
+  host.begin('b', host.say('Post this update in the group.'))
   const posted = await host.tool('post_to_group', { group: 'Lab', message: '看一下' }, 'b')
   assert.match(posted, /No group chat called "Lab" that you can see/)
   assert.equal(host.agentOf('r2').calls.length, 0)
@@ -1135,6 +1178,76 @@ test('a member that cannot be stopped leaves the others stopped and reports the 
   assert.deepEqual(host.agentOf('gb').cancelled, [{ kind: 'user' }])
   await settle(() => host.agentOf('r1').calls.length === 1)
   assert.equal(host.takePost().source.stopped, true)
+})
+
+test('stopping a member during group migration stops both Sessions and preserves other chats', async (t) => {
+  const host = await start(t)
+  rt.canUnifyGroupSession = () => true
+  const shared = host.agentOf('b')
+  shared.cancel = (reason, options) => {
+    shared.cancelled.push(reason)
+    if (!options?.keepInbox) {
+      shared.inbox.nextTurn.length = 0
+      shared.inbox.nextStep.length = 0
+    }
+  }
+  rt.live.set('gb', { turn: 1 })
+  rt.live.set('b', { turn: 8, info: { role: 'room', roomId: 'r1', exchangeId: 'current' } })
+  host.agentOf('gb').inbox.nextTurn.push({ id: 'older', source: { role: 'room', roomId: 'r1' } })
+  shared.inbox.nextTurn.push({ id: 'dm', source: { kind: 'user' } }, { id: 'group', source: { role: 'room', roomId: 'r1' } })
+  shared.inbox.nextStep.push({ id: 'other', source: { role: 'room', roomId: 'r2' } })
+  const result = await host.call('stop-member-work', { roomId: 'r1', botId: 'b' })
+  assert.deepEqual([result.ok, result.value], [true, true])
+  assert.deepEqual(host.agentOf('gb').cancelled, [{ kind: 'user' }])
+  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+  assert.deepEqual(shared.cancelled, [{ kind: 'user' }])
+  assert.deepEqual(shared.inbox.nextTurn.map(m => m.id), ['dm'])
+  assert.deepEqual(shared.inbox.nextStep.map(m => m.id), ['other'])
+})
+
+test('group stop cannot cancel a private turn that started while the Agent was resolving', async (t) => {
+  const host = await start(t, { sessions: {} })
+  rt.canUnifyGroupSession = () => true
+  rt.live.set('b', { turn: 8, info: { role: 'room', roomId: 'r1', exchangeId: 'old' } })
+  const resolve = rt.resolveAgent
+  rt.resolveAgent = async id => {
+    const agent = await resolve(id)
+    if (id === 'b') rt.live.set('b', { turn: 9, info: { kind: 'user' } })
+    return agent
+  }
+  assert.equal((await host.call('stop-member-work', { roomId: 'r1', botId: 'b' })).value, false)
+  assert.deepEqual(host.agentOf('b').cancelled, [])
+})
+
+test('stopping one round preserves other pending inputs in its shared Session', async (t) => {
+  const host = await start(t, { sessions: {} })
+  const shared = host.agentOf('b')
+  rt.live.set('b', { turn: 8, info: { kind: 'bot', role: 'room', roomId: 'r1', exchangeId: 'round' } })
+  shared.inbox.nextTurn.push({ id: 'unrelated', source: { kind: 'user' } })
+  shared.cancel = (reason, options) => {
+    shared.cancelled.push(reason)
+    if (!options?.keepInbox) shared.inbox.nextTurn.length = 0
+  }
+  await rt.stopRoomTurn('b', 'round')
+  assert.deepEqual(shared.cancelled, [{ kind: 'hook', reason: 'ds-bot/stopped' }])
+  assert.deepEqual(shared.inbox.nextTurn.map(m => m.id), ['unrelated'])
+})
+
+test('new group work uses the main Session but leaves unconsumed older group input available', async (t) => {
+  const host = await start(t)
+  rt.canUnifyGroupSession = () => true
+  const old = host.agentOf('gb')
+  old.status = 'idle'
+  old.phase = { kind: 'idle' }
+  old.inbox.nextTurn.push({ id: 'old', source: { role: 'room', roomId: 'r1' } })
+  Object.defineProperty(old.inbox, 'hasPending', { get: () => old.inbox.nextTurn.length > 0 })
+  const result = host.round('c-migration', host.say('@Writer take this one'))
+  await settle(() => host.agentOf('b').calls.length === 1)
+  assert.equal(rt.roomOf('r1').sessions.b, 'gb')
+  assert.equal(old.inbox.nextTurn[0].id, 'old')
+  assert.equal(host.begin('b').source.unifiedBrain, true)
+  host.finish('b', 'Done.')
+  await settle(() => result() !== undefined)
 })
 
 test('a subagent whose interrupt throws is still cancelled, and so is the member', async (t) => {
@@ -1340,6 +1453,7 @@ test('a repeated @ line is stored twice and calls that member once', async (t) =
 
 test('two post_to_group calls both store the same line', async (t) => {
   const { host, first } = await busyRound(t)
+  host.begin('b', host.say('Post this update in the group.'))
   await host.tool('post_to_group', { group: 'Ops', message: '...' }, 'b')
   await host.tool('post_to_group', { group: 'Ops', message: '...' }, 'b')
   assert.equal(logLines(host).filter(line => line.text === '...').length, 2)
@@ -1466,7 +1580,8 @@ test('after the round went on, lines a member writes close together reach the gr
   assert.deepEqual([update.source.progress, update.source.quiet, update.source.askedBy, text(update)], [true, true, undefined, '[Group post from Writer]\n目录理好了。\n\n正文改完了，在改索引。'])
   const quiet = host.round('c2', update)
   await settle(() => quiet() !== undefined)
-  assert.deepEqual(quiet().replies, [])
+  assert.deepEqual(quiet().replies.map(row => [row.botId, row.text]), [['b', '目录理好了。\n\n正文改完了，在改索引。']])
+  assert.deepEqual(['ga', 'gb', 'gc'].map(id => host.agentOf(id).calls.length), [1, 1, 0])
 
   // A line still held when the work ends opens the result.
   host.emit('gb', 'tool/result', { callId: 'k3' })
@@ -1597,7 +1712,9 @@ test('deleting a working Bot clears its activity and tells the Bots waiting for 
   for (const [to, exchangeId] of [['a', 'x1'], ['c', 'x2']]) {
     const reply = host.agentOf(to).calls[0]
     assert.deepEqual([reply.source.role, reply.source.replyTo], ['reply', exchangeId])
-    assert.equal(text(reply), '[Reply from Writer]\nWriter was deleted before it could answer your message.')
+    const [heading, ...body] = text(reply).split('\n')
+    assert.match(heading, /^\[Internal peer receipt from Writer · the original exchange is closed\./)
+    assert.equal(body.join('\n'), 'Writer was deleted before it could answer your message.')
   }
   // The stopped turn ends after the delete; it brings nothing back.
   host.emit('b', 'turn/start', { turn: 2 })
@@ -2382,7 +2499,7 @@ test('a batch wake brings the images and files of a result line along', async (t
 // Three Bots call one member: a call of another Bot stays a call of its own, answered by
 // its own turn, and wakes only the Bot that made it.
 test('a member three Bots called answers each call in a turn of its own and wakes each caller once', async (t) => {
-  const host = await start(t, { members: ['a', 'b', 'c', 'd'], sessions: { a: 'ga', b: 'gb', c: 'gc', d: 'gd' } }, undefined, undefined, { d: {} })
+  const host = await start(t, { members: ['a', 'b', 'c', 'd'], sessions: { a: 'ga', b: 'gb', c: 'gc', d: 'gd' }, scopedGroupContexts: { ga: true, gb: true, gc: true, gd: true } }, undefined, undefined, { d: {} })
   const first = host.round('c1', host.say('@Chief @Tester @Reviewer 各自给 Writer 安排一件事'))
   await settle(() => ['ga', 'gc', 'gd'].every(id => host.agentOf(id).calls.length === 1))
   host.begin('ga')
@@ -2426,6 +2543,7 @@ test('a batch that takes over from an emptied one keeps its finished work', asyn
   workStep(host, 'gc', 'k2')
   host.finish('gc', 'R2-TESTER：测试全过。')
   await settle(() => first() === undefined && rt.roomOf('r1').log.some(line => line.who === 'Tester'))
+  host.begin('a', host.say('Ask the named member in the group to take a look.'))
   await host.tool('post_to_group', { group: 'Ops', message: '@Writer 日志里也看看 FOO' }, 'a')
   host.finish('gb', '没有 FOO。')
   await settle(() => host.agentOf('ga').calls.length === 2)
@@ -2660,12 +2778,21 @@ test('a late reply and post_to_group keep missing-file claims when opening a gro
   await settle(() => relay() !== undefined)
   const record = logLines(host).find(line => line.text?.includes('missing-report.md'))
   assert.deepEqual(record.claims, { missingFiles: [missing] })
-  assert.equal(record.session, true)
+  assert.equal(record.session, undefined)
+  assert.deepEqual(relay().replies.find(row => row.text === record.text)?.claims, { missingFiles: [missing] })
 
   const postedMissing = join(root, 'gone.md').replace(/\\/g, '/')
-  await host.tool('post_to_group', { group: 'Ops', message: '请看 [gone.md](./gone.md)' }, 'a', { agent: { id: 'a', session: { header: { cwd: root } } } })
+  host.begin('a', host.say('Post this update in the group.'))
+  host.agentOf('a').session.header = { cwd: root }
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer 请看 [gone.md](./gone.md)' }, 'a')
   const fromTool = host.takePost()
   assert.deepEqual(fromTool.source.claims, { missingFiles: [postedMissing] })
+  const toolRelay = host.round('claims-tool', fromTool)
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', '[PASS]')
+  await settle(() => toolRelay() !== undefined)
+  assert.deepEqual(toolRelay().replies.find(row => row.botId === 'a')?.claims, { missingFiles: [postedMissing] })
 })
 
 // Codex on the change line: a late turn that changed files and ended with [PASS] used to

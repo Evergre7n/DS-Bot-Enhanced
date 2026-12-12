@@ -5,10 +5,10 @@
 // adapter turns each request into a prompt for the CLI session the Session is
 // mapped to, and the CLI's output back into stream chunks.
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, realpathSync, rmSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import { readFile, stat, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, resolve } from 'node:path'
 import { LlmAdapter, LlmError, offloadedImageText, resolveImageAttachmentAccess, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import * as hostPrompt from '../prompt.js'
@@ -24,9 +24,10 @@ import { planCodexRecovery, recoveryReadOnlyTool, recoveryArgumentHash } from '.
 import { compactDeliveryFragments } from './native-delivery-fragments.js'
 import { independentPublicRecovery, publicRecoveryContext } from './opencode-public-recovery.js'
 import { publicApiFailure, failedPublicContext, openCodePublicFailurePreset } from './opencode-failed-public.js'
+import { contentReviewCode } from '../../shared/content-review.js'
 import { bindConversationScope } from './native-conversation-scope.js'
 import { agyQuestionFailure, armAgyQuestion, bindAgyCard, claimAgyAnswer, commitAgyCard, ownsAgyAnswer, rejectAgyCard, rejectsPostCardCall } from './agy-question-handoff.js'
-import { bindCodexProject } from './codex-project-binding.js'
+import { bindCodexProject, isolatedCodexHomeFor } from './codex-project-binding.js'
 import { markNativeAdapter } from './native-adapter-identity.js'
 import { NativeApprovalParking } from './native-approval-parking.js'
 import { dshProjectRoot } from './native-project-registration.js'
@@ -42,22 +43,7 @@ import {
   nativePermissionFailureText,
 } from './native-permission-result.js'
 
-// 独立工作区自带 .codex-home/config.toml 时，自动为其起独立 Codex 进程与 CODEX_HOME，
-// 确保对外隔离席位不会继承宿主全局 ~/.codex 的个人记忆、MCP 与桌面插件。
-export function isolatedCodexHomeFor(cwd) {
-  if (typeof cwd !== 'string' || cwd.trim() === '') return undefined
-  const candidate = join(cwd, '.codex-home')
-  if (!existsSync(join(candidate, 'config.toml'))) return undefined
-  try {
-    const realCwd = realpathSync.native(cwd)
-    const realHome = realpathSync.native(candidate)
-    const norm = value => (process.platform === 'win32' ? value.toLowerCase() : value)
-    if (!norm(realHome).startsWith(norm(realCwd) + sep)) return undefined
-    return realHome
-  } catch {
-    return undefined
-  }
-}
+export { isolatedCodexHomeFor }
 
 export const DEFAULT_CONTEXT_WINDOW = 200_000
 
@@ -1800,6 +1786,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const handedOffResults = []
     const settled = []
     let resolvedToolMessage
+    // 只在重新消费原生流时交付工具结果，避免在另一队列运行期间唤醒 CLI。
     for (const message of delta) {
       if (message.role !== 'tool') continue
       const pending = live.pending.get(message.toolCallId)
@@ -1971,32 +1958,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options))
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
-    if (live.route === 'local-codex-cli' && !live.checkedProjectBinding && this.deps.rt?.isBotSession) {
-      const binding = await bindCodexProject(this.deps.rt, live, cwd)
-      if (binding) {
-        const prevEngine = live.engine
-        live.codexProject = binding
-        live.engine = this.deps.spawnEngine(live.spec.kind, live.route, {
-          ...live.spec, env: { ...live.spec.env, ...binding.env }, nativeProjectBinding: binding,
-        })
-        if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
-          await prevEngine.close?.().catch(() => {})
-        }
-      } else {
-        const isolatedHome = isolatedCodexHomeFor(cwd)
-        if (isolatedHome) {
-          const prevEngine = live.engine
-          live.isolatedCodexHome = isolatedHome
-          live.engine = this.deps.spawnEngine(live.spec.kind, live.route, {
-            ...live.spec, env: { ...live.spec.env, CODEX_HOME: isolatedHome },
-          })
-          if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
-            await prevEngine.close?.().catch(() => {})
-          }
-        }
-      }
-      live.checkedProjectBinding = true
-    }
+    if (live.route === 'local-codex-cli' && this.deps.rt?.isBotSession) await this.prepareCodexProject(live, cwd)
     live.codexProject?.verify()
     if (live.route === 'local-cursor-cli' && this.deps.rt?.isBotSession) {
       live.cursorProject ??= bindConversationScope(this.deps.rt, live, cwd, 'cursor')
@@ -2241,7 +2203,6 @@ export class LocalAgentAdapter extends LlmAdapter {
     const codexInput = hasBusinessInput ? await this.agentInput(
       live,
       miniMaxReplacement ? [control] : fresh ? replayed : remaining,
-      promptText,
       miniMaxReplacement ? replacementContext : imageContext,
       !miniMaxReplacement && fresh,
       replayInputIds,
@@ -2759,17 +2720,10 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
-  onHostToolResult(_exec, _result) {
-    // Do not resolve MCP tool calls before DSH enters the next step's stream():
-    // if the host yields this turn at the step boundary to run another lane,
-    // resolving early wakes the native CLI while no drain() is consuming live.events,
-    // causing subsequent MCP tool calls in that native prompt to hit 3m0s timeouts.
-  }
-
   async toolResult(live, message) {
     const result = { text: textOf(message.content) || (message.isError ? 'the call failed' : ''), isError: message.isError === true }
     if (message.isError === true || !message.content?.some(block => ['image', 'localImage'].includes(block.type))) return result
-    const blocks = await this.agentInput(live, [message], result.text, '', false)
+    const blocks = await this.agentInput(live, [message], '', false)
     result.content = blocks.map((block) => {
       if (block.type === 'text') return { type: 'text', text: block.text }
       const match = block.type === 'image' && /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/.exec(block.url ?? block.data ?? '')
@@ -2779,7 +2733,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     return result
   }
 
-  async agentInput(live, messages, text, context, replay, replayInputIds, signal) {
+  async agentInput(live, messages, context, replay, replayInputIds, signal) {
     if (!messages.some(message => message.content?.some(block => ['image', 'localImage', 'file'].includes(block.type)))) return undefined
     messages = messages.map(message => ({
       ...message,
@@ -2856,7 +2810,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.inputTurnId = session.turnId
           return
         } catch (error) {
-          if (!/no active turn|already ended/i.test(error.message ?? '') || !await live.engine.endedTurn(session, expectedId)) throw error
+          if (!/no (?:active|live) turn|already ended/i.test(error.message ?? '') || !await live.engine.endedTurn(session, expectedId)) throw error
         }
       }
       for (const [id, pending] of live.pending) {
@@ -2974,41 +2928,26 @@ export class LocalAgentAdapter extends LlmAdapter {
       || unsettledEvents
   }
 
-  hasUnparkableNativeTurn(sessionId, provider, _lane) {
+  hasUnparkableNativeTurn(sessionId, provider) {
     const sid = String(sessionId)
-    const seen = new Set()
-    const candidates = []
-    const activeKey = this.activeContext.get(sid)
-    if (activeKey && this.live.has(activeKey)) {
-      const active = this.live.get(activeKey)
-      seen.add(active)
-      candidates.push(active)
+    for (const live of this.live.values()) {
+      if (live.sessionId === sid && (provider === undefined || live.route === provider) && this.isUnparkableLive(live)) return true
     }
-    for (const entry of this.live.values()) {
-      if (entry.sessionId === sid && !seen.has(entry)) {
-        seen.add(entry)
-        candidates.push(entry)
-      }
-    }
-    return candidates.some((live) => {
-      if (!live || live.dead || live.sessionId !== sid || live.engineSession === undefined) return false
-      if (provider !== undefined && live.route !== provider) return false
-      return this.isUnparkableLive(live)
-    })
+    return false
   }
 
   queueContextOf(sessionId, provider, lane) {
-    const key = this.activeContext.get(String(sessionId))
+    const sid = String(sessionId)
+    const key = this.activeContext.get(sid)
+    if (key === undefined) return undefined
     const live = this.live.get(key)
+    if (!live || live.sessionId !== sid || (provider !== undefined && live.route !== provider)) return undefined
     const audienceMatchesLane = live.schedulerAudience === lane || (live.schedulerAudience === 'human' && live.schedulerLane === lane)
-    if (!live || live.sessionId !== String(sessionId) || (provider !== undefined && live.route !== provider)
-        || (lane !== undefined && (live.schedulerLane !== lane || (lane !== 'public' && !audienceMatchesLane)))) return undefined
-    if (key !== undefined) {
-      this.queueScoped.add(String(sessionId))
-      // Never mark an actively executing mid-prompt native CLI turn as parked; only parkable/settled contexts park.
-      if (live && !this.isUnparkableLive(live) && (live.state !== 'idle' || live.pending.size || live.queue.length || live.events.length)) {
-        live.parked = true
-      }
+    if (lane !== undefined && (live.schedulerLane !== lane || (lane !== 'public' && !audienceMatchesLane))) return undefined
+    this.queueScoped.add(sid)
+    // 原生回合仍在运行时可能持有工具回执，不能停放。
+    if (!this.isUnparkableLive(live) && (live.state !== 'idle' || live.pending.size || live.queue.length || live.events.length)) {
+      live.parked = true
     }
     return key
   }
@@ -3026,6 +2965,49 @@ export class LocalAgentAdapter extends LlmAdapter {
     try { return await live.next(signal) }
     catch (error) { if (error === tick && !options.signal?.aborted) return { type: 'scheduler-tick' }; throw error }
     finally { clearTimeout(timer) }
+  }
+
+  async prepareCodexProject(live, cwd) {
+    if (live.checkedProjectBinding) return
+    if (live.codexProjectOpening !== undefined) return live.codexProjectOpening
+    const opening = this.openCodexProject(live, cwd)
+    live.codexProjectOpening = opening
+    try {
+      await opening
+      live.checkedProjectBinding = true
+    } finally {
+      live.codexProjectOpening = undefined
+    }
+  }
+
+  async openCodexProject(live, cwd) {
+    const binding = await bindCodexProject(this.deps.rt, live, cwd)
+    if (live.dead || this.disposed) {
+      binding?.close()
+      throw new LlmError('The local agent context closed while binding its project.', 'LOCAL_AGENT_EXIT')
+    }
+    const isolatedHome = binding ? undefined : isolatedCodexHomeFor(cwd)
+    if (!binding && !isolatedHome) return
+    const previous = live.engine
+    try {
+      live.engine = this.deps.spawnEngine(live.spec.kind, live.route, {
+        ...live.spec,
+        env: { ...live.spec.env, ...(binding ? binding.env : { CODEX_HOME: isolatedHome }) },
+        ...(binding ? { nativeProjectBinding: binding } : {}),
+      })
+    } catch (error) {
+      binding?.close()
+      throw error
+    }
+    live.codexProject = binding
+    live.isolatedCodexHome = isolatedHome
+    if (previous && previous !== live.engine && !this.engineInUse(previous)) {
+      try {
+        await previous.close?.()
+      } catch (error) {
+        this.deps.rt?.warn?.('Codex engine close failed (%s)', error?.code ?? error?.name)
+      }
+    }
   }
 
   async recoverCodexContinuation(live, options, control, checkpoint) {
@@ -3088,30 +3070,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const cwd = live.cwd ?? record.cwd ?? await this.deps.cwdFor(live.sessionId)
     live.cwd = cwd
     const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options).filter(tool => recoveryReadOnlyTool(tool.name)))
-    if (!live.checkedProjectBinding) {
-      const binding = await bindCodexProject(this.deps.rt, live, cwd)
-      if (binding) {
-        const prevEngine = live.engine
-        live.codexProject = binding
-        live.engine = this.deps.spawnEngine(live.spec.kind, live.route, { ...live.spec, env: { ...live.spec.env, ...binding.env }, nativeProjectBinding: binding })
-        if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
-          await prevEngine.close?.().catch(() => {})
-        }
-      } else {
-        const isolatedHome = isolatedCodexHomeFor(cwd)
-        if (isolatedHome) {
-          const prevEngine = live.engine
-          live.isolatedCodexHome = isolatedHome
-          live.engine = this.deps.spawnEngine(live.spec.kind, live.route, {
-            ...live.spec, env: { ...live.spec.env, CODEX_HOME: isolatedHome },
-          })
-          if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
-            await prevEngine.close?.().catch(() => {})
-          }
-        }
-      }
-      live.checkedProjectBinding = true
-    }
+    await this.prepareCodexProject(live, cwd)
     live.codexProject?.verify()
     live.nativePermission = { sandbox: 'read-only', approvalPolicy: 'on-request' }
     const codexRecWindow = this.deps.rt?.customContextWindowOf?.({ sessionId: live.sessionId, provider: live.route, model: options.model })
@@ -4165,32 +4124,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   async openFor(live, sessionId) {
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
-    if (live.route === 'local-codex-cli' && !live.checkedProjectBinding && this.deps.rt?.isBotSession) {
-      const binding = await bindCodexProject(this.deps.rt, live, cwd)
-      if (binding) {
-        const prevEngine = live.engine
-        live.codexProject = binding
-        live.engine = this.deps.spawnEngine(live.spec.kind, live.route, {
-          ...live.spec, env: { ...live.spec.env, ...binding.env }, nativeProjectBinding: binding,
-        })
-        if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
-          await prevEngine.close?.().catch(() => {})
-        }
-      } else {
-        const isolatedHome = isolatedCodexHomeFor(cwd)
-        if (isolatedHome) {
-          const prevEngine = live.engine
-          live.isolatedCodexHome = isolatedHome
-          live.engine = this.deps.spawnEngine(live.spec.kind, live.route, {
-            ...live.spec, env: { ...live.spec.env, CODEX_HOME: isolatedHome },
-          })
-          if (prevEngine && prevEngine !== live.engine && !this.engineInUse(prevEngine)) {
-            await prevEngine.close?.().catch(() => {})
-          }
-        }
-      }
-      live.checkedProjectBinding = true
-    }
+    if (live.route === 'local-codex-cli' && this.deps.rt?.isBotSession) await this.prepareCodexProject(live, cwd)
     live.codexProject?.verify()
     if (live.route === 'local-cursor-cli' && this.deps.rt?.isBotSession) {
       live.cursorProject ??= bindConversationScope(this.deps.rt, live, cwd, 'cursor')
@@ -4573,7 +4507,7 @@ export function toLlmError(error, live) {
   const upstream = [error?.data?.error, error?.data].filter(value => value !== null && typeof value === 'object' && !Array.isArray(value))
   const baseText = [...new Set([errorText(error), ...upstream.flatMap(value => [value.message, value.detail]).filter(nonEmptyString)])].join('\n')
   let text = baseText
-  if (error?.data !== undefined && upstream.length === 0) {
+  if (error?.data != null && upstream.length === 0) {
     try { text += `; data=${JSON.stringify(error.data)}` } catch {}
   }
   const upstreamCode = upstream.map(value => value?.code).find(nonEmptyString)
@@ -4585,11 +4519,11 @@ export function toLlmError(error, live) {
           : undefined
   const repairedUpstream = upstreamCode !== undefined ? repairCode(upstreamCode) : undefined
   const genericShellUpstream = upstreamCode !== undefined && /^(?:ACP_UPSTREAM_ERROR|INTERNAL_ERROR|RUNTIME_ERROR|UNKNOWN|ERR_UNKNOWN)$/i.test(upstreamCode)
-  const code = error?.code === 'NO_ADAPTER' ? 'LOCAL_AGENT_MISSING'
+  const code = contentReviewCode(error) ?? (error?.code === 'NO_ADAPTER' ? 'LOCAL_AGENT_MISSING'
     : repairedUpstream !== undefined ? repairedUpstream
       : (genericShellUpstream && inferredFromText !== undefined) ? inferredFromText
         : upstreamCode !== undefined ? upstreamCode
-          : repairCode(error?.code) ?? inferredFromText ?? (nonEmptyString(error?.code) ? error.code : 'LOCAL_AGENT_ERROR')
+          : repairCode(error?.code) ?? inferredFromText ?? (nonEmptyString(error?.code) ? error.code : 'LOCAL_AGENT_ERROR'))
   const signIn = signInFor(live?.spec, live?.engine?.bin) ?? live?.spec?.signIn
   const hint = code === 'LOCAL_AGENT_SIGNIN' && signIn ? ` Sign in with: ${signIn}.` : ''
   const rpcCode = Number.isInteger(error?.code) && !text.includes(`(JSON-RPC ${error.code})`) ? ` (JSON-RPC ${error.code})` : ''

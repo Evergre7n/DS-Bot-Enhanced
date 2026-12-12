@@ -2,7 +2,8 @@
 // one and takes its name only once it is whole, so a copy that stopped or failed leaves nothing
 // that looks like data. The old folder stays as it was.
 import { basename, dirname, join, resolve } from 'node:path'
-import { copyTree, disk, real, within } from './copy-tree.mjs'
+import { disk, overlaps, real, within } from './canonical-path.mjs'
+import { copyTree } from './copy-tree.mjs'
 
 export { copyReason } from './copy-tree.mjs'
 
@@ -33,9 +34,9 @@ export function moveProblem(places) {
   const workspace = places.workspace === undefined ? undefined : real(places.workspace)
   const program = places.program === undefined ? undefined : real(places.program)
   if (dirname(to) === to) return 'drive'
-  if (within(to, from) || within(from, to)) return 'nested'
-  if (workspace !== undefined && (within(to, workspace) || within(workspace, to))) return 'workspace'
-  if (within(to, dshHome) || within(dshHome, to)) return 'dsh'
+  if (overlaps(to, from)) return 'nested'
+  if (workspace !== undefined && overlaps(to, workspace)) return 'workspace'
+  if (overlaps(to, dshHome)) return 'dsh'
   if (program !== undefined && within(to, program)) return 'program'
   if (existsSync(to) && (!statSync(to).isDirectory() || readdirSync(to).length > 0)) return 'notEmpty'
   return undefined

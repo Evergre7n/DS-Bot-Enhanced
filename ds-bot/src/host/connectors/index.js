@@ -663,7 +663,7 @@ export function install(rt) {
     return Array.isArray(allow) && !allow.includes(botId)
   }
 
-  async function publishDsBotIssue(_botId, _draft) {
+  async function publishDsBotIssue() {
     // Hard-disabled by local privacy gate: never transmit DS Bot diagnostics or issue drafts to public GitHub.
     return undefined
   }

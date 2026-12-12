@@ -1,7 +1,6 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createElement as h, Fragment, useCallback, useMemo, useState } from 'react'
-import * as dshUi from '@deepseek-ai/dsh-client-ui-primitives'
-import { MarkdownText } from './dsh-primitives.js'
+import * as ui from './dsh-primitives.js'
 import { normalizeFileLinks } from './text.js'
 
 export const IMAGE_FILE_EXT = /\.(?:png|jpe?g|webp|gif|svg|bmp|avif|ico)$/i
@@ -85,15 +84,15 @@ export function BotMarkdown({ text, streaming, labels, variant, fileMentions, ac
     },
   }), [actions, labels, sessionId])
 
-  const content = h(MarkdownText, { text: normalized, streaming, labels, variant, fileMentions })
-  const wrapped = dshUi.MarkdownDelegateProvider
-    ? h(dshUi.MarkdownDelegateProvider, { openFile, openExternalLink, fileImages, getTriggerProps }, content)
+  const content = h(ui.MarkdownText, { text: normalized, streaming, labels, variant, fileMentions })
+  const wrapped = ui.MarkdownDelegateProvider
+    ? h(ui.MarkdownDelegateProvider, { openFile, openExternalLink, fileImages, getTriggerProps }, content)
     : content
 
-  if (!lightbox || !dshUi.ImageLightbox) return wrapped
+  if (!lightbox || !ui.ImageLightbox) return wrapped
   return h(Fragment, null,
     wrapped,
-    h(dshUi.ImageLightbox, {
+    h(ui.ImageLightbox, {
       src: lightbox.src,
       alt: lightbox.alt,
       labels: {

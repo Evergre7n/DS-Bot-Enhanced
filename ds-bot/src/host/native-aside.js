@@ -1,6 +1,6 @@
 // Private host contract for a side panel's independent native generation.
 // A side receipt is proved by its own files, never by a main-session journal seq.
-import { mkdir, readFile, writeFile, unlink, readdir, open } from 'node:fs/promises'
+import { mkdir, readFile, unlink, readdir, open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { replaceFile } from './files.js'

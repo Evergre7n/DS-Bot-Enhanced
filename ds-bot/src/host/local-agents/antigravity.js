@@ -24,6 +24,8 @@ const hydrogenSelectionError = () => Object.assign(
   new Error('Antigravity did not confirm the advertised Gemini 4 Hydrogen Extra variant. No model prompt was sent.'),
   { code: 'LOCAL_AGENT_MODEL' },
 )
+import { contentReviewCode } from '../../shared/content-review.js'
+
 // DS Bot's loopback MCP server, which carries the Bot's team tools.
 const MCP_SERVER = 'dsbot'
 const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|authentication/i
@@ -38,7 +40,7 @@ let lastAntigravityMcpPruneAt = 0
 
 // 判断 Antigravity CLI 零进展阶段的网络抖动是否可安全退避重试（严格排除鉴权、429/额度与 -32602 会话失效）
 export function isRetriableAntigravityNetworkError(error) {
-  if (!error || error?.code === -32602) return false
+  if (!error || error?.code === -32602 || contentReviewCode(error)) return false
   const parts = [
     error?.code !== undefined ? String(error.code) : undefined,
     error?.message,
@@ -983,6 +985,7 @@ export class AntigravityEngine {
         try {
           return await sendNativePrompt()
         } catch (error) {
+          if (contentReviewCode(error)) throw error
           const noActivityYet = !visibleText && audit.hostCalls === 0 && audit.calls.size === 0 && audit.nativeCalls.size === 0 && !signal?.aborted
           if (noActivityYet && !sessionReloaded && error?.code === -32602 && /session not found/i.test(String(error?.message ?? error))) {
             sessionReloaded = true

@@ -10,6 +10,7 @@ import { ownChatSessions } from './threads.js'
 import { cursorSelection } from './local-agents/acp.js'
 import { engineOf as localAgentEngine } from './local-agents/engines.js'
 import { isValidContextWindow, parseContextWindow } from '../shared/context-window.js'
+import { contentReviewCode } from '../shared/content-review.js'
 
 const CATALOG_TTL_MS = 60_000
 const ROUTE_WAIT_MS = 30_000
@@ -114,7 +115,7 @@ export async function assembleLlmStream(ctx, options, { signal, backoff, random 
     if (thrown !== undefined) {
       const code = thrown?.failure?.code ?? thrown?.code
       const failure = thrown?.failure ?? { code, message: thrown?.message || String(thrown), status: thrown?.status }
-      if (fused?.aborted || (!TRANSIENT_LLM_CODES.has(code) && !isTransientUpstreamTimeout(failure))) throw thrown
+      if (fused?.aborted || contentReviewCode(failure) || (!TRANSIENT_LLM_CODES.has(code) && !isTransientUpstreamTimeout(failure))) throw thrown
       const policy = retryPolicyOf(ctx, options.provider)
       const effectiveCode = TRANSIENT_LLM_CODES.has(code) ? code : 'TIMEOUT'
       if (!canRetryPolicy(policy, effectiveCode, retry)) throw thrown
@@ -127,7 +128,7 @@ export async function assembleLlmStream(ctx, options, { signal, backoff, random 
     if (finish.kind !== 'error' || fused?.aborted) return assembler
     const failure = finish.failure
     const code = failure?.code
-    if (!TRANSIENT_LLM_CODES.has(code) && !isTransientUpstreamTimeout(failure)) return assembler
+    if (contentReviewCode(failure) || (!TRANSIENT_LLM_CODES.has(code) && !isTransientUpstreamTimeout(failure))) return assembler
     const policy = retryPolicyOf(ctx, options.provider)
     const effectiveCode = TRANSIENT_LLM_CODES.has(code) ? code : 'TIMEOUT'
     if (!canRetryPolicy(policy, effectiveCode, retry)) return assembler
@@ -237,8 +238,9 @@ export function install(rt) {
   const routeCooldownUntil = new Map()
 
   ctx.on?.('agent/request-error', async (payload, next) => {
-    const decided = await next()
     const { agent, turn, step, signal, failure } = payload
+    if (contentReviewCode(failure)) return { kind: 'stop' }
+    const decided = await next()
     if (signal?.aborted || !rt.isBotSession(agent.id)) return decided
 
     if (isTransient429Failure(failure)) {

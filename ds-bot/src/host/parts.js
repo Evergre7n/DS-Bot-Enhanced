@@ -29,6 +29,7 @@ import { engineOf as localAgentEngineOf, isLocalAgentRoute } from './local-agent
 import { HANDOFF_ACK, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, REPLY_KIND, SOURCE_KIND, outputTokenBudget } from './constants.js'
 import { assembleLlmStream } from './models.js'
 import { compressedRelayPreview, parseReplies, relayRange, stackReplies } from '../shared/group-replies.js'
+import { contentReviewCode } from '../shared/content-review.js'
 import { CHECKPOINT_PROMPT, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, linesFor, parseDecision, stewardRequest } from './steward.js'
 import { RESUME_DELAY_MS } from './resume.js'
 import { clip, createClock, escapeRegExp, estimateTokens, reminderPrompts, splitRef, textOf } from './text.js'
@@ -632,7 +633,6 @@ export function install(rt) {
   // Generic request and credential errors say nothing about the conversation.
   const STUCK_CODES = ['IMAGE_OFFLOAD_REQUIRED']
   const ORIGINAL_COMPACT = Symbol.for('ds-bot/compaction')
-  const STEWARD_MAX_TOKENS = 4_096
   const STEWARD_TIMEOUT_MS = 240_000
   const STEWARD_LINES = 40
   const FOLDER_RETRY_MS = 300_000
@@ -1870,11 +1870,7 @@ export function install(rt) {
     if (withoutText || premature) cutOffs.set(sessionId, (cutOffs.get(sessionId) ?? 0) + 1)
     else cutOffs.delete(sessionId)
   }
-  // Parts that could not follow the Bot's run mode, and the time before which they do
-  // not try again: without it every step would move on again. Until then their input
-  // waits, and engineWakes wakes them for the next try.
   const engineRetry = new Map()
-  const engineWakes = new Map()
 
   const placeOf = (sessionId) => {
     const botId = rt.chatOwners?.get(sessionId)
@@ -2415,29 +2411,6 @@ export function install(rt) {
   }
   const engineMoved = (agent, place, selection) => Date.now() >= (engineRetry.get(agent.id) ?? 0) && offEngine(agent, place, selection)
 
-  // A part that could not follow its Bot's run mode takes no step on the other side:
-  // its input goes back into its inbox and waits for the next try.
-  function holdStep(agent, payload) {
-    restore(agent, payload.messages)
-    rt.warn('ds-bot: %s waits for a part on what it runs on now; its input is kept', rt.botOf(placeOf(agent.id)?.botId)?.name ?? agent.id)
-    if (!readOnly() && !engineWakes.has(agent.id)) {
-      const place = placeOf(agent.id)
-      const timer = setTimeout(() => {
-        engineWakes.delete(agent.id)
-        // A part that moved on meanwhile handed its input on with the rest.
-        if (place === undefined || currentOf(place) !== agent.id) return
-        try { wake(agent) } catch (error) { rt.warn('ds-bot: part %s could not be woken for its kept input: %s', agent.id, error) }
-      }, Math.max(0, (engineRetry.get(agent.id) ?? 0) - Date.now()))
-      timer.unref?.()
-      engineWakes.set(agent.id, timer)
-    }
-    return takeOverStep(agent, payload)
-  }
-  ctx.effect(() => () => {
-    for (const timer of engineWakes.values()) clearTimeout(timer)
-    engineWakes.clear()
-  }, 'ds-bot: wake parts that wait for their run mode')
-
   async function moveOn(agent, job, signal) {
     if (rt.isLegacyGroupContext?.(agent.id)) return
     job.started = true
@@ -2701,12 +2674,17 @@ export function install(rt) {
     if (route !== undefined && rt.isLocalAgentAvailable?.(route) === false) {
       throw new LlmError(`Local agent ${route} is unavailable: its route is owned by another adapter`, 'LOCAL_AGENT_MISSING')
     }
-    if (rt.isLegacyGroupContext?.(agent.id)) {
-      rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'GROUP_CONTEXT_REVIEW', sessionId: agent.id,
-        text: 'An earlier group context was held for review before sending it to a model.' })
-      return { kind: 'reject' }
-    }
     const past = rt.pastOwners?.get(agent.id)
+    // 群任务有独立的分段链。旧段只转交新输入，群成员的旧上下文仍需复核。
+    if (rt.isLegacyGroupContext?.(agent.id)) {
+      const bot = past && rt.botOf(past.botId)
+      const thread = threadOfPart(bot, agent.id)
+      if (thread?.thread !== 'task' || bot.tasks[thread.index].roomId !== past.roomId || rt.isBotSession(agent.id)) {
+        rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'GROUP_CONTEXT_REVIEW', sessionId: agent.id,
+          text: 'An earlier group context was held for review before sending it to a model.' })
+        return { kind: 'reject' }
+      }
+    }
     if (past !== undefined && !rt.isBotSession(agent.id)) {
       const target = threadTargetOf(agent.id, past)
       if (target !== undefined && target !== agent.id) {
@@ -2895,7 +2873,7 @@ export function install(rt) {
 
   ctx.on('agent/request-error', async (payload, next) => {
     const failure = payload.failure
-    if (!STUCK_CODES.includes(failure?.code)) return next()
+    if (contentReviewCode(failure) || !STUCK_CODES.includes(failure?.code)) return next()
     const decided = await next()
     if (decided !== undefined || payload.signal?.aborted) return decided
     await rt.load()
@@ -2924,7 +2902,7 @@ export function install(rt) {
   }
 
   ctx.on('agent/request-error', async (payload, next) => {
-    if (payload.signal?.aborted || (payload.failure?.code !== OVERFLOW && payload.failure?.code !== 'INVALID_REQUEST')) return next()
+    if (payload.signal?.aborted || contentReviewCode(payload.failure) || (payload.failure?.code !== OVERFLOW && payload.failure?.code !== 'INVALID_REQUEST')) return next()
     await rt.load()
     const { agent } = payload
     if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly() || !await overflowed(agent, payload.failure) || !await canMakeRoom(agent)) return next()
@@ -4237,52 +4215,6 @@ export function install(rt) {
   const coldV4IndexCache = new Map()
   const COLD_V4_INDEX_MAX = 30
   const COLD_V4_DECODED_FRAMES_MAX = 160
-
-  function scanCompleteZstdFrames(buffer) {
-    const starts = []
-    const ends = []
-    let offset = 0
-    while (offset < buffer.length) {
-      const start = offset
-      if (buffer.length - offset < 4) break
-      if (buffer.readUInt32LE(offset) !== ZSTD_FRAME_MAGIC) throw new Error('invalid zstd magic')
-      offset += 4
-      if (offset === buffer.length) break
-      const descriptor = buffer.readUInt8(offset++)
-      if ((descriptor & 24) !== 0) throw new Error('reserved zstd header bit')
-      const contentSizeFlag = descriptor >>> 6
-      const singleSegment = (descriptor & 32) !== 0
-      const checksum = (descriptor & 4) !== 0
-      const dictionaryFlag = descriptor & 3
-      const dictionaryBytes = dictionaryFlag === 3 ? 4 : dictionaryFlag
-      const contentSizeBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : (1 << contentSizeFlag)
-      const remainingHeaderBytes = (singleSegment ? 0 : 1) + dictionaryBytes + contentSizeBytes
-      if (buffer.length - offset < remainingHeaderBytes) break
-      offset += remainingHeaderBytes
-      let torn = false
-      for (;;) {
-        if (buffer.length - offset < 3) { torn = true; break }
-        const blockHeader = buffer.readUIntLE(offset, 3)
-        offset += 3
-        const lastBlock = (blockHeader & 1) !== 0
-        const blockType = (blockHeader >>> 1) & 3
-        const blockSize = blockHeader >>> 3
-        if (blockType === 3) throw new Error('reserved zstd block type')
-        const payloadBytes = blockType === 1 ? 1 : blockSize
-        if (buffer.length - offset < payloadBytes) { torn = true; break }
-        offset += payloadBytes
-        if (lastBlock) break
-      }
-      if (torn) break
-      if (checksum) {
-        if (buffer.length - offset < 4) break
-        offset += 4
-      }
-      starts.push(start)
-      ends.push(offset)
-    }
-    return { starts: Int32Array.from(starts), ends: Int32Array.from(ends) }
-  }
 
   function resolveV4ZstdPath(sessionId) {
     if (typeof rt.dshHome !== 'string' || rt.dshHome === '' || !/^session-[\w-]+$/.test(sessionId)) return undefined

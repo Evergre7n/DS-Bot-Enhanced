@@ -1,8 +1,7 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import * as dshUi from '@deepseek-ai/dsh-client-ui-primitives'
-import { writeClipboard } from './dsh-primitives.js'
+import * as ui from './dsh-primitives.js'
 import { BotMarkdown, IMAGE_FILE_EXT, buildLocalMediaUrl } from './bot-markdown.js'
 import { inkText } from './inks.js'
 import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, currentPart, isBotOwnChat, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock, patrolSeq, patrolInputs, privatePatrol, userReports, contentSourceAudience, privateSourceContent, quietPeerPass, promoteOwnTurnTexts, HANDOFF_ACK_TEXT } from './text.js'
@@ -27,7 +26,7 @@ import { ReplyGuide } from './reading.js'
 import { noHover, useViewport, viewBottom } from './motion.js'
 import { BtwCardView } from './btw.js'
 import { partIndexOf, withBtwRows } from './btw-model.js'
-import { ViaTag } from './user-message.js'
+import { ViaTag } from './via-tag.js'
 import { layoutOf, stepsExpanded, thinkingShown } from './themes.js'
 
 export { clockLabel }
@@ -82,7 +81,7 @@ function FoldCodeCopy({ code, actions }) {
         await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text })])
       } else {
         const text = typeof code === 'function' ? await code() : code
-        if (!await writeClipboard(text)) throw new Error('Could not copy the code block')
+        if (!await ui.writeClipboard(text)) throw new Error('Could not copy the code block')
       }
       setCopied(true); setTimeout(() => setCopied(false), 1000)
     } catch (error) { actions?.reportError?.(error, 'copy') }
@@ -312,8 +311,8 @@ function BotImage({ attachment, sessionId, actions }) {
       ? h('button', { type: 'button', 'aria-label': `Open original image ${label}`, onClick: () => setOpen(true), style: { display: 'block', padding: 0, border: 0, background: 'transparent', cursor: 'zoom-in', maxWidth: '100%' } },
           h('img', { src, alt: label, onError: () => setFailed(true), style: { display: 'block', maxWidth: '100%', maxHeight: 320, objectFit: 'contain', borderRadius: 12 } }))
       : h('span', { role: 'status' }, failed ? 'Image unavailable' : 'Loading image…'),
-    src && open && dshUi.ImageLightbox
-      ? h(dshUi.ImageLightbox, { src, alt: label, labels: { close: 'Close', zoomIn: 'Zoom in', zoomOut: 'Zoom out', resetZoom: 'Reset zoom', download: 'Download' }, onClose: () => setOpen(false) })
+    src && open && ui.ImageLightbox
+      ? h(ui.ImageLightbox, { src, alt: label, labels: { close: 'Close', zoomIn: 'Zoom in', zoomOut: 'Zoom out', resetZoom: 'Reset zoom', download: 'Download' }, onClose: () => setOpen(false) })
       : null)
 }
 
@@ -474,7 +473,7 @@ function getCoalesceObjId(obj) {
 }
 const turnStepCoalesceCache = new WeakMap()
 
-function getCoalescedTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, actions, turnClosed = false, turnFailed = false }) {
+function getCoalescedTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, turnClosed = false, turnFailed = false }) {
   if (!ownBotChat || !Array.isArray(tools)) return null
   const safeSteps = Array.isArray(steps) ? steps : EMPTY_TURN_STEPS
   const lastStep = safeSteps.at(-1)
@@ -498,7 +497,7 @@ function getCoalescedTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn,
   if (bucket !== undefined && bucket.has(subKey)) {
     return bucket.get(subKey)
   }
-  const computed = coalesceTurnStepItems({ steps: safeSteps, tools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, actions, turnClosed, turnFailed })
+  const computed = coalesceTurnStepItems({ steps: safeSteps, tools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, turnClosed, turnFailed })
   if (bucket === undefined) {
     bucket = new Map()
     turnStepCoalesceCache.set(tools, bucket)
@@ -509,7 +508,7 @@ function getCoalescedTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn,
   return computed
 }
 
-function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, actions, turnClosed = false, turnFailed = false }) {
+function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, turnClosed = false, turnFailed = false }) {
   if (!ownBotChat || !Array.isArray(tools)) return null
   const safeSteps = Array.isArray(steps) ? steps : []
   const hasCliStepActivity = safeSteps.some(step => stepActivity(step).length > 0)
@@ -664,7 +663,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   const roster = useRoster(value => value)
   const data = node.data
   const steps = useTurnSteps(String(data.turn))
-  const rawTurnTools = typeof useTurnTools === 'function' ? useTurnTools(String(data.turn)) : undefined
+  const rawTurnTools = useTurnTools?.(String(data.turn))
   const contexts = useTurnContext(String(data.turn))
   const inputs = patrolInputs(data.turn, useTurnTrigger, contexts, useTurnUser, useTurnSteering)
   const hasAudienceSources = typeof useTurnTrigger === 'function'
@@ -826,7 +825,6 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
     inputs,
     roster,
     sessionId,
-    actions,
     turnClosed,
     turnFailed,
   })
@@ -909,7 +907,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
       ...(liveThink ? { at: typeof liveAnchorTime === 'number' ? liveAnchorTime - (thinking !== undefined ? (ms ?? 0) : 0) : undefined } : { ms }),
     }) : null,
     texts.length ? h(Bubbles, { texts, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ''}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === undefined ? data.time : undefined, textInteractionSource }) : null,
-    mentionLightbox && dshUi.ImageLightbox ? h(dshUi.ImageLightbox, {
+    mentionLightbox && ui.ImageLightbox ? h(ui.ImageLightbox, {
       src: mentionLightbox.src,
       alt: mentionLightbox.alt,
       labels: { dialog: mentionLightbox.alt, close: 'Close', zoomIn: 'Zoom in', zoomOut: 'Zoom out', resetZoom: 'Reset zoom', download: 'Download' },
@@ -1184,7 +1182,7 @@ function BackgroundNoteCard({ note, roster, selfId, sessionId, actions, mentions
   const copy = async (event) => {
     event.stopPropagation()
     try {
-      if (!await writeClipboard(text)) throw new Error('Could not copy background note')
+      if (!await ui.writeClipboard(text)) throw new Error('Could not copy background note')
       setCopied(true)
       setTimeout(() => setCopied(false), 1000)
     } catch (error) {
@@ -2230,7 +2228,7 @@ export function TurnTailCell({ turn: location, sessionId, useTurnClock, useTurnT
   const time = location.end.time
   const endSeq = location.end.seq
   const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)), useTurnUser, useTurnSteering)
-  const humanStop = useRoster ? useRoster(roster => privateUserStopAtEnd(roster, sessionId, location, inputs, actions)) : null
+  const humanStop = useRoster?.(roster => privateUserStopAtEnd(roster, sessionId, location, inputs, actions)) ?? null
   const tools = useTurnTools?.(String(turn)) ?? []
   const approval = tools.some(row => row?.root && callTree(row.root).some(call => toolName(call) === 'approve_agent_action'))
   const [loadedNotice, setNotice] = useState(null)
@@ -2793,10 +2791,9 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
   const heldCards = useHeldCards?.(state => state[sessionId])
   const root = node.data.root
   const turn = node.location?.turn?.turn ?? root.turn
-  // Unconditional hook calls: never gate useTurnSteps / useTurnTools on ownBotChat, or roster loading
-  // flips ownBotChat false -> true and crashes ToolCell with a React hook-order error!
-  const rawTurnSteps = typeof useTurnSteps === 'function' ? useTurnSteps(String(turn)) : []
-  const rawTurnTools = typeof useTurnTools === 'function' ? useTurnTools(String(turn)) : undefined
+  // Keep both subscriptions stable while the roster loads.
+  const rawTurnSteps = useTurnSteps?.(String(turn)) ?? []
+  const rawTurnTools = useTurnTools?.(String(turn))
   const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering)
   const hasAudienceSources = typeof useTurnTrigger === 'function'
   const ownBotChat = isBotOwnChat(roster, sessionId)
@@ -2830,7 +2827,7 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
   const turnFailed = ['error', 'aborted', 'cancelled', 'canceled', 'blocked'].includes(turnEndReason?.kind)
     || steps.some(step => step?.error !== undefined || step?.status === 'error' || step?.status === 'failed')
   const turnClosed = !turnStillOpen
-  const coalescedMap = getCoalescedTurnStepItems({ steps, tools: rawTurnTools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, actions, turnClosed, turnFailed })
+  const coalescedMap = getCoalescedTurnStepItems({ steps, tools: rawTurnTools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, turnClosed, turnFailed })
   const toolFallbackIdx = root?.callId != null || root?.callSeq != null || root?.seq != null
     ? 0
     : (Array.isArray(rawTurnTools)

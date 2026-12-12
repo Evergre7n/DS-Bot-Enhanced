@@ -1,0 +1,115 @@
+import json
+from io import BytesIO
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+
+from assemble import SHELL, SHELL_COMMON, SHELL_VARIANTS, shell_overlays
+from installer import verify_stage
+from release_inputs import (ARCHIVE, BASE_HASH, BASE_VERSION, PRODUCT, STAMP, fingerprint_payload,
+                            payload_files, read_source, sha)
+
+
+def listing_for(*names):
+    return '\r\n\r\n'.join('Path = ' + name + '\r\nAttributes = A' for name in names).encode()
+
+
+class SourceTest(unittest.TestCase):
+    def test_archive_uses_one_immutable_revision(self):
+        revision = 'a' * 40
+        path = 'app/package.json'
+        contents = b'{"version":"18.44.0"}'
+        archive = BytesIO()
+        with tarfile.open(fileobj=archive, mode='w') as tar:
+            file = tarfile.TarInfo(path)
+            file.size = len(contents)
+            tar.addfile(file, BytesIO(contents))
+        results = iter([(revision + '\n').encode(), archive.getvalue()])
+        calls = []
+
+        def git(args, cwd):
+            calls.append(args)
+            return next(results)
+
+        self.assertEqual(read_source(Path('.'), [path], run_command=git), (revision, {path: contents}))
+        self.assertEqual(calls[1], ['git', 'archive', '--format=tar', revision, '--', path])
+
+
+class ShellOverlayTest(unittest.TestCase):
+    def setUp(self):
+        self.source = {SHELL + name: b'export {}\r\n' for name in SHELL_VARIANTS}
+        self.source.update({f'app/src/{name}': b'export {}\r\n' for name in SHELL_COMMON})
+        self.source['app/src/main.mjs'] = b'this is the development entry point'
+        self.source['app/src/unused.mjs'] = b'export {}'
+        self.base = {
+            'src/updates.mjs': b'const owner = "Fei2411/DS-Bot"',
+            'src/inherited.mjs': b'export { fresh } from "./new/helper.mjs"',
+        }
+        self.source[SHELL + 'main.mjs'] = b'import {\n  fresh,\n} from "./inherited.mjs"\n'
+
+    def test_package_new_reachable_module_without_replacing_inherited_sources(self):
+        self.source['app/src/new/helper.mjs'] = b'export const fresh = true\r\n'
+        self.source['app/src/inherited.mjs'] = b'this is the development module'
+        changes = shell_overlays(self.source, self.base, self.base.__getitem__)
+        self.assertEqual(changes['src/main.mjs'], self.source[SHELL + 'main.mjs'])
+        self.assertEqual(changes['src/new/helper.mjs'], b'export const fresh = true\n')
+        self.assertIn('src/move-data.mjs', changes)
+        self.assertNotIn('src/inherited.mjs', changes)
+        self.assertNotIn('src/unused.mjs', changes)
+
+    def test_missing_transitive_module_fails(self):
+        with self.assertRaisesRegex(ValueError, 'src/inherited.mjs -> src/new/helper.mjs'):
+            shell_overlays(self.source, self.base, self.base.__getitem__)
+
+
+class StageTest(unittest.TestCase):
+    def setUp(self):
+        stage_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(stage_dir.cleanup)
+        self.stage = Path(stage_dir.name).resolve() / 'payload'
+        self.stage.mkdir()
+        self.listing = listing_for('DS Bot.exe', 'resources\\app.asar', 'resources\\app-update.yml')
+        self.sidecar = self.stage.with_suffix('.files')
+        self.sidecar.write_bytes(self.listing)
+        self.items = payload_files(self.listing, minimum=1)
+        for item in self.items:
+            file = self.stage / item
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b'pinned payload')
+        self.version = '18.44.0'
+        self.revision = 'a' * 40
+        fingerprint, _ = fingerprint_payload(self.stage, self.items)
+        self.stamp = self.stage / STAMP
+        self.stamp.write_text(json.dumps(dict(
+            product=PRODUCT, version=self.version, base=BASE_VERSION, installerSHA256=BASE_HASH,
+            sourceRevision=self.revision, listingSHA256=sha(self.listing), payloadSHA256=fingerprint,
+        )), encoding='utf-8')
+
+    def test_verifies_unchanged_stage_and_returns_actual_size(self):
+        items, size, stamp_hash = verify_stage(self.stage, self.version, self.revision, minimum=1)
+        self.assertEqual(items, sorted([*self.items, STAMP]))
+        self.assertEqual(size, sum((self.stage / item).stat().st_size for item in items))
+        self.assertEqual(stamp_hash, sha(self.stamp.read_bytes()))
+
+    def test_rejects_same_version_from_different_revision(self):
+        with self.assertRaisesRegex(ValueError, 'different release inputs'):
+            verify_stage(self.stage, self.version, 'b' * 40, minimum=1)
+
+    def test_rejects_changed_listing(self):
+        self.sidecar.write_bytes(self.listing + b'\n')
+        with self.assertRaisesRegex(ValueError, 'manifest changed'):
+            verify_stage(self.stage, self.version, self.revision, minimum=1)
+
+    def test_rejects_changed_payload_at_same_size(self):
+        (self.stage / ARCHIVE).write_bytes(b'forged payload')
+        with self.assertRaisesRegex(ValueError, 'runtime changed'):
+            verify_stage(self.stage, self.version, self.revision, minimum=1)
+
+    def test_rejects_duplicate_windows_payload_names(self):
+        with self.assertRaisesRegex(ValueError, 'Duplicate Windows payload name'):
+            payload_files(listing_for('DS Bot.exe', 'resources\\app.asar', 'RESOURCES/APP.ASAR'), minimum=1)
+
+
+if __name__ == '__main__':
+    unittest.main()
