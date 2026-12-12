@@ -145,6 +145,17 @@ function projectStopRefusal(text) {
     text.startsWith('宪法输出尚未得到后续模型行为确认')
   )
 }
+// 仅从已匹配注册信息的事件提取固定诊断，禁止透传命令、正文、路径及原始输出。
+function hookDiagnostic(run) {
+  const status = ['failed', 'blocked', 'stopped', 'completed'].includes(run.status) ? run.status : 'unknown'
+  for (const entry of Array.isArray(run.entries) ? run.entries : []) {
+    if (typeof entry?.text !== 'string') continue
+    const tag = /^宪法门闩校验失败，保持关闭 \[(SCOPE_(?:CONFIG|HTTP_(?:4XX|5XX|OTHER)|DECISION|(?:CONNECT|REQUEST|HEADERS|BODY)_(?:TIMEOUT|FAILURE))|STATE_(?:LOCK|INVALID)|MODEL_IDENTITY|READING_(?:SET|FRAME)|(?:LOCAL_)?VALIDATION)\]。$/u.exec(entry.text)
+    if (tag) return ' [hook=' + status + ' gate=' + tag[1] + ']'
+  }
+  return ' [hook=' + status + ']'
+}
+
 function isScanGuardPreToolRedirect(entries) {
   return Array.isArray(entries) && entries.some(entry => typeof entry?.text === 'string' && (
     entry.text.includes('RESEARCHHUB_MEMORY_INDEX_REQUIRED') ||
@@ -181,7 +192,7 @@ function projectToolRefusal(thread) {
   const message = unresolvedRecovery
     ? 'The registered Codex project gate refused a tool in this request. Other native tools completed, but no verified link proves that the rejected operation ran. This request remains unconfirmed. Original native replies and tool receipts were retained; no request was replayed.'
     : 'The registered Codex project gate refused a tool in this request. No successful execution of that rejected operation was verified. Original native replies and any earlier tool receipts were retained; no request was replayed.'
-  return Object.assign(new Error(message), {
+  return Object.assign(new Error(message + (refused.at(-1).diagnostic ?? '')), {
     code: unresolvedRecovery ? 'LOCAL_AGENT_PROJECT_TOOL_RECOVERY_UNVERIFIED' : 'LOCAL_AGENT_PROJECT_TOOL_DENIED',
     data: {
       nativeThreadId: thread.threadId,
@@ -429,6 +440,7 @@ export class CodexEngine {
             && run.sourcePath === prompt.sourcePath && run.displayOrder === prompt.displayOrder) {
           if (['stopped', 'blocked', 'failed'].includes(run.status)) {
             thread.failedPrompt = true
+            thread.promptDiagnostic = hookDiagnostic(run)
             thread.finalItem = undefined
           }
           break
@@ -444,6 +456,7 @@ export class CodexEngine {
                 thread.projectToolRefusals.push({
                   id: run.id,
                   order: nativeOrder,
+                  diagnostic: hookDiagnostic(run),
                   recoverableChecklist: isChecklistDeliveryPreToolBlock(preEntries),
                 })
               }
@@ -458,6 +471,7 @@ export class CodexEngine {
         if (!handler || run.sourcePath !== handler.sourcePath || run.displayOrder !== handler.displayOrder) break
         const entries = run.entries ?? []
         if (run.status === 'failed' || entries.some(entry => projectStopRefusal(entry.text))) {
+          thread.stopDiagnostic = hookDiagnostic(run)
           if (!thread.failedStop) {
             thread.failedStop = true
             thread.finalItem = undefined
@@ -561,11 +575,11 @@ export class CodexEngine {
           }
         }
         if (thread.failedPrompt) {
-          thread.push({ type: 'error', turnId: completedId, error: Object.assign(new Error('The registered native Codex UserPromptSubmit hook stopped this request. Inspect the native hook record; no final reply was published and no original was replayed.'), { code: 'LOCAL_AGENT_PROMPT_HOOK_REJECTED' }) })
+          thread.push({ type: 'error', turnId: completedId, error: Object.assign(new Error('The registered native Codex UserPromptSubmit hook stopped this request. No final reply was published or replayed.' + (thread.promptDiagnostic ?? '')), { code: 'LOCAL_AGENT_PROMPT_HOOK_REJECTED' }) })
           break
         }
         if (thread.failedStop || (thread.turnStatus === 'completed' && thread.awaitingRevisedFinal && !thread.finalItem)) {
-          thread.push({ type: 'error', turnId: completedId, error: Object.assign(new Error('A native Codex Stop hook rejected this turn. Drafts were retained in the native session; no final reply was published.'), { code: 'LOCAL_AGENT_STOP_HOOK_REJECTED' }) })
+          thread.push({ type: 'error', turnId: completedId, error: Object.assign(new Error('A native Codex Stop hook rejected this turn. The native session retained the draft.' + (thread.stopDiagnostic ?? '')), { code: 'LOCAL_AGENT_STOP_HOOK_REJECTED' }) })
           break
         }
         if (thread.turnStatus === 'completed') {
@@ -820,6 +834,7 @@ export class CodexEngine {
     thread.stopPrompts = undefined
     thread.failedStop = false
     thread.failedPrompt = false
+    thread.promptDiagnostic = thread.stopDiagnostic = undefined
     thread.projectToolRefusals = []
     thread.windowsCommandInitFailure = undefined
     thread.projectToolReceipts = new Map()
