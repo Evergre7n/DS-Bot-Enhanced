@@ -39,6 +39,8 @@ import { mainBotPreemptEnabled } from './main-priority.js'
 import { cancelRoomAgent } from './room-stop.js'
 import { parseBook } from './ledger.js'
 
+// 只有显式停止群回合才能连带取消它发起的成员工作。
+const ROOM_ROUND_STOPPED = Symbol('room round explicitly stopped')
 const ROOM_LOG_MAX = 60
 const ROOM_FIRST_LOOK = 12
 const ROOM_DELTA_MAX = 24
@@ -1767,7 +1769,7 @@ export function install(rt) {
   const stoppedFinishing = new Set()
   rt.stopRoomRound = (roomId) => {
     const round = runningRound(roomId)
-    round?.abort.abort()
+    round?.abort.abort(ROOM_ROUND_STOPPED)
     if (finalizing.has(roomId)) stoppedFinishing.add(roomId)
     return round !== undefined || finalizing.has(roomId)
   }
@@ -2005,13 +2007,13 @@ export function install(rt) {
       rt.ledger.append(bookOf(room.id), { event: 'round', from: round.from, to: round.to, passed: round.passed, failed: round.failed, ...(signal.aborted ? { stopped: true } : {}), time: Date.now() })
     }
     try {
-      if (signal.aborted) {
+      if (signal.reason === ROOM_ROUND_STOPPED) {
         for (const turn of round.started) {
           const sessionId = turn.unified ? rt.chatOf(turn.botId) : room.sessions?.[turn.botId]
           void rt.stopRoomTurn?.(sessionId ?? turn.sessionId, turn.exchangeId)
             ?.catch(error => rt.warn('ds-bot: stopping a turn of the round in %s failed: %s', room.name, error))
         }
-      } else if (rt.goalDrive !== undefined) {
+      } else if (!signal.aborted && rt.goalDrive !== undefined) {
         // A round that ends with an active goal and nothing running may wake the admin.
         try {
           await rt.goalDrive(room, round)

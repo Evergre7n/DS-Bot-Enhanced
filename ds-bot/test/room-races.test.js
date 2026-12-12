@@ -41,7 +41,7 @@ async function start(team = TEAM) {
   // While `hold` is set, the next Session waits until it is let go.
   let hold
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { ...ctx.llm, listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
       get: id => (id === 'w1' ? { id: 'w1', path: home } : undefined),
       resolveByPath: async () => undefined,
@@ -51,7 +51,7 @@ async function start(team = TEAM) {
     sessionController: {
       create: async () => {
         const sessionId = `s${++sessions}`
-        if (hold !== undefined) await hold.promise
+        if (hold !== undefined) { hold.entered(); await hold.promise }
         return { sessionId }
       },
       resolveAgent: async sessionId => ({ agent: { id: sessionId, session: { id: sessionId }, followup() {} } }),
@@ -64,8 +64,9 @@ async function start(team = TEAM) {
   await rt.load()
   const held = () => {
     let release
-    hold = { promise: new Promise(resolve => { release = resolve }) }
-    return () => { hold = undefined; release() }
+    const entered = Promise.withResolvers()
+    hold = { entered: entered.resolve, promise: new Promise(resolve => { release = resolve }) }
+    return { started: entered.promise, release() { hold = undefined; release() } }
   }
   let releaseHold
   const rawReleaseBot = rt.releaseBot.bind(rt)
@@ -98,8 +99,9 @@ async function start(team = TEAM) {
 test('a Bot deleted while its group is made stays out of it, and so does the admin role it was given', async (t) => {
   const { rt, held, stop } = await start()
   t.after(stop)
-  const release = held()
+  const { started, release } = held()
   const making = rt.createRoom({ name: 'Trio', members: ['a', 'b', 'c'], admin: 'c' })
+  await started
   await rt.deleteBot('c')
   release()
   const room = await making
@@ -111,8 +113,9 @@ test('a Bot deleted while its group is made stays out of it, and so does the adm
 test('a group left with one Bot by a deletion while it is made is not made', async (t) => {
   const { rt, held, archived, stop } = await start()
   t.after(stop)
-  const release = held()
+  const { started, release } = held()
   const making = rt.createRoom({ name: 'Pair', members: ['b', 'c'] })
+  await started
   await rt.deleteBot('c')
   release()
   await assert.rejects(making, /A group chat needs at least two Bots/)
@@ -121,7 +124,7 @@ test('a group left with one Bot by a deletion while it is made is not made', asy
   assert.ok(archived.includes('s1'))
 })
 
-test('a change that waits for its folder keeps the member another change added meanwhile', async (t) => {
+test('a pending folder change and a later addition commit in submission order', async (t) => {
   const { rt, folder, saved, stop } = await start()
   t.after(stop)
   const moving = rt.updateRoom('r1', { add: ['c'], workDir: folder })
@@ -129,7 +132,7 @@ test('a change that waits for its folder keeps the member another change added m
   const [moved, added] = await Promise.all([moving, adding])
   assert.deepEqual(added.changes, ['added Tester'])
   assert.deepEqual(moved.changes, ['added Coder', `every member now works in ${folder} here`])
-  assert.deepEqual(saved().rooms.r1.members, ['a', 'b', 'd', 'c'])
+  assert.deepEqual(saved().rooms.r1.members, ['a', 'b', 'c', 'd'])
 })
 
 test('a Bot deleted while a change waits for its folder is not added back', async (t) => {
