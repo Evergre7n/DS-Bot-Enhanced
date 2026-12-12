@@ -2454,6 +2454,9 @@ export class LocalAgentAdapter extends LlmAdapter {
           ...observe,
           ...(miniMaxQuestion ? { miniMaxQuestion } : {}),
           ...(turnId === undefined ? {} : { turnId }),
+          ...(live.spec.kind === 'acp' ? {
+            acpHostBusy: () => live.pending.size > 0,
+          } : {}),
           ...(live.route === 'local-opencode' ? {
             terminalOwner: {
               version: 1,

@@ -732,9 +732,10 @@ export class AcpEngine {
     }
     const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
     if (session === undefined || session.zcodeManualCompaction) return
-    session.lastAcpActivityAt = Date.now()
     if (session.promptTurn?.cancelled) return
+    const watch = session.acpPromptWatch?.peer === peer ? session.acpPromptWatch : undefined
     if (method === '_cognition.ai/compaction') {
+      watch?.change('compaction', compactionStatus(params?.status))
       session.push({ type: 'compaction', status: compactionStatus(params?.status) })
       return
     }
@@ -756,6 +757,7 @@ export class AcpEngine {
     if (session.cursorOpeningActive && !['usage_update', 'tool_call', 'tool_call_update'].includes(update.sessionUpdate)) return
     switch (update.sessionUpdate) {
       case 'agent_message_chunk':
+        if (watch && textOf(update.content).trim()) watch.progress()
         if (this.route === 'local-opencode' && session.openCodeAnswerChunks) session.openCodeAnswerChunks.push(textOf(update.content))
         else if (session.cursorAnswerChunks) session.cursorAnswerChunks.push(textOf(update.content))
         else if (this.ownsMiniMaxFormTransport() && session.miniMaxPrompt) {
@@ -790,6 +792,7 @@ export class AcpEngine {
         }
         break
       case 'agent_thought_chunk':
+        if (watch && textOf(update.content).trim()) watch.progress()
         session.push({ type: 'thought', text: textOf(update.content) })
         break
       case 'tool_call':
@@ -798,6 +801,15 @@ export class AcpEngine {
         const known = id === undefined ? undefined : session.toolCalls.get(id)
         const call = mergeCall(known, update)
         if (id !== undefined) session.toolCalls.set(id, call)
+        // 历史工具记录用于展示，当前请求仅使用其实际观测到的工具状态。
+        if (watch && typeof id === 'string' && id) {
+          const prior = watch.toolStates.get(id)
+          const status = update.status ?? (update.sessionUpdate === 'tool_call' && prior === undefined ? 'pending' : undefined)
+          if (status && prior !== status && !['completed', 'failed', 'cancelled'].includes(prior)) {
+            watch.toolStates.set(id, status)
+            watch.progress()
+          }
+        }
         if (this.route === 'local-opencode' && ['completed', 'failed'].includes(call.status)) {
           for (const pending of session.nativePermissions?.values() ?? []) if (pending.callId === id) pending.cancel()
         }
@@ -830,10 +842,13 @@ export class AcpEngine {
         break
       }
       case 'plan':
+        watch?.change('plan', planText(update.entries))
         session.push({ type: 'thought', text: planText(update.entries) })
         break
       case 'usage_update': {
         if (update._meta?.['cognition.ai/subagent_context'] !== undefined) break
+        const usageChange = typeof update.used === 'number' ? update.used : usageOf(update.used ?? update)
+        watch?.change('usage', usageChange === undefined ? undefined : JSON.stringify(usageChange))
         if (typeof update.used === 'number') session.push({ type: 'context', used: update.used, ...(typeof update.size === 'number' ? { size: update.size } : {}) })
         else {
           const usage = usageOf(update.used ?? update)
@@ -849,6 +864,7 @@ export class AcpEngine {
         break
       }
       case 'compaction_update':
+        watch?.change('compaction', compactionStatus(update.status))
         session.push({ type: 'compaction', status: compactionStatus(update.status) })
         break
       default: break
@@ -1031,7 +1047,7 @@ export class AcpEngine {
     if (method === 'session/request_permission') {
       const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
       if (session === undefined) return Promise.reject({ code: -32603, message: 'unknown session' })
-      session.lastAcpActivityAt = Date.now()
+      const watch = session.acpPromptWatch?.peer === peer ? session.acpPromptWatch : undefined
       const options = (params?.options ?? []).map(option => ({ optionId: option.optionId, name: option.name, kind: option.kind }))
       const call = callOf(session, params?.toolCall)
       const nativeCallId = params?.toolCall?.toolCallId
@@ -1054,11 +1070,14 @@ export class AcpEngine {
       const action = describeCall(call)
       return new Promise((resolve) => {
         const id = `perm-${Math.random().toString(36).slice(2)}`
+        watch?.approvals.add(id)
         const controller = this.route === 'local-opencode' ? new AbortController() : undefined
         let active = true
         const reply = (optionId) => {
           if (!active) return
           active = false
+          watch?.approvals.delete(id)
+          watch?.progress()
           session.nativePermissions?.delete(id)
           session.nativeTerminalReview?.progress()
           if (optionId === null) resolve({ outcome: { outcome: 'cancelled' } })
@@ -1725,7 +1744,55 @@ export class AcpEngine {
     signal?.throwIfAborted()
   }
 
-  async prompt(session, blocks, { signal, effort, turnId, terminalOwner, terminalBusy, miniMaxQuestion } = {}) {
+  async requestPrompt(peer, session, prompt, { signal, isHostBusy } = {}) {
+    const timeoutMs = Number.isFinite(this.acpStreamStallTimeoutMs) ? this.acpStreamStallTimeoutMs : ACP_STREAM_IDLE_STALL_MS
+    const params = { sessionId: session.acpSessionId }
+    if (timeoutMs <= 0) return peer.request('session/prompt', { ...params, prompt }, { signal, timeout: 0 })
+    if (session.acpPromptWatch) {
+      throw Object.assign(new Error('The previous native ACP request is still active.'), { code: 'ACP_SESSION_BUSY' })
+    }
+    const controller = new AbortController()
+    const attemptSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+    let lastProgress = performance.now()
+    const markers = new Map()
+    const watch = {
+      peer,
+      approvals: new Set(),
+      toolStates: new Map(),
+      progress() { lastProgress = performance.now() },
+      change(kind, value) {
+        if (value === undefined || markers.get(kind) === value) return
+        markers.set(kind, value)
+        this.progress()
+      },
+    }
+    session.acpPromptWatch = watch
+    const timer = setInterval(() => {
+      if (attemptSignal.aborted) return
+      const hasActiveTool = [...watch.toolStates.values()].some(status => status === 'pending' || status === 'in_progress')
+      if (hasActiveTool || watch.approvals.size > 0 || isHostBusy?.()) {
+        watch.progress()
+        return
+      }
+      if (performance.now() - lastProgress < timeoutMs) return
+      // 只确认宿主等待超时，原生终态未知，所以不触发输入重放。
+      const error = Object.assign(
+        new Error('No native ACP progress was observed within the idle deadline. Inspect the original turn before submitting it again.'),
+        { code: 'ACP_PROGRESS_TIMEOUT' },
+      )
+      try { peer.notify('session/cancel', params) } catch {}
+      controller.abort(error)
+    }, Math.min(30_000, Math.max(250, Math.floor(timeoutMs / 4))))
+    timer.unref?.()
+    try {
+      return await peer.request('session/prompt', { ...params, prompt }, { signal: attemptSignal, timeout: 0 })
+    } finally {
+      clearInterval(timer)
+      if (session.acpPromptWatch === watch) session.acpPromptWatch = undefined
+    }
+  }
+
+  async prompt(session, blocks, { signal, effort, turnId, terminalOwner, terminalBusy, acpHostBusy, miniMaxQuestion } = {}) {
     if (session.zcodeManualCompaction) {
       throw Object.assign(new Error('The preceding ZCode compaction is not confirmed. Review the original conversation before submitting new work.'), { code: 'NATIVE_COMPACTION_UNCONFIRMED' })
     }
@@ -1733,11 +1800,11 @@ export class AcpEngine {
       const owner = this.openCodeOwnerOf(session)
       owner.openCodeProject?.check()
       if (owner.openCodeMcp?.closed) throw Object.assign(new Error('The owned OpenCode MCP scope has closed; no model prompt was submitted.'), { code: 'LOCAL_AGENT_MCP_SCOPE_CLOSED' })
-      if (owner !== this) return owner.prompt(session, blocks, { signal, effort, turnId, terminalOwner, terminalBusy, miniMaxQuestion })
+      if (owner !== this) return owner.prompt(session, blocks, { signal, effort, turnId, terminalOwner, terminalBusy, acpHostBusy, miniMaxQuestion })
     }
-    if (session.cursorOwner && session.cursorOwner !== this) return session.cursorOwner.prompt(session, blocks, { signal, effort, turnId })
+    if (session.cursorOwner && session.cursorOwner !== this) return session.cursorOwner.prompt(session, blocks, { signal, effort, turnId, acpHostBusy })
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.prompt(session, blocks, { signal, effort, turnId, terminalOwner, terminalBusy, miniMaxQuestion })
+    if (worker !== undefined && worker !== this) return worker.prompt(session, blocks, { signal, effort, turnId, terminalOwner, terminalBusy, acpHostBusy, miniMaxQuestion })
 
     if (this.engine.nativeZcode && session.zcodeCatalogueVerified !== true) {
       throw Object.assign(new Error('ZCode did not retrieve this session’s DS Bot tool catalogue. No model prompt or tool call was sent. The original native session is retained; reconnect it before submitting new work.'), { code: 'LOCAL_AGENT_TOOL_CATALOGUE_UNAVAILABLE' })
@@ -1780,10 +1847,7 @@ export class AcpEngine {
           session.cursorTurnToolCount = 0
           this.cursorPolicy.beginPrompt(session.acpSessionId, turnId)
           try {
-            result = await peer.request('session/prompt', {
-              sessionId: session.acpSessionId,
-              prompt: nextPrompt,
-            }, { timeout: 0 })
+            result = await this.requestPrompt(peer, session, nextPrompt, { isHostBusy: acpHostBusy })
           } catch (error) {
             nativeToolOutcome = this.cursorPolicy.finishPrompt(session.acpSessionId, turnId)
             const unsettledTools = [...(session.toolCalls?.values() ?? [])].some(
@@ -1886,7 +1950,7 @@ export class AcpEngine {
           verify,
         })
         const prompt = blocks.map(block => acpInputOf(block, this.caps.image))
-        const reply = peer.request('session/prompt', { sessionId: session.acpSessionId, prompt }, { signal, timeout: 0 })
+        const reply = this.requestPrompt(peer, session, prompt, { signal, isHostBusy: acpHostBusy })
           .then(result => ({ result }))
         const watcher = new AbortController()
         let settled
@@ -2056,42 +2120,14 @@ export class AcpEngine {
       : undefined
     const runPrompt = async () => {
       let currentPayload = promptPayload
-      const stallTimeoutMs = Number.isFinite(this.acpStreamStallTimeoutMs) ? this.acpStreamStallTimeoutMs : ACP_STREAM_IDLE_STALL_MS
       for (let attempt = 0; ; attempt += 1) {
-        session.lastAcpActivityAt = Date.now()
-        const stallController = new AbortController()
-        const attemptSignal = requestSignal
-          ? AbortSignal.any([requestSignal, stallController.signal])
-          : stallController.signal
-        const stallTimer = stallTimeoutMs > 0
-          ? setInterval(() => {
-              const hasActiveToolOrGate = terminalBusy?.() === true
-                || (session.nativePermissions?.size ?? 0) > 0
-                || Boolean(miniMaxPrompt?.pending)
-                || [...(session.toolCalls?.values() ?? [])].some(
-                  call => !['completed', 'failed', 'cancelled'].includes(call.status),
-                )
-              if (hasActiveToolOrGate) {
-                session.lastAcpActivityAt = Date.now()
-                return
-              }
-              if (Date.now() - (session.lastAcpActivityAt ?? 0) >= stallTimeoutMs) {
-                const stallErr = Object.assign(
-                  new Error(`ACP session/prompt stream stalled with 0 events for ${Math.round(stallTimeoutMs / 1000)}s (ETIMEDOUT)`),
-                  { code: 'ETIMEDOUT' },
-                )
-                void peer.request('session/cancel', { sessionId: session.acpSessionId }, { timeout: CANCEL_ACK_TIMEOUT_MS }).catch(() => {})
-                stallController.abort(stallErr)
-              }
-            }, Math.min(30_000, Math.max(250, Math.floor(stallTimeoutMs / 4))))
-          : undefined
-        stallTimer?.unref?.()
         try {
-          return await peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: currentPayload }, { signal: attemptSignal, timeout: 0 })
-        } catch (origError) {
-          const error = stallController.signal.aborted && stallController.signal.reason instanceof Error
-            ? stallController.signal.reason
-            : origError
+          return await this.requestPrompt(peer, session, currentPayload, {
+            signal: requestSignal,
+            isHostBusy: () => Boolean(miniMaxPrompt?.pending) || acpHostBusy?.(),
+          })
+        } catch (error) {
+          if (error?.code === 'ACP_PROGRESS_TIMEOUT') throw error
           const unsettledTools = [...(session.toolCalls?.values() ?? [])].some(
             call => !['completed', 'failed', 'cancelled'].includes(call.status),
           )
@@ -2136,8 +2172,6 @@ export class AcpEngine {
           if (hadProgress) {
             currentPayload = [{ type: 'text', text: MINIMAX_TRANSPORT_RECOVERY_PROMPT }]
           }
-        } finally {
-          if (stallTimer !== undefined) clearInterval(stallTimer)
         }
       }
     }
