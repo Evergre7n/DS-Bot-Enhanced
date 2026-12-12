@@ -165,6 +165,20 @@ export class LocalAgentAdapter extends LlmAdapter {
       ? deps.mcpSecret
       : randomBytes(32).toString('hex')
     this.disposed = false
+    // 手动维护时要求所有原生席位及工具回执都处于静止状态，包括仍在启动和等待审批的实例。
+    if (deps.rt && Object.isExtensible(deps.rt)) deps.rt.quietNativeBusy = () => {
+      if (this.disposed || this.quietSideStarts || this.sideRequests.size || this.approvalParking.size) return true
+      for (const [key, live] of this.live) {
+        if (live.dead) continue
+        const saved = this.deps.record(key)
+        if (live.state !== 'idle' || live.pending?.size || live.queue?.length || live.events?.length ||
+            live.mcp?.calls?.size || live.manualCompactionAbort || live.parked ||
+            live.engineSession?.running || live.engineSession?.promptPending || live.engineSession?.starting ||
+            live.engineSession?.turnStatus === 'inProgress' || saved?.startUncertain ||
+            Object.keys(saved?.nativeOutbox ?? {}).length) return true
+      }
+      return false
+    }
   }
 
   providerInfo(route) {
@@ -1533,7 +1547,18 @@ export class LocalAgentAdapter extends LlmAdapter {
         nativeDelivery: { ...options.nativeDelivery, admittedIds: [deferred.proof.inputId] },
       }
     }
-    const control = [...(options.messages ?? [])].reverse().find(message => message.role === 'user' && (['dsbot-continuation', 'user', 'user-question-reply', 'schedule', 'bot'].includes(message.source?.kind) || message.source?.audience === 'user'))
+    let control = [...(options.messages ?? [])].reverse().find(message => message.role === 'user' && (['dsbot-continuation', 'user', 'user-question-reply', 'schedule', 'bot'].includes(message.source?.kind) || message.source?.audience === 'user'))
+    const patrol = !aside && !deferred && (control?.source?.kind === 'schedule' || control?.source?.scheduleRecovery)
+      ? this.deps.rt?.planPatrolDispatch?.(options, control) : undefined
+    if (patrol?.hold && control.source.kind === 'schedule') {
+      throw new LlmError('Direct patrol input already in progress or unverifiable. No input was sent.', 'NATIVE_CONTINUATION_UNVERIFIED')
+    }
+    if (patrol?.original) {
+      // 经完整日志证明尚未交给原生模型，沿用原输入及受众。保留控制消息绑定的回执链。
+      control = patrol.original
+      options = { ...options, messages: [...options.messages.filter(m => m.role === 'system'), control],
+        nativeDelivery: { ...options.nativeDelivery, admittedIds: [control.id] } }
+    }
     const schedulerResume = control?.source?.kind === 'dsbot-continuation' && control.source.version === 1
     const live = await this.liveFor(options)
     if (!schedulerResume) {
@@ -1541,6 +1566,14 @@ export class LocalAgentAdapter extends LlmAdapter {
       // v18.43.3：新的非续件回合（如主 Bot 优先插队或无缝接续）通过显式 schedulerContext 接管该会话时，
       // 清除上一个让出回合遗留的 parked 标记，确保活动状态与当前回合一致，且不影响后续续件的同脑恢复。
       if (live.state === 'idle' && live.pending.size === 0 && live.events.length === 0) live.parked = false
+    }
+    const patrolRecord = patrol?.original ? this.deps.record(live.contextKey ?? sessionId) : undefined
+    if (patrol?.original && (live.pending.size || live.events.length || live.queue.length ||
+        patrolRecord?.handedId === control.id || patrolRecord?.nativeCheckpoint?.handedId === control.id ||
+        patrolRecord?.nativeCheckpoint?.nativePermissionResult?.originalInputId === control.id ||
+        live.state !== 'idle' || live.handed === control.id || live.dead ||
+        Object.keys(patrolRecord?.nativeOutbox ?? {}).length)) {
+      throw new LlmError('Patrol delivery state is not idle. No original was repeated.', 'NATIVE_CONTINUATION_UNVERIFIED')
     }
     this.captureApprovalOriginals(live, options)
     const journalDelivery = options.nativeDelivery?.resume
@@ -1573,6 +1606,8 @@ export class LocalAgentAdapter extends LlmAdapter {
           && live.cliSessionId === undefined && live.handed === undefined
           && typeof control?.id === 'string' && control.id.startsWith('dsbot-yield:'))
     )) {
+      if (control.source.sourceClass === 'schedule' && !control.source.directRequest && !control.source.autoRecoveredDirect &&
+          !control.id.includes(':direct:')) throw new LlmError('Patrol has no verifiable native session. No original was repeated.', 'NATIVE_CONTINUATION_UNVERIFIED')
       yield { type: 'finish', reason: { kind: 'stop' } }
       return
     }
@@ -1613,6 +1648,14 @@ export class LocalAgentAdapter extends LlmAdapter {
         this.deps.saveRecord(ctxKey, updated)
       }
     }
+    // 同一公开会话会处理多条后台输入。仅凭会话或受众相同不能接管另一任务。
+    const ownsPatrolCheckpoint = cp => {
+      if (!patrol?.hold) return true
+      const origin = control.source.scheduleRecovery?.originMessageId
+      if (!origin || !cp || (cp.handedId !== origin && cp.nativePermissionResult?.originalInputId !== origin)) return false
+      return cp.state !== 'preempted-idle' ||
+        (cp.originTurn === control.source.originTurn && cp.lane === control.source.lane)
+    }
     let preemptedColdResume = false
     let matchedPreemptedContinuation
     if (schedulerResume && live.engineSession === undefined) {
@@ -1621,7 +1664,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       matchedPreemptedContinuation = findPreemptedContinuation(live, record, control)
       const effectivePreempt = matchedPreemptedContinuation?.checkpoint
         ?? (checkpoint?.version === 2 && checkpoint.state === 'preempted-idle' ? checkpoint : undefined)
-      if (checkpoint?.version === 2 && checkpoint.state === 'completed' && Array.isArray(checkpoint.events) && checkpoint.events.some(event => event.type === 'done' && !['aborted', 'cancelled'].includes(event.reason)) && (options.messages ?? []).some(message => message.id === checkpoint.handedId)) {
+      if (ownsPatrolCheckpoint(checkpoint) && checkpoint?.version === 2 && checkpoint.state === 'completed' && Array.isArray(checkpoint.events) && checkpoint.events.some(event => event.type === 'done' && !['aborted', 'cancelled'].includes(event.reason)) && (options.messages ?? []).some(message => message.id === checkpoint.handedId)) {
         live.events = structuredClone(checkpoint.events)
         live.inputTurnId = checkpoint.inputTurnId
         live.cursorVisibleTurn = checkpoint.cursorVisibleTurn
@@ -1630,7 +1673,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         yield* this.drain(live, options)
         return
       }
-      if (effectivePreempt?.version === 2 && effectivePreempt.state === 'preempted-idle'
+      if (ownsPatrolCheckpoint(effectivePreempt) && effectivePreempt?.version === 2 && effectivePreempt.state === 'preempted-idle'
         && typeof record?.cliSessionId === 'string' && record.cliSessionId !== ''
         && record.cliSessionId === effectivePreempt.cliSessionId
         && record.hostSessionId === String(sessionId) && record.route === live.route) {
@@ -1641,7 +1684,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.preemptedForHuman = effectivePreempt
         preemptedColdResume = true
       } else {
-        const recovered = await this.recoverCodexContinuation(live, options, control, checkpoint)
+        const recovered = ownsPatrolCheckpoint(checkpoint) ? await this.recoverCodexContinuation(live, options, control, checkpoint) : undefined
         if (recovered === 'already') { yield { type: 'finish', reason: { kind: 'stop' }, replayState: { dsbotNativeAlreadyDelivered: live.replayReceipt } }; return }
         if (recovered === 'drain') { yield* this.drain(live, options); return }
         if (recovered === 'waiting') { yield { type: 'finish', reason: { kind: 'tool-calls' }, replayState: { dsbotSchedulerPause: { contextKey: live.contextKey ?? sessionId } } }; return }
@@ -1649,11 +1692,15 @@ export class LocalAgentAdapter extends LlmAdapter {
           yield { type: 'finish', reason: { kind: 'stop' } }
           return
         }
-        const reason = this.deps.record(live.contextKey ?? sessionId)?.continuationReview?.reason ?? `Native continuation ${control.id} has no verified recoverable native history. No original or tool was replayed.`
-        this.deps.saveRecord(live.contextKey ?? sessionId, {
-          ...this.deps.record(live.contextKey ?? sessionId),
+        const key = live.contextKey ?? sessionId
+        const latestRecord = this.deps.record(key)
+        const priorReview = latestRecord?.continuationReview
+        const currentReview = typeof control.id === 'string' && priorReview?.messageId === control.id ? priorReview : undefined
+        const reason = currentReview?.reason ?? `Native continuation ${control.id} has no verified recoverable native history. No original or tool was replayed.`
+        this.deps.saveRecord(key, {
+          ...latestRecord,
           continuationReview: {
-            ...this.deps.record(live.contextKey ?? sessionId)?.continuationReview,
+            ...currentReview,
             messageId: control.id,
             originTurn: control.source.originTurn,
             previousTurn: control.source.previousTurn,
@@ -1816,12 +1863,18 @@ export class LocalAgentAdapter extends LlmAdapter {
       ?? (this.deps.record(live.contextKey ?? sessionId)?.nativeCheckpoint?.state === 'preempted-idle'
         ? this.deps.record(live.contextKey ?? sessionId).nativeCheckpoint
         : undefined)
+    if (schedulerResume && patrol?.hold && preemptedCheckpoint && !ownsPatrolCheckpoint(preemptedCheckpoint)) {
+      throw new LlmError('Patrol checkpoint belongs to a different input.', 'NATIVE_CONTINUATION_UNVERIFIED')
+    }
     if (schedulerResume && !preemptedColdResume && preemptedCheckpoint === undefined) {
+      if (patrol?.hold && !resolvedToolMessage) {
+        throw new LlmError('Patrol continuation lacks a verified dispatch state. No input was sent.', 'NATIVE_CONTINUATION_UNVERIFIED')
+      }
       if (fresh) {
         // v18.43.2：同一原生会话在本续件让出后又处理了其他回合，原交接标记已被覆盖。
         // 原生会话本身仍完整保留这段工作的上下文：会话空闲、无挂起调用、无缓冲事件时，
         // 改为在同一会话里发续跑指令，而不是直接放弃这段后台工作。
-        const canResumeOnSameBrain = !aside && !live.dead && live.engineSession !== undefined
+        const canResumeOnSameBrain = !patrol?.hold && !patrol?.followup && !aside && !live.dead && live.engineSession !== undefined
           && typeof live.cliSessionId === 'string' && live.cliSessionId !== ''
           && live.state === 'idle'
           && live.pending.size === 0 && live.events.length === 0 && live.queue.length === 0
@@ -1899,6 +1952,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     const hasBusinessInput = preemptedColdResume || handedOffResults.length > 0 || lateSettled || (fresh
       ? (admittedHere ? messages.some(message => nativeUserInput(message) && admittedHere.has(message.id)) : tailHasUnansweredUser)
       : remaining.length > 0)
+    if (patrol?.followup && hasBusinessInput && !resolvedToolMessage) {
+      throw new LlmError('Patrol follow-up has no matching tool result. No input was sent.', 'NATIVE_CONTINUATION_UNVERIFIED')
+    }
+    if (patrol?.original && !hasBusinessInput) {
+      throw new LlmError('The patrol input cannot be safely admitted.', 'NATIVE_CONTINUATION_UNVERIFIED')
+    }
     if (!hasBusinessInput && resolvedToolMessage === undefined && settled.length === 0 && !schedulerResume) {
       yield { type: 'finish', reason: { kind: 'stop' } }
       return
@@ -2198,6 +2257,12 @@ export class LocalAgentAdapter extends LlmAdapter {
         && await this.deps.rt?.fenceCursorHumanDispatch?.(sessionId, control, options.signal) === false) {
       throw new LlmError('The original Cursor request could not be durably bound before dispatch.', 'NATIVE_HUMAN_DISPATCH_UNCONFIRMED')
     }
+    if (patrol?.commit && hasBusinessInput && !await patrol.commit()) {
+      throw new LlmError('Patrol dispatch could not be persisted. No input was sent.', 'NATIVE_DISPATCH_UNCONFIRMED')
+    }
+    if (patrol?.original && (!hasBusinessInput || !promptText && !codexInput?.length)) {
+      throw new LlmError('No eligible patrol input was found.', 'NATIVE_CONTINUATION_UNVERIFIED')
+    }
     let queuedHydrogen
     const last = this.handedMessage(messages)
     if (hasBusinessInput && (promptText !== '' || codexInput?.length)) {
@@ -2294,6 +2359,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       yield* this.drain(live, options)
     } catch (error) {
       this.rollbackUnread(live, sessionId)
+      if (patrol?.commit && hasBusinessInput) {
+        throw new LlmError('Patrol did not confirm completion after dispatch. No automatic resend.', 'NATIVE_DISPATCH_UNCONFIRMED')
+      }
       if (live.resumeLost === true && options[RESUME_RETRIED] !== true) {
         live.resumeLost = false
         yield* this.stream({ ...options, [RESUME_RETRIED]: true })
@@ -2826,6 +2894,7 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   async manualCompactConversation(session, selected, provider, signal, commandId, ownsSeat) {
     const unready = text => ({ nativeCommand: { kind: 'error', text } })
+    if (globalThis[Symbol.for('ds-bot.quiet-exit.v1')]?.sealed) return unready('Host is closing')
     const sessionId = session.id
     const contextKey = this.activeContext.get(sessionId)
     const live = this.live.get(contextKey)
@@ -2962,12 +3031,13 @@ export class LocalAgentAdapter extends LlmAdapter {
   async recoverCodexContinuation(live, options, control, checkpoint) {
     if (live.route !== 'local-codex-cli' || live.spec.kind !== 'codex' || !checkpoint) return undefined
     const key = live.contextKey ?? live.sessionId, record = this.deps.record(key)
+    const reviewControl = { messageId: control.id, originTurn: control.source.originTurn, previousTurn: control.source.previousTurn }
     const owner = checkpoint.nativePermissionResult
     const original = (options.messages ?? []).find(message => message.id === owner?.originalInputId)
     let history
     try { history = await live.engine.readRecoveryHistory(record?.cliSessionId, checkpoint.inputTurnId) }
     catch {
-      this.deps.saveRecord(key, { ...record, continuationReview: { code: 'NATIVE_HISTORY_UNAVAILABLE', reason: 'The exact native history could not be read. No original or tool was replayed.', at: Date.now() } })
+      this.deps.saveRecord(key, { ...record, continuationReview: { ...reviewControl, code: 'NATIVE_HISTORY_UNAVAILABLE', reason: 'The exact native history could not be read. No original or tool was replayed.', at: Date.now() } })
       return undefined
     }
     const plan = planCodexRecovery({
@@ -2975,7 +3045,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       hostResults: (options.messages ?? []).filter(message => message.role === 'tool'),
     })
     const audit = { version: 1, branch: plan.kind, proof: plan.proof, reason: plan.reason, doNotReplay: true, at: Date.now() }
-    this.deps.saveRecord(key, { ...record, continuationReview: audit })
+    this.deps.saveRecord(key, { ...record, continuationReview: { ...audit, ...reviewControl } })
     await this.deps.flushRecords?.()
     if (plan.kind === 'manual') return undefined
     if (plan.kind === 'wait-result') {
@@ -3012,7 +3082,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const permission = await this.deps.codexPermissionFor(live.sessionId)
     if (permission?.sandbox !== 'read-only') {
-      this.deps.saveRecord(key, { ...this.deps.record(key), continuationReview: { ...audit, branch: 'manual', reason: 'Automatic continuation requires the actual session to remain read-only.' } })
+      this.deps.saveRecord(key, { ...this.deps.record(key), continuationReview: { ...audit, ...reviewControl, branch: 'manual', reason: 'Automatic continuation requires the actual session to remain read-only.' } })
       return undefined
     }
     const cwd = live.cwd ?? record.cwd ?? await this.deps.cwdFor(live.sessionId)
@@ -3703,7 +3773,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           yield { type: 'block-end', index: at, block: { type: 'text', text: policyNotice } }
           receiptEvents.push({ type: 'text', text: policyNotice, source: 'dsbot-native-policy' })
         }
-        if (!nativeAsideFor(options) && !options.signal?.aborted
+        if (!globalThis[Symbol.for('ds-bot.quiet-exit.v1')] && !nativeAsideFor(options) && !options.signal?.aborted
           && Date.now() - queueSliceStart >= (this.deps.humanPreemptSliceMs ?? 250)
           && !live.engineSession?.miniMaxPrompt?.pending
           && !this.hasInteractivePending(live)
@@ -3714,7 +3784,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           yield { type: 'finish', reason: { kind: 'tool-calls' }, replayState: { dsbotSchedulerPause: { contextKey: pausedKey } } }
           return
         }
-        if (!nativeAsideFor(options) && !options.signal?.aborted && Date.now() - queueSliceStart >= (this.deps.queueSliceMs ?? 2000)
+        if (!globalThis[Symbol.for('ds-bot.quiet-exit.v1')] && !nativeAsideFor(options) && !options.signal?.aborted && Date.now() - queueSliceStart >= (this.deps.queueSliceMs ?? 2000)
           && !live.engineSession?.miniMaxPrompt?.pending
           && this.canParkNativeApproval(live) && !live.events.some(event => ['done', 'error', 'call', 'permission'].includes(event.type))
           && this.deps.hasQueuedInput?.(live.sessionId, {
@@ -4289,7 +4359,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     return result
   }
 
-  async ask(sessionId, { system, prompt, signal, route: named, model: namedModel, kind }) {
+  async ask(sessionId, options) {
+    if (globalThis[Symbol.for('ds-bot.quiet-exit.v1')]?.sealed) throw new LlmError('Host is closing', 'SHUTDOWN_CLOSED')
+    this.quietSideStarts = (this.quietSideStarts ?? 0) + 1
+    try { return await this.askTracked(sessionId, options) }
+    finally { this.quietSideStarts-- }
+  }
+
+  async askTracked(sessionId, { system, prompt, signal, route: named, model: namedModel, kind }) {
     if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
     const resolved = named === undefined ? this.resolveContextEntry(sessionId) : undefined
     const record = named !== undefined ? { route: named, model: namedModel } : (resolved.live ?? resolved.record)

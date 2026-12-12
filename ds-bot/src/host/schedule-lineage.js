@@ -91,8 +91,24 @@ export function inspectScheduleHistory(events, sessionId, index) {
     }
   }
   const settled = new Set()
+  const failed = new Map()
   for (const [root, group] of roots) {
     if (ambiguous.has(root) || unsettled.has(root) || duplicates.has(root)) continue
+    const failures = group.rows.filter(row => {
+      const end = ends.get(row.turn)
+      return end?.kind === 'error' && ((group.followed.size && row.id !== root) ||
+        ['NATIVE_CONTINUATION_UNVERIFIED', 'NATIVE_DISPATCH_UNCONFIRMED'].includes(end.error?.code))
+    })
+    if (failures.length) {
+      const row = failures.at(-1)
+      const code = ends.get(row.turn)?.error?.code
+      const error = ends.get(row.turn)?.error?.message
+      // 只记机器可读类别。异常正文可能含业务内容，保留在原会话。
+      failed.set(root, { originTurn: group.rows[0].turn, turn: row.turn, inputId: row.id,
+        code: error === 'unpaired continuation tool result' ? 'UNPAIRED_TOOL_RESULT'
+          : typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'UNKNOWN' })
+      continue
+    }
     if (group.rows.every(row => finalScheduleReason(ends.get(row.turn)) ||
         (group.followed.has(row.turn) && (ends.get(row.turn)?.kind === 'yielded' ||
           ends.get(row.turn)?.kind === 'interrupted' ||
@@ -100,5 +116,5 @@ export function inspectScheduleHistory(events, sessionId, index) {
       for (const row of group.rows) settled.add(row.id)
     }
   }
-  return { claims, settled, roots, held: ambiguous }
+  return { claims, settled, failed, roots, held: ambiguous }
 }

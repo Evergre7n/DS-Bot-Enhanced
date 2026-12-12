@@ -4312,13 +4312,23 @@ export function install(rt) {
   function scanZstdFramesFromFd(fd, fileSize) {
     const starts = []
     const ends = []
+    // 一批读取相邻帧头。跳过大块载荷，短读仍交由原有的尾帧检查处理。
     const scratch = Buffer.allocUnsafe(32)
+    const window = Buffer.allocUnsafe(64 * 1024)
+    let base = -1
+    let valid = 0
     const readExact = (pos, len) => {
       let got = 0
       while (got < len) {
-        const n = readSync(fd, scratch, got, len - got, pos + got)
-        if (n <= 0) return got
-        got += n
+        const at = pos + got
+        if (base < 0 || at < base || at >= base + valid) {
+          base = at
+          valid = readSync(fd, window, 0, Math.min(window.length, fileSize - at), at)
+          if (valid <= 0) break
+        }
+        const take = Math.min(len - got, base + valid - at)
+        window.copy(scratch, got, at - base, at - base + take)
+        got += take
       }
       return got
     }
@@ -4701,9 +4711,9 @@ export function install(rt) {
     const seenBtwIds = new Set(firstBtw.map(c => c?.id).filter(Boolean))
     const combinedBtw = [...firstBtw]
     let nextCursor = firstPage.cursor
-    const deadline = Date.now() + 320
+    const deadline = Date.now() + 48
     let hops = 0
-    while (nextCursor && hops < 36 && Date.now() < deadline) {
+    while (nextCursor && hops < 4 && Date.now() < deadline) {
       const nextIndex = Number.isInteger(nextCursor.part) ? nextCursor.part : -1
       if (nextIndex < 0 || nextIndex >= at) { nextCursor = null; break }
       hops += 1

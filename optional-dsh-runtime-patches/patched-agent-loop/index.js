@@ -21,7 +21,8 @@ import { brandString } from "@deepseek-ai/dsh-brand";
 
 import { AgentModel, agentEvents, assembleContextFor, modelSelectionProjectionDefinition } from "@deepseek-ai/dsh-agent";
 
-import { AssistantStreamAccumulator, BlockAssembler, LlmAttemptId, LlmError, createAssistantMessage, createDeveloperMessage, createSystemMessage, createUserMessage, errorChain, markAgentLoopRequest, markGatewayPresendRequest } from "@deepseek-ai/dsh-llm";
+import { AssistantStreamAccumulator, BlockAssembler, LlmAttemptId, LlmError, createAssistantMessage, createDeveloperMessage, createSystemMessage, createUserMessage, errorChain, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
+import * as llmCapabilities from "@deepseek-ai/dsh-llm";
 
 import { appendPluginRecord, SessionLogOffset, SessionPreparation, ToolCallRecovery, canonicalHeader, headerEquals, interruptedTurnClosers, isReplacementSurfaceEvent } from "@deepseek-ai/dsh-session";
 
@@ -900,11 +901,23 @@ var ReactLoopInbox = class {
 
 	}
 
+	// 本轮工具生成的补充上下文可以随结果继续，仍受原始路由、队列及受众约束。
+	quietHolds(message, turn) {
+		return this.quietStepBlocked?.() && !(this.toolInputs?.turn === turn && this.toolInputs.items.has(message));
+	}
+
+	pushToolContext(context, turn) {
+		if (this.toolInputs?.turn !== turn) this.toolInputs = { turn, items: new WeakSet() };
+		this.splice("next-step", this.nextStep.length, 0, [context]);
+		const inserted = this.nextStep.at(-1);
+		if (inserted && inserted.id === context.id) this.toolInputs.items.add(inserted);
+	}
+
 	stepCandidate(turn) {
 
 		if (this.closedAdmissionTurn === turn) return -1;
 
-		return this.nextStep.findIndex(message => !this.failedIds.has(message.id) && !this.blockedByContinuation(message)
+		return this.nextStep.findIndex(message => !this.quietHolds(message, turn) && !this.failedIds.has(message.id) && !this.blockedByContinuation(message)
 
 			&& (this.routeTurn !== turn || this.routeLane(message) === this.turnLane && this.plannedAudience(message) === this.turnAudience
 
@@ -1363,6 +1376,7 @@ var ReactLoopInbox = class {
 	}
 
 	shouldYieldNative() {
+		if (this.quietStepBlocked?.()) return false;
 
 		return this.quantumUrgent();
 
@@ -1372,7 +1386,7 @@ var ReactLoopInbox = class {
 
 		// 插话可在当前公开回合下一步接入；平级待办按完整回合轮转，仅紧急输入可在安全边界让位。
 
-		if (this.routeTurn !== turn) return false;
+		if (this.routeTurn !== turn || this.quietStepBlocked?.()) return false;
 
 		if (!this.hasRunnablePending) return false;
 
@@ -1458,7 +1472,7 @@ var ReactLoopInbox = class {
 
 				const message = this.nextStep[selected.index + count];
 
-				if (this.failedIds.has(message.id) || this.blockedByContinuation(message) || this.routeLane(message) !== this.turnLane || this.plannedAudience(message) !== this.turnAudience || this.sourceClass(message) !== this.sourceClass(selected.message)) break;
+				if (this.quietHolds(message, turn) || this.failedIds.has(message.id) || this.blockedByContinuation(message) || this.routeLane(message) !== this.turnLane || this.plannedAudience(message) !== this.turnAudience || this.sourceClass(message) !== this.sourceClass(selected.message)) break;
 
 				count++;
 
@@ -2417,6 +2431,9 @@ var ReactLoopAgent = class {
 		this.inbox = new ReactLoopInbox(projections.inbox, session, this.dispatch);
 
 		this.inbox.directAdmissionBlocked = message => this.directAdmissionBlocked(message);
+		// 已开始的回合仍可做后续推理和工具步骤，但不再并入新的输入。
+		this.inbox.quietStepBlocked = () => !!globalThis[Symbol.for("ds-bot.quiet-exit.v1")] &&
+			this.phase.kind === "running" && this.inbox.routeTurn === this.phase.turn;
 
 		this.inbox.openingCompletionAvailable = meta => this.hasOpeningCompletion(meta);
 
@@ -2862,6 +2879,7 @@ var ReactLoopAgent = class {
 	}
 
 	runMaintenance(job) {
+		if (globalThis[Symbol.for("ds-bot.quiet-exit.v1")]?.sealed) throw new Error("Host is closing");
 
 		if (this.phase.kind !== "idle") throw new Error(`agent "${this.id}" already has active work`);
 
@@ -2929,7 +2947,11 @@ var ReactLoopAgent = class {
 
 	*/
 
+	quietExitCapable = true;
+
 	wakeDriver(wakeAfterAbort = false, preserveFailed = false) {
+		const quiet = globalThis[Symbol.for("ds-bot.quiet-exit.v1")];
+		if (quiet && this.phase.kind === "idle") { quiet.defer(this, preserveFailed); return; }
 
 		if (this.shutdownState && this.phase.kind === "idle") return;
 
@@ -3208,6 +3230,8 @@ var ReactLoopAgent = class {
 	/** Open one turn before claiming its first proposed step. */
 
 	async turn() {
+		const quiet = globalThis[Symbol.for("ds-bot.quiet-exit.v1")];
+		if (quiet) { quiet.defer(this, true); return false; }
 
 		if (this.phase.kind !== "running") this.throwError(/* @__PURE__ */ new Error(`agent "${this.id}": turn without driver reservation`));
 
@@ -4346,6 +4370,7 @@ var ReactLoopAgent = class {
 	directRetainedServiceMs = 16000;
 
 	shouldYieldDirect(quietStream) {
+		if (globalThis[Symbol.for("ds-bot.quiet-exit.v1")]) return false;
 
 		const pending = [...this.inbox.nextStep.map(message => ({ message, separateTurn: false })),
 
@@ -5100,7 +5125,7 @@ var ReactLoopAgent = class {
 
 				this.directCheckpoint(record, "settled");
 
-				for (const context of result.additionalContexts) this.inbox.splice("next-step", this.inbox.nextStep.length, 0, [context]);
+				for (const context of result.additionalContexts) this.inbox.pushToolContext(context, turn);
 
 				return result.concluded ? { kind: "completed" } : null;
 
@@ -5108,7 +5133,7 @@ var ReactLoopAgent = class {
 
 				if (!(error instanceof ToolBatchExecutionError)) throw error;
 
-				for (const context of error.partial.additionalContexts) this.inbox.splice("next-step", this.inbox.nextStep.length, 0, [context]);
+				for (const context of error.partial.additionalContexts) this.inbox.pushToolContext(context, turn);
 
 				throw error.cause;
 
@@ -5302,7 +5327,7 @@ var ReactLoopAgent = class {
 
 			if (!await this.ctx.sessions.flush(this.session)) throw new LlmError("Direct request checkpoint persistence was not acknowledged; no provider call was admitted.", "DIRECT_CHECKPOINT_NOT_DURABLE");
 
-			if (eligibleGatewayPresend) markGatewayPresendRequest(record.request,
+			if (eligibleGatewayPresend && typeof llmCapabilities.markGatewayPresendRequest === "function") llmCapabilities.markGatewayPresendRequest(record.request,
 
 				() => !signal.aborted && !record.controller.signal.aborted
 
@@ -5722,7 +5747,7 @@ var ReactLoopAgent = class {
 
 					});
 
-					for (const context of result.additionalContexts) this.inbox.splice("next-step", this.inbox.nextStep.length, 0, [context]);
+					for (const context of result.additionalContexts) this.inbox.pushToolContext(context, turn);
 
 					return result.concluded ? { kind: "completed" } : null;
 
@@ -5730,7 +5755,7 @@ var ReactLoopAgent = class {
 
 					if (!(error instanceof ToolBatchExecutionError)) throw error;
 
-					for (const context of error.partial.additionalContexts) this.inbox.splice("next-step", this.inbox.nextStep.length, 0, [context]);
+					for (const context of error.partial.additionalContexts) this.inbox.pushToolContext(context, turn);
 
 					throw error.cause;
 
@@ -6181,10 +6206,14 @@ var ReactLoopAgent = class {
 
 		if (targetInputs.length === 0) throw new Error("continuation original input is unavailable in its audience lane; refusing replay");
 
+		const audienceIndex = this.inbox.audience;
+		const crossAudienceReport = event => event.type === "tool/result"
+			&& audienceIndex.isUserReportVisibleToHuman(audienceIndex.nodes.get(event.seq), audience);
 		const targetEvidence = events.filter(event => event.surfaceOp === "append" && turns.has(eventTurns.get(event.seq)) && sameLane(event)
 
 			&& (event.type === "tool/result" || event.type === "assistant/message" && event.data.message.content.some(block => block.type === "tool-call")));
 
+		if (targetEvidence.some(crossAudienceReport)) throw new Error("continuation tool evidence belongs to another audience");
 		const needsRecovery = [...targetInputs, ...targetEvidence].some(event => !surfaceIds.has(messageOf(event)?.id));
 
 		const recoveredSeqs = new Set(), entries = new Map();
@@ -6255,6 +6284,7 @@ var ReactLoopAgent = class {
 
 		}
 
+		const reportRows = new Map();
 		const overlapsRecovery = event => (event.sourceEventSeqs ?? []).some(seq => recoveredSeqs.has(seq) || bySeq.get(seq) && isCompact(bySeq.get(seq)) && overlapsRecovery(bySeq.get(seq)));
 
 		for (const event of events) {
@@ -6275,10 +6305,24 @@ var ReactLoopAgent = class {
 
 			}
 
+			// 已核准的跨受众报告只沿用普通请求的可见文本，不携带原始工具结果。
+			if (crossAudienceReport(event)) {
+				if (turns.has(eventTurns.get(event.seq))) throw new Error("continuation tool evidence belongs to another audience");
+				reportRows.set(`user-report:${message.id}`, { seq: event.seq, message });
+				continue;
+			}
 			if (!entries.has(message.id)) entries.set(message.id, { seq: event.seq, message, recovered: false });
 
 		}
 
+		if (reportRows.size > 0) {
+			const rawReports = [...reportRows.values()].map(row => row.message);
+			for (const report of audienceIndex.visible(rawReports, audience, provenance)) {
+				const row = reportRows.get(report.id);
+				if (!row || report.role !== "assistant" || entries.has(report.id)) throw new Error("invalid continuation report projection");
+				entries.set(report.id, { seq: row.seq, message: report, recovered: false });
+			}
+		}
 		let ordered = [...entries.values()].sort((a, b) => a.seq - b.seq);
 
 
@@ -7669,6 +7713,14 @@ var AgentLoop = class extends Service {
 	*/
 
 	async initializeAgent(ownerCtx, options) {
+		if (globalThis[Symbol.for("ds-bot.quiet-exit.v1")]?.sealed) throw new Error("Host is closing");
+		const key = Symbol.for("ds-bot.agent-setup.v1");
+		globalThis[key] = (globalThis[key] ?? 0) + 1;
+		try { return await this.trackedinitializeAgent(ownerCtx, options); }
+		finally { globalThis[key]--; }
+	}
+
+	async trackedinitializeAgent(ownerCtx, options) {
 
 		const { session, agentOptions, source, stored, setup, signal: callerSignal, parentAgent } = options;
 
@@ -7979,6 +8031,14 @@ var AgentLoop = class extends Service {
 	*/
 
 	async create(id, options = {}, meta = {}) {
+		if (globalThis[Symbol.for("ds-bot.quiet-exit.v1")]?.sealed) throw new Error("Host is closing");
+		const key = Symbol.for("ds-bot.agent-setup.v1");
+		globalThis[key] = (globalThis[key] ?? 0) + 1;
+		try { return await this.trackedcreate(id, options, meta); }
+		finally { globalThis[key]--; }
+	}
+
+	async trackedcreate(id, options = {}, meta = {}) {
 
 		const env_1 = {
 
@@ -8097,6 +8157,14 @@ var AgentLoop = class extends Service {
 	*/
 
 	async createAgent(ownerCtx, options) {
+		if (globalThis[Symbol.for("ds-bot.quiet-exit.v1")]?.sealed) throw new Error("Host is closing");
+		const key = Symbol.for("ds-bot.agent-setup.v1");
+		globalThis[key] = (globalThis[key] ?? 0) + 1;
+		try { return await this.trackedcreateAgent(ownerCtx, options); }
+		finally { globalThis[key]--; }
+	}
+
+	async trackedcreateAgent(ownerCtx, options) {
 
 		const preparation = SessionPreparation.create(this.runtime.ctx.sessions.prepare(options.sessionId, {
 

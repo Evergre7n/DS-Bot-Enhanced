@@ -9,7 +9,7 @@ import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
-import { cleanEnv, findEngineExecutable, spawnAgent } from './discover.js'
+import { cleanEnv, findEngineExecutable, isStoreCodex, spawnAgent } from './discover.js'
 
 const EFFORT_LABELS = Object.freeze({
   off: 'Off',
@@ -20,6 +20,7 @@ const EFFORT_LABELS = Object.freeze({
   xhigh: 'Extra high',
   max: 'Max',
   ultra: 'Ultra',
+  persistent: 'Persistent',
 })
 
 const LOOPBACK_NO_PROXY = ['127.0.0.1', 'localhost', '::1']
@@ -100,7 +101,9 @@ async function resolveCodexProxyEnv(baseEnv) {
 function resolveWindowsVendorCodex(binPath, args, env) {
   if (process.platform !== 'win32' || typeof binPath !== 'string') return { bin: binPath, args, env, nativeVendor: false }
   const norm = binPath.replace(/\//g, '\\')
-  if (!/\\codex(?:\.cmd|\.bat|\.js)$/i.test(norm)) return { bin: binPath, args, env, nativeVendor: false }
+  // 桌面包内的 CLI 与 npm 原生入口共用 Windows 沙箱服务参数。
+  const packaged = isStoreCodex(norm)
+  if (!packaged && !/\\codex(?:\.cmd|\.bat|\.js)$/i.test(norm)) return { bin: binPath, args, env, nativeVendor: false }
   const dir = dirname(norm)
   const archCandidates = process.arch === 'arm64'
     ? [
@@ -111,7 +114,7 @@ function resolveWindowsVendorCodex(binPath, args, env) {
         join(dir, 'node_modules', '@openai', 'codex', 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe'),
         join(dir, '..', 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe'),
       ]
-  const vendorExe = archCandidates.find(candidate => existsSync(candidate))
+  const vendorExe = packaged ? binPath : archCandidates.find(candidate => existsSync(candidate))
   if (!vendorExe) return { bin: binPath, args, env, nativeVendor: false }
 
   const nextArgs = [...args]

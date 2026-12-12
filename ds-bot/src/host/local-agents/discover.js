@@ -123,9 +123,40 @@ export function findExecutable(name, { platform = process.platform, env = proces
   return undefined
 }
 
+// 只选择系统应用目录中的官方包，目录不可读或卸载后沿用原有命令查找。
+const systemPrograms = process.env.ProgramW6432 || process.env.ProgramFiles
+const storeRoot = systemPrograms && win32.isAbsolute(systemPrograms) && !systemPrograms.startsWith('\\\\')
+  ? win32.join(systemPrograms, 'WindowsApps') : undefined
+const storePackage = /^OpenAI\.Codex_\d+\.\d+\.\d+\.\d+_(x64|arm64)__2p2nqsd0c76g0$/i
+
+export function isStoreCodex(path, root = storeRoot, arch = process.arch) {
+  if (!root || typeof path !== 'string') return false
+  const [pkg, app, resources, exe, ...rest] = win32.relative(root, path).toLowerCase().split('\\')
+  return !rest.length && storePackage.exec(pkg)?.[1] === arch &&
+    app === 'app' && resources === 'resources' && exe === 'codex.exe'
+}
+
+const platformCodex = (() => {
+  if (process.platform !== 'win32' || !storeRoot) return undefined
+  try {
+    return readdirSync(storeRoot, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && storePackage.test(entry.name))
+      .map(entry => win32.join(storeRoot, entry.name, 'app', 'resources', 'codex.exe'))
+      .filter(path => isStoreCodex(path))
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+      .find(isFile)
+  } catch { return undefined }
+})()
+
 export function findEngineExecutable(spec, find = findExecutable) {
   for (const command of spec.commands ?? [spec.command]) {
     const path = find(command)
+    // 只替换内置 Codex CLI 的默认 npm 入口。版本探测、模型清单和实际会话使用同一可执行文件。
+    if (platformCodex && spec.id === 'codex-cli' && spec.kind === 'codex' && command === 'codex' &&
+        path && process.env.APPDATA && win32.normalize(path).toLowerCase() === win32.join(process.env.APPDATA, 'npm', 'codex.cmd').toLowerCase()) {
+      const bundled = find(platformCodex)
+      if (bundled !== undefined) return bundled
+    }
     if (path !== undefined) return path
   }
   return undefined

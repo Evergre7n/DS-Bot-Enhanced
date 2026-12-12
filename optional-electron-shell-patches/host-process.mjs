@@ -113,6 +113,47 @@ const settlesWithin = (promise, ms) => new Promise((resolve) => {
   void promise.then(() => { clearTimeout(timer); resolve(true) })
 })
 
+import { randomUUID } from 'node:crypto'
+// 只绑定当前已就绪的桌面宿主。检查模式和退役子进程不接受维护请求。
+let quietHost
+export function requestQuietExit(onFinish) {
+  const child = quietHost
+  if (!child?.connected) throw new Error('Host unavailable')
+  const id = randomUUID()
+  let ended = false
+  const post = action => {
+    if (!child.connected) return false
+    try {
+      child.send({ type: 'ds-bot:quiet-exit', id, action }, error => {
+        if (error && action === 'prepare') finish(false)
+      })
+      return true
+    } catch { return false }
+  }
+  function finish(ready) {
+    if (ended) return
+    ended = true
+    clearTimeout(timer)
+    child.off('message', receive)
+    child.off('close', closed)
+    child.off('disconnect', closed)
+    let accepted = false
+    try { accepted = onFinish(ready) === true } finally { if (!ready || !accepted) post('cancel') }
+  }
+  function receive(m) {
+    if (m?.type !== 'ds-bot:quiet-state' || id !== m.id) return
+    finish(m.state === 'ready' && child === quietHost && child.connected && child.exitCode === null &&
+      Number.isFinite(m.at) && Date.now() >= m.at && Date.now() - m.at < 5000)
+  }
+  const closed = () => finish(false)
+  const timer = setTimeout(closed, 905000)
+  child.on('message', receive)
+  child.once('close', closed)
+  child.once('disconnect', closed)
+  if (!post('prepare')) closed()
+  return closed
+}
+
 export class HostProcess {
   #options
   #platform
@@ -181,13 +222,17 @@ export class HostProcess {
       })
       child.on('message', (message) => {
         for (const listener of this.#messageListeners) listener(message)
-        if (message?.type === 'ready') resolve({ url: message.url, injections: message.injections })
+        if (message?.type === 'ready') {
+          if (!this.#stopping && !env.DS_BOT_CHECK) quietHost = child
+          resolve({ url: message.url, injections: message.injections })
+        }
         else if (message?.type === 'checked') resolve({ unreadable: message.unreadable })
         else if (message?.type === 'fatal') this.#fail(new Error(withLogTail(message.message, this.#stderr)), reject)
       })
       child.once('error', (error) => { this.#fail(error, reject) })
       this.#exit = new Promise((done) => {
         child.once('close', (code) => {
+          if (quietHost === child) quietHost = undefined
           this.#fail(new Error(withLogTail(`The DSH Host stopped (exit ${String(code)})`, this.#stderr)), reject)
           done()
         })
@@ -224,6 +269,7 @@ export class HostProcess {
     const child = this.#child
     if (child === undefined) return
     this.#stopping = true
+    if (quietHost === child) quietHost = undefined
     if (now) this.#killProcessTree(child, false)
     else {
       mode ??= emergencyFreeze(this.#options.env) ? 'freeze' : 'normal'

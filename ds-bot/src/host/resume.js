@@ -217,7 +217,7 @@ const readNotes = (file) => {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'))
     const object = value => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {})
-    return { turns: object(parsed?.turns), queued: object(parsed?.queued), scheduleRecoveries: object(parsed?.scheduleRecoveries), recoveryTurns: Array.isArray(parsed?.recoveryTurns) ? parsed.recoveryTurns : [] }
+    return { turns: object(parsed?.turns), queued: object(parsed?.queued), scheduleReviews: object(parsed?.scheduleReviews), scheduleRecoveries: object(parsed?.scheduleRecoveries), recoveryTurns: Array.isArray(parsed?.recoveryTurns) ? parsed.recoveryTurns : [] }
   } catch {
     return { turns: {}, queued: {}, scheduleRecoveries: {}, recoveryTurns: [] }
   }
@@ -243,6 +243,7 @@ function interruptedSchedule(events, sessionId, authorizedIds, activeTurn, prepa
     const root = lineage.claims.get(input.data.id)?.root
     if (authorizedIds && !authorizedIds.has(input.data.id) && !authorizedIds.has(root)) continue
     if (!root) return { state: 'unknown', reason: 'schedule-origin-unverified', turn: t.turn }
+    if (lineage.failed?.has(root)) return { state: 'review', turn: t.turn, originMessageId: root }
     if (lineage.held.has(root)) return { state: 'unknown', reason: 'pending-or-ambiguous-continuation', turn: t.turn }
     if (lineage.settled.has(input.data.id) || lineage.roots.get(root)?.followed.has(t.turn)) continue
     const source = input.data.source, end = t.events.find(e => e.type === 'turn/end'), reason = end?.data.reason
@@ -258,6 +259,9 @@ function interruptedSchedule(events, sessionId, authorizedIds, activeTurn, prepa
     }
     if (turns.slice(i + 1).some(x => x.events.some(e => e.type === 'turn/end' && (e.data.reason?.kind === 'blocked' || (e.data.reason?.kind === 'aborted' && ['user', 'parent'].includes(e.data.reason.reason?.kind)))))) return { state: 'stopped', turn: t.turn }
     if (events.filter(e => e.type === 'user/message' && e.data.id === input.data.id).length !== 1) return { state: 'unknown', reason: 'duplicate-origin', turn: t.turn }
+    const originals = t.events.filter(e => e.type === 'user/message' &&
+      ['user','user-question-reply','schedule','bot','dsbot-continuation','tool-jobs','repeat-tool-reminder'].includes(e.data?.source?.kind))
+    if (originals.length !== 1) return { state: 'unknown', reason: 'multiple-originals', turn: t.turn, originMessageId: input.data.id }
     const directRecovery = assessScheduleDirectRecovery(directIndex, input.data)
     if (directRecovery.blocked) return { state: directRecovery.state === 'explicitly-retired' ? 'stopped' : 'unknown', reason: 'direct-' + directRecovery.state, turn: t.turn, originMessageId: directRecovery.originalMessageIds[0] ?? input.data.id, directEvidence: directRecovery }
     const stableOriginMessageId = directRecovery.originalMessageIds.length === 1 ? directRecovery.originalMessageIds[0] : (source.scheduleRecovery?.originMessageId ?? input.data.id)
@@ -381,6 +385,110 @@ function closedMissingReplyNote(events, sessionId, args) {
   return settledDirectRecord(events, sessionId, { turn, startSeq: start.seq, since: start.time })
 }
 
+// 仅由本桌面实例的托盘 IPC 授权。准备期间保持普通模型与工具调用开放。
+// 阻塞的是下一回合的领取，不向引擎广播 shutdown，也不提前消耗关机预算。
+function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, deadlineMs = 900000, intervalMs = 500 }) {
+  const key = Symbol.for('ds-bot.quiet-exit.v1')
+  let attempt
+  const notify = (id, state) => {
+    if (!channel.connected) return
+    try { channel.send({ type: 'ds-bot:quiet-state', id, state, at: Date.now() }, () => {}) } catch { /* 断线由宿主退出流程接管 */ }
+  }
+  const current = a => a === attempt && globalThis[key] === a
+  const release = (a, reason, reopen = true) => {
+    if (!current(a)) return
+    clearTimeout(a.deadline)
+    clearTimeout(a.timer)
+    delete globalThis[key]
+    attempt = undefined
+    if (reopen) {
+      const live = new Set(ctx.get('agents').values())
+      for (const [agent, retry] of a.deferred) {
+        if (!live.has(agent) || agent.shutdownState) continue
+        try {
+          if (retry ? agent.inbox.hasRunnablePending : agent.inbox.hasPending) agent.wakeDriver(false, retry)
+        } catch { rt.warn('ds-bot: deferred wake failed at maintenance cancellation') }
+      }
+    }
+    notify(a.id, reason)
+  }
+  function inspect(a) {
+    const s = snapshot()
+    if (!s.ready || !channel.connected || a.failed || rt.readOnly() !== undefined) throw new Error('unavailable')
+    const agents = [...ctx.get('agents').values()]
+    const active = Object.values(s.turns)
+    if (active.some(row => row?.approval) || rt.quietNativeBusy?.() !== false) return
+    if (active.length || s.sending || globalThis[Symbol.for('ds-bot.agent-setup.v1')] > 0) return
+    for (const agent of agents) {
+      if (!agent.quietExitCapable || agent.shutdownState || !agent.session?.id ||
+          agent.phase?.kind !== 'idle' || agent.legacyNoticeArchival ||
+          !(agent.directRequests instanceof Map) || agent.directRequests.size) return
+      // 仍有挂起的续件时，不能把让出执行权当作做完。
+      if ([...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(m => m?.source?.kind === 'dsbot-continuation')) return
+    }
+    return { agents, generation: s.generation, revision: rt.state.revision }
+  }
+  function same(before, after) {
+    return !!after && before.generation === after.generation && before.revision === after.revision &&
+      before.agents.length === after.agents.length && before.agents.every((agent, i) => agent === after.agents[i])
+  }
+  async function check(a) {
+    if (!current(a)) return
+    try {
+      const before = inspect(a)
+      if (before) {
+        for (const agent of before.agents) {
+          if (!current(a)) return
+          if (await ctx.sessions.flush(agent.session) !== true) throw new Error('session')
+        }
+        if (!current(a)) return
+        await flushNotes()
+        if (!current(a)) return
+        const wasStable = a.stable && same(a.stable, before)
+        await rt.save({ required: true })
+        if (!current(a)) return
+        // store.save 成功时本身会推进一代。额外变化说明中途还有写入。
+        const after = inspect(a)
+        if (same({ ...before, revision: before.revision + 1 }, after)) {
+          if (wasStable) {
+            clearTimeout(a.deadline)
+            a.sealed = true
+            // 主进程拒绝退出或未消费就绪消息时，自动撤销暂停。
+            a.deadline = setTimeout(() => release(a, 'expired'), 30000)
+            notify(a.id, 'ready')
+            return
+          }
+          a.stable = after
+        } else a.stable = undefined
+      } else a.stable = undefined
+      a.timer = setTimeout(() => void check(a), intervalMs)
+    } catch { release(a, 'unsafe') }
+  }
+  const receive = m => {
+    if (m?.type !== 'ds-bot:quiet-exit' || !/^[a-f0-9-]{36}$/.test(m.id)) return
+    if (m.action === 'cancel') {
+      if (attempt?.id === m.id) release(attempt, 'cancelled')
+      return
+    }
+    if (m.action !== 'prepare') return
+    if (attempt?.id === m.id) return
+    if (globalThis[key]) { notify(m.id, 'busy'); return }
+    const a = { id: m.id, deferred: new Map(), failed: false,
+      defer(agent, retry) {
+        // 失败过的原件仅在真正有新唤醒时才允许按正常规则重试。
+        this.deferred.set(agent, (this.deferred.get(agent) ?? true) && retry)
+      } }
+    globalThis[key] = attempt = a
+    a.deadline = setTimeout(() => release(a, 'expired'), deadlineMs)
+    void check(a)
+  }
+  channel.on('message', receive)
+  return () => {
+    channel.off('message', receive)
+    if (attempt) release(attempt, 'disposed', false)
+  }
+}
+
 export function install(rt) {
   const { ctx, home, state } = rt
   const file = join(home, 'inflight.json')
@@ -399,6 +507,7 @@ export function install(rt) {
     pendingRecoveryTurns.set(JSON.stringify([row.sessionId, row.record]), row)
   }
   const scheduleRecoveries = interrupted.scheduleRecoveries ?? {}
+  const scheduleReviews = interrupted.scheduleReviews ?? {}
   let confirmedInterrupted = {}
   try {
     const migration = JSON.parse(readFileSync(join(home, 'schedule-recovery-once-v1.json'), 'utf8'))
@@ -417,10 +526,12 @@ export function install(rt) {
   let stopped = false
   let latest
   let due = false
+  let quietVersion = 0, writeOK = true, quietSaving = false
   const persist = () => {
     // Only the host that saves the team runs its work again.
     if (stopped || rt.readOnly() !== undefined) return
-    latest = JSON.stringify({ turns, queued, scheduleRecoveries, recoveryTurns: [...pendingRecoveryTurns.values(), ...unknownRecoveryTurns] })
+    if (globalThis[Symbol.for('ds-bot.quiet-exit.v1')] && !quietSaving) quietVersion++
+    latest = JSON.stringify({ turns, queued, scheduleRecoveries, ...(Object.keys(scheduleReviews).length ? { scheduleReviews } : {}), recoveryTurns: [...pendingRecoveryTurns.values(), ...unknownRecoveryTurns] })
     // One write waits at a time and takes the latest notes, so a busy round does not
     // write the file once per change.
     if (due) return
@@ -435,13 +546,14 @@ export function install(rt) {
       for (let attempt = 0; ; attempt++) {
         try {
           await rename(pending, file)
+          writeOK = true
           break
         } catch (error) {
           if (!['EBUSY', 'EPERM', 'EACCES'].includes(error.code) || attempt === 4) throw error
           await new Promise(resolve => setTimeout(resolve, 25 * (2 ** attempt)))
         }
       }
-    }).catch(error => rt.warn('ds-bot: noting running turns failed: %s', error))
+    }).catch(error => { writeOK = false; rt.warn('ds-bot: noting running turns failed: %s', error) })
   }
   const update = (id, change) => {
     const next = change(turns[id])
@@ -586,6 +698,42 @@ export function install(rt) {
     }).catch(() => {})
   }
 
+  // 已尝试但失败的续件单独保存。它不再是待投递消息，也不是完成凭证。
+  function recordScheduleReview(id, root, failure) {
+    const key = JSON.stringify([id, root])
+    if (Object.hasOwn(scheduleReviews, key)) return
+    scheduleReviews[key] = { sessionId: id, rootMessageId: root, ...failure }
+    persist()
+    rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'SCHEDULE_CONTINUATION_REVIEW', sessionId: id,
+      text: 'Scheduled turn ' + failure.originTurn + ' could not resume in turn ' + failure.turn +
+        ' (' + failure.code + '). Kept for review without resending.' })
+  }
+  function reconcileScheduleOutcomes(id, lineage) {
+    const retired = new Set(lineage.settled)
+    const tracked = recoveryIds(id)
+    for (const [root, failure] of lineage.failed) {
+      const ids = lineage.roots.get(root).rows.map(row => row.id)
+      if (!ids.some(key => tracked.has(key))) continue
+      recordScheduleReview(id, root, failure)
+      for (const key of ids) retired.add(key)
+    }
+    clearSettledSchedules(id, retired)
+  }
+
+  function retainUnverifiedSchedule(id, inputId, recovery, lineage) {
+    const claim = lineage.claims.get(inputId)
+    if (claim?.root && ['prior-output-or-tool-effects', 'multiple-originals'].includes(recovery.reason)) {
+      recordScheduleReview(id, claim.root, { originTurn: claim.originTurn, turn: recovery.turn, inputId,
+        code: recovery.reason === 'multiple-originals' ? 'MULTIPLE_ORIGINALS' : 'PRIOR_OUTPUT_OR_TOOL_EFFECTS' })
+      clearSettledSchedules(id, new Set([inputId]))
+      return
+    }
+    // 不相关回合结束不能证明本任务已完结，缺证时保留原始恢复索引。
+    if (recovery.reason !== 'pending-or-ambiguous-continuation') {
+      rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'SCHEDULE_RECOVERY_UNKNOWN', sessionId: id,
+        text: 'Interrupted schedule retained for review: ' + inputId + ' ' + recovery.reason })
+    }
+  }
   function clearSettledSchedules(id, settled) {
     let changed = false
     let migrationChanged = false
@@ -613,6 +761,100 @@ export function install(rt) {
     const bot = rt.botOf(record.botId)
     const model = bot?.model ?? bot?.appliedModel
     if (rt.isLocalAgentRef?.(model) === true) return model
+  }
+
+  // 只对内部巡检记两阶段凭据。准备记录指明本次输入，发送记录须先持久化。
+  // 仅有准备记录且整个原回合没有工具、输出或其他交接时，才能首次交给本地模型。
+  const patrolEvent = 'plugin:ds-bot/patrol-dispatch'
+  rt.planPatrolDispatch = (options, control) => {
+    const { sessionId: sid, nativeDelivery: bridge, provider, model, signal } = options
+    const src = control?.source
+    const direct = src?.kind === 'schedule' && src.via === 'platform-alert-outbox' && Boolean(src.alertId)
+    const recovery = src?.kind === 'dsbot-continuation' && src.version === 1 && src.scheduleRecovery
+    if (!direct && !recovery) return
+    // 只有非目标请求才绕过门闩。保护中的原件禁止以普通请求重入。
+    const hold = { hold: true }
+    if (direct && bridge?.control?.scheduleRecovery) return hold
+    if (direct && bridge && !bridge.admittedIds?.includes(control.id)) return
+    if (direct && bridge?.admittedIds?.length > 1 && !turns[sid]?.scheduleOrigin) return
+    if (stopped || rt.readOnly() !== undefined || signal?.aborted || !bridge ||
+        bridge.admittedIds?.length !== 1 || bridge.admittedIds[0] !== control?.id ||
+        (options.schedulerLane ?? 'public') !== 'public' || options.schedulerContext !== undefined ||
+        bridge.resume || typeof provider !== 'string' || !provider.startsWith('local-') ||
+        typeof model !== 'string' || !control?.id) return hold
+    const record = turns[sid], session = ctx.get('agents')?.get(sid)?.session
+    if (!record?.scheduleOrigin || session?.id !== sid || record.turn !== bridge.turn ||
+        !Number.isSafeInteger(record.startSeq) || record.scheduleInputId !== control.id ||
+        !privateNativeModel(sid, record) || rt.chatOf(record.botId) !== sid) return hold
+    const turn = record.turn
+    const originalTurn = direct ? turn : src.previousTurn
+    const inputId = direct ? control.id : recovery.originMessageId
+    const current = session.snapshotEvents(record.startSeq)
+    if (current[0]?.type !== 'turn/start' || current[0].data.turn !== turn ||
+        current.some(e => e.type === 'turn/end')) return hold
+    // 后续工具步骤只能在已有工具或回执的路径继续，不能重新派发原件。
+    if (current.some(e => e.type === 'assistant/message' || e.type.startsWith('tool/'))) {
+      return { followup: true }
+    }
+    const currentInputs = current.filter(e => e.type === 'user/message' && e.data?.id === control.id)
+    if (currentInputs.length !== 1 || JSON.stringify(currentInputs[0].data.source) !== JSON.stringify(src)) return hold
+    const identity = { version: 1, turn: originalTurn, inputId, botId: record.botId, provider, model,
+      audience: options.schedulerAudience ?? 'public', lane: 'public' }
+    let original
+    if (direct) {
+      if (bridge.control || !src.alertId || current.some(e => e.type === patrolEvent && e.data.phase === 'sending')) return hold
+      if (!current.some(e => e.type === patrolEvent)) appendPluginRecord(session, patrolEvent, { ...identity, phase: 'preparing' })
+    } else {
+      if (recovery.version !== 1 || !inputId || recovery.previousInputMessageId !== inputId ||
+          src.sessionId !== sid || src.lane !== 'public' || src.sourceClass !== 'schedule' ||
+          src.originTurn !== originalTurn || src.routing?.patrolQuiet !== true ||
+          !Number.isSafeInteger(originalTurn) || originalTurn >= turn ||
+          control.id !== 'dsbot-yield:' + sid + ':' + originalTurn ||
+          bridge.control?.previousTurn !== originalTurn) return hold
+      const all = session.snapshotEvents()
+      const start = all.findLastIndex(e => e.type === 'turn/start' && e.data.turn === originalTurn)
+      if (start < 0 || all[0]?.seq !== 0 || all.at(-1)?.seq !== all.length - 1) return hold
+      const tail = all.slice(start)
+      // 冷启动会替换此前的系统提示。这类替换必须只指向原回合之前的同类节点。
+      const refresh = e => {
+        const op = e.surfaceOp, seq = op?.startSeq
+        return e.type === 'system/message' && e.data?.message?.source?.kind === 'system-prompt' &&
+          op?.op === 'replace' && Number.isSafeInteger(seq) && seq >= 0 && seq < start && op.endSeq === seq &&
+          e.sourceEventSeqs?.length === 1 && e.sourceEventSeqs[0] === seq &&
+          all[seq]?.type === 'system/message' && all[seq].data?.message?.source?.kind === 'system-prompt'
+      }
+      const ends = tail.filter(e => e.type === 'turn/end')
+      const stages = tail.filter(e => e.type === patrolEvent)
+      const inputs = tail.filter(e => e.type === 'user/message' &&
+        !['runtime-context', 'time-context', 'skill-catalog'].includes(e.data?.source?.kind))
+      if (tail.filter(e => e.type === 'turn/start').length !== 2 || ends.length !== 1 ||
+          ends[0].data.turn !== originalTurn || !['interrupted', 'aborted'].includes(ends[0].data.reason?.kind) ||
+          (ends[0].data.reason.kind === 'aborted' && ends[0].data.reason.reason?.kind !== 'disposed') ||
+          stages.length !== 1 || stages[0].data.phase !== 'preparing' ||
+          Object.entries(identity).some(([k,v]) => stages[0].data[k] !== v) ||
+          inputs.length !== 2 || inputs[0].data.id !== inputId || inputs[1].data.id !== control.id ||
+          !(inputs[0].seq < stages[0].seq && stages[0].seq < ends[0].seq && ends[0].seq < inputs[1].seq) ||
+          inputs[0].data.source?.kind !== 'schedule' || !inputs[0].data.source.alertId ||
+          inputs[0].data.source.via !== 'platform-alert-outbox' ||
+          tail.some(e => e.type === 'assistant/message' || e.type.startsWith('tool/') ||
+            e.type.startsWith('plugin:') && ![patrolEvent, 'plugin:ds-bot/shutdown-drain'].includes(e.type) ||
+            e.surfaceOp && e.surfaceOp !== 'append' && !refresh(e))) return hold
+      const visible = options.messages.filter(m => m.id === inputId && m.role === 'user')
+      if (visible.length !== 1 || JSON.stringify(visible[0].source) !== JSON.stringify(inputs[0].data.source) ||
+          JSON.stringify(visible[0].content) !== JSON.stringify(inputs[0].data.content)) return hold
+      original = visible[0]
+    }
+    const owns = () => turns[sid]?.turn === turn && turns[sid]?.scheduleInputId === control.id &&
+      !stopped && rt.readOnly() === undefined && !signal?.aborted && rt.chatOf(record.botId) === sid &&
+      ctx.get('agents')?.get(sid)?.session === session &&
+      !session.snapshotEvents(record.startSeq).some(e => e.type === 'turn/end' || e.type === 'turn/start' && e.data.turn !== turn)
+    return { original, commit: async () => {
+      const evidence = session.snapshotEvents(record.startSeq)
+      if (!owns() || evidence.some(e => e.type === patrolEvent && e.data.phase === 'sending' ||
+        e.type === 'assistant/message' || e.type.startsWith('tool/'))) return false
+      appendPluginRecord(session, patrolEvent, { ...identity, phase: 'sending', dispatchTurn: turn })
+      return await ctx.get('sessions').flush(session) === true && owns()
+    } }
   }
 
   // An actual Cursor prompt may cause effects even if the process stops before
@@ -726,6 +968,11 @@ export function install(rt) {
   ctx.on('session/event', (session, event) => {
     const id = session?.id
     if (id === undefined) return
+    const quiet = globalThis[Symbol.for('ds-bot.quiet-exit.v1')]
+    if (quiet) {
+      quietVersion++
+      if (event.type === 'turn/end' && event.data?.reason?.kind !== 'completed') quiet.failed = true
+    }
     if ((event.type === 'turn/start' || event.type === 'turn/end') && firstTurn?.has(id) === false) {
       firstTurn.set(id, { type: event.type, turn: event.data?.turn, reason: event.data?.reason })
     }
@@ -752,9 +999,10 @@ export function install(rt) {
         Object.values(retained).some(row => row.turn === event.data.turn)) {
       const offsets = Object.values(retained).map(row => row.startSeq)
       const from = offsets.every(Number.isSafeInteger) ? offsets.reduce((min, seq) => Math.min(min, seq)) : 0
-      const events = session.snapshotEvents(from)
+      // 原始输入可能已被移出队列。失败时按完整日志核对关联，不能把续件的错误当作任务完成。
+      const events = session.snapshotEvents(event.data.reason.kind === 'error' ? 0 : from)
       const index = scheduleDirectRecoveryIndex(events, id)
-      clearSettledSchedules(id, inspectScheduleHistory(events, id, index).settled)
+      reconcileScheduleOutcomes(id, inspectScheduleHistory(events, id, index))
     }
     switch (event.type) {
       case 'turn/start': {
@@ -2040,8 +2288,14 @@ export function install(rt) {
           if (!pending?.['next-turn']?.length && !pending?.['next-step']?.length) {
             const index = scheduleDirectRecoveryIndex(snapshot.events, id)
             const lineage = inspectScheduleHistory(snapshot.events, id, index)
-            clearSettledSchedules(id, lineage.settled)
-            if (interruptedSchedule(snapshot.events, id, recoveryIds(id), undefined, { index, lineage }).state !== 'recoverable') {
+            reconcileScheduleOutcomes(id, lineage)
+            let actionable = false
+            for (const inputId of recoveryIds(id)) {
+              const result = interruptedSchedule(snapshot.events, id, new Set([inputId]), undefined, { index, lineage })
+              if (result.state === 'recoverable') actionable = true
+              else if (result.state === 'unknown') retainUnverifiedSchedule(id, inputId, result, lineage)
+            }
+            if (!actionable) {
               coldEmptyVerified.add(id)
               return
             }
@@ -2054,7 +2308,7 @@ export function install(rt) {
         const journal = agent.session.snapshotEvents()
         const index = scheduleDirectRecoveryIndex(journal, id)
         const lineage = inspectScheduleHistory(journal, id, index)
-        clearSettledSchedules(id, lineage.settled)
+        reconcileScheduleOutcomes(id, lineage)
         let appended = 0
         const planned = new Set()
         const activeTurn = agent.status === 'running' ? journal.findLast(e => e.type === 'turn/start')?.data.turn : undefined
@@ -2069,17 +2323,7 @@ export function install(rt) {
             planned.add(recovery.message.id)
             if (!agent.inbox.locate(recovery.message.id)) { agent.inbox.append('next-turn', recovery.message); appended++ }
           } else if (recovery.state === 'unknown' && !autoRecoveredTurns.has(recovery.turn)) {
-            const yieldTurnMatch = /^dsbot-yield:[^:]+:(\d+)$/.exec(inputId)
-            const effectiveTurn = Number.isSafeInteger(recovery.turn)
-              ? recovery.turn
-              : (yieldTurnMatch ? Number(yieldTurnMatch[1]) : undefined)
-            const supersededByLaterEnd = effectiveTurn === undefined
-              || journal.some(e => e.type === 'turn/end' && (e.data?.turn ?? 0) >= effectiveTurn && e.data?.reason?.kind !== 'yielded')
-            if (supersededByLaterEnd) {
-              clearSettledSchedules(id, new Set([inputId]))
-            } else {
-              rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'SCHEDULE_RECOVERY_UNKNOWN', sessionId: id, text: 'Interrupted schedule retained for review: ' + inputId + ' ' + recovery.reason })
-            }
+            retainUnverifiedSchedule(id, inputId, recovery, lineage)
           }
         }
         const pendingRecoveries = [...(agent.inbox.nextTurn ?? []), ...(agent.inbox.nextStep ?? [])].filter(m => m.source?.scheduleRecovery?.version === 1)
@@ -2317,6 +2561,18 @@ export function install(rt) {
   }
 
   ctx.effect(() => {
+    const stopQuiet = process.send && !process.env.DS_BOT_CHECK ? installQuietExit({
+      channel: process, ctx, rt,
+      snapshot: () => ({ turns, sending: sending.size, generation: quietVersion,
+        ready: startupResumeSettled && !stopped && rt.readOnly() === undefined }),
+      flushNotes: async () => {
+        quietSaving = true
+        try { persist() } finally { quietSaving = false }
+        const last = writing
+        await last
+        if (!writeOK || writing !== last || due) throw new Error('Queue write was not confirmed')
+      }
+    }) : undefined
     let timer
     const attempt = async () => {
       if (stopped) return
@@ -2329,6 +2585,7 @@ export function install(rt) {
     timer?.unref?.()
     return () => {
       stopped = true
+      stopQuiet?.()
       clearTimeout(timer)
       return writing
     }

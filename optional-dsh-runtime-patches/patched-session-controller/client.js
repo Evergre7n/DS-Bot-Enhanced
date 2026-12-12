@@ -2181,15 +2181,16 @@ window.__ModuleLoader__.load({
 				asOfSeq: value.asOfSeq === -1 ? -1 : SessionSeq(value.asOfSeq)
 			};
 		}
+		// 仅缩小交互窗口。定点跳转仍使用大页，避免长距离跳转退化。
 		const HISTORY_PAGE_OPTIONS = {
-			maxMessages: 500,
+			maxMessages: 40,
 			turnWindow: {
-				minMessages: 50,
+				minMessages: 12,
 				minTurns: 2
 			}
 		};
 		const JUMP_PAGE_OPTIONS = {
-			...HISTORY_PAGE_OPTIONS,
+			maxMessages: 500,
 			turnWindow: {
 				...HISTORY_PAGE_OPTIONS.turnWindow,
 				minMessages: 200
@@ -2563,30 +2564,23 @@ window.__ModuleLoader__.load({
 				this.loadingOlder = true;
 				this.notifier.markDirty();
 				const generation = this.openGeneration;
-				const hasVisibleInSlice = (prevBase, nextBase) => {
-					const snap = this.eventSource.getSnapshot?.()?.entries ?? [];
-					for (const entry of snap) {
-						const ev = entry?.event;
-						if (!ev || ev.seq >= prevBase || ev.seq < nextBase) continue;
-						if (ev.type !== "user/message") continue;
-						const src = ev.data?.source;
-						if (!src || typeof src !== "object" || src.kind === "user" || src.handoff === true || (src.kind === "bot" && (src.audience === "user" || src.role === "post"))) {
-							return true;
-						}
-					}
-					return false;
+				// 仅当当前会话确实没有增加可见内容时，才在浏览器绘制后继续取下一页。
+				const activeFlow = () => {
+					const deck = globalThis.__DS_BOT_RAM_DECK__?.getSnapshot?.();
+					if (!deck?.botMode || deck.activeMainId !== this.sessionId || globalThis.document?.hidden) return null;
+					return globalThis.document?.querySelector?.('[data-dsbot-deck-active="true"] [data-chat-flow]') ?? null;
 				};
 				try {
-					let hops = 0;
-					while (this.hasMore && generation === this.openGeneration && this.events === events && hops < 5) {
+					for (let page = 0; page < 5 && this.hasMore && this.openGeneration === generation && this.events === events; page++) {
+						const flow = activeFlow();
+						if (page > 0 && (!flow || this.jumpPromise)) break;
+						const height = flow?.scrollHeight;
 						const before = this.baseSeq;
-						await events.prepend({
-							beforeSeq: before,
-							...HISTORY_PAGE_OPTIONS
-						});
-						hops += 1;
-						if (this.baseSeq >= before || !this.hasMore || hasVisibleInSlice(before, this.baseSeq)) break;
-						await new Promise((resolve) => setTimeout(resolve, 0));
+						await events.prepend({ beforeSeq: before, ...HISTORY_PAGE_OPTIONS });
+						if (!flow || !this.hasMore || this.baseSeq >= before || page === 4) break;
+						await new Promise((resolve) => setTimeout(resolve, 48));
+						if (this.openGeneration !== generation || this.events !== events || this.jumpPromise) break;
+						if (activeFlow() !== flow || flow.scrollHeight !== height) break;
 					}
 				} catch (error) {
 					if (!(0, _deepseek_ai_dsh_api_gateway_client.isRemoteFailure)(error)) console.error("[session-controller] loadOlder failed:", error);

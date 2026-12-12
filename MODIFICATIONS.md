@@ -2,6 +2,17 @@
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.44 · History loading, Codex discovery and interrupted work
+
+- **History.** Interactive reads start with smaller pages. The client stops fetching hidden pages after the active conversation changes or visible rows appear. Direct jumps retain their original range. The plugin batches reads of adjacent compressed frame headers and limits the time spent crossing conversation parts.
+- **Codex CLI.** On Windows, the default npm shim can use the official Codex desktop executable on the matching architecture. Discovery and launch use the same executable. Explicit custom commands and the CLI fallback remain available. The model list comes from the local CLI, including the Persistent effort label when supported.
+- **Recovery.** Match resumed tool results to their original calls and keep audience checks on user reports. Failed scheduled continuations retain a review record without copying raw errors or automatically sending the request again. The optional agent loop detects whether its provider supports the gateway pre-send hook.
+- **Desktop.** The optional tray adds **Quit after current turns** with cancellation and a final readiness check. The ordinary Quit command is unchanged. Closing or losing the host during preparation does not trigger a second quit.
+
+The plugin changes are in `ds-bot/`. The optional runtime and Electron overlays stay separate from stock DSH and the upstream desktop sources. For a custom build, use the matching controller client and server together. The client overlay is `patched-session-controller/client.js` and the server overlay is `patched-api-session-controller-server/index.js`. Pair the optional agent loop with the updated plugin and all three desktop files in `optional-electron-shell-patches/` (`host-process.mjs`, `shell.mjs`, `tray.mjs`) for the coordinated exit path. These overlays are version-specific and do not install themselves. Local deployment scripts, conversation data and machine settings are excluded.
+
+Run `node --test test/v18-44-history-and-recovery.test.js` from `ds-bot/` to check package selection, checkpoint handling and the review record.
+
 ## 1. Plugin Enhancements (`ds-bot/`)
 
 ### 1.1 Vanilla Upstream DSH & Cross-Platform Standalone Compatibility

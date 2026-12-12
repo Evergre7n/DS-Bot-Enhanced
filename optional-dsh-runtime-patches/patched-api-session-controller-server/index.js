@@ -1302,7 +1302,9 @@ function isHiddenDsBotTurnMessage(event) {
 }
 function paginate(events, beforeSeq, maxMessages, throughSeq, turnWindow) {
 	const end = SessionLogOffset(Math.min(throughSeq + 1, beforeSeq ?? throughSeq + 1));
-	const MAX_HIDDEN_SCAN_EVENTS = beforeSeq === void 0 ? 1200 : 3000;
+	// 只缩小桌面历史窗口；定点跳转和其他读取保持原回溯范围。
+	const compact = maxMessages === 40 && turnWindow?.minMessages === 12 && turnWindow.minTurns === 2;
+	const MAX_HIDDEN_SCAN_EVENTS = beforeSeq === void 0 ? (compact ? 120 : 1200) : (compact ? 240 : 3000);
 	let count = 0;
 	let turns = 0;
 	let visibleUserMsgs = 0;
