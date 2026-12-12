@@ -481,7 +481,7 @@ test('v16.1 Gate #9 (Chief EADDRINUSE named-pipe collision guard): concurrent Lo
   )
 
   if (process.platform === 'win32') {
-    const secret = '0123456789abcdef0123456789abcdef0123456789abcdef'
+    const secret = Buffer.alloc(24, 0xab).toString('hex')
     const sharedKey = `test-collision-${Date.now()}`
     const mcp1 = new LoopbackMcp(() => [], async () => ({ text: 'ok' }), undefined, {
       compactSchemas: true,

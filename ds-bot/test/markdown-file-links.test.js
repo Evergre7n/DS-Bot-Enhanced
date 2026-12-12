@@ -12,8 +12,8 @@ test('rewrites file:/// Windows and POSIX local destinations while preserving fr
     '[angle](<C:/workspace/project-repo/README.md#L10>) [pipe](C:/work/a.png) [host](D:/data/out.json)',
   )
   assert.equal(
-    normalizeFileLinks('![preview](file:///C:/shots/a.png) [posix](file:///Users/alice/doc.md) [unc](file://fileserver/share/doc.md)'),
-    '![preview](C:/shots/a.png) [posix](/Users/alice/doc.md) [unc](file://fileserver/share/doc.md)',
+    normalizeFileLinks('![preview](file:///C:/shots/a.png) [posix](file:///home/user/doc.md) [unc](file://fileserver/share/doc.md)'),
+    '![preview](C:/shots/a.png) [posix](/home/user/doc.md) [unc](file://fileserver/share/doc.md)',
   )
 })
 

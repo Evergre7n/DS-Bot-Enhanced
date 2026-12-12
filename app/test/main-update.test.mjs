@@ -8,6 +8,8 @@ import { state as updaterState, updater } from './helpers/fake-updater.mjs'
 import { answerCard, handOff, startApp, trayMenu, waitFor, window, windowCards } from './helpers/app-harness.mjs'
 import { installHooks } from './helpers/register.mjs'
 
+// This test opts in to the mocked feed. Enhanced has no default feed.
+process.env.DS_BOT_ALLOW_SELF_UPDATE = '1'
 await installHooks()
 
 // Exercise the Windows installer on every runner; macOS and Linux debs open a release page.

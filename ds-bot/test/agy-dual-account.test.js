@@ -55,9 +55,9 @@ function makeFakeBackend(initialBlob = null) {
 }
 
 test('parseCredentialIdentity keeps accountId stable across OAuth token refreshes and masks email', () => {
-  const b1 = makeCredBlob('Alice.Dev@gmail.com', 'tok_111')
-  const b2 = makeCredBlob('alice.dev@gmail.com', 'tok_222_refreshed')
-  const b3 = makeCredBlob('bob.ops@gmail.com', 'tok_333')
+  const b1 = makeCredBlob('Alice.Dev@example.com', 'tok_111')
+  const b2 = makeCredBlob('alice.dev@example.com', 'tok_222_refreshed')
+  const b3 = makeCredBlob('bob.ops@example.com', 'tok_333')
 
   const id1 = parseCredentialIdentity(b1)
   const id2 = parseCredentialIdentity(b2)
@@ -66,7 +66,7 @@ test('parseCredentialIdentity keeps accountId stable across OAuth token refreshe
   assert.equal(id1.accountId, id2.accountId, 'Routine OAuth refresh on same account must keep identical accountId')
   assert.notEqual(id1.blobHash, id2.blobHash, 'Refreshed token blobHash should reflect updated token')
   assert.notEqual(id1.accountId, id3.accountId, 'Different email must produce distinct accountId')
-  assert.equal(id1.mask, 'al***v@gmail.com')
+  assert.equal(id1.mask, 'al***v@example.com')
   assert.equal(maskAccountEmail('ab@x.io'), 'a***@x.io')
 })
 
@@ -74,9 +74,9 @@ test('AgyAccountManager auto-enrolls Slot A/B, ignores token refresh churn, swit
   const home = mkdtempSync(join(tmpdir(), 'dsb-agy-vault-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
 
-  const acctABlob1 = makeCredBlob('alpha.one@gmail.com', 'tok_a1')
-  const acctABlob2 = makeCredBlob('alpha.one@gmail.com', 'tok_a2_refreshed')
-  const acctBBlob1 = makeCredBlob('beta.two@gmail.com', 'tok_b1')
+  const acctABlob1 = makeCredBlob('alpha.one@example.com', 'tok_a1')
+  const acctABlob2 = makeCredBlob('alpha.one@example.com', 'tok_a2_refreshed')
+  const acctBBlob1 = makeCredBlob('beta.two@example.com', 'tok_b1')
   const backend = makeFakeBackend(acctABlob1)
   const events = []
   let fakeNow = 1_000_000
@@ -186,7 +186,7 @@ test('AgyAccountManager invokes onError when vault persistence fails instead of 
   mkdirSync(blocker)
 
   const seenErrors = []
-  const backend = makeFakeBackend(makeCredBlob('err.user@gmail.com', 'tok_err'))
+  const backend = makeFakeBackend(makeCredBlob('err.user@example.com', 'tok_err'))
   const mgr = new AgyAccountManager({
     home,
     backend,

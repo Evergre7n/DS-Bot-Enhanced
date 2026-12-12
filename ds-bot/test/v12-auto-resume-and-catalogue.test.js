@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as realDelay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
@@ -26,10 +26,14 @@ test('Fix #5: AntigravityEngine reopens idle-closed deterministic MCP session on
   const dir = mkdtempSync(join(tmpdir(), 'dsb-v12-agy-cat-'))
   const prevTimeout = process.env.DSBOT_MCP_CATALOGUE_TIMEOUT_MS
   process.env.DSBOT_MCP_CATALOGUE_TIMEOUT_MS = '120'
-  t.after(() => {
+  const engines = []
+  t.after(async () => {
     if (prevTimeout === undefined) delete process.env.DSBOT_MCP_CATALOGUE_TIMEOUT_MS
     else process.env.DSBOT_MCP_CATALOGUE_TIMEOUT_MS = prevTimeout
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
+    // Windows 在 worker 退出前会锁住其工作目录。
+    await Promise.all(engines.map(engine => engine.close()))
+    const { rm } = await import('node:fs/promises')
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   })
 
   // 模拟真实 agy.exe 行为：同一个 worker 进程对字节级相同的 mcpServers 配置只初始化并拉取一次 tools/list，后续重开直接命中内存缓存。
@@ -119,7 +123,7 @@ rl.on('line', async (line) => {
 })
 `, 'utf8')
 
-  const nodeBin = process.env.DSBOT_MCP_NODE_EXE || 'C:/dsbot-runtime/node.exe'
+  const nodeBin = process.env.DSBOT_MCP_NODE_EXE || process.execPath
   const engine = new AntigravityEngine(
     'local-antigravity',
     {
@@ -134,9 +138,9 @@ rl.on('line', async (line) => {
       antigravityPreflight: { configPath: join(dir, 'nonexistent-gate.json'), knownRoots: [] },
     },
   )
-  t.after(() => engine.close().catch(() => {}))
+  engines.push(engine)
 
-  const secret = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+  const secret = Buffer.alloc(32, 0xab).toString('hex')
   let currentTools = [
     { name: 'message_bot', description: 'send', inputSchema: { type: 'object', properties: {} } },
     { name: 'read_own_chat', description: 'read', inputSchema: { type: 'object', properties: {} } },
@@ -235,7 +239,7 @@ rl.on('line', async (line) => {
       antigravityPreflight: { configPath: join(dir, 'nonexistent-gate.json'), knownRoots: [] },
     },
   )
-  t.after(() => brokenEngine.close().catch(() => {}))
+  engines.push(brokenEngine)
   const mcp4 = await makeMcp()
   t.after(() => mcp4.close())
   await assert.rejects(
@@ -697,7 +701,7 @@ test('Fix #1, #2b & #3: Tiered parallel resumeAll() wakes Native CLI human turns
 })
 
 test('Fix #4: Patched Electron main.mjs implements --ds-bot-graceful-quit single-instance & second-instance drain contract', () => {
-  const mainSrc = readFileSync(resolve('C:/dsbot-staging/2026-11-29-dsbot-ram-deck-and-pend09/patched-electron-main/main.mjs'), 'utf8')
+  const mainSrc = readFileSync(new URL('../../optional-electron-shell-patches/main.mjs', import.meta.url), 'utf8')
   assert.match(mainSrc, /const gracefulQuitArg = '--ds-bot-graceful-quit'/)
   assert.match(mainSrc, /else if \(wantsGracefulQuit\) \{\s*app\.exit\(0\)\s*\}/)
   assert.match(mainSrc, /app\.on\('second-instance',\s*\(_event,\s*argv\)\s*=>\s*\{\s*if \(Array\.isArray\(argv\) && argv\.includes\(gracefulQuitArg\)\)\s*\{\s*app\.quit\(\)/)

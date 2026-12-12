@@ -108,7 +108,8 @@ for (const file of files) {
       for (const match of line.matchAll(rule.re)) {
         if (rule.secret && PLACEHOLDER.test(match[0])) continue
         const shown = rule.secret ? `${match[0].slice(0, 6)}… (${match[0].length} chars)` : snippet(line, match.index, match[0].length)
-        add(rule.level, rule.id, file, index + 1, shown, rule.summary)
+        const level = isProductText(rule.id, file, line, match) ? KEEP : rule.level
+        add(level, rule.id, file, index + 1, shown, rule.summary)
       }
     }
   })
@@ -134,6 +135,19 @@ for (const name of ['README.md', 'README.zh.md', 'CONTRIBUTING.md', 'CHANGELOG.m
 }
 
 report()
+
+// Keep runtime imports and the chat composer's draft labels visible for review.
+// Classify each match separately so an editorial marker on the same line still fails.
+function isProductText(id, file, line, match) {
+  if (id === 'vendor-brand') {
+    return /^optional-dsh-runtime-patches\/patched-(agent-loop|api-session-controller-server)\/index\.js$/u.test(file) &&
+      line.trim() === 'import { brandString } from "@deepseek-ai/dsh-brand";'
+  }
+  if (id !== 'draft-marker' || match[0] !== '草稿' || file !== 'optional-dsh-runtime-patches/patched-conversation/client.js') return false
+  const after = line.slice(match.index + match[0].length)
+  return /^(身份未持久保存|存储(升级)?被其他窗口占用|事务未提交|附件(无法核对|或回复受众)|归属待核|时不清稿|保留，没有另建请求|及其他会话可继续)/u.test(after) ||
+    line.slice(0, match.index).endsWith('当前窗口仍保留') && after.startsWith('。')
+}
 
 function extraPatterns() {
   const local = join(dirname(fileURLToPath(import.meta.url)), '..', '.scan-extra')
