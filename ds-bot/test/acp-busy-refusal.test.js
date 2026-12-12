@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
+import { AcpEngine, isMiniMaxTransientBusyError } from '../src/host/local-agents/acp.js'
+import { JsonRpcPeer } from '../src/host/local-agents/jsonrpc.js'
+
+const busy = {
+  code: -32603,
+  message: 'Internal error: MiniMax Code Runtime failed: Session already has an active Turn. Use queue send to deliver the message after it.',
+}
+
+function fixture(scenario, spec = { nativeMiniMax: true }) {
+  const engine = new AcpEngine('local-test', {})
+  engine.route = spec.nativeZcode ? 'local-zcode' : spec.nativeMiniMax ? 'local-minimax' : spec.dsh ? 'local-dsh-acp' : 'local-generic-acp'
+  engine.engine = spec
+  if (spec.dsh) engine.caps = { agentName: 'deepseek-harness-acp' }
+  engine.acpRetryDelaysMs = [0]
+  const session = engine.sessionFor('host')
+  session.acpSessionId = 'native'
+  session.zcodeCatalogueVerified = true
+  session.nativePermission = { mode: 'default' }
+  session.configOptions = [{ category: 'mode', currentValue: 'default' }]
+  engine.openCodeOwnerOf = () => engine
+  if (spec.owned) {
+    engine.openCodeIsolated = true
+    engine.openCodeContext = 'host'
+    engine.openCodeParent = { openCodeDrivers: new Map([['host', engine]]), sessions: engine.sessions }
+    engine.minimaxScopeRoot = 'fixture'
+    engine.nativeProjectMeta = { purpose: 'session' }
+  }
+  const prompts = []
+  const peer = new JsonRpcPeer(message => {
+    if (message.method !== 'session/prompt') return
+    prompts.push(message.params.prompt)
+    queueMicrotask(() => {
+      const update = params => engine.onNotice('session/update', { sessionId: 'native', update: params }, peer)
+      scenario({
+        engine, session, prompts, update,
+        close: error => peer.close(error),
+        reject: error => peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id: message.id, error })),
+        finish: () => peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { stopReason: 'end_turn' } })),
+        thought: () => update({
+          sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'accepted thought' },
+        }),
+      })
+    })
+  })
+  engine.ensure = async () => peer
+  engine.peer = peer
+  const invoke = async (options = {}) => {
+    await engine.prompt(session, [{ type: 'text', text: 'first fixture' }], options)
+    for (;;) {
+      const status = await session.next()
+      if (['done', 'error'].includes(status.type)) return status
+    }
+  }
+  return { engine, session, prompts, invoke }
+}
+
+test('the observed MiniMax error is recognized by the busy classifier', () => {
+  assert.equal(isMiniMaxTransientBusyError(busy), true)
+})
+
+for (const [label, spec, error] of [
+  ['MiniMax', { nativeMiniMax: true, owned: true }, busy],
+  ['ZCode', { nativeZcode: true }, { code: 'ACP_SESSION_BUSY', message: 'Previous turn still active' }],
+  ['DSH ACP', { dsh: true }, { code: 'ACP_SESSION_BUSY', message: 'Previous turn still active' }],
+  ['generic ACP', {}, { code: 'ACP_SESSION_BUSY', message: 'Previous turn still active' }],
+]) {
+  test(`${label}: a previous pending tool cannot block a new prompt explicitly refused by its peer`, async () => {
+    const f = fixture(({ prompts, reject, finish }) => {
+      if (prompts.length === 1) reject(error)
+      else finish()
+    }, spec)
+    f.session.toolCalls.set('old-id', { status: 'in_progress' })
+    assert.equal((await f.invoke()).type, 'done')
+    assert.deepEqual(f.prompts, [[{ type: 'text', text: 'first fixture' }], [{ type: 'text', text: 'first fixture' }]])
+  })
+}
+
+test('an error with the same text from a failed transport is not a matching negative reply', async () => {
+  const f = fixture(({ close }) => close(new Error(busy.message)))
+  assert.equal((await f.invoke()).type, 'error')
+  assert.equal(f.prompts.length, 1)
+})
+
+test('native reasoning before a subsequent busy reply prevents automatic replay', async () => {
+  const f = fixture(({ thought, reject }) => { thought(); reject(busy) })
+  assert.equal((await f.invoke()).type, 'error')
+  assert.equal(f.prompts.length, 1)
+})
+
+test('a host call settled before a busy reply still disqualifies replay', async t => {
+  const adapter = new LocalAgentAdapter({})
+  const f = fixture(({ reject }) => {
+    const response = mcp.onCall({ name: 'fixture', arguments: {}, callId: 'fixture' })
+    const call = live.pending.get('dsbot-fixture')
+    assert.ok(call)
+    live.pending.delete('dsbot-fixture')
+    call.resolve({ text: 'done' })
+    response.then(() => reject(busy))
+  })
+  const live = { spec: { kind: 'acp' }, engineSession: f.session, pending: new Map(), push() {} }
+  const mcp = await adapter.ensureMcp(live, () => [{ name: 'fixture' }])
+  t.after(() => mcp.close())
+  assert.equal((await f.invoke()).type, 'error')
+  assert.equal(f.prompts.length, 1)
+})
+
+test('an active host tool, caller abort or authentication failure disqualifies replay', async () => {
+  const tool = fixture(({ reject }) => reject(busy))
+  assert.equal((await tool.invoke({ acpHostBusy: () => true })).type, 'error')
+  assert.equal(tool.prompts.length, 1)
+  const controller = new AbortController()
+  const abort = fixture(({ reject }) => { reject(busy); controller.abort() })
+  assert.equal((await abort.invoke({ signal: controller.signal })).type, 'error')
+  assert.equal(abort.prompts.length, 1)
+  const auth = fixture(({ reject }) => reject({ code: -32603, message: 'managed OAuth bearer is not synced' }))
+  assert.equal((await auth.invoke()).type, 'error')
+  assert.equal(auth.prompts.length, 1)
+})
+
+test('a busy code with mixed authentication, quota or HTTP failures disqualifies replay', async () => {
+  for (const data of [
+    { status: 429 }, { code: 'invalid_api_key' }, { error: { code: 'QUOTA_EXCEEDED' } },
+    { error: { statusCode: 400 } }, { error: { message: 'login required' } }, { code: 'RATE_LIMIT' },
+    { error: { message: 'permission denied' } }, { message: 'managed OAuth bearer is not synced' },
+  ]) {
+    const mixed = fixture(({ reject }) => reject({ code: 'ACP_SESSION_BUSY', message: busy.message, data }))
+    assert.equal((await mixed.invoke()).type, 'error')
+    assert.equal(mixed.prompts.length, 1)
+  }
+})
+
+test('nonempty plan, usage or compaction updates leave admission uncertain', async () => {
+  for (const event of [
+    { sessionUpdate: 'plan', entries: [{ content: 'Started' }] },
+    { sessionUpdate: 'usage_update', used: 23 },
+    { sessionUpdate: 'compaction_update', status: 'in_progress' },
+  ]) {
+    const f = fixture(({ update, reject }) => { update(event); reject(busy) })
+    assert.equal((await f.invoke()).type, 'error')
+    assert.equal(f.prompts.length, 1)
+  }
+})
+
+test('a host tool arriving and settling during retreat prevents another write', async () => {
+  const f = fixture(({ session, reject }) => {
+    reject(busy)
+    setTimeout(() => { if (session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true }, 6)
+  })
+  f.engine.acpRetryDelaysMs = [20]
+  const [out] = await Promise.all([f.invoke(), delay(30)])
+  assert.equal(out.type, 'error')
+  assert.equal(f.prompts.length, 1)
+})
+
+test('the retry budget is bounded even if every matching RPC rejects the prompt', async () => {
+  const f = fixture(({ reject }) => reject(busy))
+  f.engine.acpRetryDelaysMs = [0, 0, 0]
+  assert.equal((await f.invoke()).type, 'error')
+  assert.equal(f.prompts.length, 4)
+})
+
+test('a changed session during backoff disqualifies replay', async () => {
+  const f = fixture(({ session, reject }) => {
+    reject(busy)
+    setTimeout(() => { session.acpSessionId = 'another-session' }, 5)
+  })
+  f.engine.acpRetryDelaysMs = [20]
+  const [out] = await Promise.all([f.invoke(), delay(30)])
+  assert.equal(out.type, 'error')
+  assert.equal(f.prompts.length, 1)
+})

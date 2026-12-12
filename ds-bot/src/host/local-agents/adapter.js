@@ -1422,6 +1422,8 @@ export class LocalAgentAdapter extends LlmAdapter {
           audit.hostCalls++
           live.engineSession?.nativePromptProgress?.()
         }
+        const acpProgress = live.engineSession?.acpAttemptProgress
+        if (acpProgress) acpProgress.acceptanceUncertain = true
         live.pending.set(dshCallId, { name, mcpCallId: callId, resolve, turnId, argumentsHash: recoveryArgumentHash(args) })
         live.push({ type: 'call', name, args, dshCallId, turnId })
       })

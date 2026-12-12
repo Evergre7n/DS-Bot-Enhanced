@@ -78,11 +78,15 @@ export function isRetriableMiniMaxTransportError(error) {
 // 判断 MiniMax Code 原生 ACP 是否命中上一轮刚收尾时的瞬态会话忙（仅允许零进展时退避重放原输入）
 export function isMiniMaxTransientBusyError(error) {
   if (!error || contentReviewCode(error)) return false
-  if (error?.code === 'ACP_SESSION_BUSY') return true
   const detail = extractAcpErrorDetail(error)
-  if (!detail) return false
-  if (MINIMAX_NON_RETRIABLE_RE.test(detail)) return false
-  return MINIMAX_BUSY_RE.test(detail)
+  const nested = error.data?.error
+  const diagnostic = [detail, error.status, error.statusCode, error.data?.status, error.data?.statusCode,
+    error.data?.code, nested?.status, nested?.statusCode, nested?.code, nested?.message].join(' ')
+  const words = diagnostic.replaceAll('_', ' ')
+  if (MINIMAX_NON_RETRIABLE_RE.test(diagnostic)
+      || MINIMAX_NON_RETRIABLE_RE.test(words) || AUTH_ERROR.test(words)
+      || /\b4\d{2}\b|permission\s+denied|rate\s+limit|managed\s+OAuth\s+bearer\s+is\s+not\s+synced/i.test(words)) return false
+  return error?.code === 'ACP_SESSION_BUSY' || MINIMAX_BUSY_RE.test(detail)
 }
 
 // 判断 ZCode 原生 ACP 报错是否属于可安全重试的瞬态断连/流读器中断（严格排除 TLS 校验、额度与鉴权错误）
@@ -735,6 +739,7 @@ export class AcpEngine {
     if (session.promptTurn?.cancelled) return
     const watch = session.acpPromptWatch?.peer === peer ? session.acpPromptWatch : undefined
     if (method === '_cognition.ai/compaction') {
+      if (session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
       watch?.change('compaction', compactionStatus(params?.status))
       session.push({ type: 'compaction', status: compactionStatus(params?.status) })
       return
@@ -757,7 +762,10 @@ export class AcpEngine {
     if (session.cursorOpeningActive && !['usage_update', 'tool_call', 'tool_call_update'].includes(update.sessionUpdate)) return
     switch (update.sessionUpdate) {
       case 'agent_message_chunk':
-        if (watch && textOf(update.content).trim()) watch.progress()
+        if (textOf(update.content).trim()) {
+          watch?.progress()
+          if (session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
+        }
         if (this.route === 'local-opencode' && session.openCodeAnswerChunks) session.openCodeAnswerChunks.push(textOf(update.content))
         else if (session.cursorAnswerChunks) session.cursorAnswerChunks.push(textOf(update.content))
         else if (this.ownsMiniMaxFormTransport() && session.miniMaxPrompt) {
@@ -792,7 +800,10 @@ export class AcpEngine {
         }
         break
       case 'agent_thought_chunk':
-        if (watch && textOf(update.content).trim()) watch.progress()
+        if (textOf(update.content).trim()) {
+          watch?.progress()
+          if (session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
+        }
         session.push({ type: 'thought', text: textOf(update.content) })
         break
       case 'tool_call':
@@ -815,9 +826,7 @@ export class AcpEngine {
         }
         if (session.cursorOpeningActive) break
         if (this.route === 'local-cursor-cli') session.cursorTurnToolCount = (session.cursorTurnToolCount ?? 0) + 1
-        if ((this.engine.nativeMiniMax || this.engine.nativeZcode) && session.acpAttemptProgress) {
-          session.acpAttemptProgress.toolEvents += 1
-        }
+        if (session.acpAttemptProgress) session.acpAttemptProgress.toolEvents += 1
         if (this.ownsMiniMaxFormTransport() && session.miniMaxPrompt?.answer
             && session.miniMaxPrompt.answer.sessionId === session.acpSessionId
             && session.miniMaxPrompt.answer.peer === peer) {
@@ -842,12 +851,14 @@ export class AcpEngine {
         break
       }
       case 'plan':
+        if (update.entries?.length && session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
         watch?.change('plan', planText(update.entries))
         session.push({ type: 'thought', text: planText(update.entries) })
         break
       case 'usage_update': {
         if (update._meta?.['cognition.ai/subagent_context'] !== undefined) break
         const usageChange = typeof update.used === 'number' ? update.used : usageOf(update.used ?? update)
+        if (usageChange !== undefined && session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
         watch?.change('usage', usageChange === undefined ? undefined : JSON.stringify(usageChange))
         if (typeof update.used === 'number') session.push({ type: 'context', used: update.used, ...(typeof update.size === 'number' ? { size: update.size } : {}) })
         else {
@@ -864,6 +875,7 @@ export class AcpEngine {
         break
       }
       case 'compaction_update':
+        if (session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
         watch?.change('compaction', compactionStatus(update.status))
         session.push({ type: 'compaction', status: compactionStatus(update.status) })
         break
@@ -1047,6 +1059,7 @@ export class AcpEngine {
     if (method === 'session/request_permission') {
       const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
       if (session === undefined) return Promise.reject({ code: -32603, message: 'unknown session' })
+      if (session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
       const watch = session.acpPromptWatch?.peer === peer ? session.acpPromptWatch : undefined
       const options = (params?.options ?? []).map(option => ({ optionId: option.optionId, name: option.name, kind: option.kind }))
       const call = callOf(session, params?.toolCall)
@@ -1744,10 +1757,10 @@ export class AcpEngine {
     signal?.throwIfAborted()
   }
 
-  async requestPrompt(peer, session, prompt, { signal, isHostBusy } = {}) {
+  async requestPrompt(peer, session, prompt, { signal, isHostBusy, onReply } = {}) {
     const timeoutMs = Number.isFinite(this.acpStreamStallTimeoutMs) ? this.acpStreamStallTimeoutMs : ACP_STREAM_IDLE_STALL_MS
     const params = { sessionId: session.acpSessionId }
-    if (timeoutMs <= 0) return peer.request('session/prompt', { ...params, prompt }, { signal, timeout: 0 })
+    if (timeoutMs <= 0) return peer.request('session/prompt', { ...params, prompt }, { signal, timeout: 0, onReply })
     if (session.acpPromptWatch) {
       throw Object.assign(new Error('The previous native ACP request is still active.'), { code: 'ACP_SESSION_BUSY' })
     }
@@ -1785,7 +1798,7 @@ export class AcpEngine {
     }, Math.min(30_000, Math.max(250, Math.floor(timeoutMs / 4))))
     timer.unref?.()
     try {
-      return await peer.request('session/prompt', { ...params, prompt }, { signal: attemptSignal, timeout: 0 })
+      return await peer.request('session/prompt', { ...params, prompt }, { signal: attemptSignal, timeout: 0, onReply })
     } finally {
       clearInterval(timer)
       if (session.acpPromptWatch === watch) session.acpPromptWatch = undefined
@@ -2115,26 +2128,31 @@ export class AcpEngine {
     const requestSignal = turn ? turn.controller.signal : signal
     const isMiniMax = this.engine.nativeMiniMax === true
     const isZcode = this.engine.nativeZcode === true
-    const acpProgress = (isMiniMax || isZcode)
-      ? (session.acpAttemptProgress = { textChars: 0, toolEvents: 0 })
-      : undefined
+    const acpProgress = session.acpAttemptProgress = { textChars: 0, toolEvents: 0, acceptanceUncertain: false }
     const runPrompt = async () => {
       let currentPayload = promptPayload
       for (let attempt = 0; ; attempt += 1) {
+        let rejectedByNative = false
+        const nativeSessionId = session.acpSessionId
         try {
           return await this.requestPrompt(peer, session, currentPayload, {
             signal: requestSignal,
             isHostBusy: () => Boolean(miniMaxPrompt?.pending) || acpHostBusy?.(),
+            onReply: (_id, ok) => { rejectedByNative = !ok },
           })
         } catch (error) {
           if (error?.code === 'ACP_PROGRESS_TIMEOUT') throw error
           const unsettledTools = [...(session.toolCalls?.values() ?? [])].some(
             call => !['completed', 'failed', 'cancelled'].includes(call.status),
           )
-          const hadProgress = (acpProgress?.toolEvents ?? 0) > 0 || (acpProgress?.textChars ?? 0) > 0
+          const hadProgress = acpProgress.toolEvents > 0 || acpProgress.textChars > 0
           let retryDelays = null
-          if (!hadProgress && isMiniMaxTransientBusyError(error)) {
-            // 上一轮刚收尾时的瞬态 ACP_SESSION_BUSY 跨全部 ACP Harness（MiniMax / ZCode / Cursor / OpenCode）在零进展下退避重放
+          const busy = isMiniMaxTransientBusyError(error)
+          const detail = extractAcpErrorDetail(error)
+          if (!busy && (error?.code === 'ACP_SESSION_BUSY' || MINIMAX_BUSY_RE.test(detail))) throw error
+          if (busy) {
+            // 同一 RPC 明确拒绝接纳且未观察到本轮行为时，历史工具状态不阻挡退避。
+            if (!rejectedByNative || hadProgress || acpProgress.acceptanceUncertain || acpHostBusy?.()) throw error
             retryDelays = Array.isArray(this.miniMaxBusyRetryDelaysMs)
               ? this.miniMaxBusyRetryDelaysMs
               : (Array.isArray(this.acpRetryDelaysMs) ? this.acpRetryDelaysMs : MINIMAX_BUSY_RETRY_DELAYS_MS)
@@ -2157,7 +2175,7 @@ export class AcpEngine {
             && !session.dead
             && this.peer === peer
             && (!this.child || this.child.exitCode === null)
-            && !unsettledTools
+            && (busy || !unsettledTools)
             && !admittedPlan
             && !miniMaxPrompt?.pending
             && !miniMaxPrompt?.answer
@@ -2166,7 +2184,10 @@ export class AcpEngine {
           if (miniMaxPrompt?.trace) miniMaxPrompt.trace.promptRPC = undefined
           await waitRetryDelay(retryDelays[attempt], requestSignal ?? signal)
           if (signal?.aborted || requestSignal?.aborted || turn?.cancelled || session.dead
-              || this.peer !== peer || (this.child && this.child.exitCode !== null)) {
+              || this.peer !== peer || (this.child && this.child.exitCode !== null)
+              || (busy && (session.acpSessionId !== nativeSessionId || acpProgress.acceptanceUncertain
+                || acpProgress.toolEvents > 0 || acpHostBusy?.() || miniMaxPrompt?.pending
+                || miniMaxPrompt?.answer || miniMaxPrompt?.failure))) {
             throw error
           }
           if (hadProgress) {
@@ -2265,7 +2286,7 @@ export class AcpEngine {
       if (session.nativeTerminalReview === review) session.nativeTerminalReview = undefined
       if (admittedPlan && miniMaxMode.status === 'submitted') miniMaxMode.status = 'unknown'
       if (miniMaxPrompt && session.miniMaxPrompt === miniMaxPrompt) session.miniMaxPrompt = undefined
-      if (acpProgress && session.acpAttemptProgress === acpProgress) session.acpAttemptProgress = undefined
+      if (session.acpAttemptProgress === acpProgress) session.acpAttemptProgress = undefined
     })
 
     return handled
