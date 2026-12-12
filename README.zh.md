@@ -2,72 +2,47 @@
 
 # DS Bot Enhanced
 
-**面向 20+ 长驻智能体跨多后端混合接入的 7×24 协作增强版**
+**同一个 Bot，私聊、内部群、同事消息和定时任务共用一份上下文。**
 
-[**Windows x64 · 下载 v18.44.0**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.0)
+[**Windows x64 · 下载 v18.44.0**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/SHA256SUMS.txt)
 
 [English](README.md) | 中文 · [修改台账](MODIFICATIONS.md) · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md)
 
 ![许可](https://img.shields.io/badge/许可-Apache_2.0-green) ![上游基线](https://img.shields.io/badge/上游-Fei--Craft%2FDS--Bot-blue)
 
-本仓库基于 [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot)（Apache-2.0）构建并独立维护，专为 **20+ 长驻智能体同时接入多渠道模型与原生 CLI 后端** 的全天候协作场景打造。重点补齐了异构后端混跑时的协议兼容、流式断连自救、额度熔断与跨重启无损续接，并实现多主帅优先级调度、30 槽位瞬时切换、私聊与群聊双向记忆热同步及本地隐私加固。本项目与上游原作者团队无隶属或背书关系。
+DS Bot Enhanced 是 [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot) 的独立增强版，基于上游 v0.3.10。你可以让不同 Bot 分别使用模型 API 或本地编程助手，再通过私聊和群聊分工。
 
----
+## 同脑同上下文
 
-## 核心增强与修复全集
+例如，你私聊告诉分析员「本周只统计已付款订单」。随后在内部群里 @分析员 做周报，同事再把退款数发给它。到定时汇总时，分析员可以沿用先前的统计口径和收到的退款数。你回到私聊问「这次扣了多少退款」，仍由同一个分析员接着处理。
 
-### 一、多渠道后端接入兼容与容灾修复
+| 场景 | 上下文如何延续 | 结果出现在哪里 |
+| --- | --- | --- |
+| 私聊、内部群点名 | 同一 Bot 在当前会话段使用主会话处理输入 | 私聊回复留在私聊，群回复回到原群 |
+| 同事派单、回执 | 请求和结果进入接收方的同一上下文，调度队列保留任务归属 | 按原请求返回，工具调用记录可查 |
+| 定时任务 | 发给该 Bot 当前会话的任务沿用已有上下文 | 按任务的投递目标和汇报设置显示 |
+| 真人插话 | 后台任务可以让出执行权，续跑时按原回合匹配工具结果 | 沿用原任务的接收范围 |
 
-- **第三方 OpenAI / Anthropic 兼容推理路由**：
-  - 修复未声明静态 `reasoning.efforts` 的推理模型在分段交接（`parts.js`）与上下文管家决策（`steward.js`）中默认深度思考耗尽 `8,192` 输出上限导致截断的缺陷；交接上限提升至 `16,384` tokens（输入预算按 `480k` 字符安全截断）并默认请求 `low` 思考强度，遇不支持该参数的非思考模型自动剥离参数无感回退；支持末次截断完整章节抢救与双通道 JSON 决策提取。
-  - 修复长程多步工具回合偶遇网关瞬态报错（`PI_AI_ERROR` 上游超时、`502/503/504`、`ECONNRESET`）直接中断整轮任务的问题，新增最多 `3` 次指数退避（`5s → 12s → 25s`）原步自救重试；针对瞬态 `429`（`RATE_LIMIT` / 无可用健康节点）新增路线级 `15s → 30s → 60s` 冷却重试；新增全局 `normalizeToolCallStream` 归一化守卫，防止 OpenAI SSE 转换器漏发首帧或发送空 `id: ""` 冲掉工具调用 ID 引发 V4 落盘 `SessionFormatError` 毒丸死锁。
-- **Antigravity CLI 原生 ACP 后端（`local-antigravity`）**：
-  - 新增双账号槽位（Slot A / Slot B）Windows DPAPI 加密存储、一键热切换与 `429 RESOURCE_EXHAUSTED` 自动序列化故障转移（空闲进程即时轮转、在途繁忙进程待回合结案后平滑退役，跨账号无缝桥接会话，OAuth 令牌刷新保持身份 ID 稳定）。
-  - 修复确定性会话（`deterministicKey`）闲置关闭重开时重复拉取 MCP 工具目录导致超时的缺陷，支持安全复用已验证目录缓存；按唯一 `live.contextKey` 隔离 Windows 确定性命名管道并在残留句柄碰撞（`EADDRINUSE`）时自动无感降级为随机管道；将全量 44 个团队 MCP 工具声明超紧凑压缩至 `~15 KB`（单工具 `<1.1 KB`，完整保留全部参数名/类型/枚举/必填约束并优先锁定核心工具），彻底免疫 Antigravity CLI 刷新切桥双服叠加触发的 `~20 KB` 大工具淘汰；新增零进展（`noActivityYet`）阶段网络抖动最多 2 次指数退避重试（`2.5 s → 6 s`，严排 `429`/鉴权与已产出内容回合）以及每 6 小时限频回收超过 24 小时孤儿 `dsbot_<8hex>` MCP 缓存目录；修复 `gemini-4-hydrogen` 在多步工具回合运行中途改名/改资料触发 `NATIVE_CONTINUATION_UNVERIFIED` 断流的问题（暂缓至 `idle` 首步送达）；修复 `danger-full-access` 下 `accept-edits` 映射与按席位隔离/共享工作目录逻辑。
-- **Cursor CLI 原生 ACP 后端（`local-cursor-cli`）**：
-  - 修复回合中途流式连接重置（`RetriableError: [aborted/canceled/unavailable]`）及 `session/prompt` 直接抛出的传输异常（`ECONNRESET`/5xx）导致的半截断流故障，校验已结案工具状态后自动注入恢复提示续传，双重失败不落残缺回复；临时偏好目录完整保留 `authInfo` 与模型缓存并软链共享 `acp-sessions`。
-- **ZCode CLI 原生 ACP 后端（`nativeZcode`）**：
-  - 放宽 Windows 模型切换与思考档位协商超时至 `90 s` 并支持瞬态超时重试；当前思考档位已匹配时幂等跳过冗余 `setOption`；新增瞬态连接中断（`ECONNRESET`、`Cannot connect to API`、`ERR_INVALID_STATE reader dead`、`5xx`）最多 2 次指数退避（`2.5 s → 6 s`）安全自救（0 进度原样重发、中途断连发续接提示，严排 `MODEL_TLS_VALIDATION_FAILED`/额度/鉴权与在途工具）；提供可选无头桥接器，在内存态同时屏蔽 `config.json` 与 `installed_plugins.json` 重型桌面插件而不改动磁盘原文件，消除数十个冗余插件子进程与 `conhost.exe` 对 Windows 桌面堆的消耗。
-- **MiniMax Code CLI 原生 ACP 后端（`nativeMiniMax`）**：
-  - 穿透通用 `ACP_UPSTREAM_ERROR` 壳码精准识别套餐额度触顶（`2056`）并归入 `LOCAL_AGENT_QUOTA` 立即挂起止损，消除多轮无效紧循环重试；为瞬态断流（`terminated`）、上游 `500/502/503/504` 以及零进展瞬态会话忙（`ACP_SESSION_BUSY`）新增最多 2 次指数退避（`2.5 s → 6 s` / `3 s → 6 s`）安全自动恢复（0 进度原样重发、回合中途断连发续接提示、严格排除 `2056`/内容审查/鉴权错、中段会话忙与未结案在途工具）；补齐受管单选问卷表单回读校验。
-- **Codex CLI 原生 app-server 后端（`local-codex-cli`）**：
-  - 直连原生二进制并启用 `directSpawn` 与 Windows Sandbox Service 兼容，传入 `-c notify=[]` 抑制桌面回合结束通知弹窗，自动注入 `DSBOT_HEADLESS_SUBPROCESS=1` 抑制后台子进程窗口；自动探测系统/本地代理并强制将回环地址纳入 `NO_PROXY` 以保证本地 `LoopbackMcp` 与门闩服务直连；将项目范围回环校验服务移入独立 `worker_threads` 线程并经 `SharedArrayBuffer` 原子同步，消除高并发状态落盘时的主线程事件循环阻塞超时，同时支持工作区子目录、未创建目标子路径与显式绑定根目录 `workdir` 校验；精准区分可恢复的 `PreToolUse` 清单下发/防扫重定向与致命策略拒绝，支持纯 `commentary` 阶段回复兜底与 `180 s` MCP 工具超时；当全局 `config.toml` 配置的模型或 `ultra` 思考档位不兼容时自动回退至服务端默认可用模型与 `defaultEffort`，并在探测与恢复异常分支立即回收闲置子进程，剥离宿主供应商密钥环境变量防泄漏。
-- **全后端自定义上下文窗口 + 桌面端档位自动读取、单段会话无缝切后端与门闩降频（`v18.11` / `v18.12`）**：支持为全部 4 类后端接入方式及单模型/单席位配置可选上下文窗口（`128K`、`256K`、`1M` 或 `4,096–10,000,000`），并自动读取 Codex / MiniMax / ZCode / Cursor / Antigravity 各桌面端配置给定的真实上下文档位与压缩阈值（不再用 `380K` 顶棚截断桌面档位或显式自定义窗口，且在 Codex CLI 透传 `config.model_context_window`）；跨后端/换模型时在私聊与群聊中**保持同一个连续 DSH 会话不拆段**，仅在底层温和切换引擎并桥接近期上下文，长会话优先原地压缩（物理日志保险丝放宽至 `40 MB / 24,000` 事件）；同时将 CLI 空闲保活延长至 `60 min`、补齐同受众持久化续接与常规同事回执共享持久池，彻底消除每条同事消息裂变新 CLI 会话导致的门闩高频重锁风暴。
-- **跨受众上下文连续性、全 Harness 工具桥接与稳定化（`v18.14`—`v18.32`）**：
-  - **跨受众汇报投影与暖池复用**：为周期定时任务派生稳定 `schedule:task:<id>` 受众键，并将同事回执/巡检轮调用的 `report_to_user` 与公开汇报投影回 `'human'` 受众及暖态本地 CLI 会话；独立池化空闲同事派单 CLI 会话（`:pool:peer-requests`），自动侦测外部 CLI 配置文件 `mtime` 变更（`externalHarnessConfigStamp`），并为 Direct API 深思考压缩提供 `medium` 预算收敛与 `max-tokens` 自动降级重试（`executeCompactionSummaryWithFallback`）；修复本地 CLI 刚压缩或闲置时上下文面板虚高显示 `100%` 的缺陷。
-  - **全本地 CLI 浏览器与桌面接力桥接**：为全部本地 CLI/ACP 后端自动桥接内置 12 个 `browser_*` 工具与 `computer_handoff`（隔离/只读席位默认物理屏蔽），并将紧凑工具槽位提升至 56/64；跨全部 ACP 后端推广零进展 `ACP_SESSION_BUSY` 与 ZCode `model_request_failed` 指数退避自救。
-  - **Antigravity 持久 MCP 命名管道、`memory-tidy` 限流轮转与跨 Harness 目录隔离探测（`v18.32` / `v18.42`）**：对确定性持久管道（`DSBOT_MCP_PERSISTENT_PIPE=1`）禁止闲置自杀，跨全部 ACP 后端注入宿主 PID（`DSBOT_MCP_HOST_PID`）精准回收孤儿桥进程，遇到 `failedCount > 0 && hostCalls === 0` 假死桥自动清缓存退役，根治连续 `NATIVE_MCP_ACTION_UNCONFIRMED`；`memory-tidy.js` 引入单次 `<= 80` 条 / `<= 32 KB` 切片（`selectTidySlice`）、4 小时作用域级失败退避与轮转游标，彻底消除超大记忆文件超时造成的全局队头饥饿；`v18.42` 为全部按上下文隔离子进程的 ACP 后端（ZCode / MiniMax Code / OpenCode / Cursor）将顶级 `listModels()` 目录探测收口到一次性隔离 worker 并在 `finally` 严格发 `session/close` 后退出，彻底消除外部配置变动重探时的 `cwd !== scope.dir` 拒绝（模型目录丢失）与顶级探测进程泄露，同时联动 `AntigravityEngine.clearModelCache()`、在瞬态重探失败时保底旧目录并记入 `diagnostics.jsonl`、自动清理 `dsb-probe-*` 临时目录。
-- **Loopback MCP、连接器与跨后端重启续接**：
-  - 放宽慢冷启动下 Loopback MCP 工具目录等待窗口，并为 `mcp-stdio.js` 增加空闲死管道自检退出以防止常驻守护进程下累积孤儿桥进程；`replaceFile` 与门闩快照读取支持 Windows `EPERM` / `EBUSY` 并发文件锁退避重试；宿主重启后自动分层并行认领恢复未结案回合（`resumeAll`）；外部 MCP 连接器握手超时按 `15–60` 分钟指数退避并优先挂载本地 stdio 连接器。
+**共享范围限于同一个 Bot。** 设为隐私的 Bot、指定隔离的 Bot 和包含这些成员的群聊保留独立上下文。独立后台任务也保留自己的会话链。上下文仍受模型窗口、压缩和换段影响。管理员可用 `DSBOT_ISOLATED_SEAT_IDS` 或 `DSBOT_ISOLATED_SEAT_NAMES` 配置隔离名单，多个值用逗号分隔。
 
-### 二、多主帅调度与同事消息防串台修复
+### 实现与验证
 
-- **多主帅（Multi-Main-Bot）逐条可选插队抢占**：所有主帅席位可在 `message_bot` 与 `post_to_group` 中按消息显式传入 `priority: true`，排在普通同事消息与定时任务之前、真人直接消息之后，在安全步边界触发让路并带 3 回合防饿死上限。
-- **真人对话保护与插话（Steer）修复**：阻止后台同事 `message_bot` 抢占插入正在进行的人类公开回合（防止发给同事的内容串入真人窗口或挤掉待答 `ask_user` 选项卡）；修复非人类回合转向时 `REPLY_KIND` 未定义异常；持久化跨重启 `openWork` 委托摘要并在 `statusOf` 中显式提示待回传欠账；在启动恢复完成后及运行期每 `5` 分钟自底向上自动对账回收既无活跃回合、无排队投递也无活跃后台任务的断链孤儿 `works`（带 `15` 分钟安全缓冲窗），消除侧边栏「等待交回」假死与 `botBusy` 误判。
-- **滞留同事回复自动直投、队列机械 TTL 与静默巡检通道隔离（`v18.26`—`v18.31`）**：新增 `resolveStrandedColleagueReply` 自动拯救滞留在静默后台小结中忘记调用 `message_bot` 的实质性同事答复（支持显式交付头与 1 跳防乒乓回执救回，严守隔离闸）；普通同事派单默认注入 `120 min` 机械过期 TTL（`ttl_minutes=0` 可显式关闭），自动回收 `>2 h` 悬空叶子 `works` 并隔离无关同事插话；`parseQuotaResetAtMs` 仅落盘纯数字毫秒时间戳实现到期自动解冻；`platform-alert-outbox` 与 15 秒实时监听严禁占用用户 `sendUser` 对话发送通道，全部后台告警统一走原生 `source.kind === 'schedule'` 静默巡检通道（零伪造用户蓝泡，仅 Bot 显式调 `report_to_user` 时上主聊流）。
-- **物理单大脑合一：跨全部 8 种 Harness 彻底消灭私聊/群聊双人格并发隐患（`v18.33` / `v18.35`—`v18.40`）**：内部非隔离群回合直接并入每个智能体唯一主 Session（`bot.sessionId`）与唯一 `'human'` 上下文/CLI 线程，覆盖 Direct API 与全部 7 种本地 CLI/ACP 后端，根治“私聊与群聊两套独立人格并行改同一工作区文件”的隐患并显著压低常驻进程数；内置严格隔离闸（`canUnifyGroupSession`），凡标记 `isPrivate` 或配置在 `DSBOT_ISOLATED_SEAT_IDS`/`DSBOT_ISOLATED_SEAT_NAMES` 的对外隔离席位及含该席位的外群一律保持物理独立会话且阻断 `soul-sync` 跨入；旧内部群会话无损归档至 `room.segments`；跨场回合强制 `steer=false` 串行排队，且 `steer.js`/`turns.js` 严禁真人私聊消息对进行中的单大脑内部群回合触发 `STEER_CUT` 或沿用群路由导致私聊回复藏进后台小结/误发进群；单大脑内部群回合允许直接调 `report_to_user` 向用户私聊汇报（配套 `groups.js`/`prompt.js` 引导），并在前端/历史层通过 `splitExplicitUserReport` 按分隔线精准拆分上浮 `**给用户**：` / `给用户：` / `[TO_USER]` 显式前缀段落；`delivery.js` 对延期/恢复/重试重投自动保真 `unifiedBrain: true`，`resume.js` 落盘并安全作用域内兜底恢复单大脑群回合 `roomId`（消除启动期 `QUEUE_RECOVERY_CHECK_FAILED`）；私聊折叠卡上的已发群回合改标为可点击跳转的 `群发言 · <群名>`。
-- **「已回复」状态横幅真态门控、完整 Markdown 后台小结卡片与三层前台正文上浮机制**：严格仅在整轮回合正常完结的最终纯文本步渲染唯一一次「已回复：`<Bot>`」横幅；修复合并折叠栏（`StepActivityFold`）跟随项懒挂载空壳 Bug（分离持久化 `open` 与临时 `followerOpen` 状态，不污染折叠记忆），解除实时会话与「加载更早」历史分段中后台输出被砍成 `96/100` 字单行的截断限制，在展开「工作步骤」后以独立轻量 Markdown 卡片呈现完整后台小结（含复制、文件链接、`@Bot` 跳转与标题栏常驻「含小结」徽标及最新小结预览）；新增**三层直报上浮前台正文**：在私聊后台回执信封首行内联 `[Host note]` 提醒并补齐提示词规则（严守正文末尾原样后缀不变量，彻底消除 `NATIVE_PEER_FINALITY_HELD` / `PEER_REPLY_CORRECTION_FAILED`，并在各宿主回执校验点通过白名单剥离函数向后兼容历史旧版末尾脚注），无外部委托 `work` 且未调 `report_to_user` 的群回执（`role: 'report'`）自动上浮为前台主聊气泡并同步侧栏预览（静默裸 `[PASS]`、已调 `report_to_user` 零重复），并支持 `[TO_USER]` / `【向用户汇报】` 显式前缀作为 MCP 断连直报兜底，同时保留常规同事台账在后台小结、严格隔离同事派单请求（`role: 'request'`）；补齐四处 `ds-bot-soul-sync` 受众白名单；新增幽灵等待状态机与 `recoveryTurns` 回收机制及重启恢复无用户控制柄（`control === undefined`）空值守卫。
+- [会话归属](ds-bot/src/host/store.js)决定哪些消息可合并。[群聊](ds-bot/src/host/groups.js)、[同事消息](ds-bot/src/host/delivery.js)和[定时投递](ds-bot/src/host/channel.js)负责路由。消息的执行顺序、模型可读范围和聊天窗口显示范围分别判断。
+- [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) 按统一标记选择模型可见的历史。[本地接入](ds-bot/src/host/local-agents/adapter.js)在同一活动会话段复用原生线程。需要配套运行时的功能已包含在 Windows 增强版中。
+- [八路回归测试](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js)覆盖 Direct API、MiniMax Code、Codex、Antigravity、ZCode、DSH、Cursor 和 OpenCode，检查会话复用、隔离、插话续跑和聊天可见范围。在 `ds-bot/` 安装测试依赖后运行 `node --test test/v18-43-true-single-brain-and-audit-index.test.js`。
 
-### 三、流隔离满帧前端与跨场双向灵魂同步
+## v18.44.0 新增功能
 
-- **6 热数据槽 / 4 活跃 DOM 槽按需保活、非悬停 SVG 蒙版休眠与千步折叠 `O(1)` 缓存**：针对 20+ 席同时高速流式输出与百兆级超长 CLI 会话场景，关闭后台自动全员预拉取，按实际访问 MRU 保活 `6` 个热数据槽与 `4` 个活跃 DOM 槽，鼠标悬停 `140 ms` 仅预取内存数据而零 DOM 抖动，点击经 `React.startTransition` 即时响应；冻结侧边栏非悬停行的 `<svg><mask>` 内部变形动画消除高刷屏每帧千次 Skia 蒙版重光栅化；修复 `getCoalescedTurnStepItems` 流式期间缓存键失效导致的千步重排，并对 `>150` 步展开列表按需分页。
-- **本地文件链接右键菜单、单大脑重复群胶囊去重与免 Worker 直连图片/文件上传（`v18.34` / `v18.41`）**：为正文下虚线本地文件链接、嵌入图片与反引号文件提及接入原生风格玻璃质感右键菜单（`FileLinkMenu`，`zIndex: 9999` 悬浮于图片预览之上，中英双语），经安全校验的 Electron IPC `ds-bot:local-file-action`（`fromWindow` 校验）支持「在文件资源管理器中显示」「用默认应用打开」「在侧边栏预览 / 大图查看」「复制完整路径 / 文件名 / 所在文件夹路径 / 复制图片」「另存为…」「在终端中打开所在文件夹」（自动适配 Windows Terminal / PowerShell / macOS Terminal）；同步为物理单大脑隐藏私聊底部重复悬浮群胶囊，在主状态行统一显示「在 `<群名>` · `<动作>`…」；`v18.41` 新增免 Blob Web Worker 直连 XHR + `30 s` 硬超时 + 自动 `fetch` 兜底上传传输器（`direct-file-upload.js`，并将全局上传并发下限由 `2` 提升至 `6`），彻底根治粘贴截图卡在 35% 进度条并锁死全站上传队列的问题，同时在有附件时保留发送按钮而非切换为语音按钮（`styles.js`），并在 `acp.js` 补齐 `A prompt is already active for this session` 跨全部 ACP Harness 零进展瞬态自救。
-- **20,000 字符私聊 ↔ 群聊双向灵魂热同步（`soul-sync.js`）**：每个智能体在私聊与群聊进入新回合首步（`step === 1`）时，通过界面隐形 `snapshot` 自动增量同步另一侧最新对话（单次预算 `20,000` 字符，单条 `<=6,500` 字符无损保留，超长保头尾并附精确锚点；词边界精确识别 `@BotName` 并自动 `rt.save()` 持久化水印）。因 DSH `agent/pre-step` 的 `decision.messages` 仅承载追加在既有 `1..N-1` 轮历史最末尾的本轮新认领输入，既往轮次前缀 KV 缓存 100% 保持不变。
+- **会话与历史**　先加载可见内容。切换会话后停止旧页面的后台补读，跳转到指定消息时保留目标范围。
+- **Codex CLI**　从本机可执行文件读取模型和支持的推理档位。Windows 上的模型发现和实际启动共用同一入口，仍可指定自定义命令。
+- **重启续跑**　工具结果须匹配原调用。未确认的定时续跑保留复核记录，避免重复执行。
+- **托盘退出**　选择「当前回合结束后退出」可等待在途任务结束，等待期间可以取消。普通退出仍按原流程执行。
 
-### 四、原版 DSH 跨平台直跑兼容、隐私安全门与 7×24 存储自维护
-
-- **原版上游 DSH 与 macOS / Linux / CLI 开箱直跑兼容（`dsh-compat.js`）**：内置自包含兼容桥消除跨包相对引用与非上游私有导出依赖，兼容 macOS `.app`、Linux 与纯 CLI 启动，`replaceFileSync` 改用 `Atomics.wait` 内核零 CPU 休眠，桌面与 CLI 模式统一启用后台状态自维护。
-- **纯本地诊断安全门**：彻底移除向公网 GitHub 自动创建 Issue 的外发链路与捆绑提单诱导技能，所有诊断报告仅脱敏保存至本机 `<home>/logs/local-issues/`；自动更新检查默认改为显式按需开启。
-- **可选 Windows 12 GiB 原生 Node.js Host 桌面补丁**：补齐 `acp.js` / `native-project-registration.js` 对独立 `runtime/node.exe` 与 `DS_BOT_APP_EXEC` 的支持，并在 `optional-electron-shell-patches/`（含配套 `start-window.mjs`）提供 `--max-old-space-size=12288` 启动方案以绕过 Windows Electron V8 Pointer Compression 的 `4,192 MiB` 堆上限（缺省平滑回退 Electron）；`optional-dsh-runtime-patches/` 独立收录可选 DSH 流式解压让步与缓存调优补丁（`ZSTD_DECODE_YIELD_INTERVAL_MS` `500 ms → 15 ms`、`COLD_LOG_MEMO_MAX_ENTRIES` `2 → 4`、`PREPARED_SESSION_CACHE_SIZE` `1/5 → 6`、`MAX_CACHED_COLD_EVENTS` `4,000 → 8,000`，含完整同级模块）。
-- **`state.json` 与 SQLite 全文索引自维护**：定时将 `>512 B` 的历史分段交接笔记外置至 `part-notes/`、剥离冗余继承字段、清理指向已删智能体的孤儿 `works` 与过期收据；`slimIndexEvent` / `slimUsageEvent` 在历史扫描时丢弃重型流块降内存；`chat-index.sqlite` 定期执行被动 WAL 检查点，体积超 `450 MB` 时自动分批裁剪 `>14` 天已封存同事刷屏索引行，同时 100% 永久保留用户私聊 `own_messages` 与原始 `.zstd` 会话日志。
-
----
+[版本变更与实现细节](MODIFICATIONS.md) · [历史和续跑测试](ds-bot/test/v18-44-history-and-recovery.test.js) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.0)
 
 ![和 Chief 说一句话，它就把 bot 和群聊建好](docs/images/team.zh.png)
 
 ## 安装
-
-[**Windows x64 · 下载 v18.44.0**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.0) · [构建与验证](docs/windows-release.md)
 
 1. 从同一版本下载安装程序和 `SHA256SUMS.txt`。安装包未签名，打开前请核对 SHA-256。
 2. 安装到当前 Windows 账户。开始菜单和桌面的快捷方式均为 **DS Bot Enhanced**，已内置 Electron、DSH 和增强插件。
@@ -81,7 +56,7 @@
 
 ## 配置
 
-我强烈建议你直接通过和 bot 对话来配置其他 bot 和群聊。
+首次启动后，给 Chief 发一条消息，说明需要哪些 Bot、各自的工作和群聊成员。
 
 ### 网页搜索
 
@@ -91,9 +66,7 @@ DS Bot 会把 `auto` 搜索 provider 选为整个 profile 的后端。禁用 `we
 
 ### Bot
 
-你可以在一个窗口中和一个 bot 完成所有对话和工作，你无需担心背后的上下文问题。你可以在 bot 详情页查看 bot 信息，也可以为 bot 选择你想使用的模型和思考强度。你可以随时切换模型，但我仍然建议你为一个 bot 长期保持一个模型，仅在真正必要的时刻切换。
-
-另外，bot 拥有记忆，它会记住你的喜好并在下次的工作中应用。你可以在 bot 的详情页管理记忆，也可以直接和 bot 对话来进行管理。
+在详情页选择模型和推理强度，查看用量并管理记忆。
 
 每个 bot 可以单独设置工作文件夹和权限，换文件夹直接和它说一声就行。它干活时你可以随时插话，或者输入 `/side` 开侧边对话顺手问一句而不打断它；它也能在回复里直接画图表、表格和表单，或者跑定时任务。侧边栏里还可以把 bot 和群聊按工作收进分组。
 
@@ -161,7 +134,7 @@ bot 可以直接创建、检查和修改 Word（`.docx`）、PowerPoint（`.pptx
 
 ## 数据
 
-所有数据都在你自己的电脑上：桌面应用存在首次启动选定的位置（默认 `~/.ds-bot`），插件版存在 dsh 主目录（默认 `~/.dsh`）的 `bot/` 和 `sessions/` 里。卸载应用或插件不会删除这些数据。
+增强版桌面应用使用独立的本地数据目录。插件版将数据保存在 DSH 主目录的 `bot/` 和 `sessions/` 中。卸载会保留用户数据。使用联网模型时，请求内容会发送给所选服务。
 
 ## 开发
 
