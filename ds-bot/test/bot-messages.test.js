@@ -46,8 +46,10 @@ async function start(seed) {
     if (!agents.has(sessionId)) {
       const calls = []
       const messages = []
+      const events = []
       agents.set(sessionId, {
-        session: { id: sessionId, requestHeader: () => undefined, deriveMessages: () => messages },
+        events,
+        session: { id: sessionId, requestHeader: () => undefined, deriveMessages: () => messages, snapshotEvents: () => events.slice() },
         id: sessionId,
         calls,
         status: 'idle',
@@ -73,7 +75,7 @@ async function start(seed) {
     return agents.get(sessionId)
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { ...ctx.llm, listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
       get: () => undefined,
       resolveByPath: async () => undefined,
@@ -100,8 +102,10 @@ async function start(seed) {
   const emit = (id, type, data, extra) => {
     if (type === 'user/message') agentOf(id).session.deriveMessages().push({ role: 'user', content: data.content, source: data.source })
     if (type === 'assistant/message') agentOf(id).session.deriveMessages().push({ ...data.message, role: 'assistant' })
+    const event = { type, seq: ++seq, data, ...extra }
+    agentOf(id).events.push(event)
     for (const listener of ctx.listeners.get('session/event') ?? []) {
-      if (listener.length >= 2) listener({ id }, { type, seq: ++seq, data, ...extra })
+      if (listener.length >= 2) listener(agentOf(id).session, event)
     }
   }
   // Runs every registered waterfall listener; `next` settles the chain.
@@ -1593,3 +1597,151 @@ test('a message between Bots that the book cannot keep is not sent', { skip: pro
   assert.deepEqual(await exchanges(), [])
 })
 
+
+function reviewTeam() {
+  const seed = threeBots()
+  seed.bots.d = { id: 'd', name: 'Editor', role: 'Edit', sessionId: 'd', createdAt: 4 }
+  return seed
+}
+
+async function delegatedProgress(t) {
+  const team = await start(reviewTeam())
+  t.after(team.stop)
+  const turns = await handedOn(team)
+  await team.tool('message_bot', { to: 'Editor', message: 'edit my work' }, 'b')
+  turns.end('b', 'both reviews pending')
+  turns.take('c')
+  return { ...team, ...turns }
+}
+
+test('delegated progress is kept with the work until one consolidated answer', async t => {
+  const { agents, take, end } = await delegatedProgress(t)
+  end('c', 'review evidence')
+  await settled(() => callsOf(agents, 'b').length === 2)
+  const review = take('b')
+  assert.doesNotMatch(textOf(review.content), /sent to Chief as an interim progress update/)
+  const update = 'All checks in the first review passed. Waiting for the editor.'
+  end('b', update)
+  take('d')
+  end('d', 'edited copy')
+  await settled(() => callsOf(agents, 'b').length === 3)
+  assert.equal(callsOf(agents, 'a').length, 0)
+  take('b')
+  end('b', 'final delivery')
+  await settled(() => callsOf(agents, 'a').length > 0)
+  const replies = callsOf(agents, 'a')
+  assert.equal(replies.length, 1)
+  const answer = textOf(replies[0][1].content)
+  for (const text of ['final delivery', 'review evidence', 'edited copy', update]) assert.equal(answer.split(text).length - 1, 1)
+})
+
+test('delegated progress with an explicit one-way message waits, but a decision reaches the asker now', async t => {
+  const team = await start(threeBots())
+  t.after(team.stop)
+  const { agents, tool } = team
+  const { take, end } = await handedOn(team)
+  const note = { to: 'Chief', message: 'review started', requires_reply: false, request_id: 'review-note' }
+  const saved = await tool('message_bot', note, 'b')
+  assert.match(saved, /saved for the final answer/i)
+  assert.equal(await tool('message_bot', note, 'b'), saved)
+  assert.equal(callsOf(agents, 'a').length, 0)
+  await tool('message_bot', { to: 'Chief', message: 'Approve the change?', requires_reply: true }, 'b')
+  assert.equal(callsOf(agents, 'a').length, 1)
+  const decision = take('a')
+  assert.equal(decision.source.role, 'request')
+  assert.equal(decision.source.replyOptional, false)
+  end('a', 'approved')
+  await settled(() => callsOf(agents, 'b').length === 2)
+  assert.equal(callsOf(agents, 'b')[1][1].source.senderName, 'Chief')
+  end('b', 'waiting for review')
+  take('c')
+  end('c', 'reviewed')
+  await settled(() => callsOf(agents, 'b').some(([, m]) => m.source.senderName === 'Tester'))
+  take('b')
+  end('b', 'finished')
+  await settled(() => callsOf(agents, 'a').length > 1)
+  assert.equal(callsOf(agents, 'a').length, 2)
+  assert.equal(textOf(callsOf(agents, 'a')[1][1].content).split(note.message).length, 2)
+})
+
+test('delegated progress escalates a failed child immediately without closing the parent', async t => {
+  const { agents, take, end, emit } = await delegatedProgress(t)
+  emit('c', 'turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'busy' } } })
+  await settled(() => callsOf(agents, 'a').length > 0 && callsOf(agents, 'b').length === 2)
+  assert.equal(callsOf(agents, 'a').length, 1)
+  const alert = take('a')
+  assert.equal(alert.source.replyTo, undefined)
+  assert.match(textOf(alert.content), /503/)
+  assert.doesNotMatch(textOf(alert.content), /no acknowledgment|exchange is closed/)
+  end('a', '[PASS]')
+  take('b')
+  end('b', 'waiting for final edits')
+  take('d')
+  end('d', 'ready')
+  await settled(() => callsOf(agents, 'b').length === 3)
+  take('b')
+  end('b', 'edit complete')
+  await settled(() => callsOf(agents, 'a').length === 2)
+  const replies = callsOf(agents, 'a')
+  assert.equal(replies.length, 2)
+  assert.equal(replies[1][1].source.replyTo, alert.source.parentExchangeId)
+  assert.match(textOf(replies[1][1].content), /503/)
+})
+
+test('delegated progress escalates a marked blocker once, and keeps the full note after a restart', async t => {
+  const team = await delegatedProgress(t)
+  const { agents, take, end, tool } = team
+  end('c', 'test results pending')
+  await settled(() => callsOf(agents, 'b').length === 2)
+  take('b')
+  const blocker = '[BLOCKED] Release approval needed'
+  const progress = { to: 'Chief', message: 'Internal check resolved the previous HOLD. No action needed.', requires_reply: false }
+  await tool('message_bot', progress, 'b')
+  await tool('message_bot', progress, 'b')
+  assert.equal(callsOf(agents, 'a').length, 0)
+  end('b', blocker)
+  await settled(() => callsOf(agents, 'a').length > 0)
+  assert.equal(callsOf(agents, 'a').length, 1)
+  const alert = take('a')
+  assert.equal(alert.source.workAlert, true)
+  assert.equal(alert.source.replyTo, undefined)
+  assert.ok(textOf(alert.content).includes(blocker))
+  const state = await worksIn(team)
+  const restarted = await start({ ...reviewTeam(), works: state })
+  t.after(restarted.stop)
+  const body = restarted.rt.answerText(alert.source.parentExchangeId, 'finished', 'Writer')
+  for (const text of [blocker, progress.message]) assert.equal(body.split(text).length - 1, 1)
+})
+
+test('delegated progress with 17 intermediate reviews wakes the assigning Bot only once', async t => {
+  const seed = threeBots()
+  const ids = Array.from({ length: 17 }, (_, i) => 'audit' + i)
+  for (const id of ids) seed.bots[id] = { id, name: id, role: 'Review', sessionId: id, createdAt: 4 }
+  const team = await start(seed)
+  t.after(team.stop)
+  const { agents, tool } = team
+  const { take, end } = await handedOn(team)
+  for (const id of ids) await tool('message_bot', { to: id, message: 'check item ' + id }, 'b')
+  end('b', 'reviews pending')
+  const updates = []
+  for (const [i, id] of ids.entries()) {
+    take(id)
+    end(id, 'item ' + i + ' reviewed')
+    await settled(() => callsOf(agents, 'b').length === i + 2)
+    assert.equal(take('b').source.senderName, id)
+    const note = 'Review ' + i + ' completed. More work is still outstanding.'
+    updates.push(note)
+    end('b', note)
+  }
+  take('c')
+  end('c', 'all tests done')
+  await settled(() => callsOf(agents, 'b').length === 19)
+  assert.equal(callsOf(agents, 'a').length, 0)
+  take('b')
+  end('b', 'all reviews complete')
+  await settled(() => callsOf(agents, 'a').length > 0)
+  const deliveries = callsOf(agents, 'a')
+  assert.equal(deliveries.length, 1)
+  const body = textOf(deliveries[0][1].content)
+  for (const note of updates) assert.equal(body.split(note).length - 1, 1)
+})

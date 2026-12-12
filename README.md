@@ -4,7 +4,7 @@
 
 **One Bot, one working context across direct chats, internal groups, teammate requests and scheduled work.**
 
-[**Windows x64 · Download v18.44.0**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/SHA256SUMS.txt)
+[**Windows x64 · Download v18.44.1**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.1/DS-Bot-Enhanced-18.44.1-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.1/SHA256SUMS.txt)
 
 English | [中文](README.zh.md) · [Modifications Ledger](MODIFICATIONS.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md)
 
@@ -31,14 +31,18 @@ Tell your analyst in a direct chat to count only paid orders this week. Mention 
 - [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) selects the history visible to the model. The [local adapter](ds-bot/src/host/local-agents/adapter.js) reuses the native thread for the active conversation part. The Enhanced Windows installer includes the matching runtime components.
 - The [eight-route regression suite](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js) covers Direct API, MiniMax Code, Codex, Antigravity, ZCode, DSH, Cursor and OpenCode. It checks session reuse, isolation, interruption, resumption and chat visibility. With the test dependencies installed, run `node --test test/v18-43-true-single-brain-and-audit-index.test.js` from `ds-bot/`.
 
-## What’s new in v18.44.0
+## What’s new in v18.44.1
+
+Private assignments now collect routine text updates and send one final answer. A failed subtask alerts the assigning Bot while the remaining work continues. For a decision or a serious blocker, use `message_bot` with `requires_reply=true`. The [handoff tests](ds-bot/test/bot-messages.test.js) include an assignment with 17 updates and one delivery.
+
+## Also in the 18.44 series
 
 - **Chat history** loads the visible range first and stops fetching hidden pages when you switch chats. Jumping to a specific message preserves the requested range.
 - **Codex CLI** lists models and reasoning levels from the local executable. On Windows, discovery and launch use the same executable. Custom commands are supported.
 - **Recovery** matches tool results to their original calls. Interrupted scheduled work with an uncertain outcome stays available for review to prevent duplicate execution.
 - **Quit after current turns** waits for active work to finish. You can cancel the wait from the tray. The standard Quit command is unchanged.
 
-[Implementation notes](MODIFICATIONS.md) · [History and recovery tests](ds-bot/test/v18-44-history-and-recovery.test.js) · [Release notes and checksums](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.0)
+[Implementation notes](MODIFICATIONS.md) · [History and recovery tests](ds-bot/test/v18-44-history-and-recovery.test.js) · [Release notes and checksums](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.1)
 
 ![Say one sentence to Chief, and it sets up the bots and the group chat](docs/images/team.png)
 

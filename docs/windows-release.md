@@ -1,14 +1,14 @@
-# DS Bot Enhanced 18.44.0 for Windows x64
+# DS Bot Enhanced 18.44.1 for Windows x64
 
-[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
+[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.1/DS-Bot-Enhanced-18.44.1-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.1/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
 
 ## Install and remove
 
 This is an unsigned, per-user Windows x64 installer. Download both files from the release and use Windows PowerShell to check the file before opening it.
 
-    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe
+    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.44.1-win-x64-Setup.exe
 
-The expected SHA-256 for this build is `09487444658f922779fe1c9f8eb6c1709f678def989047139129735facd3e0f9`. Stop if it differs. The installed files require about 1.24 GB plus space for user data. Launch **DS Bot Enhanced** from the Start menu and configure a model under Settings.
+Check the result against the installer entry in the SHA256SUMS.txt file from the same release. Stop if it differs. The installed files require about 1.24 GB plus space for user data. Launch **DS Bot Enhanced** from the Start menu and configure a model under Settings.
 
 | Location | Default |
 | --- | --- |
@@ -34,7 +34,7 @@ The assembler verifies the base installer SHA-256 `b07772b7057ada254092c33e163da
 
 ## Release checks and scope
 
-- Tested extraction to a fresh temporary directory with the installer in silent extraction mode. Compared 6,779 installed files against staging and tested refusal to overwrite a nonempty directory.
+- Tested extraction to a fresh temporary directory with the installer in silent extraction mode. Compared extracted files against staging and tested refusal to overwrite a nonempty directory.
 - Started the extracted Electron application with empty test directories, verified the host, team window and unauthenticated HTTP rejection, and confirmed normal process exit.
 - Tested profile separation, release metadata, placement, tray behavior, history pagination, scheduled work recovery and the Codex executable path. No model credentials or live team data are required.
 - This build uses the Electron host. It does not include a separately installed 12 GiB Node host, private launchers, local automations, third-party model CLIs, or credentials. The upstream release workflow is disabled on this fork. No npm or container image publication is required.

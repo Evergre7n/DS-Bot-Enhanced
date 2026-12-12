@@ -124,6 +124,8 @@ export function answeredIn(events, exchangeId) {
 
 // The trigger fields a resumed turn needs to answer the same sender.
 const triggerOf = info => ({
+  ...(info.parentExchangeId ? { parentExchangeId: info.parentExchangeId } : {}),
+  ...(info.workAlert ? { workAlert: true } : {}),
   role: info.role,
   ...(info.exchangeId ? { exchangeId: info.exchangeId } : {}),
   ...(info.senderSessionId ? { senderSessionId: info.senderSessionId } : {}),
@@ -1559,7 +1561,8 @@ export function install(rt) {
       const receiptOnly = await closedStandaloneReceipt(sessionId, agent, record, trigger, evs)
       try {
         await rt.deliver({ fromId: trigger.senderSessionId, toId: bot.id, sessionId, role: 'reply',
-          exchangeId: trigger.exchangeId, replyTo: trigger.replyTo, work: trigger.work, ...(trigger.peerOrigin ? { peerOrigin: trigger.peerOrigin } : {}),
+          exchangeId: trigger.exchangeId, replyTo: trigger.replyTo, work: trigger.work,
+          parentExchangeId: trigger.parentExchangeId, workAlert: trigger.workAlert, ...(trigger.peerOrigin ? { peerOrigin: trigger.peerOrigin } : {}),
           retried: trigger.retried === true, retryReason: trigger.retryReason, resumed: true,
           recordExchange: false, receiptOnly, text })
       } catch (error) {
@@ -2064,7 +2067,7 @@ export function install(rt) {
       }
       const answer = cutOff ? cutOffText(said) : said
       if (reason.kind === 'completed' && privateWorkReceiptStillPending(rt, sessionId, workId, events)) return true
-      if (rt.waitsWork(workId)) rt.holdWork(workId, answer)
+      if (rt.waitsWork(workId)) rt.holdWork(workId, answer, reason.kind === 'completed' ? trigger : undefined)
       else {
         const text = rt.answerText(workId, answer, name)
         const long = text.length > MESSAGE_INLINE_MAX ? await rt.attachLong(text, `Answer from ${name}.txt`) : undefined

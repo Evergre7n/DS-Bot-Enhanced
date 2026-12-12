@@ -77,7 +77,7 @@ export function install(rt) {
     try {
       const inMemoryWorks = rt.state?.works
       if (inMemoryWorks !== undefined) {
-        if (Object.values(inMemoryWorks).some(work => (work?.results ?? []).some(result => result.file === name))) return
+        if (Object.values(inMemoryWorks).some(work => records(work).some(result => result.file === name))) return
       }
       rmSync(resultPath(name), { force: true })
     } catch {}
@@ -130,15 +130,13 @@ export function install(rt) {
     const above = works()[work.parent]
     if (above !== undefined) {
       // The whole result goes into a file of its own before the team file names it.
-      const file = keepResult(id, text)
-      above.results.push({ id, name, text: headOf(text, TEXT_KEPT), ...(work.child ? { child: work.child } : {}), ...(text.length > TEXT_KEPT ? { length: text.length } : {}), ...(file ? { file } : {}), at: Date.now(), ...extra })
-      whole.set(id, text)
+      above.results.push({ ...storedResult(id, text), name, ...(work.child ? { child: work.child } : {}), ...extra })
     }
-    for (const result of work.results ?? []) whole.delete(result.id)
+    for (const result of records(work)) whole.delete(result.id)
     // Old state can still name these files until the replacement state lands.
     // A failed save must leave them available to the next host.
     void rt.save().then(() => {
-      for (const result of work.results ?? []) dropResult(result.file)
+      for (const result of records(work)) dropResult(result.file)
     }).catch(() => {})
     return above === undefined ? undefined : work.parent
   }
@@ -203,9 +201,9 @@ export function install(rt) {
     for (const child of Object.values(works())) if (child.parent === id) delete child.parent
     const above = works()[parent]
     if (above !== undefined) above.open = above.open.filter(other => other !== id)
-    for (const result of work.results ?? []) whole.delete(result.id)
+    for (const result of records(work)) whole.delete(result.id)
     void rt.save().then(() => {
-      for (const result of work.results ?? []) dropResult(result.file)
+      for (const result of records(work)) dropResult(result.file)
     }).catch(() => {})
   }
 
@@ -256,19 +254,47 @@ export function install(rt) {
     }
     return names
   }
-  function noteWorkProgressSent(workId, text) {
-    const work = workId === undefined ? undefined : works()[workId]
-    const trimmed = typeof text === 'string' ? text.trim() : ''
-    if (!work || trimmed === '') return false
-    const hash = createHash('sha256').update(trimmed).digest('hex').slice(0, 24)
-    if (work.lastProgressHash === hash) return false
-    work.lastProgressHash = hash
-    save()
-    return true
+  function records(work) {
+    return work.progress ? [...work.results, ...work.progress] : work.results ?? []
   }
-  function hold(workId, text) {
+
+  function storedResult(id, text) {
+    const file = keepResult(id, text)
+    if (text.length > TEXT_KEPT) whole.set(id, text)
+    return {
+      id, text: headOf(text, TEXT_KEPT), at: Date.now(),
+      ...(text.length > TEXT_KEPT ? { length: text.length } : {}),
+      ...(file ? { file } : {}),
+    }
+  }
+
+  function alertWork(workId, text) {
+    const work = works()[workId]
+    if (!work?.from || work.fromRoom || work.room || !work.to || work.from === work.to) return
+    const asker = rt.botOf(work.from)
+    if (!asker) return
+    const sessionId = work.fromPart && threadCurrentOfPart(asker, work.fromPart)
+    void rt.deliver({
+      fromId: work.to, toId: work.from, role: 'reply', parentExchangeId: workId,
+      ...(sessionId ? { sessionId } : {}), workAlert: true, text,
+    }).catch(error => rt.warn('ds-bot: work alert delivery failed: %s', error))
+  }
+
+  function recordProgress(workId, text) {
+    const work = works()[workId]
+    const body = text.trim()
+    if (!work || !body || body === '[PASS]') return
+    const id = 'progress-' + createHash('sha256').update(workId).update('\0').update(body).digest('hex')
+    const progress = (work.progress ??= [])
+    if (progress.some(item => item.id === id)) return
+    progress.push(storedResult(id, body))
+    if (/^\[(?:BLOCKED|DECISION_REQUIRED|FAILED)\](?:\s|$)/u.test(body)) alertWork(workId, headOf(body, TEXT_KEPT))
+  }
+
+  function hold(workId, text, source) {
     const work = works()[workId]
     if (work === undefined || text === '') return
+    if (source?.role === 'reply' && work.from && !work.fromRoom && !work.room) recordProgress(workId, text)
     work.held = headOf(text, TEXT_KEPT)
     save()
   }
@@ -287,6 +313,11 @@ export function install(rt) {
       if (result.failed === true) return `${result.name} could not send its reply to you; what it had answered:\n${text}${cut}`
       return `${result.name}:\n${text}${cut}`
     })
+    const progress = (work?.progress ?? []).map(item => {
+      const { text, whole } = resultText(item)
+      return whole ? text : text + ' [cut; full progress unavailable]'
+    }).filter(text => text !== said.trim())
+    if (progress.length) results.push(['[Progress]', ...progress].join('\n\n'))
     const body = results.length === 0 ? said || `${botName} finished without a reply.`
       : [said || `${botName} finished and wrote nothing more.`, `[Handed back to ${botName} for this work]`, ...results].join('\n\n')
     // The request reached its target only after a restart; the answer says so.
@@ -563,7 +594,7 @@ export function install(rt) {
               parentWork.open = parentWork.open.filter(other => other !== id)
             }
             delete works()[id]
-            for (const result of work.results ?? []) {
+            for (const result of records(work)) {
               whole.delete(result.id)
               if (result.file) droppedResultFiles.push(result.file)
             }
@@ -731,5 +762,5 @@ export function install(rt) {
     return lines.join('; ')
   }
 
-  Object.assign(rt, { workOf, openWork, closeWork, dropWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, pendingPeersOf, noteWorkProgressSent, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned, reconcileLostWorks })
+  Object.assign(rt, { workOf, openWork, closeWork, dropWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, pendingPeersOf, alertWork, recordProgress, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned, reconcileLostWorks })
 }

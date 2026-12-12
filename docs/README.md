@@ -1,6 +1,6 @@
 # DS Bot Enhanced
 
-[Windows x64 installation and build](windows-release.md) · [安装说明](../README.zh.md#安装) · [Release assets](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.0)
+[Windows x64 installation and build](windows-release.md) · [安装说明](../README.zh.md#安装) · [Release assets](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.1)
 
 | Area | Reference |
 | --- | --- |

@@ -27,7 +27,7 @@ export function install(rt) {
   const headerFor = (role, fromName, roomName, audience, note = 'new message', deferred = false, { resumed = false, retried = false, resent = false, abandoned = false, asker, pendingPeers = [] } = {}) => {
     // What came back for work another Bot gave this one says where its answer goes.
     const waitingSuffix = Array.isArray(pendingPeers) && pendingPeers.length > 0
-      ? ` (still waiting on: ${pendingPeers.join(', ')}; substantive text you write now is sent to ${asker} as an interim progress update and kept for the final consolidated answer)`
+      ? ` (still waiting on: ${pendingPeers.join(', ')}; progress is saved for the final answer. For a blocker or decision, call message_bot to ${asker} with requires_reply=true now. If tools are unavailable, start your update with [BLOCKED] or [DECISION_REQUIRED])`
       : `; your answer goes to ${asker} once everything you handed on is back`
     const goesOn = asker === undefined ? '' : ` · for the work ${asker} asked you for${waitingSuffix}`
     // A wait the user gave up reads as its own thing: the other Bot never answered.
@@ -219,7 +219,7 @@ export function install(rt) {
   // result that came back goes on with. `merged`: a request that takes in an earlier
   // one its recipient had not read, under that one's exchange. `fromPart`: the Session
   // of the sending Bot, which a reply comes back to when that is a background part.
-  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, unifiedBrain, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
+  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, workAlert = false, unifiedBrain, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw new Error(`Unknown Bot ${toId}`)
@@ -253,6 +253,7 @@ export function install(rt) {
       ...(mainBotPriority ? { mainBotPriority: true } : {}),
       ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt: Math.trunc(expiresAt) } : {}),
       ...(autoRoutedNote ? { autoRoutedNote: true } : {}),
+      ...(workAlert ? { workAlert: true } : {}),
       ...(effectiveUnifiedBrain ? { unifiedBrain: true } : {}),
       ...(independentRequest ? { independentRequest: true } : {}),
       ...(parentExchangeId ? { parentExchangeId } : {}),
@@ -278,8 +279,10 @@ export function install(rt) {
     const internalReceipt = role === 'reply' && from !== undefined && fromId !== toId
       && targetSessionId === rt.chatOf(toId) && roomId === undefined && fromRoomId === undefined
       && audience !== 'user' && work === undefined && !abandoned && taskId === undefined
-    const progressOnAssignment = internalReceipt && parentExchangeId !== undefined && replyTo === undefined
-    const heading = peerRequest && role === 'request'
+    const progressOnAssignment = internalReceipt && !workAlert && parentExchangeId !== undefined && replyTo === undefined
+    const heading = workAlert
+      ? `[Work alert from ${fromName} · the assignment is still open. Review the blocker now. Do not repeat the failed operation.]`
+      : peerRequest && role === 'request'
       ? `[Message from ${fromName} · ${replyOptional ? 'answer the sender if needed; otherwise return exactly [PASS]' : 'your answer is required and returns to the sender'}; this does not finish the original work]`
       : progressOnAssignment
       ? `[Private progress update from ${fromName} on your open assignment · the final reply follows separately; no acknowledgment is needed. End this receipt turn with [PASS].]`
@@ -331,10 +334,11 @@ export function install(rt) {
     if (origin) source.peerOrigin = origin.origin
     else if (internalReceipt && peerOrigin) rt.noteFailure?.({ source: 'turn', level: 'warn', code: 'PEER_ORIGIN_UNVERIFIED',
       text: 'The receipt retained its result but its exact originating human request could not be verified. No public history was substituted.', sessionId: targetSessionId })
-    const originHeading = replay && routingCorrection ? '[Internal peer receipt · one-time routing correction]'
+    const originHeading = workAlert ? heading
+      : replay && routingCorrection ? '[Internal peer receipt · one-time routing correction]'
       : replay ? '[Internal peer receipt · recovery of the same delivered reply]'
       : origin ? `[Internal peer receipt from ${fromName} · this child exchange is closed; continue only unfinished steps of the verified original human request below. If all are complete, return only [PASS].]` : heading
-    const control = !replay ? '' : routingCorrection ? RECEIPT_ROUTING : receiptOnly ? RECEIPT_CLOSED : RECEIPT_RESTART
+    const control = !replay || workAlert ? '' : routingCorrection ? RECEIPT_ROUTING : receiptOnly ? RECEIPT_CLOSED : RECEIPT_RESTART
     const result = replay?.text ?? text
     const resultPrefix = control ? `\n[Host instruction] ${control}\n` : '\n'
     const originPrefix = origin ? `${origin.text}\n` : replay ? '[Original peer result follows.]\n' : ''
@@ -354,7 +358,7 @@ export function install(rt) {
     // queues for the next turn (see turns.js for how each is routed).
     const message = createUserMessage({
       content: [
-        { type: 'text', text: `${originHeading}${independentRequest && role === 'request' && audience !== 'user' && roomId === undefined ? ' [Your final response is delivered to the sender on this assignment. Finish by returning the result once in your final response. Use message_bot to that sender only for a question needed to proceed or an interim update while work remains.]' : ''}${userReportFooter}${resultPrefix}${originPrefix}${result}` },
+        { type: 'text', text: `${originHeading}${independentRequest && role === 'request' && audience !== 'user' && roomId === undefined ? ' [Your final response is delivered to the sender on this assignment. Finish by returning the result once in your final response. Use message_bot with requires_reply=true for a decision or a serious blocker. Routine progress is saved for the final answer.]' : ''}${userReportFooter}${resultPrefix}${originPrefix}${result}` },
         ...(replay?.attachments ?? [
           ...images.map(attachment => ({ type: 'image', attachment })),
           ...files.map(attachment => ({ type: 'file', attachment })),

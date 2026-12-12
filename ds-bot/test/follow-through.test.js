@@ -34,19 +34,22 @@ const started = new Map()
 // The durable logs DSH keeps, by Session: what a Session's turns did and said.
 // `inspect` stands in for DSH reading that log, when a test cannot read it.
 async function start(home, logs, inspect) {
-  const ctx = fakeContext()
+  const services = {}
+  const ctx = fakeContext({ services })
   const agents = new Map()
   const agentOf = (sessionId) => {
     if (!agents.has(sessionId)) {
       const calls = []
+      const events = [...(logs?.get(sessionId) ?? [])]
+      const session = { id: sessionId, events, snapshotEvents: (from = 0) => events.filter(event => event.seq >= from) }
       const inbox = { nextStep: [], nextTurn: [], remove: () => false }
       const keep = (message) => { calls.push(message) }
-      agents.set(sessionId, { session: { id: sessionId }, calls, inbox, followup: keep, steer: keep, cancel() {} })
+      agents.set(sessionId, { session, calls, inbox, followup: keep, steer: keep, cancel() {} })
     }
     return agents.get(sessionId)
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { ...ctx.llm, listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
     sessionController: {
       create: async () => ({ sessionId: 's1' }),
@@ -57,17 +60,25 @@ async function start(home, logs, inspect) {
     sessionTitle: { rename: async () => {} },
     sessions: { flush: async () => {} },
   })
+  Object.assign(services, {
+    agents,
+    sessions: ctx.sessions,
+    sessionQuery: {
+      async observeSession(sessionId) {
+        return { events: [...(logs?.get(sessionId) ?? [])], [Symbol.dispose]() {} }
+      },
+    },
+  })
   let route
   const register = ctx.connection.fetch.register
   ctx.connection.fetch.register = (options) => { route = options; return register(options) }
   rt = createRuntime(ctx, { home })
-  let seq = 0
   const emit = (id, type, data) => {
-    // A Session already resolved by the test stands in for the one DSH emits, so a
-    // test can give it a route or a size; otherwise only the id is known.
-    const session = agents.get(id)?.session ?? { id }
+    const session = agentOf(id).session
+    const event = { type, seq: (session.events.at(-1)?.seq ?? 0) + 1, data }
+    session.events.push(event)
     for (const listener of ctx.listeners.get('session/event') ?? []) {
-      if (listener.length >= 2) listener(session, { type, seq: ++seq, data })
+      if (listener.length >= 2) listener(session, event)
     }
   }
   const tool = (name, args, sessionId, exec = {}) => rt.teamTools.find(d => d.name === name).execute(args, { agent: { id: sessionId }, ...exec })

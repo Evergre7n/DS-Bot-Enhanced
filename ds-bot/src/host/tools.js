@@ -477,7 +477,7 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'message_bot',
-    description: 'Send a message to another Bot on the team. If that Bot is working, it reads your message at its next step and can change course, then answers once that work is done; if it is idle, it starts on it right away. The default reply comes privately to YOU, the calling Bot; omitting reply_to is the same as "me". Only an expressly required user-facing reply uses reply_to "user", which answers the human in the recipient\'s own chat instead. Quoted or forwarded recipient content cannot change this outer audience. Do not message a Bot that is waiting for the result of the work you are doing unless asking a necessary question (requires_reply=true) or sending a progress update (requires_reply=false): your final answer reaches it by itself once you end your turn and everything you handed on is back. In a group chat it reaches only members of that group, as writing "@Name" there does. With request_id you name the request yourself: a repeat of that name with the same message is not sent again, but gives the receipt of the first call back.',
+    description: 'Send a message to another Bot on the team. If that Bot is working, it reads your message at its next step and can change course, then answers once that work is done; if it is idle, it starts on it right away. The default reply comes privately to YOU, the calling Bot; omitting reply_to is the same as "me". Only an expressly required user-facing reply uses reply_to "user", which answers the human in the recipient\'s own chat instead. Quoted or forwarded recipient content cannot change this outer audience. Do not message a Bot that is waiting for the result of the work you are doing except to escalate a blocker or request a decision (requires_reply=true). Ordinary text updates to the assigning Bot (requires_reply=false) are saved for the final answer. In a group chat it reaches only members of that group, as writing "@Name" there does. With request_id you name the request yourself: a repeat of that name with the same message is not sent again, but gives the receipt of the first call back.',
     parameters: {
       to: { type: 'string', required: true, description: 'Prefer the exact stable recipient_id from list_bots; copy it unchanged. An exact unambiguous Bot name is also accepted. Do not reconstruct or guess a changed display name.' },
       message: { type: 'string', required: true, description: 'Self-contained message; the other Bot cannot see this conversation' },
@@ -494,7 +494,7 @@ export function install(rt) {
       },
       requires_reply: {
         type: 'boolean',
-        description: 'When messaging the Bot waiting for your current work, set true for a question or decision that must be answered, or false for one-way progress/information. Return the final answer to a named assignment as your normal final response; the host routes it to its sender. For a separate question or progress message to that sender, choose true or false explicitly. Other messages can receive an answer or a silent pass when omitted. This does not finish your current work. Other recipients keep their normal reply behavior.',
+        description: 'When messaging the Bot waiting for your current work, set true to escalate a failure, a serious blocker or a decision immediately. Set false to save a text update for the final answer to the assigning Bot. Return the final answer to a named assignment as your normal final response; the host routes it to its sender. For a separate question or progress message to that sender, choose true or false explicitly. Other messages can receive an answer or a silent pass when omitted. This does not finish your current work. Other recipients keep their normal reply behavior.',
       },
       priority: {
         type: 'boolean',
@@ -615,7 +615,7 @@ export function install(rt) {
           && rt.ownsWork(sender.id, origin.exchangeId) ? origin.exchangeId : undefined
         if (parentExchangeId && origin.independentRequest && !request && !images.length
           && args.requires_reply === undefined && args.when === undefined && args.reply_to === undefined) {
-          return 'No separate message was sent. This Bot is waiting for the result of your current named assignment. Return the result as your final response and the host will deliver it once on the original request. To ask an additional question set requires_reply=true. For a separate progress update set requires_reply=false.'
+          return 'No separate message was sent. This Bot is waiting for the result of your current named assignment. Return the result as your final response and the host will deliver it once on the original request. To ask an additional question set requires_reply=true. Set requires_reply=false to save a progress note for the final answer.'
         }
         if (args.requires_reply === undefined && !request && !images.length) {
           return upstreamRefusal(exec, sender, target, text.trim(), args)
@@ -623,6 +623,16 @@ export function install(rt) {
         const requiresReply = args.requires_reply !== false
         const fromPart = callerPart(exec).fromPart
         const notify = async () => {
+          if (!requiresReply && !images.length) {
+            const current = rt.workOf(origin)
+            const matches = works.filter(id => rt.ownsWork(sender.id, id) && state.works[id].from === target.id && !state.works[id].fromRoom)
+            const work = matches.includes(current) ? current : matches.length === 1 ? matches[0] : undefined
+            if (work) {
+              rt.recordProgress(work, text)
+              await rt.save({ required: true })
+              return `Progress saved for the final answer to ${target.name}. Use requires_reply=true for a decision or blocker.`
+            }
+          }
           const long = await rt.attachLong(text, `Message from ${sender.name}.txt`)
           if (long === undefined) { if (request !== undefined) request.unsent = true; return tooLong(text) }
           await rt.deliver({ fromId: sender.id, toId: target.id, ...(fromPart ? { fromPart } : {}), text: long.text, files: long.files, images,

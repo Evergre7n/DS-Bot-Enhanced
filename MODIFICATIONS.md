@@ -2,7 +2,11 @@
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
-## Unreleased · Session routing, delivery receipts and packaging
+## v18.44.1 · Delegated work and recovery
+
+- The host saves intermediate text on the private assignment, deduplicates identical updates and includes the notes with the final answer. Long notes use the existing result files. Explicit text progress to the current assigning Bot follows the same path. Attachments and group messages retain their delivery routes.
+- Use `message_bot` with `requires_reply=true` for an immediate decision. When tools are unavailable, a waiting worker can start a progress note with `[BLOCKED]`, `[DECISION_REQUIRED]` or `[FAILED]`. A failed or stopped child sends an immediate alert while the parent assignment stays open.
+- A failed delivery notice stays in the restart queue. The desktop build also includes the following changes since v18.44.0.
 
 - Conversation switches cancel stale loading indicators. The chat list retains up to six warm sessions and mounts up to four views. Opening history no longer starts a background sweep of other conversations.
 - Stopping a group member checks the active turn and keeps unrelated private or group input. Group tasks forward new input to the current part of their own chain. A schedule move checks for remaining targets before the old conversation part can be archived.

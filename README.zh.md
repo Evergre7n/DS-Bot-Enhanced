@@ -4,7 +4,7 @@
 
 **同一个 Bot，私聊、内部群、同事消息和定时任务共用一份上下文。**
 
-[**Windows x64 · 下载 v18.44.0**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/DS-Bot-Enhanced-18.44.0-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.0/SHA256SUMS.txt)
+[**Windows x64 · 下载 v18.44.1**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.1/DS-Bot-Enhanced-18.44.1-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.1/SHA256SUMS.txt)
 
 [English](README.md) | 中文 · [修改台账](MODIFICATIONS.md) · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md)
 
@@ -31,14 +31,18 @@ DS Bot Enhanced 是 [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot) 的�
 - [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) 按统一标记选择模型可见的历史。[本地接入](ds-bot/src/host/local-agents/adapter.js)在同一活动会话段复用原生线程。需要配套运行时的功能已包含在 Windows 增强版中。
 - [八路回归测试](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js)覆盖 Direct API、MiniMax Code、Codex、Antigravity、ZCode、DSH、Cursor 和 OpenCode，检查会话复用、隔离、插话续跑和聊天可见范围。在 `ds-bot/` 安装测试依赖后运行 `node --test test/v18-43-true-single-brain-and-audit-index.test.js`。
 
-## v18.44.0 新增功能
+## v18.44.1 新增功能
+
+私聊委派的普通文字进度随结单一次送达。子任务执行失败时，宿主立即通知派单方，其他分支继续工作。遇到重大阻断或需要裁决时，用 `message_bot` 并指定 `requires_reply=true`。[委派回归测试](ds-bot/test/bot-messages.test.js)覆盖了 17 条进度只唤醒一次的场景。
+
+## 18.44 系列其他改进
 
 - **会话与历史**　先加载可见内容。切换会话后停止旧页面的后台补读，跳转到指定消息时保留目标范围。
 - **Codex CLI**　从本机可执行文件读取模型和支持的推理档位。Windows 上的模型发现和实际启动共用同一入口，仍可指定自定义命令。
 - **重启续跑**　工具结果须匹配原调用。未确认的定时续跑保留复核记录，避免重复执行。
 - **托盘退出**　选择「当前回合结束后退出」可等待在途任务结束，等待期间可以取消。普通退出仍按原流程执行。
 
-[版本变更与实现细节](MODIFICATIONS.md) · [历史和续跑测试](ds-bot/test/v18-44-history-and-recovery.test.js) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.0)
+[版本变更与实现细节](MODIFICATIONS.md) · [历史和续跑测试](ds-bot/test/v18-44-history-and-recovery.test.js) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.1)
 
 ![和 Chief 说一句话，它就把 bot 和群聊建好](docs/images/team.zh.png)
 

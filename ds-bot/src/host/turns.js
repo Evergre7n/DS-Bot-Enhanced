@@ -382,6 +382,9 @@ export function answerSender(rt, id, source, text, long, optionsOrTerminalSeq = 
   }
   const peerOrigin = peerOriginForReply(rt, source.exchangeId, fromId, toId)
   const work = rt.closeWork?.(source.exchangeId, name, text)
+  if (work && (options.failure || dedupKey) && rt.state?.works?.[work]?.to === toId) {
+    rt.alertWork(work, text)
+  }
   if (exchangeKey !== undefined) {
     guards.exchanges.add(exchangeKey)
     if (guards.exchanges.size > MAX_REPLY_GUARDS) guards.exchanges.delete(guards.exchanges.values().next().value)
@@ -430,7 +433,7 @@ export function answerSender(rt, id, source, text, long, optionsOrTerminalSeq = 
       ...(failureRequestId === undefined ? {} : { failureRequestId }),
     }).catch((again) => {
       rt.warn('ds-bot: reply failure notice not delivered: %s', again)
-      rt.forgetDelivery?.(fallbackExchangeId)
+      // 兜底通知由重启队列保留，直到收件人真正接收。
       rt.answerMissed?.(source.exchangeId)
       if (exchangeKey !== undefined) guards.exchanges.delete(exchangeKey)
       if (failureEntry !== undefined) removeItem(guards.failureRequests, failureEntry)
@@ -2384,28 +2387,7 @@ export function install(rt) {
             && privateWorkReceiptStillPending(rt, id, work, session.snapshotEvents())
           if (deferToReceipt()) return
           if (rt.waitsWork(work)) {
-            rt.holdWork(work, reply)
-            if (reason?.kind === 'completed'
-              && source?.role === 'reply'
-              && asker?.senderSessionId
-              && asker.senderRoomId === undefined
-              && rt.botOf(asker.senderSessionId) !== undefined
-              && substantivePeerReply(reply)
-              && reply.trim().length >= 40
-              && rt.noteWorkProgressSent?.(work, reply) === true) {
-              const targetSession = asker.senderPart === undefined
-                ? undefined
-                : threadCurrentOfPart(rt.botOf(asker.senderSessionId), asker.senderPart)
-              void rt.deliver({
-                fromId: rt.selfOf(id),
-                toId: asker.senderSessionId,
-                ...(targetSession ? { sessionId: targetSession } : {}),
-                role: 'reply',
-                parentExchangeId: work,
-                exchangeId: randomUUID(),
-                text: reply,
-              }).catch(error => rt.warn('ds-bot: interim work progress from %s not sent: %s', name, error))
-            }
+            rt.holdWork(work, reply, reason?.kind === 'completed' ? source : undefined)
             return
           }
           // With what came back, the answer may pass what one message carries.
