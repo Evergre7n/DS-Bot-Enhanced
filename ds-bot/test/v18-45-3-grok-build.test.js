@@ -23,6 +23,10 @@ test('v18.45.3: Grok Build (local-cursor-cli) advertises agent/plan/ask mode map
   assert.equal(acpMode('read-only', advertised, spec.modes), 'plan')
   assert.equal(acpMode('workspace-write', advertised, spec.modes), 'agent')
   assert.equal(acpMode('danger-full-access', advertised, spec.modes), 'agent')
+  const grokSpec = ENGINES['local-grok-cli']
+  assert.equal(grokSpec.name, 'Grok Build CLI')
+  assert.equal(grokSpec.signIn, 'grok login')
+  assert.deepEqual(grokSpec.signedIn, { args: ['status'] })
 })
 
 test('v18.45.3: desktop-context-window reads Grok Build model-catalog.json accurately without mis-inheriting defaultModel', () => {
