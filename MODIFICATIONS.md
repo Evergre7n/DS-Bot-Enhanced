@@ -2,6 +2,13 @@
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.44.2 · Desktop maintenance
+
+- The desktop host lists the active agents through the registry and checks their identity individually when releasing a cancelled wait. An unavailable registry rejects the request.
+- The agent loop tracks session restoration through writer cleanup. The native adapter accounts for maintenance and asynchronous close operations.
+- The desktop accepts `--ds-bot-quit-when-idle` through the existing tray handshake. The standard quit action is unchanged.
+- Includes the group queue disposal, ACP busy response and Codex diagnostic fixes on the main branch. The four new test files cover host, shell, session setup and native work.
+
 ## v18.44.1 · Delegated work and recovery
 
 - The host saves intermediate text on the private assignment, deduplicates identical updates and includes the notes with the final answer. Long notes use the existing result files. Explicit text progress to the current assigning Bot follows the same path. Attachments and group messages retain their delivery routes.

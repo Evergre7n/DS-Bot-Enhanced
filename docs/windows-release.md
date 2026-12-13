@@ -1,12 +1,16 @@
-# DS Bot Enhanced 18.44.1 for Windows x64
+# DS Bot Enhanced 18.44.2 for Windows x64
 
-[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.1/DS-Bot-Enhanced-18.44.1-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.1/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
+[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.2/DS-Bot-Enhanced-18.44.2-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.2/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
+
+## Wait for work before updating
+
+Choose **Quit after current turns** from the tray, or invoke the installed executable with `--ds-bot-quit-when-idle`. The command process can exit before the application does. Wait for the original desktop and host processes to exit before replacing any files. A pending request can be cancelled from the tray. If the host reports a failure, the application stays open. This option requires the running application to support it.
 
 ## Install and remove
 
 This is an unsigned, per-user Windows x64 installer. Download both files from the release and use Windows PowerShell to check the file before opening it.
 
-    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.44.1-win-x64-Setup.exe
+    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.44.2-win-x64-Setup.exe
 
 Check the result against the installer entry in the SHA256SUMS.txt file from the same release. Stop if it differs. The installed files require about 1.24 GB plus space for user data. Launch **DS Bot Enhanced** from the Start menu and configure a model under Settings.
 
