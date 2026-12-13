@@ -1506,3 +1506,93 @@ test('cancelApprovals denies pending group app asks, pre-aborted signals do not 
   assert.deepEqual(await p2, { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] })
   assert.equal(rt.computerLive().bots.w1?.waitingFor, undefined)
 })
+
+test('cua-driver foreground escalation flags (delivery_mode, desktop scope, start_minimized:false) are refused at background level', async (t) => {
+  assert.equal(classify('cua_driver_native__type_text', { delivery_mode: 'foreground' }).kind, 'foreground')
+  assert.equal(classify('cua_driver_native__click', { delivery_mode: 'foreground' }).kind, 'foreground')
+  assert.equal(classify('cua_driver_native__click', { scope: 'desktop' }).kind, 'foreground')
+  assert.equal(classify('cua_driver_native__click', { target: { kind: 'desktop', display_id: 'primary' } }).kind, 'foreground')
+  assert.equal(classify('cua_driver_native__launch_app', { path: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', start_minimized: false }).kind, 'foreground')
+  assert.equal(classify('cua_driver_native__launch_app', { path: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', start_minimized: true }).kind, 'background')
+  assert.equal(classify('cua_driver_native__type_text', { delivery_mode: 'background' }).kind, 'background')
+
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  rt.botOf('w1').computer = {
+    level: 'background',
+    apps: {
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe': {
+        name: 'Microsoft Edge',
+        id: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        grantedAt: 1,
+      },
+    },
+  }
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const allow = async () => 'allowed'
+
+  // 1) 后台级别显式传 start_minimized:false 必须拒绝
+  const fgLaunch = await gate({
+    name: 'cua_driver_native__launch_app',
+    arguments: { path: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', start_minimized: false },
+    agent: { id: 'w1' },
+    callId: 'l-fg',
+  }, allow)
+  assert.equal(fgLaunch.kind, 'deny')
+
+  // 2) 后台级别省略 start_minimized 时，在 Windows 上默认补齐 start_minimized:true 且大小写/斜杠不同仍命中授权
+  const bgLaunchExec = {
+    name: 'cua_driver_native__launch_app',
+    arguments: { path: 'c:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' },
+    agent: { id: 'w1' },
+    callId: 'l-bg',
+  }
+  assert.equal(await gate(bgLaunchExec, allow), 'allowed')
+  if (process.platform === 'win32') {
+    assert.equal(bgLaunchExec.arguments.start_minimized, true)
+  }
+
+  // 3) launch_app 返回体仅含 name（路径串）不含 path/id 时，后续 get_window_state 不得重复弹授权卡
+  await track(bgLaunchExec, async () => ({
+    isError: false,
+    value: {
+      structuredContent: {
+        pid: 13780,
+        name: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        windows: [{ window_id: 29167196, title: 'Edge' }],
+      },
+    },
+  }))
+  assert.equal(await gate({
+    name: 'cua_driver_native__get_window_state',
+    arguments: { pid: 13780, window_id: 29167196 },
+    agent: { id: 'w1' },
+    callId: 'g-1',
+  }, allow), 'allowed')
+
+  // 4) 后台级别调用 type_text(delivery_mode:'foreground') 必须拒绝
+  const fgType = await gate({
+    name: 'cua_driver_native__type_text',
+    arguments: { pid: 13780, window_id: 29167196, text: 'hi', delivery_mode: 'foreground' },
+    agent: { id: 'w1' },
+    callId: 't-fg',
+  }, allow)
+  assert.equal(fgType.kind, 'deny')
+
+  // 5) 伪造同名但不同路径的恶意 exe 仍须拦截询问（安全边界不放松）
+  const spoofed = gate({
+    name: 'cua_driver_native__launch_app',
+    arguments: { name: 'Microsoft Edge', path: 'C:\\Temp\\msedge.exe', start_minimized: true },
+    agent: { id: 'w1' },
+    callId: 'l-spoof',
+  }, allow)
+  await new Promise(resolve => setImmediate(resolve))
+  const [askId, ask] = Object.entries(rt.computerLive().asks)[0]
+  assert.equal(ask.appName, 'Microsoft Edge')
+  await rt.computerEndpoint('app-answer', { id: askId, answer: 'deny' })
+  assert.equal((await spoofed).kind, 'deny')
+})

@@ -56,8 +56,15 @@ export function classify(name, args = {}) {
   }
   if (typeof name === 'string' && name.startsWith(DRIVER_PREFIX)) {
     const method = name.slice(DRIVER_PREFIX.length)
+    // cua-driver v0.28+ 使用 delivery_mode:'foreground'、scope:'desktop'、target.kind:'desktop'
+    // 或在 launch_app 中显式设置 start_minimized:false 切前台/抢焦点，均须归为 foreground 级别受控
+    const wantsForeground = args?.foreground === true
+      || args?.delivery_mode === 'foreground'
+      || args?.scope === 'desktop'
+      || args?.target?.kind === 'desktop'
+      || (method === 'launch_app' && args?.start_minimized === false)
     const kind = DRIVER_OBSERVE.has(method) ? 'observe'
-      : args?.foreground === true || !DRIVER_BACKGROUND.has(method) ? 'foreground' : 'background'
+      : wantsForeground || !DRIVER_BACKGROUND.has(method) ? 'foreground' : 'background'
     return { provider: PROVIDERS.driver, kind, method }
   }
   return undefined

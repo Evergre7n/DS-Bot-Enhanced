@@ -39,6 +39,7 @@ const WINDOWS_INPUT_NOTES = [
   '- On Windows, type_text can lose characters in WinUI and UWP apps such as the current Notepad, even when it reports success. If the text field supports set_value, use it and read the text back.',
   '- On Windows, key combinations can be refused in older Win32 apps. Use the element action or invoke_menu instead of a shortcut.',
   '- When clicking by element_token, also pass pid and window_id from the same window.',
+  '- At background level on Windows, launch_app defaults to start_minimized:true and foreground delivery_mode/desktop scope are refused to prevent stealing window focus. For browser pages prefer headless/CDP browser_* tools, or call computer_handoff when visible user interaction is required.',
 ]
 const LEVEL_LABEL = { view: 'view only', background: 'background control', foreground: 'foreground control' }
 
@@ -68,6 +69,19 @@ export function isProtectedApp(app) {
 }
 
 const normName = name => String(name ?? '').trim().toLowerCase()
+// Windows 绝对路径（盘符或 UNC）大小写与正反斜杠不敏感，统一规范化用于授权匹配与撤销
+const normPathKey = (value) => {
+  if (typeof value !== 'string') return ''
+  let trimmed = value.trim()
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    trimmed = trimmed.slice(1, -1).trim()
+  }
+  if (trimmed === '') return ''
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || /^\\\\[^\\]/.test(trimmed)) {
+    return trimmed.replace(/\//g, '\\').toLowerCase()
+  }
+  return ''
+}
 // The key an app grant and a lease share: the platform id (macOS bundle id / the
 // provider's application id) when known, else the display name.
 const appKeyOf = app => String(app?.id ?? app?.path ?? app?.executablePath ?? normName(app?.name) ?? '')
@@ -397,8 +411,8 @@ export function install(rt) {
     }
     const args = exec.arguments ?? {}
     if (call.method === 'launch_app') {
-      const id = [args.bundle_id, args.bundleId, args.app_id, args.appId].find(value => typeof value === 'string' && value !== '')
-      const path = [args.path, args.app_path, args.executable_path, args.executablePath].find(value => typeof value === 'string' && value !== '')
+      const id = [args.bundle_id, args.bundleId, args.app_id, args.appId, args.aumid].find(value => typeof value === 'string' && value !== '')
+      const path = [args.launch_path, args.path, args.app_path, args.executable_path, args.executablePath].find(value => typeof value === 'string' && value !== '')
       const name = [args.name, args.app_name, args.appName, args.app].find(value => typeof value === 'string' && value !== '')
       if (id === undefined && path === undefined && name === undefined) return undefined
       return { key: appKeyOf({ id, path, name }), name: name ?? path ?? id, id, path, tentative: true }
@@ -496,9 +510,17 @@ export function install(rt) {
     // launch_app answers with the launched app and its windows; the windows carry
     // the same identity as the app, so a window call resolves to that same grant.
     if (call.method === 'launch_app') {
-      const known = { id: body.bundle_id ?? body.id, path: body.launch_path ?? body.path, name: textOf(body.name) }
+      const args = exec.arguments ?? {}
+      const argId = [args.bundle_id, args.bundleId, args.app_id, args.appId, args.aumid].find(value => typeof value === 'string' && value !== '')
+      const argPath = [args.launch_path, args.path, args.app_path, args.executable_path, args.executablePath].find(value => typeof value === 'string' && value !== '')
+      const argName = [args.name, args.app_name, args.appName, args.app].find(value => typeof value === 'string' && value !== '')
+      const known = {
+        id: body.bundle_id ?? body.id ?? argId,
+        path: body.launch_path ?? body.path ?? argPath,
+        name: textOf(body.name) ?? argName ?? argPath ?? argId,
+      }
       for (const win of Array.isArray(body.windows) ? body.windows : []) recordItem(win, known)
-      recordItem(body)
+      recordItem(body, known)
     }
     // get_window_state reports one window and the element tokens inside it;
     // record both so a later call on either resolves to the window's app.
@@ -707,12 +729,25 @@ export function install(rt) {
     const grants = grantsOf(bot)
     const byKey = grants[app.key]
     if (byKey !== undefined) return byKey
-    if (app.id !== undefined) return Object.values(grants).find(grant => grant.id === app.id)
+    const entries = Object.entries(grants)
+    const matchWinPath = (candidate) => {
+      const wantedPath = normPathKey(candidate)
+      if (wantedPath === '') return undefined
+      return entries.find(([key, grant]) => normPathKey(key) === wantedPath
+        || normPathKey(grant?.id) === wantedPath
+        || normPathKey(grant?.path) === wantedPath
+        || normPathKey(grant?.name) === wantedPath)?.[1]
+    }
+    const byWinPath = matchWinPath(app.key) ?? matchWinPath(app.path) ?? matchWinPath(app.id)
+    if (byWinPath !== undefined) return byWinPath
+    if (app.id !== undefined) return entries.find(([, grant]) => grant.id === app.id)?.[1]
     // The name decides only when no id or path can: the macOS consent question
     // carries a name alone. A same-named app with its own identity asks again.
     if (app.path !== undefined) return undefined
+    const byWinNamePath = matchWinPath(app.name)
+    if (byWinNamePath !== undefined) return byWinNamePath
     const wanted = normName(app.name)
-    return Object.values(grants).find(grant => normName(grant.name) === wanted)
+    return entries.find(([key, grant]) => normName(grant.name) === wanted || normName(key) === wanted)?.[1]
   }
   const recordGrant = async (bot, app) => {
     bot.computer ??= {}
@@ -876,6 +911,10 @@ export function install(rt) {
         if (verdict !== 'allow') return { kind: 'deny', reason: verdict }
       }
       injectDriverSession(exec, call, bot.id)
+      // Windows 后台级别启动应用默认补齐 start_minimized:true，避免无意弹出前台窗口抢焦点
+      if (process.platform === 'win32' && call.method === 'launch_app' && level === 'background' && exec.arguments?.start_minimized === undefined) {
+        exec.arguments = { ...(exec.arguments ?? {}), start_minimized: true }
+      }
       await ensureDriverSession(exec, call)
       await ensureDriverCursorOff(exec, bot.id)
     }
@@ -1171,17 +1210,19 @@ export function install(rt) {
     const recorded = [...sessionApps.values()].flatMap(map => [...map.values()])
       .find(app => app.key === appKey || app.id === appKey || normName(app.name) === normName(grant?.name ?? appKey))
     const wanted = normName(grant?.name ?? recorded?.name ?? appKey)
+    const wantedWinPath = normPathKey(appKey) || normPathKey(grant?.path) || normPathKey(grant?.id)
     const aliases = new Set([appKey])
     for (const map of sessionApps.values()) {
       for (const [key, app] of map) {
-        if (app.key === appKey || app.id === appKey || normName(app.name) === wanted) aliases.add(key)
+        const sameWinPath = wantedWinPath !== '' && (normPathKey(app.key) === wantedWinPath || normPathKey(app.path) === wantedWinPath || normPathKey(app.id) === wantedWinPath)
+        if (app.key === appKey || app.id === appKey || normName(app.name) === wanted || sameWinPath) aliases.add(key)
       }
     }
     // A "This time" must not outlive the revoke, in any of this Bot's Sessions.
     for (const [key, decisions] of sessionDecisions) {
       if (!key.startsWith(`${botId}:`)) continue
       for (const entry of [...decisions.keys()]) {
-        if (aliases.has(entry) || normName(entry) === wanted) decisions.delete(entry)
+        if (aliases.has(entry) || normName(entry) === wanted || (wantedWinPath !== '' && normPathKey(entry) === wantedWinPath)) decisions.delete(entry)
       }
     }
     // A revoked app keeps no recorded cua handles in this Bot's Sessions: the
