@@ -112,7 +112,7 @@ const quietProgress = {
       'turn-not-completed': 'An interrupted turn requires attention',
       'agent-unavailable': 'An agent is unavailable',
       readonly: 'Cannot save while the host is read-only',
-      'host-disconnected': 'Host connection lost. Scheduled quit is paused',
+      'host-disconnected': 'Host connection lost. Save was not verified',
       'host-unavailable': 'Host is unavailable',
       'desktop-not-ready': 'Desktop is still starting or moving data',
       'no-tray': 'System tray is unavailable',
@@ -134,7 +134,7 @@ const quietProgress = {
       'turn-not-completed': '有中断的回合需要处理',
       'agent-unavailable': '有代理暂不可用',
       readonly: '宿主处于只读状态，无法保存',
-      'host-disconnected': '宿主连接丢失，退出已暂停',
+      'host-disconnected': '宿主连接丢失，保存未确认',
       'host-unavailable': '宿主暂不可用',
       'desktop-not-ready': '桌面正在启动或搬迁数据',
       'no-tray': '系统托盘不可用',
@@ -156,7 +156,7 @@ const quietProgress = {
       'turn-not-completed': '有中斷的回合需要處理',
       'agent-unavailable': '有代理暫時無法使用',
       readonly: '主程序處於唯讀狀態，無法儲存',
-      'host-disconnected': '主程序連線中斷，已暫緩結束',
+      'host-disconnected': '主程序連線中斷，儲存未確認',
       'host-unavailable': '主程序暫時無法使用',
       'desktop-not-ready': '桌面正在啟動或搬移資料',
       'no-tray': '系統匣無法使用',
@@ -169,6 +169,7 @@ const quietProgress = {
 const progressText = (locale, { state, remaining, reason }) => {
   const t = quietProgress[locale] ?? quietProgress.en
   if (state === 'waiting') return t.waiting(remaining)
+  if (state === 'interrupted') return t.blocked['host-disconnected']
   if (state === 'blocked') return t.blocked[reason] ?? t.blocked[reason.endsWith('-save') ? 'save' : 'general']
   return t[state]
 }
@@ -185,7 +186,7 @@ const progressText = (locale, { state, remaining, reason }) => {
  *   build: () => any,
  *   reveal: (window: any) => void,
  *   quit: () => void,
- *   onQuietCancelled?: () => void,
+ *   onQuietReleased?: () => void,
  *   busy: () => boolean,
  *   ready: () => boolean,
  *   notice: { marker: () => string, show: (options: object) => Promise<{ response: number }>, focus?: () => void },
@@ -206,6 +207,8 @@ export function createShell(options) {
   let sessionEnding = false
   let quietRequest
   let quietStatus
+  // 同一桌面实例内保留已用回执号，防止迟到取消命中新请求。
+  const usedQuietRequestIds = new Set()
   // The windows the shell has hidden: they do not show themselves again.
   const hidden = new WeakSet()
   // The hides that wait for a fullscreen window to leave fullscreen.
@@ -279,30 +282,36 @@ export function createShell(options) {
     }
   }
 
-  const quitWhenIdle = (observer) => {
+  const quitWhenIdle = (observer, requestId) => {
     if (quietRequest) {
-      // 重复发起者可查询当前状态，原有退出请求继续有效。
-      if (observer) quietRequest.observer = observer
-      observer?.(quietStatus)
+      if (requestId !== undefined && quietRequest.requestId === requestId) observer?.(quietStatus)
       return
+    }
+    if (requestId !== undefined) {
+      if (usedQuietRequestIds.has(requestId)) return
+      usedQuietRequestIds.add(requestId)
     }
     if (tray === undefined || !canWait()) {
       report(status('blocked', tray === undefined ? 'no-tray' : 'desktop-not-ready'), observer)
       return
     }
-    const request = quietRequest = { observer, transport: undefined, cancelTimer: undefined }
+    const request = quietRequest = { requestId, observer, transport: undefined, cancelTimer: undefined }
     report(status('waiting', 'startup'))
     try {
       request.transport = requestQuietExit(next => {
         if (quietRequest !== request) return
-        if (next.state === 'cancelled') {
+        if (next.state === 'cancelled' || next.state === 'interrupted') {
+          // 正常提交后的连接退出不覆盖已经核验的保存回执。
+          if (request.committing) return
           clearTimeout(request.cancelTimer)
           quietRequest = undefined
+          request.transport?.dispose()
           report(next, request.observer)
-          options.onQuietCancelled?.()
+          options.onQuietReleased?.()
         } else if (next.state === 'ready') {
           if (request.cancelling) return
           if (!canWait()) { report(status('blocked', 'desktop-not-ready')); return }
+          request.commitStarted = true
           request.committing = true
           report({ state: 'committing', remaining: 0, reason: 'persisted' })
           quitAsked = true
@@ -324,13 +333,19 @@ export function createShell(options) {
 
   const cancelQuiet = () => {
     const request = quietRequest
-    if (!request?.transport || ['cancelling', 'committing'].includes(quietStatus.state)) return
+    if (!request?.transport || request.committing || quietStatus.state === 'cancelling') return
     request.cancelling = true
     report(status('cancelling', 'user-cancel'))
     request.cancelTimer = setTimeout(() => {
       if (quietRequest === request && quietStatus.state === 'cancelling') report(status('blocked', 'cancel-unconfirmed'))
     }, 5000)
     request.transport.cancel()
+  }
+
+  const cancelQuietFor = requestId => {
+    const request = quietRequest
+    if (tray && requestId !== undefined && request?.requestId === requestId &&
+        !request.commitStarted && !request.cancelling) cancelQuiet()
   }
 
   const isQuietHeld = () => quietRequest !== undefined && !quietRequest.committing
@@ -451,6 +466,7 @@ export function createShell(options) {
     open,
     quit,
     quitWhenIdle,
+    cancelQuietFor,
     finishQuiet,
     isQuietHeld,
     beginQuit,

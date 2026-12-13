@@ -69,7 +69,7 @@ function launch({ argv = [], lock = true, canonical, app = new EventEmitter(), s
   return { app, actions, receipts }
 }
 
-function shellFixture({ trayAvailable = true, hostAvailable = true, ready = true } = {}) {
+function shellFixture({ trayAvailable = true, hostAvailable = true, ready = true, quitFails = false } = {}) {
   const actions = []
   const requests = []
   let menu
@@ -88,9 +88,10 @@ function shellFixture({ trayAvailable = true, hostAvailable = true, ready = true
     const request = {
       state: (state, reason = 'test', remaining = null) => onState({ state, remaining, reason }),
       cancelled: false,
+      cancelCount: 0,
     }
     requests.push(request)
-    return { cancel() { request.cancelled = true }, dispose() {} }
+    return { cancel() { request.cancelled = true; request.cancelCount++ }, dispose() {} }
   })
   const app = new EventEmitter()
   const shell = createShell({
@@ -101,7 +102,10 @@ function shellFixture({ trayAvailable = true, hostAvailable = true, ready = true
     window: () => undefined,
     build: () => { actions.push('build') },
     reveal: () => { actions.push('reveal') },
-    quit: () => { if (appQuitAllowed()) actions.push('quit') },
+    quit: () => {
+      if (quitFails) throw new Error('synthetic desktop quit failure')
+      if (appQuitAllowed()) actions.push('quit')
+    },
     ready: () => ready,
     busy: () => busy,
     notice: { marker: () => undefined, show: async () => ({ response: 0 }) },
@@ -249,35 +253,6 @@ test('transport retains its subscription for progress, checks freshness, and onl
   assert.equal(child.listenerCount('message'), 0)
 })
 
-test('a lost IPC connection cannot produce an exit receipt and remains held until user cancellation', () => {
-  const host = source('host-process.mjs')
-  const child = new EventEmitter()
-  const sent = []
-  const states = []
-  Object.assign(child, { connected: true, exitCode: null, send: message => { sent.push(message) } })
-  const start = host.indexOf('const progressStates')
-  const end = host.indexOf('export class HostProcess', start)
-  const request = runInNewContext(host.slice(start, end).replace('export function', 'function') + 'requestQuietExit',
-    { quietHost: child, randomUUID })
-  const transport = request(next => { states.push(next) })
-  child.connected = false
-  child.emit('disconnect')
-  child.emit('message', { type: 'ds-bot:quiet-state', id: sent[0].id, state: 'ready', at: Date.now() })
-  assert.deepEqual(sent.map(m => m.action), ['prepare'])
-  assert.deepEqual(states.map(s => s.state), ['blocked', 'blocked'])
-  assert.equal(states[0].reason, 'host-disconnected')
-  transport.cancel()
-  assert.equal(states.at(-1).state, 'cancelled')
-
-  const f = shellFixture()
-  f.second(quietArg)
-  f.requests[0].state('blocked', 'host-disconnected')
-  f.second(gracefulArg)
-  assert.deepEqual(f.actions, [])
-  assert.equal(f.receipts.at(-1).reason, 'host-disconnected')
-  assert.equal(f.item('Quit DS Bot').enabled, false)
-})
-
 test('an unavailable tray or host, or an unready desktop, never focuses or quits', () => {
   for (const options of [{ trayAvailable: false }, { hostAvailable: false }, { ready: false }]) {
     const f = shellFixture(options)
@@ -285,4 +260,360 @@ test('an unavailable tray or host, or an unready desktop, never focuses or quits
     assert.deepEqual(f.requests, [])
     assert.deepEqual(f.actions, [])
   }
+})
+
+const cancelArg = '--ds-bot-cancel-quiet-exit'
+const receiptArg = id => `--ds-bot-quit-receipt-id=${id}`
+const instanceArg = id => `--ds-bot-quit-instance-id=${id}`
+const cancellation = (id, instance) => [cancelArg, receiptArg(id), instanceArg(instance)]
+
+function bound(t, options) {
+  const f = shellFixture(options)
+  t.after(() => f.shell.dispose())
+  const id = randomUUID()
+  f.second(quietArg, receiptArg(id))
+  const first = f.requests[0]
+  assert.equal(f.receipts.at(-1)?.requestId, id)
+  const instance = f.receipts.at(-1).instanceId
+  return { f, first, id, instance, cancel: () => f.second(...cancellation(id, instance)) }
+}
+
+test('cold cancellation never initializes or replaces a receipt, including mixed command flags', () => {
+  const argv = cancellation(randomUUID(), randomUUID())
+  for (const lock of [true, false]) {
+    const normal = launch({ argv, lock })
+    assert.deepEqual(normal.actions, [['lock'], ['exit', 0]])
+    assert.deepEqual(normal.receipts, [])
+    assert.equal(normal.app.listenerCount('second-instance'), 0)
+  }
+  const canonical = launch({ argv, canonical: 'canonical desktop' })
+  assert.deepEqual(canonical.actions, [['relaunch', 'canonical desktop', ...argv], ['exit', 0]])
+  assert.deepEqual(canonical.receipts, [])
+  for (const bad of [[cancelArg], [...argv, quietArg], [...argv, gracefulArg]]) {
+    const mixed = launch({ argv: bad, canonical: 'canonical desktop' })
+    assert.deepEqual(mixed.actions, [['exit', 0]])
+    assert.deepEqual(mixed.receipts, [])
+  }
+})
+
+for (const [state, reason, remaining] of [
+  ['waiting', 'active', 2], ['saving', 'persistence', 0], ['blocked', 'state-save', 0],
+]) test(`matching instance and request cancel the existing ${state} request through the tray procedure`, t => {
+  const { f, first, id, instance, cancel } = bound(t)
+  first.state(state, reason, remaining)
+  f.second(...cancellation(id.toUpperCase(), instance.toUpperCase()))
+  assert.equal(first.cancelCount, 1)
+  assert.equal(f.requests.length, 1)
+  assert.deepEqual(f.actions, [])
+  assert.equal(f.receipts.at(-1).state, 'cancelling')
+  assert.equal(f.item('Quit DS Bot').enabled, false)
+  const before = f.receipts.length
+  cancel()
+  first.state('ready', 'persisted', 0)
+  assert.equal(first.cancelCount, 1)
+  assert.equal(f.receipts.length, before)
+  assert.deepEqual(f.actions, [])
+  first.state('cancelled', 'user-cancelled')
+  assert.deepEqual([f.receipts.at(-1).requestId, f.receipts.at(-1).instanceId, f.receipts.at(-1).state],
+    [id, instance, 'cancelled'])
+  assert.equal(f.item('Quit DS Bot').enabled, true)
+})
+
+test('invalid, conflicting and wrong identifiers leave the request and receipt untouched', t => {
+  const { f, first, id, instance } = bound(t)
+  const valid = cancellation(id, instance)
+  const before = JSON.stringify(f.receipts)
+  for (const argv of [[cancelArg], [cancelArg, receiptArg(id)], [cancelArg, instanceArg(instance)],
+    cancellation('invalid', instance), cancellation(id, 'invalid'), cancellation(id + '\n', instance),
+    cancellation(id.replace(/-4/, '-3'), instance), cancellation(randomUUID(), instance),
+    cancellation(id, randomUUID()), [...valid, receiptArg(id)], [...valid, instanceArg(instance)],
+    [...valid, '--ds-bot-quit-instance-id'], [...valid, cancelArg], [...valid, quietArg], [...valid, gracefulArg]]) {
+    f.second(...argv)
+    assert.equal(JSON.stringify(f.receipts), before)
+    assert.equal(f.requests.length, 1)
+    assert.deepEqual(f.actions, [])
+    assert.equal(first.cancelCount, 0)
+  }
+})
+
+test('a competing quit command cannot replace the bound observer or acquire cancellation', t => {
+  const { f, first, id, instance, cancel } = bound(t)
+  first.state('waiting', 'active', 1)
+  const contender = randomUUID()
+  const before = JSON.stringify(f.receipts)
+  f.second(quietArg, receiptArg(contender))
+  f.second(...cancellation(contender, instance))
+  assert.equal(JSON.stringify(f.receipts), before)
+  assert.equal(first.cancelCount, 0)
+  f.second(quietArg, receiptArg(id))
+  assert.equal(f.requests.length, 1)
+  assert.equal(f.receipts.at(-1).requestId, id)
+  cancel()
+  first.state('cancelled', 'user-cancelled')
+  assert.equal(f.receipts.at(-1).requestId, id)
+})
+
+test('a command cannot claim a tray-owned request, and the tray still cancels it', t => {
+  const { f, first, id, instance, cancel } = bound(t)
+  cancel()
+  first.state('cancelled', 'user-cancelled')
+  f.click('Quit after current turns')
+  const tray = f.requests[1]
+  const outsider = randomUUID()
+  const before = JSON.stringify(f.receipts)
+  f.second(quietArg, receiptArg(outsider))
+  f.second(...cancellation(outsider, instance))
+  f.second(...cancellation(id, instance))
+  assert.equal(JSON.stringify(f.receipts), before)
+  assert.equal(tray.cancelCount, 0)
+  f.click('Cancel scheduled quit')
+  assert.equal(tray.cancelCount, 1)
+  tray.state('cancelled', 'user-cancelled')
+})
+
+test('cancelled IDs are never rebound in the same desktop, even after a later request', t => {
+  const { f, first, id, instance, cancel } = bound(t)
+  cancel()
+  first.state('cancelled', 'user-cancelled')
+  const before = JSON.stringify(f.receipts)
+  cancel()
+  f.second(quietArg, receiptArg(id))
+  assert.equal(f.requests.length, 1)
+  assert.equal(JSON.stringify(f.receipts), before)
+  const newId = randomUUID()
+  f.second(quietArg, receiptArg(newId))
+  const next = f.requests[1]
+  const newer = JSON.stringify(f.receipts)
+  cancel()
+  assert.equal(next.cancelCount, 0)
+  assert.equal(JSON.stringify(f.receipts), newer)
+  f.second(...cancellation(newId, instance))
+  next.state('cancelled', 'user-cancelled')
+  assert.equal(next.cancelCount, 1)
+  assert.equal(f.receipts.at(-1).requestId, newId)
+})
+
+test('commit start fences later command cancellation, including commit failure and exiting', t => {
+  for (const quitFails of [false, true]) {
+    const { f, first, cancel } = bound(t, { quitFails })
+    first.state('ready', 'persisted', 0)
+    assert.equal(f.receipts.at(-1).state, quitFails ? 'blocked' : 'committing')
+    const committing = JSON.stringify(f.receipts)
+    cancel()
+    assert.equal(JSON.stringify(f.receipts), committing)
+    f.shell.finishQuiet()
+    assert.equal(f.receipts.at(-1).state, quitFails ? 'blocked' : 'exiting')
+    const exiting = JSON.stringify(f.receipts)
+    cancel()
+    assert.equal(JSON.stringify(f.receipts), exiting)
+    assert.equal(first.cancelCount, 0)
+  }
+})
+
+test('a request that could not bind and an idle or disposed desktop cannot be cancelled', t => {
+  const idle = shellFixture()
+  t.after(() => idle.shell.dispose())
+  idle.second(...cancellation(randomUUID(), randomUUID()))
+  assert.deepEqual([idle.actions, idle.receipts, idle.requests], [[], [], []])
+
+  const unavailable = shellFixture({ hostAvailable: false })
+  t.after(() => unavailable.shell.dispose())
+  const id = randomUUID()
+  unavailable.second(quietArg, receiptArg(id))
+  assert.equal(unavailable.receipts.at(-1).reason, 'host-unavailable')
+  const before = JSON.stringify(unavailable.receipts)
+  unavailable.second(...cancellation(id, unavailable.receipts.at(-1).instanceId))
+  unavailable.second(quietArg, receiptArg(id))
+  assert.equal(JSON.stringify(unavailable.receipts), before)
+  assert.deepEqual([unavailable.actions, unavailable.requests], [[], []])
+
+  const { f, first, cancel } = bound(t)
+  f.shell.dispose()
+  const disposed = JSON.stringify(f.receipts)
+  cancel()
+  assert.equal(first.cancelCount, 0)
+  assert.equal(JSON.stringify(f.receipts), disposed)
+})
+
+test('an unconfirmed cancellation stays held and a duplicate command does not send it again', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { f, first, cancel } = bound(t)
+  cancel()
+  t.mock.timers.tick(5000)
+  const blocked = JSON.stringify(f.receipts)
+  assert.deepEqual([f.receipts.at(-1).state, f.receipts.at(-1).reason], ['blocked', 'cancel-unconfirmed'])
+  cancel()
+  first.state('ready', 'persisted', 0)
+  assert.equal(first.cancelCount, 1)
+  assert.equal(JSON.stringify(f.receipts), blocked)
+  assert.deepEqual(f.actions, [])
+  f.click('Cancel scheduled quit')
+  assert.equal(first.cancelCount, 2)
+  first.state('cancelled', 'user-cancelled')
+  assert.equal(f.receipts.at(-1).state, 'cancelled')
+})
+
+const interrupted = { state: 'interrupted', remaining: null, reason: 'host-disconnected' }
+
+function transportFixture() {
+  const sourceText = source('host-process.mjs')
+  const start = sourceText.indexOf('const progressStates')
+  const end = sourceText.indexOf('export class HostProcess', start)
+  const child = Object.assign(new EventEmitter(), { connected: true, exitCode: null })
+  const states = [], sent = [], callbacks = []
+  child.send = (message, callback) => { sent.push(message); callbacks.push(callback) }
+  const scope = { quietHost: child, randomUUID }
+  const f = runInNewContext(sourceText.slice(start, end).replace('export function', 'function') + 'requestQuietExit', scope)
+  const transport = f(value => states.push({ ...value }))
+  const respond = fields => child.emit('message', { type: 'ds-bot:quiet-state', id: sent[0].id, at: Date.now(), ...fields })
+  return { child, scope, states, sent, callbacks, transport, respond }
+}
+
+test('closing or disconnecting disposes the transport before reporting exactly one interruption', () => {
+  for (const event of ['close', 'disconnect']) {
+    const { child, states, sent, callbacks, transport, respond } = transportFixture()
+    child.connected = false
+    child.emit(event)
+    for (const name of ['message', 'disconnect', 'close']) assert.equal(child.listenerCount(name), 0)
+    respond({ state: 'ready' })
+    respond({ state: 'waiting', reason: 'active', remaining: 1 })
+    respond({ state: 'cancelled' })
+    callbacks[0](new Error('late send error'))
+    transport.cancel()
+    child.emit('disconnect')
+    child.emit('close')
+    assert.deepEqual(states, [interrupted])
+    assert.deepEqual(sent.map(message => message.action), ['prepare'])
+  }
+})
+
+test('a send failure reports a live transport error and a subsequent disconnect terminates it', () => {
+  const { child, states, sent, callbacks, transport, respond } = transportFixture()
+  callbacks[0](new Error('transient write failure'))
+  assert.deepEqual(states, [{ state: 'blocked', remaining: null, reason: 'ipc-send' }])
+  transport.cancel()
+  child.connected = false
+  callbacks[1](new Error('broken pipe'))
+  respond({ state: 'cancelled' })
+  assert.deepEqual(sent.map(message => message.action), ['prepare', 'cancel'])
+  assert.deepEqual(states, [{ state: 'blocked', remaining: null, reason: 'ipc-send' }, interrupted])
+})
+
+test('queued messages from a disconnected or replaced Host cannot certify a receipt', () => {
+  for (const fault of ['disconnected', 'replaced', 'exited']) {
+    const { child, scope, states, respond, transport } = transportFixture()
+    if (fault === 'disconnected') child.connected = false
+    if (fault === 'replaced') scope.quietHost = new EventEmitter()
+    if (fault === 'exited') child.exitCode = 0
+    respond({ state: 'ready' })
+    transport.cancel()
+    assert.deepEqual(states, [interrupted])
+  }
+})
+
+test('an interrupted request leaves an unverified receipt and restores ordinary quit', t => {
+  for (const state of ['waiting', 'saving', 'blocked', 'cancelling']) {
+    const { f, first, id, instance, cancel } = bound(t)
+    if (state === 'cancelling') cancel()
+    else first.state(state, state === 'blocked' ? 'session-save' : 'active', 1)
+    first.state('interrupted', 'host-disconnected')
+    const last = f.receipts.at(-1)
+    assert.equal(last.requestId, id)
+    assert.equal(last.instanceId, instance)
+    assert.deepEqual([last.state, last.reason, last.remaining], ['interrupted', 'host-disconnected', null])
+    assert.equal(f.shell.isQuietHeld(), false)
+    assert.equal(f.item('Quit DS Bot').enabled, true)
+    assert.deepEqual(f.actions, [])
+    first.state('ready', 'persisted', 0)
+    first.state('cancelled', 'user-cancelled')
+    f.second(...cancellation(id, instance))
+    assert.equal(f.receipts.at(-1), last)
+    f.second(gracefulArg)
+    assert.deepEqual(f.actions, ['legacy quit'])
+    assert.equal(f.receipts.at(-1), last)
+  }
+})
+
+test('an old interrupted request cannot affect a newer request after the Host recovers', t => {
+  const { f, first } = bound(t)
+  first.state('interrupted', 'host-disconnected')
+  const newId = randomUUID()
+  f.second(quietArg, receiptArg(newId))
+  const replacement = f.requests[1]
+  assert.ok(replacement)
+  first.state('interrupted', 'host-disconnected')
+  first.state('ready', 'persisted')
+  assert.equal(f.shell.isQuietHeld(), true)
+  assert.deepEqual(f.actions, [])
+  assert.equal(f.receipts.at(-1).requestId, newId)
+  replacement.state('ready', 'persisted', 0)
+  assert.deepEqual(f.actions, ['quit'])
+  f.shell.finishQuiet()
+  assert.deepEqual([f.receipts.at(-1).state, f.receipts.at(-1).reason], ['exiting', 'persisted'])
+})
+
+test('expected disconnect after save commitment preserves the real persisted receipt', t => {
+  const { f, first } = bound(t)
+  first.state('ready', 'persisted', 0)
+  assert.deepEqual(f.actions, ['quit'])
+  const last = f.receipts.at(-1)
+  assert.equal(last.state, 'committing')
+  first.state('interrupted', 'host-disconnected')
+  assert.equal(f.receipts.at(-1), last)
+  f.shell.finishQuiet()
+  assert.deepEqual([f.receipts.at(-1).state, f.receipts.at(-1).reason], ['exiting', 'persisted'])
+})
+
+test('the official recovery callback releases the current deferred failure once and ignores old attempts', async () => {
+  const option = section('  onQuietReleased: () => {', '  // Before the first run')
+  const failure = section('function handleHostFailure(error, mine) {', '// The start window shows the failure page')
+  let held = true
+  const jobs = [], actions = []
+  const scope = {
+    heldHostFailure: undefined, stopping: false, attempt: 1,
+    shell: { isQuietHeld: () => held }, runtimeEverReady: true, restarting: false,
+    copying: undefined, mainWindow: undefined, autoRecoverTimes: [],
+    AUTO_RECOVER_WINDOW_MS: 60000, AUTO_RECOVER_MAX: 3, AUTO_RECOVER_DELAY_MS: 100,
+    startWindow: { enableBackgroundRecovery: () => actions.push('recovery') },
+    console: { error() {} }, setTimeout: callback => jobs.push(callback),
+    retry: async () => { actions.push('retry') }, fail: () => assert.fail('unexpected fallback'),
+  }
+  const result = runInNewContext(failure + `\n({ handleHostFailure, ${option} })`, scope)
+  result.handleHostFailure(new Error('current host failed'), 1)
+  assert.equal(jobs.length, 0)
+  assert.ok(scope.heldHostFailure)
+  held = false
+  result.onQuietReleased()
+  result.onQuietReleased()
+  assert.equal(scope.heldHostFailure, undefined)
+  assert.equal(jobs.length, 1)
+  jobs.shift()()
+  assert.deepEqual(actions, ['recovery', 'retry'])
+
+  held = true
+  result.handleHostFailure(new Error('host retired'), 1)
+  scope.attempt++
+  held = false
+  result.onQuietReleased()
+  assert.equal(jobs.length, 0)
+  assert.deepEqual(actions, ['recovery', 'retry'])
+})
+
+test('official retry resumes its existing stop, prepare and boot path after the hold releases', async () => {
+  const implementation = section('async function retry() {', '// The handshake of the Host that goes')
+  let held = true
+  const calls = []
+  const scope = { shell: { isQuietHeld: () => held }, attempt: 4, copying: undefined,
+    failed: true, proposed: {}, restarting: false, stopping: false, copyAbort: new AbortController(),
+    forgetHost: () => calls.push('forget'), stopOld: async () => calls.push('stop-old'),
+    prepare: async () => calls.push('prepare'), run: () => calls.push('boot') }
+  const retry = runInNewContext(implementation + '\nretry', scope)
+  await retry()
+  assert.deepEqual(calls, [])
+  assert.equal(scope.attempt, 4)
+  held = false
+  await retry()
+  assert.deepEqual(calls, ['forget', 'stop-old', 'prepare', 'boot'])
+  assert.equal(scope.attempt, 5)
+  assert.equal(scope.restarting, false)
 })

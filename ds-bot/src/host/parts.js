@@ -4354,8 +4354,8 @@ export function install(rt) {
     return entry
   }
 
-  function decodeColdV4Frame(fd, index, frameIdx) {
-    const cached = index.frameCache.get(frameIdx)
+  function decodeColdV4Frame(fd, index, frameIdx, frameCache) {
+    const cached = frameCache.get(frameIdx)
     if (cached !== undefined) return cached
     const start = index.starts[frameIdx]
     const len = index.ends[frameIdx] - start
@@ -4374,15 +4374,15 @@ export function install(rt) {
       if (trimmed.length === 0) continue
       events.push(JSON.parse(trimmed))
     }
-    if (index.frameCache.size >= COLD_V4_DECODED_FRAMES_MAX) {
-      const oldest = index.frameCache.keys().next().value
-      if (oldest !== undefined) index.frameCache.delete(oldest)
+    if (frameCache.size >= COLD_V4_DECODED_FRAMES_MAX) {
+      const oldest = frameCache.keys().next().value
+      if (oldest !== undefined) frameCache.delete(oldest)
     }
-    index.frameCache.set(frameIdx, events)
+    frameCache.set(frameIdx, events)
     return events
   }
 
-  function tryReadColdV4Page(sessionId, beforeSeq, maxMessages) {
+  function tryReadColdV4Page(sessionId, beforeSeq, maxMessages, { throughSeq, cacheFrames = true } = {}) {
     if (ctx.get?.('sessions')?.get?.(sessionId) !== undefined || ctx.get?.('agents')?.get?.(sessionId) !== undefined) {
       return undefined
     }
@@ -4391,30 +4391,44 @@ export function install(rt) {
     try {
       const index = getColdV4Index(sessionId, filePath)
       if (!index) return undefined
+      if (!Number.isSafeInteger(maxMessages) || maxMessages <= 0) return undefined
       const frameCount = index.starts.length
-      if (frameCount <= 1) return { records: [], hasMore: false }
-      if (beforeSeq !== undefined && beforeSeq <= 0) return { records: [], hasMore: false }
+      if (frameCount <= 1) {
+        return throughSeq === undefined || throughSeq === -1
+          ? { cursor: -1, records: [], hasMore: false }
+          : undefined
+      }
+      if (beforeSeq !== undefined && (!Number.isSafeInteger(beforeSeq) || beforeSeq < 0)) return undefined
 
       const fd = openSync(filePath, 'r')
       try {
+        // 批量走读只保留帧偏移和尾序号，已解码的帧随单页释放。
+        const frameCache = cacheFrames && throughSeq === undefined ? index.frameCache : new Map()
+        const tail = index.tailSeq ??= decodeColdV4Frame(fd, index, frameCount - 1, frameCache).at(-1)?.seq
+        if (!Number.isSafeInteger(tail) || tail < 0) return undefined
+        const cursor = throughSeq === undefined ? tail : throughSeq
+        if (!Number.isSafeInteger(cursor) || cursor < -1 || cursor > tail) return undefined
+        // 后续页沿用首次读取的上界，防止并发追加影响本次历史读取。
+        const boundary = Math.min(beforeSeq ?? Infinity, cursor + 1)
+        if (boundary <= 0) return { cursor, records: [], hasMore: false }
         let startFrame = frameCount - 1
-        if (beforeSeq !== undefined) {
+        if (boundary <= tail) {
           let lo = 1
           let hi = frameCount - 1
           let best = 0
           while (lo <= hi) {
             const mid = (lo + hi) >>> 1
-            const evs = decodeColdV4Frame(fd, index, mid)
+            const evs = decodeColdV4Frame(fd, index, mid, frameCache)
             const firstSeq = evs[0]?.seq
             if (!Number.isInteger(firstSeq)) return undefined
-            if (firstSeq < beforeSeq) {
+            if (firstSeq < boundary) {
               best = mid
               lo = mid + 1
             } else {
               hi = mid - 1
             }
           }
-          if (best === 0) return { records: [], hasMore: false }
+          if (best === 0) return { cursor, records: [], hasMore: false }
           startFrame = best
         }
 
@@ -4423,13 +4437,14 @@ export function install(rt) {
         let cutSeq
         let reachedStart = false
         for (let f = startFrame; f >= 1; f -= 1) {
-          const evs = decodeColdV4Frame(fd, index, f)
+          const evs = decodeColdV4Frame(fd, index, f, frameCache)
           for (let i = evs.length - 1; i >= 0; i -= 1) {
             const ev = evs[i]
             if (!Number.isInteger(ev?.seq)) return undefined
-            if (beforeSeq !== undefined && ev.seq >= beforeSeq) continue
+            if (ev.seq >= boundary) continue
             if (cutSeq !== undefined && ev.seq < cutSeq) {
               return {
+                cursor,
                 records: reversedEvents.reverse().map(event => ({ type: 'event', event })),
                 hasMore: cutSeq > 0,
               }
@@ -4459,6 +4474,7 @@ export function install(rt) {
         const filtered = cutSeq === undefined ? finalEvents : finalEvents.filter(ev => ev.seq >= cutSeq)
         const hasMore = cutSeq !== undefined ? cutSeq > 0 : !reachedStart
         return {
+          cursor,
           records: filtered.map(event => ({ type: 'event', event })),
           hasMore,
         }
@@ -4470,11 +4486,10 @@ export function install(rt) {
     }
   }
 
-  async function readSessionPageFast(sessionId, { throughSeq, beforeSeq, maxMessages = EARLIER_PAGE } = {}, signal) {
-    if (throughSeq === undefined) {
-      const fast = tryReadColdV4Page(sessionId, beforeSeq, maxMessages)
-      if (fast !== undefined) return fast
-    }
+  async function readSessionPageFast(sessionId, { throughSeq, beforeSeq, maxMessages = EARLIER_PAGE, cacheFrames = true } = {}, signal) {
+    signal?.throwIfAborted()
+    const fast = tryReadColdV4Page(sessionId, beforeSeq, maxMessages, { throughSeq, cacheFrames })
+    if (fast !== undefined) return fast
     return ctx.sessionController.page({
       address: { kind: 'session', sessionId },
       ...(throughSeq !== undefined ? { throughSeq } : {}),

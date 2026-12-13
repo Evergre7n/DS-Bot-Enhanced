@@ -251,3 +251,70 @@ test('IPC disconnection clears only its pause without scheduling work on the dep
   assert.equal(globalThis[key], undefined)
   assert.deepEqual(f.second.wakes, [])
 })
+
+function archiveSeat(f, seat = f.first) {
+  const id = seat.session.id
+  f.rt.pastOwners = new Map([[id, { botId: 'former' }]])
+  f.rt.roomOwners = new Map()
+  f.rt.isBotSession = () => false
+  f.snapshot.retained = () => false
+  const message = { id: 'original', source: { kind: 'dsbot-continuation', version: 1, sessionId: id, previousTurn: 1 } }
+  seat.inbox.nextTurn.push(message)
+  return message
+}
+
+test('an idle former segment is saved twice without claiming or discarding its history', async t => {
+  const f = fixture(t)
+  const message = archiveSeat(f)
+  f.first.inbox.nextStep.push({ ...message, id: 'second' })
+  f.request('prepare')
+  await f.wait('ready')
+  assert.equal(f.saved.filter(id => id === f.first.id).length, 2)
+  assert.equal(f.first.inbox.nextTurn[0], message)
+  assert.equal(f.first.inbox.nextStep[0].id, 'second')
+  assert.deepEqual(f.first.wakes, [])
+})
+
+for (const [label, change] of [
+  ['active chat, task or member', f => { f.rt.isBotSession = () => true }],
+  ['current shared room', f => f.rt.roomOwners.set(f.first.id, 'live')],
+  ['unknown owner', f => f.rt.pastOwners.clear()],
+  ['unresolved schedule or recovery', f => { f.snapshot.retained = () => true }],
+  ['pending question', f => { f.rt.state.questions = { first: {} } }],
+  ['pending view', f => { f.rt.state.views = { first: {} } }],
+  ['wrong identity', (_, m) => { m.source.sessionId = 'another' }],
+  ['approval', (_, m) => { m.source.approval = {} }],
+  ['direct checkpoint', (_, m) => { m.source.directRequest = {} }],
+  ['pending work', (f, m) => { f.rt.state.works = { w: { open: true } }; m.source.routing = { joined: [{ info: { exchangeId: 'w' } }] } }],
+  ['same exit observed running', f => { f.first.phase.kind = 'running' }],
+  ['delivery active', f => { f.snapshot.sending = [f.first.id] }]
+]) {
+  test('retains a continuation when disposition is ' + label, async t => {
+    const f = fixture(t)
+    change(f, archiveSeat(f))
+    f.request('prepare')
+    await f.wait('blocked', 'continuation')
+    assert.equal(f.saved.length, 0)
+    assert.equal(f.first.inbox.nextTurn.length, 1)
+  })
+}
+
+test('activation while flushing history invalidates a candidate and requires cancellation', async t => {
+  const f = fixture(t)
+  archiveSeat(f)
+  f.ctx.sessions.flush = async () => { f.rt.isBotSession = () => true; return true }
+  f.request('prepare')
+  await f.wait('blocked', 'continuation')
+  assert.ok(!f.replies.some(r => r.state === 'ready'))
+  f.request('cancel')
+  await f.wait('cancelled')
+})
+
+test('history does not skip save failure', async t => {
+  const f = fixture(t)
+  archiveSeat(f)
+  f.ctx.sessions.flush = async () => false
+  f.request('prepare')
+  await f.wait('blocked', 'session-save')
+  assert.ok(!f.replies.some(r => r.state === 'ready'))
+})

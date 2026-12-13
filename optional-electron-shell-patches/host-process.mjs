@@ -128,11 +128,11 @@ const quietReadyClockToleranceMs = 16
 
 export function requestQuietExit(onState) {
   const child = quietHost
-  if (!child?.connected) throw new Error('Host unavailable')
+  if (!child?.connected || child.exitCode !== null) throw new Error('Host unavailable')
   const id = randomUUID()
   let disposed = false
   let cancelAsked = false
-  let closed = false
+  const current = () => child === quietHost && child.connected && child.exitCode === null
   const blocked = reason => onState({ state: 'blocked', remaining: null, reason })
 
   function dispose() {
@@ -144,6 +144,7 @@ export function requestQuietExit(onState) {
 
   function receive(m) {
     if (disposed || m?.type !== 'ds-bot:quiet-state' || m.id !== id) return
+    if (!current()) { close(); return }
     if (m.state === 'cancelled' && cancelAsked) {
       dispose()
       onState({ state: 'cancelled', remaining: null, reason: 'user-cancelled' })
@@ -151,8 +152,7 @@ export function requestQuietExit(onState) {
       return
     } else if (m.state === 'ready') {
       const age = Number.isFinite(m.at) ? Date.now() - m.at : Infinity
-      if (child === quietHost && child.connected && child.exitCode === null &&
-          age >= -quietReadyClockToleranceMs && age < 5000) {
+      if (age >= -quietReadyClockToleranceMs && age < 5000) {
         onState({ state: 'ready', remaining: 0, reason: 'persisted' })
       } else {
         blocked('stale-ready')
@@ -169,16 +169,18 @@ export function requestQuietExit(onState) {
   }
 
   function close() {
-    if (disposed || closed) return
-    closed = true
-    blocked('host-disconnected')
+    if (disposed) return
+    // 失去通道时收尾旧请求，任何迟到的就绪、进度或发送回调都必须失效。
+    dispose()
+    onState({ state: 'interrupted', remaining: null, reason: 'host-disconnected' })
   }
 
   function post(action) {
-    if (!child.connected) { close(); return false }
+    if (!current()) { close(); return false }
     const failed = () => {
       if (disposed) return
-      blocked('ipc-send')
+      if (!current()) close()
+      else blocked('ipc-send')
     }
     try {
       child.send({ type: 'ds-bot:quiet-exit', id, action }, error => { if (error) failed() })
@@ -196,11 +198,6 @@ export function requestQuietExit(onState) {
   return {
     cancel() {
       if (disposed) return
-      if (closed || !child.connected) {
-        dispose()
-        onState({ state: 'cancelled', remaining: null, reason: 'user-cancelled' })
-        return
-      }
       cancelAsked = true
       post('cancel')
     },
@@ -277,11 +274,16 @@ export class HostProcess {
       child.on('message', (message) => {
         for (const listener of this.#messageListeners) listener(message)
         if (message?.type === 'ready') {
-          if (!this.#stopping && !env.DS_BOT_CHECK) quietHost = child
+          if (!this.#stopping && !this.#failed && !env.DS_BOT_CHECK && child.connected && child.exitCode === null) {
+            quietHost = child
+          }
           resolve({ url: message.url, injections: message.injections })
         }
         else if (message?.type === 'checked') resolve({ unreadable: message.unreadable })
         else if (message?.type === 'fatal') this.#fail(new Error(withLogTail(message.message, this.#stderr)), reject)
+      })
+      child.once('disconnect', () => {
+        if (quietHost === child) quietHost = undefined
       })
       child.once('error', (error) => { this.#fail(error, reject) })
       this.#exit = new Promise((done) => {

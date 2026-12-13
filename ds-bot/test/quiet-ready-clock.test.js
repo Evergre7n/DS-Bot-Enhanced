@@ -13,6 +13,7 @@ const transportCode = host.slice(start, end).replace('export function', 'functio
 const desktopNow = 20000
 const persisted = { state: 'ready', remaining: 0, reason: 'persisted' }
 const stale = { state: 'blocked', remaining: null, reason: 'stale-ready' }
+const interrupted = { state: 'interrupted', remaining: null, reason: 'host-disconnected' }
 
 function fixture(t) {
   const child = Object.assign(new EventEmitter(), { connected: true, exitCode: null })
@@ -53,17 +54,17 @@ test('a ready inside the skew window still requires the request and live current
   const retired = fixture(t)
   retired.scope.quietHost = new EventEmitter()
   retired.ready(desktopNow + 1)
-  assert.deepEqual(retired.states, [stale])
+  assert.deepEqual(retired.states, [interrupted])
 
   const exited = fixture(t)
   exited.child.exitCode = 0
   exited.ready(desktopNow + 1)
-  assert.deepEqual(exited.states, [stale])
+  assert.deepEqual(exited.states, [interrupted])
 
   const disconnected = fixture(t)
   disconnected.child.connected = false
   disconnected.ready(desktopNow + 1)
-  assert.deepEqual(disconnected.states, [stale])
+  assert.deepEqual(disconnected.states, [interrupted])
 
   const cancelled = fixture(t)
   cancelled.transport.cancel()

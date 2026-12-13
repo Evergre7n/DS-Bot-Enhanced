@@ -419,6 +419,21 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
     }
     notify(a.id, reason)
   }
+  // 只排除请求开始时已结段且没有在办义务的历史。当前会话、活动任务和群优先。
+  const historical = id => rt.pastOwners?.has(id) === true &&
+    rt.isBotSession?.(id) === false && rt.roomOwners?.has(id) === false
+  function needsDrain(a, s, id, inbox) {
+    const history = a.history.has(id) && historical(id) && !rt.state.questions?.[id] &&
+      !rt.state.views?.[id] && s.retained?.(id) === false
+    const blocks = ({ source } = {}) => {
+      if (source?.kind !== 'dsbot-continuation') return false
+      if (!history || source.version !== 1 || source.sessionId !== id || source.directRequest || source.approval) return true
+      const open = info => [info?.work, info?.exchangeId, info?.replyTo].some(key => key && rt.state.works?.[key]?.open)
+      return open(source) || open(source.routing?.info) ||
+        [source.routing?.joined, source.routing?.later].some(rows => rows?.some(row => open(row.info)))
+    }
+    return inbox.nextTurn.some(blocks) || inbox.nextStep.some(blocks)
+  }
   function inspect(a) {
     if (rt.readOnly() !== undefined) return { state: 'blocked', reason: 'readonly', remaining: 0 }
     const s = snapshot()
@@ -437,9 +452,9 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
       }
       if (agent.directRequests.size) direct = true
       if (agent.phase?.kind !== 'idle' || agent.legacyNoticeArchival || agent.directRequests.size) remaining.add(id)
-      // 待领取的续件仍是原工作的一部分，用户可以取消退出让它按正常流程领取。
-      const isContinuation = m => m?.source?.kind === 'dsbot-continuation'
-      if (agent.inbox.nextTurn.some(isContinuation) || agent.inbox.nextStep.some(isContinuation)) {
+      // 历史原件仍参与两轮保存。开始收尾后再次活动的会话不再享有历史豁免。
+      if (remaining.has(id) || !historical(id)) a.history.delete(id)
+      if (needsDrain(a, s, id, agent.inbox)) {
         continuation = true
         remaining.add(id)
       }
@@ -523,7 +538,8 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
     }
     if (m.action !== 'prepare' || attempt?.id === m.id || !channel.connected) return
     if (globalThis[key]) { notify(m.id, 'busy'); return }
-    const a = { id: m.id, deferred: new Map(), failedSessions: new Set(), failed: false,
+    const history = new Set(Array.from(rt.pastOwners?.keys() ?? []).filter(historical))
+    const a = { id: m.id, history, deferred: new Map(), failedSessions: new Set(), failed: false,
       defer(agent, retry) {
         // 失败过的原件仅在真正有新唤醒时才允许按正常规则重试。
         this.deferred.set(agent, (this.deferred.get(agent) ?? true) && retry)
@@ -1026,6 +1042,8 @@ export function install(rt) {
     const quiet = globalThis[Symbol.for('ds-bot.quiet-exit.v1')]
     if (quiet) {
       quietVersion++
+      if (event.type === 'turn/start' || (event.type === 'agent/inbox/spliced' &&
+        event.data?.inserted?.some(m => m.source?.kind === 'dsbot-continuation'))) quiet.history.delete(id)
       if (event.type === 'turn/end' && event.data?.reason?.kind !== 'completed') quiet.failedSessions.add(id)
     }
     if ((event.type === 'turn/start' || event.type === 'turn/end') && firstTurn?.has(id) === false) {
@@ -2620,6 +2638,9 @@ export function install(rt) {
     const stopQuiet = process.send && !process.env.DS_BOT_CHECK ? installQuietExit({
       channel: process, ctx, rt,
       snapshot: () => ({ turns, sending: inProgressDeliveries.values(), generation: quietVersion,
+        retained: id => Boolean(queued[id]?.length || Object.keys(scheduleRecoveries[id] ?? {}).length ||
+          Object.keys(scheduleReviews[id] ?? {}).length || unknownRecoveryTurns.length ||
+          Array.from(pendingRecoveryTurns.values()).some(row => row.sessionId === id)),
         ready: startupResumeSettled && !stopped && rt.readOnly() === undefined }),
       flushNotes: async () => {
         quietSaving = true

@@ -136,7 +136,7 @@ export function install(rt) {
 
   // A Session's events from newest to oldest, also for an archived part.
   // Supports both V136 `snapshotSeq` (number) and 0.3.10 `read` ({ complete, capped, continue })
-  // without forcing archived agents awake unless `page.cursor` is unavailable.
+  // without restoring archived agents.
   async function* eventsBackwards(sessionId, signal, maxPages = HISTORY_PAGES_MAX, snapshotSeqOrRead) {
     const isReadObj = snapshotSeqOrRead !== null && typeof snapshotSeqOrRead === 'object'
     const read = isReadObj ? snapshotSeqOrRead : undefined
@@ -161,6 +161,7 @@ export function install(rt) {
             ...(throughSeq === undefined ? {} : { throughSeq }),
             ...(beforeSeq === undefined ? {} : { beforeSeq }),
             maxMessages: HISTORY_PAGE,
+            cacheFrames: false,
           }, signal)
         : await ctx.sessionController.page({
             address: { kind: 'session', sessionId },
@@ -168,19 +169,16 @@ export function install(rt) {
             ...(beforeSeq === undefined ? {} : { beforeSeq }),
             maxMessages: HISTORY_PAGE,
           }, signal)
+      const events = (page.records ?? []).map(record => record.event)
       if (throughSeq === undefined) {
-        if (Number.isInteger(page?.cursor)) {
-          throughSeq = page.cursor
-          if (throughSeq < 0) {
-            if (read !== undefined) read.complete = true
-            return
-          }
-        } else {
-          const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
-          if (agent?.session?.seq !== undefined) throughSeq = Number(agent.session.seq) - 1
+        // 旧冷页没有 cursor，尾页最后一个事件仍能固定本次读取的上界。
+        throughSeq = page.cursor ?? events.at(-1)?.seq ?? (page.hasMore ? undefined : -1)
+        if (!Number.isSafeInteger(throughSeq) || throughSeq < -1) throw new Error('Session history page has no valid cursor')
+        if (throughSeq < 0) {
+          if (read !== undefined) read.complete = true
+          return
         }
       }
-      const events = (page.records ?? []).map(record => record.event)
       for (let index = events.length - 1; index >= 0; index -= 1) yield events[index]
       if (!page.hasMore) {
         if (read !== undefined) read.complete = true

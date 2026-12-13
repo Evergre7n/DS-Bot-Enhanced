@@ -199,7 +199,7 @@ const shell = createShell({
   // A tray entry's Stop (or Stop all) goes back to the page, which owns the actions.
   computer: (kind, botId) => { mainWindow?.webContents.send(IPC.computerAction, { kind, botId }) },
   busy: () => copying !== undefined,
-  onQuietCancelled: () => {
+  onQuietReleased: () => {
     const failure = heldHostFailure
     heldHostFailure = undefined
     if (failure) handleHostFailure(...failure)
@@ -223,15 +223,28 @@ app.once('will-quit', () => { shell.finishQuiet(); shell.dispose(); botViews?.di
 // form, and the profile patch layer stops mixing the two.
 const gracefulQuitArg = '--ds-bot-graceful-quit'
 const quitWhenIdleArg = '--ds-bot-quit-when-idle'
+const cancelQuietExitArg = '--ds-bot-cancel-quiet-exit'
 const wantsGracefulQuit = process.argv.includes(gracefulQuitArg)
 const wantsQuietQuit = process.argv.includes(quitWhenIdleArg)
+const wantsQuietCancellation = process.argv.includes(cancelQuietExitArg)
 const quietInstanceId = randomUUID()
 const quietReceiptArg = '--ds-bot-quit-receipt-id='
-const quietRequestId = argv => {
-  const id = argv.find(value => typeof value === 'string' && value.startsWith(quietReceiptArg))?.slice(quietReceiptArg.length)
-  return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)
-    ? id.toLowerCase()
-    : randomUUID()
+const quietInstanceArg = '--ds-bot-quit-instance-id='
+const quietUuid = id => typeof id === 'string' && id.length === 36 &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) ? id.toLowerCase() : undefined
+const quietRequestId = argv => quietUuid(argv.find(value => typeof value === 'string' &&
+  value.startsWith(quietReceiptArg))?.slice(quietReceiptArg.length)) ?? randomUUID()
+const quietCancellation = argv => {
+  if (argv.filter(value => value === cancelQuietExitArg).length !== 1 ||
+      argv.includes(quitWhenIdleArg) || argv.includes(gracefulQuitArg)) return
+  const read = prefix => {
+    const values = argv.filter(value => typeof value === 'string' &&
+      (value.startsWith(prefix) || value === prefix.slice(0, -1)))
+    return values.length === 1 ? quietUuid(values[0].slice(prefix.length)) : undefined
+  }
+  const requestId = read(quietReceiptArg)
+  const instanceId = read(quietInstanceArg)
+  if (requestId && instanceId) return { requestId, instanceId }
 }
 
 // 仅在托管的应用数据目录写最小回执。调用者可提供随机 ID，核对本次回执。
@@ -254,10 +267,15 @@ function quietReceipt(requestId, { state, remaining, reason }, running = true) {
   }
 }
 const canonical = app.isPackaged ? canonicalExecPath(process.execPath) : undefined
-if (canonical !== undefined) {
+if (wantsQuietCancellation && !quietCancellation(process.argv)) {
+  app.exit(0)
+} else if (canonical !== undefined) {
   app.relaunch({ execPath: canonical, args: process.argv.slice(1) })
   app.exit(0)
 } else if (!app.requestSingleInstanceLock()) {
+  app.exit(0)
+} else if (wantsQuietCancellation) {
+  // 冷启动取消不写旧回执，也不初始化桌面。
   app.exit(0)
 } else if (wantsGracefulQuit || wantsQuietQuit) {
   if (wantsQuietQuit) quietReceipt(quietRequestId(process.argv), { state: 'no-instance', remaining: null, reason: 'no-instance' }, false)
@@ -299,9 +317,14 @@ if (canonical !== undefined) {
   // A second launch shows the window that is showing: the start window until the hand-off
   // (also after a failed start), then the team window, built anew when it is gone.
   app.on('second-instance', (_event, argv) => {
+    if (Array.isArray(argv) && argv.includes(cancelQuietExitArg)) {
+      const cancellation = quietCancellation(argv)
+      if (cancellation?.instanceId === quietInstanceId) shell.cancelQuietFor(cancellation.requestId)
+      return
+    }
     if (Array.isArray(argv) && argv.includes(quitWhenIdleArg)) {
       const requestId = quietRequestId(argv)
-      shell.quitWhenIdle(state => { quietReceipt(requestId, state) })
+      shell.quitWhenIdle(state => { quietReceipt(requestId, state) }, requestId)
       return
     }
     if (Array.isArray(argv) && argv.includes(gracefulQuitArg)) {
@@ -1851,7 +1874,7 @@ function handleHostFailure(error, mine) {
   if (stopping || mine !== attempt) return
   if (shell.isQuietHeld()) {
     heldHostFailure = [error, mine]
-    console.error('DS Bot: Host recovery deferred until scheduled quit is cancelled', error)
+    console.error('DS Bot: Host recovery deferred while scheduled quit is pending', error)
     return
   }
   if (runtimeEverReady && !restarting && copying === undefined) {
