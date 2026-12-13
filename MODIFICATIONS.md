@@ -2,6 +2,12 @@
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.44.4 · Silent restart receipts
+
+- Keep a standalone `[PASS]` acknowledgement out of chat bubbles, history and sidebar previews when a resumed turn ends silently. The original event stays in the session log.
+- Keep actual replies, images and messages that discuss the marker. The preview falls back to the last visible reply or report.
+- [Restart and preview tests](ds-bot/test/restart-pass.test.js) · [Host history tests](ds-bot/test/native-human-restart-projection.test.js)
+
 ## v18.44.3 · Local model discovery
 
 - Added optional startup discovery for registered local agents. The menu and the startup pass share in-flight requests. Shutdown waits for active probes.
