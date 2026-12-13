@@ -214,6 +214,7 @@ app.once('will-quit', () => { shell.dispose(); botViews?.dispose(); updates?.sto
 // canonical path: the lock below and every path the Host sees then agree with the long
 // form, and the profile patch layer stops mixing the two.
 const gracefulQuitArg = '--ds-bot-graceful-quit'
+const quitWhenIdleArg = '--ds-bot-quit-when-idle'
 const wantsGracefulQuit = process.argv.includes(gracefulQuitArg)
 const canonical = app.isPackaged ? canonicalExecPath(process.execPath) : undefined
 if (canonical !== undefined) {
@@ -221,7 +222,7 @@ if (canonical !== undefined) {
   app.exit(0)
 } else if (!app.requestSingleInstanceLock()) {
   app.exit(0)
-} else if (wantsGracefulQuit) {
+} else if (wantsGracefulQuit || process.argv.includes(quitWhenIdleArg)) {
   app.exit(0)
 } else {
   logs = new LogFile({ dir: join(app.getPath('userData'), 'logs') })
@@ -260,6 +261,10 @@ if (canonical !== undefined) {
   // A second launch shows the window that is showing: the start window until the hand-off
   // (also after a failed start), then the team window, built anew when it is gone.
   app.on('second-instance', (_event, argv) => {
+    if (Array.isArray(argv) && argv.includes(quitWhenIdleArg)) {
+      shell.quitWhenIdle()
+      return
+    }
     if (Array.isArray(argv) && argv.includes(gracefulQuitArg)) {
       app.quit()
       return

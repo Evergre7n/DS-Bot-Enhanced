@@ -1326,8 +1326,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     return live
   }
 
-  async closeLive(live, { idle = false } = {}) {
+  async closeLive(live, options) {
     if (live.dead) return
+    return this.trackNativeWork(() => this.closeTracked(live, options))
+  }
+
+  async closeTracked(live, { idle = false } = {}) {
     const approvalStops = [...this.approvalParking.values()].filter(hold => hold.owner.contextKey === live.contextKey)
       .map(hold => hold.interrupt('The original native session closed'))
     await Promise.allSettled(approvalStops)
@@ -4104,6 +4108,11 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   async maintain(sessionId, signal, work) {
+    if (globalThis[Symbol.for('ds-bot.quiet-exit.v1')]?.sealed) throw new LlmError('Host is closing', 'SHUTDOWN_CLOSED')
+    return this.trackNativeWork(() => this.maintainTracked(sessionId, signal, work))
+  }
+
+  async maintainTracked(sessionId, signal, work) {
     const { id, live: existingLive, record } = this.resolveContextEntry(sessionId)
     let live = existingLive
     if (live === undefined && record?.cliSessionId === undefined) throw new LlmError('this conversation has no session of its local agent yet', 'LOCAL_AGENT_ERROR')
@@ -4300,8 +4309,13 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   async ask(sessionId, options) {
     if (globalThis[Symbol.for('ds-bot.quiet-exit.v1')]?.sealed) throw new LlmError('Host is closing', 'SHUTDOWN_CLOSED')
+    return this.trackNativeWork(() => this.askTracked(sessionId, options))
+  }
+
+  // 覆盖会话进入 live 之前、从 live 移除之后的异步操作。
+  async trackNativeWork(work) {
     this.quietSideStarts = (this.quietSideStarts ?? 0) + 1
-    try { return await this.askTracked(sessionId, options) }
+    try { return await work() }
     finally { this.quietSideStarts-- }
   }
 

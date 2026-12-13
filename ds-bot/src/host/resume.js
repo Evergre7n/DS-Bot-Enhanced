@@ -404,10 +404,9 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, deadlineMs =
     delete globalThis[key]
     attempt = undefined
     if (reopen) {
-      const live = new Set(ctx.get('agents').values())
       for (const [agent, retry] of a.deferred) {
-        if (!live.has(agent) || agent.shutdownState) continue
         try {
+          if (ctx.get('agents').get(agent.id) !== agent || agent.shutdownState) continue
           if (retry ? agent.inbox.hasRunnablePending : agent.inbox.hasPending) agent.wakeDriver(false, retry)
         } catch { rt.warn('ds-bot: deferred wake failed at maintenance cancellation') }
       }
@@ -417,7 +416,7 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, deadlineMs =
   function inspect(a) {
     const s = snapshot()
     if (!s.ready || !channel.connected || a.failed || rt.readOnly() !== undefined) throw new Error('unavailable')
-    const agents = [...ctx.get('agents').values()]
+    const agents = ctx.get('agents').list()
     const active = Object.values(s.turns)
     if (active.some(row => row?.approval) || rt.quietNativeBusy?.() !== false) return
     if (active.length || s.sending || globalThis[Symbol.for('ds-bot.agent-setup.v1')] > 0) return

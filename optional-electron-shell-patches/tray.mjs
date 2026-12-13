@@ -17,7 +17,7 @@ import { requestQuietExit } from './host-process.mjs'
  *   quiet?: { start: string, pending: string, failed: string },
  *   log?: Pick<Console, 'warn'>,
  * }} options the mark, the tooltip and the two entries of the menu
- * @returns {{ tray: object, relabel: () => void, setComputer: (entries: object[]) => void, dispose: () => void }}
+ * @returns {{ tray: object, relabel: () => void, setComputer: (entries: object[]) => void, quitWhenIdle: () => void, dispose: () => void }}
  */
 export function createTray({ Tray, Menu, platform, image, tooltip, open, quit, computer, canWait, quiet, log = console }) {
   const tray = new Tray(image)
@@ -26,9 +26,8 @@ export function createTray({ Tray, Menu, platform, image, tooltip, open, quit, c
   // 维护退出独立于原“退出”命令，等待期间可从同一菜单取消。
   let pending, lastFailed = false
   const label = () => pending ? quiet.pending : lastFailed ? quiet.failed : quiet.start
-  const toggle = () => {
-    if (disposed) return
-    if (pending) { const old = pending; pending = undefined; old.cancel?.(); lastFailed = false; relabel(); return }
+  const quitWhenIdle = () => {
+    if (disposed || pending) return
     if (!canWait?.()) { lastFailed = true; relabel(); return }
     const token = pending = {}
     const done = ok => {
@@ -43,6 +42,14 @@ export function createTray({ Tray, Menu, platform, image, tooltip, open, quit, c
     }
     try { token.cancel = requestQuietExit(done) } catch { done(false) }
     if (pending) relabel()
+  }
+  const toggle = () => {
+    if (!pending) { quitWhenIdle(); return }
+    const old = pending
+    pending = undefined
+    old.cancel?.()
+    lastFailed = false
+    relabel()
   }
   const relabel = () => {
     tray.setToolTip(tooltip)
@@ -68,6 +75,7 @@ export function createTray({ Tray, Menu, platform, image, tooltip, open, quit, c
   return {
     tray,
     relabel,
+    quitWhenIdle,
     /** The same entries the floating indicator shows, while any Bot is on the computer. */
     setComputer(next) {
       entries = Array.isArray(next) ? next.filter(entry => entry && typeof entry.label === 'string') : []

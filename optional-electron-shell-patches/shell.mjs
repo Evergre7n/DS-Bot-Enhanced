@@ -296,6 +296,7 @@ export function createShell(options) {
     close,
     open,
     quit,
+    quitWhenIdle: () => { tray?.quitWhenIdle() },
     beginQuit,
     cancelQuit,
     dispose,

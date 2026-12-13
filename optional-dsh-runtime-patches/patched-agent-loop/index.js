@@ -8262,7 +8262,11 @@ var AgentLoop = class extends Service {
 
 	resumeWith(ownerCtx, persistence, options) {
 
+		if (globalThis[Symbol.for("ds-bot.quiet-exit.v1")]?.sealed) return Promise.reject(new Error("Host is closing"));
 		const id = options.resumeSessionId;
+		// 冷恢复从首次打开可写日志起，到发布或关闭句柄为止，均占用退出等待。
+		const setupKey = Symbol.for("ds-bot.agent-setup.v1");
+		globalThis[setupKey] = (globalThis[setupKey] ?? 0) + 1;
 
 		const published = (async () => {
 
@@ -8294,11 +8298,22 @@ var AgentLoop = class extends Service {
 
 				try {
 
-					handle = await raceAbortCall(() => persistence.open(id, "write", { signal: fused }), fused, id, (abandoned) => {
-
-						abandoned.close();
-
-					});
+					fused.throwIfAborted();
+					const opening = Promise.resolve().then(() => persistence.open(id, "write", { signal: fused }));
+					try {
+						handle = await raceAbort(opening, fused, id);
+					} catch (error) {
+						if (fused.aborted) {
+							// 调用者立即收到取消。底层若稍后才返回写句柄，关闭完成前仍须阻止封口。
+							globalThis[setupKey]++;
+							void opening.then(abandoned => abandoned.close(), () => {}).catch(() => {
+								const quiet = globalThis[Symbol.for("ds-bot.quiet-exit.v1")];
+								if (quiet) quiet.failed = true;
+								this.runtime.ctx.logger?.warn("Could not close the abandoned resume writer.");
+							}).finally(() => { globalThis[setupKey]--; });
+						}
+						throw error;
+					}
 
 					const coldRead = await handle.read(0, void 0, { signal: fused });
 
@@ -8372,7 +8387,7 @@ var AgentLoop = class extends Service {
 
 			}
 
-		})();
+		})().finally(() => { globalThis[setupKey]--; });
 
 		this.ownership.trackWrapper(published);
 
