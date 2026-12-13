@@ -4,7 +4,7 @@
 
 **One Bot, one working context across direct chats, internal groups, teammate requests and scheduled work.**
 
-[**Windows x64 · Download v18.44.2**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.2/DS-Bot-Enhanced-18.44.2-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.2/SHA256SUMS.txt)
+[**Windows x64 · Download v18.44.3**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.3/DS-Bot-Enhanced-18.44.3-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.3/SHA256SUMS.txt)
 
 English | [中文](README.zh.md) · [Modifications Ledger](MODIFICATIONS.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md)
 
@@ -31,7 +31,11 @@ Tell your analyst in a direct chat to count only paid orders this week. Mention 
 - [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) selects the history visible to the model. The [local adapter](ds-bot/src/host/local-agents/adapter.js) reuses the native thread for the active conversation part. The Enhanced Windows installer includes the matching runtime components.
 - The [eight-route regression suite](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js) covers Direct API, MiniMax Code, Codex, Antigravity, ZCode, DSH, Cursor and OpenCode. It checks session reuse, isolation, interruption, resumption and chat visibility. With the test dependencies installed, run `node --test test/v18-43-true-single-brain-and-audit-index.test.js` from `ds-bot/`.
 
-## Windows preview v18.44.2
+## Windows preview v18.44.3
+
+To refresh installed local model lists at startup, launch the app with `DS_BOT_PREFETCH_LOCAL_MODELS=1`. It queries registered local agents one at a time. A failed lookup leaves the remaining routes available. Windows launchers that set their own variables now run their setup before forwarding commands. [Setup and results](docs/windows-release.md#local-model-lists)
+
+## Safe shutdown in v18.44.2
 
 **Quit after current turns** fixes a crash when the desktop host listed active agents. The app pauses new turns, lets current work finish and checks that sessions and queues are saved before quitting. Cancel the wait from the tray at any time. If the host cannot confirm readiness within 15 minutes, the app stays open.
 
@@ -47,7 +51,7 @@ Private assignments now collect routine text updates and send one final answer. 
 - **Codex CLI** lists models and reasoning levels from the local executable. On Windows, discovery and launch use the same executable. Custom commands are supported.
 - **Recovery** matches tool results to their original calls. Interrupted scheduled work with an uncertain outcome stays available for review to prevent duplicate execution.
 
-[Implementation notes](MODIFICATIONS.md) · [History and recovery tests](ds-bot/test/v18-44-history-and-recovery.test.js) · [Release notes and checksums](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.2)
+[Implementation notes](MODIFICATIONS.md) · [History and recovery tests](ds-bot/test/v18-44-history-and-recovery.test.js) · [Release notes and checksums](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.3)
 
 ![Say one sentence to Chief, and it sets up the bots and the group chat](docs/images/team.png)
 

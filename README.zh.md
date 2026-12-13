@@ -4,7 +4,7 @@
 
 **同一个 Bot，私聊、内部群、同事消息和定时任务共用一份上下文。**
 
-[**Windows x64 · 下载 v18.44.2**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.2/DS-Bot-Enhanced-18.44.2-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.2/SHA256SUMS.txt)
+[**Windows x64 · 下载 v18.44.3**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.3/DS-Bot-Enhanced-18.44.3-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.3/SHA256SUMS.txt)
 
 [English](README.md) | 中文 · [修改台账](MODIFICATIONS.md) · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md)
 
@@ -31,7 +31,11 @@ DS Bot Enhanced 是 [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot) 的�
 - [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) 按统一标记选择模型可见的历史。[本地接入](ds-bot/src/host/local-agents/adapter.js)在同一活动会话段复用原生线程。需要配套运行时的功能已包含在 Windows 增强版中。
 - [八路回归测试](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js)覆盖 Direct API、MiniMax Code、Codex、Antigravity、ZCode、DSH、Cursor 和 OpenCode，检查会话复用、隔离、插话续跑和聊天可见范围。在 `ds-bot/` 安装测试依赖后运行 `node --test test/v18-43-true-single-brain-and-audit-index.test.js`。
 
-## v18.44.2 预发行版
+## v18.44.3 预发行版
+
+用环境变量 `DS_BOT_PREFETCH_LOCAL_MODELS=1` 启动应用，可逐个查询已安装和已配置的本地接入。某一路查询失败后会继续查询其他接入。Windows 版修复了部分启动脚本未执行环境设置就加载模型的问题。此操作保留 Bot 的选模与推理档位。[使用说明与结果](docs/windows-release.md#local-model-lists)
+
+## v18.44.2 退出修复
 
 **完成当前回合后退出** 修复了读取运行中代理列表时可能导致宿主异常退出的问题。桌面端暂停领取新回合，让已开始的工作收尾，确认会话和队列保存成功后再退出。等待期间可从托盘取消。若 15 分钟内仍无法确认安全退出，应用会继续运行。
 
@@ -47,7 +51,7 @@ DS Bot Enhanced 是 [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot) 的�
 - **Codex CLI**　从本机可执行文件读取模型和支持的推理档位。Windows 上的模型发现和实际启动共用同一入口，仍可指定自定义命令。
 - **重启续跑**　工具结果须匹配原调用。未确认的定时续跑保留复核记录，避免重复执行。
 
-[版本变更与实现细节](MODIFICATIONS.md) · [历史和续跑测试](ds-bot/test/v18-44-history-and-recovery.test.js) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.2)
+[版本变更与实现细节](MODIFICATIONS.md) · [历史和续跑测试](ds-bot/test/v18-44-history-and-recovery.test.js) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.3)
 
 ![和 Chief 说一句话，它就把 bot 和群聊建好](docs/images/team.zh.png)
 

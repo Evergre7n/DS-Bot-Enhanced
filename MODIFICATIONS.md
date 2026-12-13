@@ -2,6 +2,12 @@
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.44.3 · Local model discovery
+
+- Added optional startup discovery for registered local agents. The menu and the startup pass share in-flight requests. Shutdown waits for active probes.
+- Windows command dispatchers can resolve their own environment variables before invoking the CLI.
+- [Tests for discovery, cancellation and dispatcher behavior](ds-bot/test/model-catalog-refresh.test.js)
+
 ## v18.44.2 · Desktop maintenance
 
 - The desktop host lists the active agents through the registry and checks their identity individually when releasing a cancelled wait. An unavailable registry rejects the request.
