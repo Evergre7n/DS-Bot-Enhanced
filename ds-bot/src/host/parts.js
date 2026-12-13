@@ -30,6 +30,7 @@ import { HANDOFF_ACK, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS,
 import { assembleLlmStream } from './models.js'
 import { compressedRelayPreview, parseReplies, relayRange, stackReplies } from '../shared/group-replies.js'
 import { contentReviewCode } from '../shared/content-review.js'
+import { isNativeHumanRestartSource, isStandalonePassText } from '../shared/native-human-restart.js'
 import { CHECKPOINT_PROMPT, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, linesFor, parseDecision, stewardRequest } from './steward.js'
 import { RESUME_DELAY_MS } from './resume.js'
 import { clip, createClock, escapeRegExp, estimateTokens, reminderPrompts, splitRef, textOf } from './text.js'
@@ -3974,9 +3975,16 @@ export function install(rt) {
           }
         }
         const bgBlocks = []
+        // 恢复指令使用真人受众接回原生会话，独立的控制回执只留在原始记录。
+        const restartInputs = isOwnChatPart
+          && content.every(block => block?.type === 'text' || block?.type === 'reasoning')
+          && isStandalonePassText(content.filter(block => block.type === 'text').map(block => block.text).join(''))
+          ? readAudienceInputs(evTurn).filter(input => input.seq < event.seq)
+          : []
+        const restartPass = restartInputs.length === 1 && isNativeHumanRestartSource(restartInputs[0].source, partId, evTurn)
         for (const block of content) {
           if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
-            if (showAllOwnChat && block.text.trim() === '[PASS]') continue
+            if (restartPass || (showAllOwnChat && !userFacingOwnChat && block.text.trim() === '[PASS]')) continue
             if (showAllOwnChat && !userFacingOwnChat) {
               const res = classifyOwnNonUserBlock(evTurn, block.text)
               if (res.promote) {

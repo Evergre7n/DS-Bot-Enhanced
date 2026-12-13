@@ -1,7 +1,7 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
 import { isMainOf } from './sources.js'
-import { HEADER, currentPart, indexedUserReports, runStatsOf, stripHeader, usageOf } from './text.js'
+import { HEADER, currentPart, indexedUserReports, runStatsOf, stripHeader, usageOf, visibleOutline } from './text.js'
 import { HandoffReviewList, PatrolHistoryList } from './cells.js'
 import { PlusIcon, ShareIcon, CloseIcon, ChevronLeftIcon, GearIcon } from './icons.js'
 import { botState, BotMark, BotAvatar } from './mark.js'
@@ -33,7 +33,8 @@ function transcriptOf(list, id, name, hiddenTurns = [], reports = [], publicTurn
   for (const entry of outline) {
     while (pendingReports.length && pendingReports[0].seq < entry.seq) lines.push(`**${name}:** ${pendingReports.shift().message}`)
     if (hiddenTurns.includes(entry.turn)) continue
-    const visible = publicTurn?.(id, entry.turn) ?? entry
+    const visible = visibleOutline(entry, publicTurn?.(id, entry.turn))
+    if (!visible) continue
     if (visible.prompt && !HEADER.test(visible.prompt)) lines.push(`**${t('You')}:** ${visible.prompt.trim()}`)
     if (visible.response) lines.push(`**${name}:** ${stripHeader(visible.response).trim()}`)
   }

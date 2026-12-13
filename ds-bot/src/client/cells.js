@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 import * as ui from './dsh-primitives.js'
 import { BotMarkdown, IMAGE_FILE_EXT, buildLocalMediaUrl } from './bot-markdown.js'
 import { inkText } from './inks.js'
+import { isStandalonePassText } from '../shared/native-human-restart.js'
 import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, currentPart, isBotOwnChat, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock, patrolSeq, patrolInputs, privatePatrol, userReports, contentSourceAudience, privateSourceContent, quietPeerPass, promoteOwnTurnTexts, HANDOFF_ACK_TEXT } from './text.js'
 import { SmileIcon, ReplyIcon, DotsIcon, CheckIcon, DownloadIcon, CopyIcon, GoalIcon, MemoryIcon } from './icons.js'
 import { ChangesCard } from './changes-card.js'
@@ -1839,7 +1840,12 @@ export function ChatRows({ items, sessionId, roster, actions, useUi, clock = fal
   const selfId = roster.byId[sessionId]?.id
   const rows = []
   const providerNotices = new Set()
-  for (const item of items) {
+  for (const entry of items) {
+    let item = entry
+    if (entry.kind === 'bot' && isStandalonePassText(entry.text)) {
+      if (!(entry.images?.length || entry.imageOccurrences?.length)) continue
+      item = { ...entry, text: '' }
+    }
     const last = rows.at(-1)
     if (isDirectProviderFailure(item)) {
       if (providerNotices.has(item.originalInputId)) continue

@@ -99,15 +99,22 @@ test('a reasoning row the reader opened stays open when the turn moves it to a l
 })
 
 test('the reasoning row is a closed details that opens to the text', () => {
-  const row = ThinkingRow({ text: 'one\ntwo' })
+  const props = { text: 'one\ntwo', viewKey: 'lazy:1' }
+  const row = ThinkingRow(props)
   assert.equal(row.type, 'details')
   assert.equal(row.props.className, 'bt-think')
   assert.equal(row.props.open, false)
   assert.equal(typeof row.props.onToggle, 'function')
-  const [title, box] = row.children
+  const [title, collapsed] = row.children
   assert.equal(title.type, 'summary')
   assert.equal(title.children.join(''), 'Thought it through')
+  assert.equal(collapsed, null)
+  row.props.onToggle({ currentTarget: { open: true } })
+  const expanded = ThinkingRow(props)
+  assert.equal(expanded.props.open, true)
+  const box = expanded.children[1]
   assert.equal(box.props.className, 'bt-think-text')
+  assert.equal(box.children.join(''), props.text)
 })
 
 test('a live reasoning row titles "Thinking" with a ticking clock', () => {
@@ -193,4 +200,19 @@ test('a marked final reply stacks onto earlier progress and keeps later messages
   assert.deepEqual(stacked[0].claims, claims)
   assert.deepEqual(stacked[1].texts, ['Follow-up'])
   assert.equal(stacked[1].claims, undefined)
+})
+
+test('history hides a standalone Bot acknowledgment, keeping images and literal user text', () => {
+  const items = [
+    { kind: 'user', text: '[PASS]', time: 1 },
+    { kind: 'bot', text: ' [PASS] ', time: 2 },
+    { kind: 'bot', text: 'A result mentioning [PASS]', time: 3 },
+  ]
+  const rows = ChatRows({ items, sessionId: 'b', roster, actions: {} })
+  assert.deepEqual(shape(rows), ['EarlierUser', 'bot:A result mentioning [PASS]'])
+  const media = { kind: 'bot', text: '[PASS]', time: 4, images: [{ id: 'picture' }] }
+  const [image] = ChatRows({ items: [media], sessionId: 'b', roster, actions: {} })
+  assert.equal(image.children[1].props.texts.join(''), '')
+  assert.equal(image.children[2].props.occurrences.length, 1)
+  assert.equal(media.text, '[PASS]')
 })

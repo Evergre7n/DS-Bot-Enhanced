@@ -18212,6 +18212,22 @@ function writeSkinSurfaceVars(doc, read) {
   };
 }
 
+// src/shared/native-human-restart.js
+function isNativeHumanRestartSource(source, sessionId, turn) {
+  if (!sessionId) return false;
+  if (source?.kind === "dsbot-continuation") {
+    if (source.version !== 1 || source.sessionId !== sessionId) return false;
+    source = source.routing?.info;
+  }
+  if (source?.kind !== "bot" || source.role !== "resume" || source.resumed !== true || source.audience !== "user") return false;
+  const prefix = "resume:" + sessionId + ":";
+  if (typeof source.exchangeId !== "string" || !source.exchangeId.startsWith(prefix)) return false;
+  const suffix = source.exchangeId.slice(prefix.length);
+  const origin = Number(suffix);
+  return Number.isSafeInteger(origin) && origin > 0 && String(origin) === suffix && (turn == null || origin < turn);
+}
+var isStandalonePassText = (text) => typeof text === "string" && text.trim() === "[PASS]";
+
 // src/shared/mentions.js
 var ALL_WORDS = ["all", "everyone", "所有人", "全体"];
 var USER_NAMES = ["user", "you"];
@@ -18750,21 +18766,29 @@ function privateSourceContent(roster, sessionId, inputs, turn, through, actions)
 }
 function quietPeerPass(inputs, data, roster, sessionId) {
   if (roster.roomsById?.[sessionId]) return false;
-  let peer = false;
+  let quiet = false;
   for (const input of inputs) {
     if (patrolSeq(input) > patrolSeq(data)) continue;
     const source = input.source ?? {};
-    if (source.kind === "user" || source.kind === "user-question-reply" || source.audience === "user") peer = false;
+    if (isNativeHumanRestartSource(source, sessionId, data.turn)) quiet = true;
+    else if (source.kind === "user" || source.kind === "user-question-reply" || source.audience === "user") quiet = false;
     else if (source.kind === "dsbot-continuation" && source.version === 1) {
       const info = source.routing?.info;
-      peer = info?.kind === "bot" && info.audience !== "user" && typeof info.senderSessionId === "string" && info.roomId === void 0 && info.senderRoomId === void 0;
+      quiet = info?.kind === "bot" && info.audience !== "user" && typeof info.senderSessionId === "string" && info.roomId === void 0 && info.senderRoomId === void 0;
     } else if (source.kind === "bot" && typeof source.senderSessionId === "string" && source.roomId === void 0 && source.senderRoomId === void 0 && ["request", "reply", "stopped"].includes(source.role)) {
-      peer = true;
+      quiet = true;
     }
   }
-  if (!peer) return false;
+  if (!quiet) return false;
   const text = (data.blocks ?? []).filter((block) => block.kind === "text").map((block) => block.text ?? "").join("").trim();
-  return text === "[PASS]" || data.status === "running" && "[PASS]".startsWith(text);
+  return passMarker(text, data.status);
+}
+function passMarker(text, status) {
+  return isStandalonePassText(text) || status === "running" && "[PASS]".startsWith(text.trim());
+}
+function visibleOutline(entry, resolved) {
+  if (resolved) return resolved;
+  return entry.response && passMarker(stripHeader(entry.response), entry.status) ? null : entry;
 }
 function isBotOwnChat(roster, sessionId) {
   return Boolean(sessionId && roster?.byId?.[sessionId] && !roster?.roomsById?.[sessionId]);
@@ -18978,8 +19002,9 @@ function previewOf(list, id, hiddenTurns = [], reports = [], publicTurn) {
   let computed = report?.message.replace(/\s+/g, " ").trim() ?? "";
   for (let index = outline.length - 1; index >= 0; index -= 1) {
     const entry = outline[index];
-    const visible = publicTurn?.(id, entry.turn) ?? entry;
     if (hiddenTurns.includes(entry.turn)) continue;
+    const visible = visibleOutline(entry, publicTurn?.(id, entry.turn));
+    if (!visible) continue;
     const text = visible.response || visible.prompt || "";
     if (text !== "") {
       computed = report && report.seq > (visible.seq ?? entry.seq) ? report.message.replace(/\s+/g, " ").trim() : stripHeader(text).replace(/\s+/g, " ").trim();
@@ -34981,7 +35006,12 @@ function ChatRows({ items, sessionId, roster, actions, useUi, clock: clock4 = fa
   const selfId = roster.byId[sessionId]?.id;
   const rows2 = [];
   const providerNotices = /* @__PURE__ */ new Set();
-  for (const item of items) {
+  for (const entry of items) {
+    let item = entry;
+    if (entry.kind === "bot" && isStandalonePassText(entry.text)) {
+      if (!(entry.images?.length || entry.imageOccurrences?.length)) continue;
+      item = { ...entry, text: "" };
+    }
     const last = rows2.at(-1);
     if (isDirectProviderFailure(item)) {
       if (providerNotices.has(item.originalInputId)) continue;
@@ -53613,7 +53643,8 @@ function transcriptOf(list, id, name, hiddenTurns = [], reports = [], publicTurn
   for (const entry of outline) {
     while (pendingReports.length && pendingReports[0].seq < entry.seq) lines.push(`**${name}:** ${pendingReports.shift().message}`);
     if (hiddenTurns.includes(entry.turn)) continue;
-    const visible = publicTurn?.(id, entry.turn) ?? entry;
+    const visible = visibleOutline(entry, publicTurn?.(id, entry.turn));
+    if (!visible) continue;
     if (visible.prompt && !HEADER.test(visible.prompt)) lines.push(`**${t("You")}:** ${visible.prompt.trim()}`);
     if (visible.response) lines.push(`**${name}:** ${stripHeader(visible.response).trim()}`);
   }

@@ -2,6 +2,7 @@
 // -------------------------------------------------------------------------
 // Text helpers
 import { dateLocale, t } from './i18n.js'
+import { isNativeHumanRestartSource, isStandalonePassText } from '../shared/native-human-restart.js'
 import { mentionSpans } from '../shared/mentions.js'
 
 export const MENTION_ORIGIN = 'https://bots.local/'
@@ -589,22 +590,33 @@ export function privateSourceContent(roster, sessionId, inputs, turn, through, a
 
 export function quietPeerPass(inputs, data, roster, sessionId) {
   if (roster.roomsById?.[sessionId]) return false
-  let peer = false
+  let quiet = false
   for (const input of inputs) {
     if (patrolSeq(input) > patrolSeq(data)) continue
     const source = input.source ?? {}
-    if (source.kind === 'user' || source.kind === 'user-question-reply' || source.audience === 'user') peer = false
+    if (isNativeHumanRestartSource(source, sessionId, data.turn)) quiet = true
+    else if (source.kind === 'user' || source.kind === 'user-question-reply' || source.audience === 'user') quiet = false
     else if (source.kind === 'dsbot-continuation' && source.version === 1) {
       const info = source.routing?.info
-      peer = info?.kind === 'bot' && info.audience !== 'user' && typeof info.senderSessionId === 'string' && info.roomId === undefined && info.senderRoomId === undefined
+      quiet = info?.kind === 'bot' && info.audience !== 'user' && typeof info.senderSessionId === 'string' && info.roomId === undefined && info.senderRoomId === undefined
     } else if (source.kind === 'bot' && typeof source.senderSessionId === 'string' && source.roomId === undefined && source.senderRoomId === undefined
       && ['request', 'reply', 'stopped'].includes(source.role)) {
-      peer = true
+      quiet = true
     }
   }
-  if (!peer) return false
+  if (!quiet) return false
   const text = (data.blocks ?? []).filter(block => block.kind === 'text').map(block => block.text ?? '').join('').trim()
-  return text === '[PASS]' || (data.status === 'running' && '[PASS]'.startsWith(text))
+  return passMarker(text, data.status)
+}
+
+function passMarker(text, status) {
+  return isStandalonePassText(text) || (status === 'running' && '[PASS]'.startsWith(text.trim()))
+}
+
+// Unloaded outlines lack input provenance. Only the response may be a control token.
+export function visibleOutline(entry, resolved) {
+  if (resolved) return resolved
+  return entry.response && passMarker(stripHeader(entry.response), entry.status) ? null : entry
 }
 
 export function isBotOwnChat(roster, sessionId) {
@@ -862,8 +874,9 @@ export function previewOf(list, id, hiddenTurns = [], reports = [], publicTurn) 
   let computed = report?.message.replace(/\s+/g, ' ').trim() ?? ''
   for (let index = outline.length - 1; index >= 0; index -= 1) {
     const entry = outline[index]
-    const visible = publicTurn?.(id, entry.turn) ?? entry
     if (hiddenTurns.includes(entry.turn)) continue
+    const visible = visibleOutline(entry, publicTurn?.(id, entry.turn))
+    if (!visible) continue
     const text = visible.response || visible.prompt || ''
     if (text !== '') {
       computed = report && report.seq > (visible.seq ?? entry.seq)
