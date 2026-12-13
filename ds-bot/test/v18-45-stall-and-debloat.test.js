@@ -165,6 +165,107 @@ test('MiniMax retries explicit active-Turn busy refusal after recent cancel desp
   assert.equal(promptCalls, 2)
 })
 
+test('sendInput recovers from ghost suspended state and discards stale idle MCP calls instead of queueing forever', async () => {
+  const adapter = new LocalAgentAdapter({ record: () => undefined })
+  let promptCalls = 0
+  let staleResolved
+  const live = {
+    sessionId: 'ds2-ghost',
+    contextKey: 'ds2-ghost',
+    route: 'local-zcode',
+    spec: { kind: 'acp', nativeZcode: true },
+    state: 'suspended',
+    dead: false,
+    engine: {
+      async prompt() { promptCalls += 1 },
+      cancel() { throw new Error('should not cancel an already-idle engine') },
+    },
+    engineSession: { running: false, promptPending: false },
+    pending: new Map(),
+    queue: [],
+    events: [{ type: 'call', name: 'message_bot', dshCallId: 'orphan-1' }],
+    waiters: [],
+    push() {},
+  }
+  await adapter.sendInput(live, 'Turn 465 real input', undefined, undefined, 'input-465')
+  assert.equal(promptCalls, 1)
+  assert.equal(live.queue.length, 0)
+  assert.equal(live.events.length, 0)
+  assert.equal(live.state, 'running')
+  // 同样验证空闲孤儿 pending 在新一轮启动前会被安全结清
+  live.state = 'idle'
+  live.promptInFlight = 0
+  live.pending.set('orphan-2', { name: 'message_bot', resolve: r => { staleResolved = r } })
+  live.events.push({ type: 'call', name: 'message_bot', dshCallId: 'orphan-2' })
+  await adapter.sendInput(live, 'Turn 466 real input', undefined, undefined, 'input-466')
+  assert.equal(promptCalls, 2)
+  assert.equal(staleResolved?.isError, true)
+  assert.equal(live.pending.size, 0)
+  assert.equal(live.events.length, 0)
+})
+
+test('drain self-heals queued ACP input or times out when underlying engine is already idle', async () => {
+  // 1) queue 非空时自动拉起队列头
+  const adapter1 = new LocalAgentAdapter({ record: () => undefined, queuePollMs: 15, drainOrphanIdleMs: 35 })
+  let resumed = 0
+  const live1 = {
+    sessionId: 'drain-heal',
+    contextKey: 'drain-heal',
+    route: 'local-zcode',
+    spec: { kind: 'acp', nativeZcode: true },
+    state: 'running',
+    dead: false,
+    engine: {
+      async prompt() {
+        resumed += 1
+        live1.events.push({ type: 'text', text: 'healed' }, { type: 'done', reason: 'end_turn' })
+      },
+    },
+    engineSession: { running: false, promptPending: false },
+    pending: new Map(),
+    queue: [{ nativeQueuedInput: true, text: 'stuck queued input', originalInputId: 'q1' }],
+    events: [],
+    waiters: [],
+    push(ev) { this.events.push(ev) },
+    next(sig) {
+      if (this.events.length) return Promise.resolve(this.events.shift())
+      return new Promise((_res, rej) => sig?.addEventListener('abort', () => rej(sig.reason), { once: true }))
+    },
+  }
+  const chunks = []
+  for await (const ch of adapter1.drain(live1, { sessionId: 'drain-heal' })) chunks.push(ch)
+  assert.equal(resumed, 1)
+  assert.ok(chunks.some(c => c.type === 'text-delta' && c.text === 'healed'))
+
+  // 2) queue 为空且底层已空闲时触发 ACP_PROGRESS_TIMEOUT 并回收 live
+  const adapter2 = new LocalAgentAdapter({ record: () => undefined, queuePollMs: 15, drainOrphanIdleMs: 35 })
+  let forgot = 0
+  const live2 = {
+    sessionId: 'drain-orphan',
+    contextKey: 'drain-orphan',
+    route: 'local-zcode',
+    spec: { kind: 'acp', nativeZcode: true },
+    state: 'running',
+    dead: false,
+    engine: { async forget() { forgot += 1 }, async close() {} },
+    engineSession: { running: false, promptPending: false },
+    pending: new Map(),
+    queue: [],
+    events: [],
+    waiters: [],
+    next(sig) {
+      if (this.events.length) return Promise.resolve(this.events.shift())
+      return new Promise((_res, rej) => sig?.addEventListener('abort', () => rej(sig.reason), { once: true }))
+    },
+  }
+  adapter2.live.set('drain-orphan', live2)
+  await assert.rejects(async () => {
+    for await (const _ch of adapter2.drain(live2, { sessionId: 'drain-orphan' })) {}
+  }, { code: 'ACP_PROGRESS_TIMEOUT' })
+  assert.equal(live2.dead, true)
+  assert.equal(forgot, 1)
+})
+
 test('quietNativeBusy ignores read-only probes, parked seats, and persisted history markers', () => {
   const rt = {}
   const adapter = new LocalAgentAdapter({

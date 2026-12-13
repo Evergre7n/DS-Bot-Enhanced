@@ -1957,6 +1957,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       throw new LlmError('The patrol input cannot be safely admitted.', 'NATIVE_CONTINUATION_UNVERIFIED')
     }
     if (!hasBusinessInput && resolvedToolMessage === undefined && settled.length === 0 && !schedulerResume) {
+      if (live.state === 'suspended' && live.pending.size === 0 && !this.isNativeEngineActive(live)) {
+        live.state = 'idle'
+      }
       yield { type: 'finish', reason: { kind: 'stop' } }
       return
     }
@@ -2367,6 +2370,17 @@ export class LocalAgentAdapter extends LlmAdapter {
     return true
   }
 
+  isNativeEngineActive(live) {
+    return Boolean(
+      (live?.promptInFlight ?? 0) > 0
+      || live?.engineSession?.running === true
+      || live?.engineSession?.promptPending === true
+      || live?.engineSession?.activePrompt !== undefined
+      || live?.engineSession?.starting !== undefined
+      || live?.engineSession?.turnStatus === 'inProgress'
+    )
+  }
+
   discardTurnOutput(live) {
     live.events = live.events.filter(event => event.type === 'permission' || event.type === 'call')
   }
@@ -2379,6 +2393,13 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (live.stopped) {
       this.discardTurnOutput(live)
       live.stopped = false
+    }
+    // 若残留了非空闲幽灵状态（如孤儿后台工具调用提前终止后漏复位 suspended），但底层引擎实际已完全空闲，
+    // 必须直接复位为 idle 正常发送 prompt，严禁将新消息推入队列死等一个永远不会到来的 done。
+    if (live.state !== 'idle' && (live.spec.kind === 'acp' || live.spec.nativeAntigravity === true)
+        && live.pending.size === 0 && !this.isNativeEngineActive(live)) {
+      live.state = 'idle'
+      live.steeredPreempt = false
     }
     if (live.spec.nativeAntigravity === true && live.model === 'gemini-4-hydrogen' && queuedEntry === undefined) {
       if (live.state !== 'idle') {
@@ -2429,6 +2450,16 @@ export class LocalAgentAdapter extends LlmAdapter {
         return recover()
       }
     }
+    // 启动全新 ACP/Antigravity prompt 前清理空闲期间外部后台任务遗留在缓冲里的孤儿 MCP 调用/尾帧，防毒害本轮回合。
+    if ((live.spec.kind === 'acp' || live.spec.nativeAntigravity === true) && ((live.events?.length ?? 0) > 0 || (live.pending?.size ?? 0) > 0)) {
+      if (live.pending) {
+        for (const pending of live.pending.values()) {
+          pending.resolve?.({ text: 'Stale native MCP call from an idle background task was discarded before the next turn.', isError: true })
+        }
+        live.pending.clear()
+      }
+      if (Array.isArray(live.events)) live.events.length = 0
+    }
     live.state = 'running'
     live.nativeProgress = false
     const turnId = live.route === 'local-cursor-cli' || live.spec.nativeAntigravity === true ? (live.inputTurnId = (live.inputTurnId ?? 0) + 1) : undefined
@@ -2459,6 +2490,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           } : {}),
       }
     }
+    live.promptInFlight = (live.promptInFlight ?? 0) + 1
     try {
       const completion = Promise.resolve(live.engine.prompt(
         live.engineSession,
@@ -2495,8 +2527,10 @@ export class LocalAgentAdapter extends LlmAdapter {
           this.deps.saveRecord(live.contextKey ?? live.sessionId, this.recordOf(live, { cliSessionId: reloadedId, cwd: live.cwd, promptHash: live.promptHash, model: live.model }))
         }
       }).catch((error) => { if (!signal?.aborted) live.push({ type: 'error', turnId, error }) })
+        .finally(() => { live.promptInFlight = Math.max(0, (live.promptInFlight ?? 1) - 1) })
       if (live.spec.nativeAntigravity === true) live.promptCompletion = { turnId, finished: completion }
     } catch (error) {
+      live.promptInFlight = Math.max(0, (live.promptInFlight ?? 1) - 1)
       live.push({ type: 'error', turnId, error })
     }
   }
@@ -3739,6 +3773,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const cancellable = codex || cursor || live.spec.nativeAntigravity === true
     let visibleText = false
     const report = payload => this.deps.rt?.noteLocalAgentEvent?.(live.sessionId, payload)
+    let orphanIdleSince
     try {
       for (;;) {
         const policyNotice = takeNativePermissionNotice(live)
@@ -3778,7 +3813,42 @@ export class LocalAgentAdapter extends LlmAdapter {
           return
         }
         const event = await this.nextQueueBoundary(live, options).catch(error => ({ type: 'abort', error }))
-        if (event.type === 'scheduler-tick') continue
+        if (event.type === 'scheduler-tick') {
+          if ((live.spec.kind === 'acp' || live.spec.nativeAntigravity === true)
+              && live.events.length === 0 && live.pending.size === 0
+              && live.engineSession !== undefined && !this.isNativeEngineActive(live)) {
+            orphanIdleSince ??= Date.now()
+            const orphanLimitMs = this.deps.drainOrphanIdleMs ?? 15_000
+            if (Date.now() - orphanIdleSince >= orphanLimitMs) {
+              orphanIdleSince = undefined
+              if (live.queue.length > 0) {
+                const next = live.queue.shift()
+                live.state = 'idle'
+                live.steeredPreempt = false
+                await this.sendInput(
+                  live,
+                  next?.nativeQueuedInput === true ? next.text : next,
+                  options.signal,
+                  options.reasoningEffort,
+                  next?.nativeQueuedInput === true ? next.originalInputId : undefined,
+                  undefined,
+                  undefined,
+                  next?.miniMaxHumanInputId,
+                )
+                inputTurnId = live.inputTurnId
+                visibleText = false
+                continue
+              }
+              live.state = 'idle'
+              if (!live.dead) await this.closeLive(live, { idle: true }).catch(() => {})
+              throw new LlmError('Native ACP stream stalled with no active engine turn. Inspect the original turn before retrying.', 'ACP_PROGRESS_TIMEOUT')
+            }
+          } else {
+            orphanIdleSince = undefined
+          }
+          continue
+        }
+        orphanIdleSince = undefined
         if (cancellable && event.turnId !== undefined && inputTurnId !== undefined && event.turnId !== inputTurnId) {
           if (event.type === 'permission') event.reply(null)
           continue

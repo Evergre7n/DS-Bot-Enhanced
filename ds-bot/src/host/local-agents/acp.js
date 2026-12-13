@@ -1657,7 +1657,10 @@ export class AcpEngine {
       }
       return reply
     } catch (error) {
-      if (this.engine.nativeZcode && category === 'mode') throw Object.assign(new Error('ZCode permission selection was not confirmed; no model prompt was submitted.'), { code: 'LOCAL_AGENT_PERMISSION' })
+      if (this.engine.nativeZcode && category === 'mode') {
+        const detail = error?.message ? ` (${String(error.message).slice(0, 120)})` : ''
+        throw Object.assign(new Error(`ZCode permission selection was not confirmed${detail}; no model prompt was submitted.`), { code: 'LOCAL_AGENT_PERMISSION', cause: error })
+      }
       if (category === 'model' && config === undefined && !this.hasModelConfig && this.route !== 'local-cursor-cli') {
         await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
         return
