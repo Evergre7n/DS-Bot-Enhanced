@@ -127,6 +127,21 @@ export function pruneDeliveredQueueSessions(sessions, { now = Date.now(), isActi
   return removed
 }
 
+// 仅在显式请求时逐条读取当前安装的目录。预热和菜单共用同一在途探测。
+export async function prefetchLocalModels(routes, probe, stopped) {
+  const results = []
+  for (const route of new Set(routes)) {
+    if (stopped()) break
+    try {
+      const { models, warning } = await probe(route)
+      results.push({ route, status: warning ? 'failed' : models.length ? 'ready' : 'empty', models })
+    } catch {
+      results.push({ route, status: 'failed', models: [] })
+    }
+  }
+  return results
+}
+
 export function install(rt) {
   const { ctx, state } = rt
   const root = safeHarnessRoot()
@@ -561,6 +576,9 @@ export function install(rt) {
     await recoverNativePeerCancellation()
     await recoverNativePeerFinality()
     await recoverNativeOutboxes()
+    if (process.env.DS_BOT_PREFETCH_LOCAL_MODELS === '1' && !process.env.DS_BOT_CHECK) {
+      void warmCatalog().catch(error => rt.warn?.('ds-bot: local model catalog refresh failed (%s)', error.code ?? error.name))
+    }
   }).catch((error) => {
     store().deliveryRecovery ??= {}
     store().deliveryRecovery.startup = { code: 'NATIVE_OUTBOX_RECOVERY_REVIEW', reason: String(error?.message ?? error), at: Date.now() }
@@ -687,6 +705,25 @@ export function install(rt) {
       rt.invalidateLocalModelCapabilities?.(route)
     }
     return includeDiscoveryStatus ? result : result.models
+  }
+
+  async function warmCatalog() {
+    await initialScan
+    const routes = [...found.keys(), ...customRouteId()].filter(route => registeredRoutes.has(route))
+    const stopped = () => disposed || Boolean(globalThis[Symbol.for('ds-bot.quiet-exit.v1')])
+    const results = await prefetchLocalModels(routes, async route => {
+      const { warning } = await localAgentModels(route, true)
+      // 只记引擎原生返回的模型，排除 CLI 默认项及旧会话引用。
+      const models = (adapter.modelCache.get(route) ?? []).map(({ id, reasoning }) => ({
+        id, efforts: reasoning?.efforts?.map(effort => effort.id),
+      }))
+      return { models, warning }
+    }, stopped)
+    if (!stopped()) await rt.catalog?.({ fresh: true })
+    if (hostHome && !disposed) {
+      writeFileSync(join(hostHome, 'local-model-catalog-' + process.pid + '.json'),
+        JSON.stringify({ at: Date.now(), pid: process.pid, results }), { mode: 0o600 })
+    }
   }
 
   async function commitCustomRegistration(previous, next) {

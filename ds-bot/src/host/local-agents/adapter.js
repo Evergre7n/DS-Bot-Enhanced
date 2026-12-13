@@ -153,7 +153,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.disposed = false
     // 手动维护时要求所有原生席位及工具回执都处于静止状态，包括仍在启动和等待审批的实例。
     if (deps.rt && Object.isExtensible(deps.rt)) deps.rt.quietNativeBusy = () => {
-      if (this.disposed || this.quietSideStarts || this.sideRequests.size || this.approvalParking.size) return true
+      if (this.disposed || this.probes.size || this.quietSideStarts || this.sideRequests.size || this.approvalParking.size) return true
       for (const [key, live] of this.live) {
         if (live.dead) continue
         const saved = this.deps.record(key)
@@ -233,6 +233,9 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   async probeModelDirectory(route) {
+    if (this.disposed || globalThis[Symbol.for('ds-bot.quiet-exit.v1')]?.sealed) {
+      throw Object.assign(new Error('Model discovery is closed during shutdown'), { code: 'SHUTDOWN_CLOSED' })
+    }
     const spec = engineOf(route, this.deps.customAgents())
     if (spec === undefined) return { models: [] }
     const currentStamp = externalHarnessConfigStamp({ route, spec })
