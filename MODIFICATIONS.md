@@ -2,6 +2,13 @@
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## Unreleased · v18.45.3 Grok Build (formerly Cursor) channel remediation
+
+- **Updated `cursor-hook.mjs` opening-gate SHA pin** (`src/host/local-agents/cursor-opening.js`): admit the scan-policy & persistent-reuse `cursor-hook.mjs` fingerprint (both LF and CRLF) so bound workspace sessions pass `ensureCursorOpening` instead of failing with `LOCAL_AGENT_OPENING_INCOMPLETE`.
+- **Grok Build mode mapping, brand alignment & CLI discovery** (`src/host/local-agents/engines.js`, `discover.js`): map `read-only -> plan/ask` and `workspace-write`/`danger-full-access -> agent` on `local-cursor-cli` (preventing sessions from getting stuck in read-only mode after `aside`/resume); recognize `agent.cmd` alongside `cursor-agent.cmd` and add `~/.grok/bin` & `%LOCALAPPDATA%/cursor-agent` to `searchDirs()`.
+- **Grok Build desktop model-catalog context window integration** (`src/host/local-agents/desktop-context-window.js`): parse `~/.grok/build-desktop/model-catalog.json` (by newest `usedAtMs` account) for both `local-cursor-cli` and `local-grok-cli`, watch it in `externalHarnessConfigStamp`, and avoid mis-applying `defaultModel`'s context size to unrelated models (`composer-2.5`, `gpt-6.2-sol`, `gemini-4-*`).
+- [Grok Build channel regression tests](ds-bot/test/v18-45-3-grok-build.test.js)
+
 ## Unreleased · v18.45.2 Windows computer-use grant normalization & foreground-steal guard
 
 - **Case/slash-normalized Windows app grant matching & `launch_app` identity carry-over** (`src/host/computer/index.js`): normalize Windows drive/UNC executable paths (`/` vs `\`, case-insensitive) in `grantFor` and `revokeApp`, and propagate `launch_app` argument `path`/`launch_path`/`aumid` into `recordAppResult` so subsequent `get_window_state`/`click` calls on the launched PID no longer re-prompt for an already-approved app (while keeping different paths with the same display name isolated).

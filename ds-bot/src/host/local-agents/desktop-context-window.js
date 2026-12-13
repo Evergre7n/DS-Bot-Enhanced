@@ -298,7 +298,7 @@ function readZCodeDesktopContext(model, { zcodeHome } = {}) {
   return isValidContextWindow(fallbackHit) ? { contextWindow: fallbackHit, source: 'zcode-desktop' } : undefined
 }
 
-// 4. Cursor 桌面端 / CLI (~/.cursor/cli-config.json)
+// 4. Grok Build / Cursor 桌面端与 CLI (~/.cursor/cli-config.json + ~/.grok/build-desktop/model-catalog.json)
 function parseCursorCliConfig(raw) {
   const data = JSON.parse(raw)
   const models = new Map()
@@ -315,12 +315,33 @@ function parseCursorCliConfig(raw) {
     }
   }
   const defaultModel = typeof data?.model?.modelId === 'string' ? data.model.modelId.trim() : ''
-  return { models, defaultModel }
+  return { models, defaultModel, maxMode: data?.maxMode === true }
 }
 
-function readCursorDesktopContext(model, { cursorHome } = {}) {
+function parseGrokBuildCatalog(raw) {
+  const data = JSON.parse(raw)
+  const models = new Map()
+  const accounts = data?.accounts
+  if (!accounts || typeof accounts !== 'object') return models
+  const newestAccount = Object.values(accounts)
+    .filter(acc => acc && typeof acc === 'object')
+    .sort((a, b) => Number(b?.usedAtMs ?? 0) - Number(a?.usedAtMs ?? 0))[0]
+  const options = newestAccount?.slots?.catalog?.value?.options
+  if (!Array.isArray(options)) return models
+  for (const item of options) {
+    const id = typeof item?.id === 'string' ? item.id.trim().toLowerCase() : ''
+    if (!id || id === 'default') continue
+    const cw = item?.contextWindow
+    const standard = Number.isInteger(cw?.standard) && isValidContextWindow(cw.standard) ? cw.standard : undefined
+    const max = Number.isInteger(cw?.max) && isValidContextWindow(cw.max) ? cw.max : undefined
+    if (standard !== undefined || max !== undefined) models.set(id, { standard, max })
+  }
+  return models
+}
+
+function readCursorDesktopContext(model, { cursorHome, grokHome } = {}) {
   const rawModel = String(model ?? '')
-  // 优先解析 Cursor 模型串里显式带的参数，如 grok-4.7[context=256k,effort=high]
+  // 优先解析 Grok Build / Cursor 模型串里显式带的参数，如 grok-4.7[context=256k,effort=high]
   const inline = /\[[^\]]*\bcontext=([0-9.]+[km]?)\b/i.exec(rawModel)
   if (inline) {
     try {
@@ -329,12 +350,31 @@ function readCursorDesktopContext(model, { cursorHome } = {}) {
     } catch {}
   }
   const home = cursorHome || process.env.CURSOR_HOME || join(homedir(), '.cursor')
+  const gHome = grokHome || process.env.GROK_HOME || join(homedir(), '.grok')
   const parsed = readCachedFile(join(home, 'cli-config.json'), parseCursorCliConfig)
-  if (!parsed || parsed.models.size === 0) return undefined
-  const wanted = (normalizeModelLookup(model) || parsed.defaultModel || '').toLowerCase()
-  const hit = (wanted && parsed.models.get(wanted))
-    ?? (parsed.defaultModel ? parsed.models.get(parsed.defaultModel.toLowerCase()) : undefined)
-  return isValidContextWindow(hit) ? { contextWindow: hit, source: 'cursor-desktop' } : undefined
+  const catalog = readCachedFile(join(gHome, 'build-desktop', 'model-catalog.json'), parseGrokBuildCatalog)
+  const explicitModel = normalizeModelLookup(model).toLowerCase()
+  const isDefaultRef = explicitModel === ''
+  const targetModel = explicitModel || (parsed?.defaultModel ?? '').toLowerCase()
+  const useMax = /\bmax=true\b/i.test(rawModel) || (isDefaultRef && parsed?.maxMode === true)
+
+  if (targetModel !== '') {
+    const fromCli = parsed?.models?.get(targetModel)
+    if (isValidContextWindow(fromCli)) return { contextWindow: fromCli, source: 'cursor-desktop' }
+    const fromCatalog = catalog?.get(targetModel)
+    const catalogHit = useMax ? (fromCatalog?.max ?? fromCatalog?.standard) : (fromCatalog?.standard ?? fromCatalog?.max)
+    if (isValidContextWindow(catalogHit)) return { contextWindow: catalogHit, source: 'grok-build-desktop' }
+  }
+  // 仅当调用方未指定具体模型（或指向 default）时，才回退到 cli-config 默认模型的窗口，避免把 grok-4.7 的 256K 错套给 composer-2.5 / gpt-6.2-sol 等其他模型
+  if (isDefaultRef && parsed?.defaultModel) {
+    const defKey = parsed.defaultModel.toLowerCase()
+    const defCli = parsed.models?.get(defKey)
+    if (isValidContextWindow(defCli)) return { contextWindow: defCli, source: 'cursor-desktop' }
+    const defCat = catalog?.get(defKey)
+    const defHit = useMax ? (defCat?.max ?? defCat?.standard) : (defCat?.standard ?? defCat?.max)
+    if (isValidContextWindow(defHit)) return { contextWindow: defHit, source: 'grok-build-desktop' }
+  }
+  return undefined
 }
 
 // 5. Antigravity 桌面端默认上下文档位（运行时 ACP usage_update 上报优先，冷启前由此兜底，不再回退 200K）
@@ -363,7 +403,7 @@ export function readDesktopContextWindow({ route, spec, model, dirs } = {}) {
   if (spec?.nativeZcode === true) {
     return readZCodeDesktopContext(model, dirs)
   }
-  if (r === 'local-cursor-cli') {
+  if (r === 'local-cursor-cli' || r === 'local-grok-cli') {
     return readCursorDesktopContext(model, dirs)
   }
   if (spec?.nativeAntigravity === true || r === 'local-antigravity') {
@@ -400,9 +440,10 @@ export function externalHarnessConfigStamp({ route, spec, dirs } = {}) {
   } else if (spec?.kind === 'codex' || r === 'local-codex-cli') {
     const cHome = dirs?.codexHome || process.env.CODEX_HOME || join(home, '.codex')
     files.push(join(cHome, 'config.toml'), join(cHome, 'models_cache.json'))
-  } else if (r === 'local-cursor-cli' || r.includes('cursor')) {
+  } else if (r === 'local-cursor-cli' || r === 'local-grok-cli' || r.includes('cursor') || r.includes('grok')) {
     const curHome = dirs?.cursorHome || process.env.CURSOR_HOME || join(home, '.cursor')
-    files.push(join(curHome, 'cli-config.json'))
+    const grokHome = dirs?.grokHome || process.env.GROK_HOME || join(home, '.grok')
+    files.push(join(curHome, 'cli-config.json'), join(grokHome, 'build-desktop', 'model-catalog.json'))
   } else if (spec?.kind === 'opencode' || r.includes('opencode')) {
     files.push(join(home, '.config', 'opencode', 'opencode.json'), join(home, '.local', 'share', 'opencode', 'auth.json'))
   } else if (spec?.nativeAntigravity === true || r === 'local-antigravity') {

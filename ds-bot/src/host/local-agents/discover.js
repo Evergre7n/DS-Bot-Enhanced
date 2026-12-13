@@ -79,6 +79,7 @@ function searchDirs() {
   for (const extra of [
     ...found.dirs,
     join(home, '.local', 'bin'),
+    join(home, '.grok', 'bin'),
     join(home, '.local', 'share', 'devin', 'cli', '_versions', 'current', 'bin'),
     join(home, '.opencode', 'bin'),
     join(home, '.bun', 'bin'),
@@ -86,6 +87,7 @@ function searchDirs() {
     join(home, '.npm-global', 'bin'),
     process.platform === 'darwin' ? join(home, 'Library', 'pnpm') : join(home, '.local', 'share', 'pnpm'),
     process.platform === 'win32' ? join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'npm') : '',
+    process.platform === 'win32' ? join(process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'cursor-agent') : '',
     process.platform === 'win32' ? join(process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'agy', 'bin') : '',
     process.platform === 'win32' ? join(home, 'scoop', 'shims') : '',
     join(home, 'bin'),
@@ -193,7 +195,7 @@ export function launchOf(executable, args, { platform = process.platform, readFi
   try { shim = readFile(executable, 'utf8') } catch { /* started through cmd.exe below */ }
   // Cursor's official Windows dispatcher selects the newest date-stamped
   // distribution. Spawn its Node directly so close() owns the ACP process.
-  if (win32.basename(executable).toLowerCase() === 'cursor-agent.cmd' &&
+  if (['cursor-agent.cmd', 'agent.cmd'].includes(win32.basename(executable).toLowerCase()) &&
       /^\s*%SystemRoot%\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+-File\s+"%SCRIPT_DIR%\\cursor-agent\.ps1"\s+%\*\s*$/imu.test(shim)) {
     const dir = win32.dirname(executable)
     let root = dir
