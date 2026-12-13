@@ -389,104 +389,155 @@ function closedMissingReplyNote(events, sessionId, args) {
 
 // 仅由本桌面实例的托盘 IPC 授权。准备期间保持普通模型与工具调用开放。
 // 阻塞的是下一回合的领取，不向引擎广播 shutdown，也不提前消耗关机预算。
-function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, deadlineMs = 900000, intervalMs = 500 }) {
+function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs = 500, retryMs = 2000, saveWarnMs = 30000 }) {
   const key = Symbol.for('ds-bot.quiet-exit.v1')
   let attempt
-  const notify = (id, state) => {
+  const notify = (id, state, progress) => {
     if (!channel.connected) return
-    try { channel.send({ type: 'ds-bot:quiet-state', id, state, at: Date.now() }, () => {}) } catch { /* 断线由宿主退出流程接管 */ }
+    try { channel.send({ type: 'ds-bot:quiet-state', id, state, at: Date.now(), ...progress }, () => {}) } catch { /* 断线由宿主退出流程接管 */ }
   }
   const current = a => a === attempt && globalThis[key] === a
+  const progress = (a, state, reason, remaining) => {
+    if (a.status?.state === state && a.status.reason === reason && a.status.remaining === remaining) return
+    a.status = { state, reason, remaining }
+    notify(a.id, state, { remaining, reason })
+  }
   const release = (a, reason, reopen = true) => {
     if (!current(a)) return
-    clearTimeout(a.deadline)
     clearTimeout(a.timer)
+    clearTimeout(a.saveWarning)
     delete globalThis[key]
     attempt = undefined
     if (reopen) {
       for (const [agent, retry] of a.deferred) {
         try {
           if (ctx.get('agents').get(agent.id) !== agent || agent.shutdownState) continue
-          if (retry ? agent.inbox.hasRunnablePending : agent.inbox.hasPending) agent.wakeDriver(false, retry)
+          const preserveFailed = retry || a.failedSessions.has(agent.session?.id)
+          if (preserveFailed ? agent.inbox.hasRunnablePending : agent.inbox.hasPending) agent.wakeDriver(false, preserveFailed)
         } catch { rt.warn('ds-bot: deferred wake failed at maintenance cancellation') }
       }
     }
     notify(a.id, reason)
   }
   function inspect(a) {
+    if (rt.readOnly() !== undefined) return { state: 'blocked', reason: 'readonly', remaining: 0 }
     const s = snapshot()
-    if (!s.ready || !channel.connected || a.failed || rt.readOnly() !== undefined) throw new Error('unavailable')
+    const active = Object.entries(s.turns)
+    const remaining = new Set([...active.map(([id]) => id), ...s.sending, ...a.failedSessions])
+    const status = (state, reason) => ({ state, reason, remaining: remaining.size })
+    if (!s.ready) return status('waiting', 'startup')
     const agents = ctx.get('agents').list()
-    const active = Object.values(s.turns)
-    if (active.some(row => row?.approval) || rt.quietNativeBusy?.() !== false) return
-    if (active.length || s.sending || globalThis[Symbol.for('ds-bot.agent-setup.v1')] > 0) return
+    let unavailable = false, continuation = false, direct = false
     for (const agent of agents) {
-      if (!agent.quietExitCapable || agent.shutdownState || !agent.session?.id ||
-          agent.phase?.kind !== 'idle' || agent.legacyNoticeArchival ||
-          !(agent.directRequests instanceof Map) || agent.directRequests.size) return
-      // 仍有挂起的续件时，不能把让出执行权当作做完。
-      if ([...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(m => m?.source?.kind === 'dsbot-continuation')) return
+      const id = agent.session?.id ?? agent.id
+      if (!agent.quietExitCapable || agent.shutdownState || !agent.session?.id || !(agent.directRequests instanceof Map)) {
+        unavailable = true
+        remaining.add(id)
+        continue
+      }
+      if (agent.directRequests.size) direct = true
+      if (agent.phase?.kind !== 'idle' || agent.legacyNoticeArchival || agent.directRequests.size) remaining.add(id)
+      // 待领取的续件仍是原工作的一部分，用户可以取消退出让它按正常流程领取。
+      const isContinuation = m => m?.source?.kind === 'dsbot-continuation'
+      if (agent.inbox.nextTurn.some(isContinuation) || agent.inbox.nextStep.some(isContinuation)) {
+        continuation = true
+        remaining.add(id)
+      }
     }
-    return { agents, generation: s.generation, revision: rt.state.revision }
+    if (a.failedSessions.size) return status('blocked', 'turn-not-completed')
+    // 已发布的 DSH 补丁也用 failed 标记未确认关闭的日志写句柄。
+    if (a.failed) return status('blocked', 'check-failed')
+    if (active.some(([, row]) => row?.approval)) return status('blocked', 'approval')
+    if (continuation) return status('blocked', 'continuation')
+    if (direct) return status('blocked', 'direct-request')
+    if (unavailable) return status('blocked', 'agent-unavailable')
+    if (remaining.size || globalThis[Symbol.for('ds-bot.agent-setup.v1')] > 0) return status('waiting', 'active')
+    const nativeBusy = rt.quietNativeBusy?.()
+    if (nativeBusy !== false) return status(nativeBusy === true ? 'waiting' : 'blocked', nativeBusy === true ? 'native' : 'check-failed')
+    return { agents, sessions: agents.map(agent => agent.session), generation: s.generation, revision: rt.state.revision }
   }
   function same(before, after) {
-    return !!after && before.generation === after.generation && before.revision === after.revision &&
-      before.agents.length === after.agents.length && before.agents.every((agent, i) => agent === after.agents[i])
+    return !!after.agents && before.generation === after.generation && before.revision === after.revision &&
+      before.agents.length === after.agents.length &&
+      before.agents.every((agent, i) => agent === after.agents[i] && before.sessions[i] === after.sessions[i])
   }
   async function check(a) {
-    if (!current(a)) return
+    if (!current(a) || !channel.connected) return
+    let reason = 'check-failed', delay = intervalMs
     try {
       const before = inspect(a)
-      if (before) {
-        for (const agent of before.agents) {
-          if (!current(a)) return
-          if (await ctx.sessions.flush(agent.session) !== true) throw new Error('session')
+      if (!before.agents) {
+        progress(a, before.state, before.reason, before.remaining)
+        a.stable = undefined
+        a.saveFailed = false
+        return
+      }
+      if (!a.saveFailed) progress(a, 'saving', 'persistence', 0)
+      a.saveWarning = setTimeout(() => progress(a, 'blocked', reason, 0), saveWarnMs)
+      reason = 'session-save'
+      for (const session of before.sessions) {
+        if (!current(a) || !channel.connected) return
+        if (await ctx.sessions.flush(session) !== true) throw new Error('Session write was not confirmed')
+      }
+      if (!current(a) || !channel.connected) return
+      reason = 'queue-save'
+      await flushNotes()
+      if (!current(a) || !channel.connected) return
+      const wasStable = a.stable && same(a.stable, before)
+      reason = 'state-save'
+      await rt.save({ required: true })
+      if (!current(a) || !channel.connected) return
+      reason = 'check-failed'
+      const after = inspect(a)
+      a.saveFailed = false
+      // store.save 成功时本身会推进一代。额外变化说明中途还有写入。
+      if (same({ ...before, revision: before.revision + 1 }, after)) {
+        if (wasStable) {
+          a.sealed = true
+          notify(a.id, 'ready')
+          return
         }
-        if (!current(a)) return
-        await flushNotes()
-        if (!current(a)) return
-        const wasStable = a.stable && same(a.stable, before)
-        await rt.save({ required: true })
-        if (!current(a)) return
-        // store.save 成功时本身会推进一代。额外变化说明中途还有写入。
-        const after = inspect(a)
-        if (same({ ...before, revision: before.revision + 1 }, after)) {
-          if (wasStable) {
-            clearTimeout(a.deadline)
-            a.sealed = true
-            // 主进程拒绝退出或未消费就绪消息时，自动撤销暂停。
-            a.deadline = setTimeout(() => release(a, 'expired'), 30000)
-            notify(a.id, 'ready')
-            return
-          }
-          a.stable = after
-        } else a.stable = undefined
-      } else a.stable = undefined
-      a.timer = setTimeout(() => void check(a), intervalMs)
-    } catch { release(a, 'unsafe') }
+        a.stable = after
+      } else {
+        a.stable = undefined
+      }
+      if (after.agents) progress(a, 'saving', 'persistence', 0)
+      else progress(a, after.state, after.reason, after.remaining)
+    } catch {
+      if (!current(a) || !channel.connected) return
+      a.stable = undefined
+      a.saveFailed = true
+      progress(a, 'blocked', reason, 0)
+      delay = retryMs
+    } finally {
+      clearTimeout(a.saveWarning)
+      if (current(a) && channel.connected && !a.sealed) a.timer = setTimeout(() => void check(a), delay)
+    }
   }
   const receive = m => {
-    if (m?.type !== 'ds-bot:quiet-exit' || !/^[a-f0-9-]{36}$/.test(m.id)) return
+    if (m?.type !== 'ds-bot:quiet-exit' || typeof m.id !== 'string' || !/^[a-f0-9-]{36}$/.test(m.id)) return
     if (m.action === 'cancel') {
       if (attempt?.id === m.id) release(attempt, 'cancelled')
+      else notify(m.id, 'cancelled')
       return
     }
-    if (m.action !== 'prepare') return
-    if (attempt?.id === m.id) return
+    if (m.action !== 'prepare' || attempt?.id === m.id || !channel.connected) return
     if (globalThis[key]) { notify(m.id, 'busy'); return }
-    const a = { id: m.id, deferred: new Map(), failed: false,
+    const a = { id: m.id, deferred: new Map(), failedSessions: new Set(), failed: false,
       defer(agent, retry) {
         // 失败过的原件仅在真正有新唤醒时才允许按正常规则重试。
         this.deferred.set(agent, (this.deferred.get(agent) ?? true) && retry)
       } }
     globalThis[key] = attempt = a
-    a.deadline = setTimeout(() => release(a, 'expired'), deadlineMs)
     void check(a)
   }
+  const disconnected = () => { if (attempt) release(attempt, 'disposed', false) }
   channel.on('message', receive)
+  channel.on('disconnect', disconnected)
   return () => {
     channel.off('message', receive)
-    if (attempt) release(attempt, 'disposed', false)
+    channel.off('disconnect', disconnected)
+    disconnected()
   }
 }
 
@@ -587,6 +638,7 @@ export function install(rt) {
   // A failed delivery leaves the note (the next start sends it again) but not this
   // entry, so a retry in this run really sends it.
   const sending = new Map()
+  const inProgressDeliveries = new Map()
   rt.deliver = async (args) => {
     const noted = { ...args, exchangeId: args.exchangeId ?? randomUUID() }
     const sessionId = noted.sessionId ?? rt.chatOf(noted.toId)
@@ -624,11 +676,13 @@ export function install(rt) {
         throw error
       }
     })()
-    if (repeat) {
-      sending.set(key, run)
-      const done = () => { if (sending.get(key) === run) sending.delete(key) }
-      run.then(done, done)
+    inProgressDeliveries.set(run, sessionId)
+    if (repeat) sending.set(key, run)
+    const done = () => {
+      inProgressDeliveries.delete(run)
+      if (sending.get(key) === run) sending.delete(key)
     }
+    run.then(done, done)
     return run
   }
 
@@ -972,7 +1026,7 @@ export function install(rt) {
     const quiet = globalThis[Symbol.for('ds-bot.quiet-exit.v1')]
     if (quiet) {
       quietVersion++
-      if (event.type === 'turn/end' && event.data?.reason?.kind !== 'completed') quiet.failed = true
+      if (event.type === 'turn/end' && event.data?.reason?.kind !== 'completed') quiet.failedSessions.add(id)
     }
     if ((event.type === 'turn/start' || event.type === 'turn/end') && firstTurn?.has(id) === false) {
       firstTurn.set(id, { type: event.type, turn: event.data?.turn, reason: event.data?.reason })
@@ -2565,7 +2619,7 @@ export function install(rt) {
   ctx.effect(() => {
     const stopQuiet = process.send && !process.env.DS_BOT_CHECK ? installQuietExit({
       channel: process, ctx, rt,
-      snapshot: () => ({ turns, sending: sending.size, generation: quietVersion,
+      snapshot: () => ({ turns, sending: inProgressDeliveries.values(), generation: quietVersion,
         ready: startupResumeSettled && !stopped && rt.readOnly() === undefined }),
       flushNotes: async () => {
         quietSaving = true

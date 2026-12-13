@@ -9,10 +9,11 @@
 import './host-process.mjs'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { createComputerIndicator, indicatorHtml } from './computer-indicator.mjs'
 import { createComputerCursor } from './computer-cursor.mjs'
 import { badgeCount, createNotifications } from './notifications.mjs'
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { copyFile, readFile } from 'node:fs/promises'
 import { release } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -114,6 +115,7 @@ let host
 let origin
 let port
 let hostStop
+let heldHostFailure
 let updates
 let updatesStarted = false
 let stopping = false
@@ -197,9 +199,15 @@ const shell = createShell({
   // A tray entry's Stop (or Stop all) goes back to the page, which owns the actions.
   computer: (kind, botId) => { mainWindow?.webContents.send(IPC.computerAction, { kind, botId }) },
   busy: () => copying !== undefined,
+  onQuietCancelled: () => {
+    const failure = heldHostFailure
+    heldHostFailure = undefined
+    if (failure) handleHostFailure(...failure)
+  },
   // Before the first run has chosen its places there is no window to show, and before the
   // first load of the Host there is no address to load.
   ready: () => places !== undefined && origin !== undefined && bootstrap !== undefined,
+  quietReady: () => hostReady && !restarting && !stopping,
   // The one-time notice is a card in the team window; a page that cannot show it lets the window
   // go to the tray, which is what the notice would have said.
   // A second close while the card is up brings the window, and so the card, to the front.
@@ -208,7 +216,7 @@ const shell = createShell({
   fallback: { show: options => boxInWindow(options, options.cancelId) },
 })
 // The tray icon goes away with the app, and a late answer to the close notice hides nothing.
-app.once('will-quit', () => { shell.dispose(); botViews?.dispose(); updates?.stop() })
+app.once('will-quit', () => { shell.finishQuiet(); shell.dispose(); botViews?.dispose(); updates?.stop() })
 
 // A packaged app started through an 8.3 short path or a junction restarts once on the
 // canonical path: the lock below and every path the Host sees then agree with the long
@@ -216,13 +224,43 @@ app.once('will-quit', () => { shell.dispose(); botViews?.dispose(); updates?.sto
 const gracefulQuitArg = '--ds-bot-graceful-quit'
 const quitWhenIdleArg = '--ds-bot-quit-when-idle'
 const wantsGracefulQuit = process.argv.includes(gracefulQuitArg)
+const wantsQuietQuit = process.argv.includes(quitWhenIdleArg)
+const quietInstanceId = randomUUID()
+const quietReceiptArg = '--ds-bot-quit-receipt-id='
+const quietRequestId = argv => {
+  const id = argv.find(value => typeof value === 'string' && value.startsWith(quietReceiptArg))?.slice(quietReceiptArg.length)
+  return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)
+    ? id.toLowerCase()
+    : randomUUID()
+}
+
+// 仅在托管的应用数据目录写最小回执。调用者可提供随机 ID，核对本次回执。
+function quietReceipt(requestId, { state, remaining, reason }, running = true) {
+  const dir = app.getPath('userData')
+  const file = join(dir, 'quiet-exit-status.json')
+  const tmp = join(dir, `.quiet-exit-${randomUUID()}.tmp`)
+  try {
+    mkdirSync(dir, { recursive: true })
+    const receipt = {
+      version: 1, instanceId: running ? quietInstanceId : null, pid: running ? process.pid : null,
+      requestId, state, remaining, reason, at: Date.now(),
+    }
+    writeFileSync(tmp, JSON.stringify(receipt) + '\n', { flag: 'wx', mode: 0o600 })
+    renameSync(tmp, file)
+  } catch {
+    console.warn('DS Bot: could not publish scheduled quit status')
+  } finally {
+    try { rmSync(tmp, { force: true }) } catch {}
+  }
+}
 const canonical = app.isPackaged ? canonicalExecPath(process.execPath) : undefined
 if (canonical !== undefined) {
   app.relaunch({ execPath: canonical, args: process.argv.slice(1) })
   app.exit(0)
 } else if (!app.requestSingleInstanceLock()) {
   app.exit(0)
-} else if (wantsGracefulQuit || process.argv.includes(quitWhenIdleArg)) {
+} else if (wantsGracefulQuit || wantsQuietQuit) {
+  if (wantsQuietQuit) quietReceipt(quietRequestId(process.argv), { state: 'no-instance', remaining: null, reason: 'no-instance' }, false)
   app.exit(0)
 } else {
   logs = new LogFile({ dir: join(app.getPath('userData'), 'logs') })
@@ -262,7 +300,8 @@ if (canonical !== undefined) {
   // (also after a failed start), then the team window, built anew when it is gone.
   app.on('second-instance', (_event, argv) => {
     if (Array.isArray(argv) && argv.includes(quitWhenIdleArg)) {
-      shell.quitWhenIdle()
+      const requestId = quietRequestId(argv)
+      shell.quitWhenIdle(state => { quietReceipt(requestId, state) })
       return
     }
     if (Array.isArray(argv) && argv.includes(gracefulQuitArg)) {
@@ -279,6 +318,7 @@ if (canonical !== undefined) {
     else void fail(error)
   })
   app.on('before-quit', (event) => {
+    if (shell.isQuietHeld()) { event.preventDefault(); return }
     if (copying !== undefined) {
       // A copy is under way: it stops at a safe point, and the app goes on meanwhile.
       event.preventDefault()
@@ -375,6 +415,7 @@ function run() {
 // The engine starts again after a failure or the 180 s question; the places stay. A first run's
 // copy goes on to its end first: an engine started beside it would run on a half-copied team.
 async function retry() {
+  if (shell.isQuietHeld()) return
   const mine = (attempt += 1)
   forgetHost()
   failed = false
@@ -972,7 +1013,11 @@ function handleIpc() {
     if (!fromWindow(event)) return
     void computerCursor.update(entry)
   })
-  app.on('before-quit', () => { computerIndicator.dispose(); computerCursor.dispose() })
+  app.on('before-quit', () => {
+    if (shell.isQuietHeld()) return
+    computerIndicator.dispose()
+    computerCursor.dispose()
+  })
   ipcMain.on(IPC.ready, (event, report) => { if (fromWindow(event)) { runtimeEverReady = true; startWindow.ready(report) } })
   // It has drawn the whale the start window hands over: the windows cross-fade.
   ipcMain.on(IPC.handoffReady, (event) => { if (fromWindow(event)) startWindow.teamReady() })
@@ -1189,7 +1234,7 @@ function handleIpc() {
   })
   ipcMain.handle(IPC.appUpdateInstall, async (event) => {
     assertWindow(event)
-    if (updates?.state().phase === 'downloaded') await updates.install()
+    if (updates?.state().phase === 'downloaded') await installUpdate()
   })
   ipcMain.handle(IPC.appUpdateOpen, (event) => {
     assertWindow(event)
@@ -1256,9 +1301,9 @@ async function checkTeam(where, signal, onProgress) {
 // The data moves as a copy while the Host is stopped, and the app starts again on the new
 // folder; after a failed copy it starts again on the old one. The old folder stays.
 async function moveData(workspace) {
-  if (copying !== undefined || stopping || mainWindow === undefined) return false
+  if (shell.isQuietHeld() || copying !== undefined || stopping || mainWindow === undefined) return false
   const to = await askMove(workspace)
-  if (to === undefined) return false
+  if (to === undefined || shell.isQuietHeld()) return false
   await runMove(to, workspace)
   return true
 }
@@ -1366,6 +1411,7 @@ async function moveRefused(to, workspace) {
 // used after all, another DSH on the data (the move goes on by itself once it is closed), a copy
 // that failed (〔重试〕 copies again). Quitting meanwhile stops it without a new start.
 async function runMove(to, workspace) {
+  if (shell.isQuietHeld()) return
   const signal = copyAbort.signal
   copying = (async () => {
     // The settings go away first, so that nothing moves the team workspace from here on; the
@@ -1453,7 +1499,11 @@ function startUpdates() {
     // installer replaces its files.
     return watchUpdates({
       updater: electronUpdater.autoUpdater, feed, ask: throwaway ? undefined : (version) => restartPrompt.prompt(version),
-      beforeInstall: () => { shell.beginQuit(); return stopHost() },
+      beforeInstall: () => {
+        if (shell.isQuietHeld()) throw new Error('Scheduled quit is in progress')
+        shell.beginQuit()
+        return stopHost()
+      },
     })
   }
   return undefined
@@ -1571,7 +1621,7 @@ function toFront(win) {
 
 // What the updater does when the user says yes. The answer may come later, when the window
 // is shown again; then the work is done here.
-async function installUpdate() { await updates?.install() }
+async function installUpdate() { if (!shell.isQuietHeld()) await updates?.install() }
 
 async function openUpdatePage() {
   const state = updates?.state()
@@ -1799,6 +1849,11 @@ function openOutside(url) {
 
 function handleHostFailure(error, mine) {
   if (stopping || mine !== attempt) return
+  if (shell.isQuietHeld()) {
+    heldHostFailure = [error, mine]
+    console.error('DS Bot: Host recovery deferred until scheduled quit is cancelled', error)
+    return
+  }
   if (runtimeEverReady && !restarting && copying === undefined) {
     const now = Date.now()
     while (autoRecoverTimes.length > 0 && now - autoRecoverTimes[0] > AUTO_RECOVER_WINDOW_MS) {
@@ -1811,6 +1866,7 @@ function handleHostFailure(error, mine) {
       console.error(`DS Bot: runtime Host exited unexpectedly (silent auto-recovery ${String(autoRecoverTimes.length)}/${String(AUTO_RECOVER_MAX)} in ${String(AUTO_RECOVER_DELAY_MS)} ms):`, error)
       setTimeout(() => {
         if (stopping || mine !== attempt) return
+        if (shell.isQuietHeld()) { heldHostFailure = [error, mine]; return }
         retry().catch(fail)
       }, AUTO_RECOVER_DELAY_MS)
       return
@@ -1851,7 +1907,7 @@ async function offerUpdate(mine) {
   if (!still()) return
   if (!downloaded) { startWindow.update({ state: 'failed', version }); return }
   startWindow.update({ state: 'installing', version })
-  await updates.install()
+  await installUpdate()
 }
 
 // The banner's buttons: 〔下载〕 and 「手动下载」 open the release page; 〔重试〕 after a failed

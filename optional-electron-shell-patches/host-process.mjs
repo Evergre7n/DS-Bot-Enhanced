@@ -116,42 +116,93 @@ const settlesWithin = (promise, ms) => new Promise((resolve) => {
 import { randomUUID } from 'node:crypto'
 // 只绑定当前已就绪的桌面宿主。检查模式和退役子进程不接受维护请求。
 let quietHost
-export function requestQuietExit(onFinish) {
+const progressStates = new Set(['waiting', 'saving', 'blocked'])
+const progressReasons = new Set([
+  'startup', 'active', 'native', 'persistence', 'readonly', 'approval', 'continuation',
+  'agent-unavailable', 'turn-not-completed', 'check-failed', 'session-save', 'queue-save',
+  'state-save', 'direct-request',
+])
+
+export function requestQuietExit(onState) {
   const child = quietHost
   if (!child?.connected) throw new Error('Host unavailable')
   const id = randomUUID()
-  let ended = false
-  const post = action => {
-    if (!child.connected) return false
-    try {
-      child.send({ type: 'ds-bot:quiet-exit', id, action }, error => {
-        if (error && action === 'prepare') finish(false)
-      })
-      return true
-    } catch { return false }
-  }
-  function finish(ready) {
-    if (ended) return
-    ended = true
-    clearTimeout(timer)
+  let disposed = false
+  let cancelAsked = false
+  let closed = false
+  const blocked = reason => onState({ state: 'blocked', remaining: null, reason })
+
+  function dispose() {
+    disposed = true
     child.off('message', receive)
-    child.off('close', closed)
-    child.off('disconnect', closed)
-    let accepted = false
-    try { accepted = onFinish(ready) === true } finally { if (!ready || !accepted) post('cancel') }
+    child.off('close', close)
+    child.off('disconnect', close)
   }
+
   function receive(m) {
-    if (m?.type !== 'ds-bot:quiet-state' || id !== m.id) return
-    finish(m.state === 'ready' && child === quietHost && child.connected && child.exitCode === null &&
-      Number.isFinite(m.at) && Date.now() >= m.at && Date.now() - m.at < 5000)
+    if (disposed || m?.type !== 'ds-bot:quiet-state' || m.id !== id) return
+    if (m.state === 'cancelled' && cancelAsked) {
+      dispose()
+      onState({ state: 'cancelled', remaining: null, reason: 'user-cancelled' })
+    } else if (cancelAsked) {
+      return
+    } else if (m.state === 'ready') {
+      const age = Date.now() - m.at
+      if (child === quietHost && child.connected && child.exitCode === null &&
+          Number.isFinite(m.at) && age >= 0 && age < 5000) {
+        onState({ state: 'ready', remaining: 0, reason: 'persisted' })
+      } else {
+        blocked('stale-ready')
+      }
+    } else if (progressStates.has(m.state)) {
+      onState({
+        state: m.state,
+        remaining: Number.isSafeInteger(m.remaining) && m.remaining >= 0 ? m.remaining : null,
+        reason: progressReasons.has(m.reason) ? m.reason : 'unknown',
+      })
+    } else if (m.state === 'busy') {
+      blocked('another-request')
+    }
   }
-  const closed = () => finish(false)
-  const timer = setTimeout(closed, 905000)
+
+  function close() {
+    if (disposed || closed) return
+    closed = true
+    blocked('host-disconnected')
+  }
+
+  function post(action) {
+    if (!child.connected) { close(); return false }
+    const failed = () => {
+      if (disposed) return
+      blocked('ipc-send')
+    }
+    try {
+      child.send({ type: 'ds-bot:quiet-exit', id, action }, error => { if (error) failed() })
+      return true
+    } catch {
+      failed()
+      return false
+    }
+  }
+
   child.on('message', receive)
-  child.once('close', closed)
-  child.once('disconnect', closed)
-  if (!post('prepare')) closed()
-  return closed
+  child.once('close', close)
+  child.once('disconnect', close)
+  post('prepare')
+  return {
+    cancel() {
+      if (disposed) return
+      if (closed || !child.connected) {
+        dispose()
+        onState({ state: 'cancelled', remaining: null, reason: 'user-cancelled' })
+        return
+      }
+      cancelAsked = true
+      post('cancel')
+    },
+    dispose,
+  }
 }
 
 export class HostProcess {

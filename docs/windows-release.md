@@ -12,6 +12,14 @@ The host queries detected CLIs and registered custom agents in sequence. Some ag
 
 Choose **Quit after current turns** from the tray, or invoke the installed executable with `--ds-bot-quit-when-idle`. The command process can exit before the application does. Wait for the original desktop and host processes to exit before replacing any files. A pending request can be cancelled from the tray. If the host reports a failure, the application stays open. This option requires the running application to support it.
 
+### Verifying an exit on the main branch
+
+With the desktop running, choose **Quit after current turns** or start the executable with `--ds-bot-quit-when-idle`. To identify a scripted request, append `--ds-bot-quit-receipt-id=<UUID>` using a fresh version 4 UUID. Use the same desktop profile. A repeated request observes the current wait and replaces the command receipt ID.
+
+Read `quiet-exit-status.json` under the desktop user data directory. Match the request ID, instance ID and desktop PID. A request may move from `waiting` to `saving`, `committing` and `exiting`. A `blocked` receipt gives a reason. Failed writes are retried while new turns remain paused. An unverified continuation or an interrupted turn needs review. Choose **Cancel scheduled quit** in the tray to resume work after the host acknowledges the cancellation.
+
+Check that both the desktop and host have exited before restarting the computer. The command can finish earlier. A cold request records `no-instance` without launching a host. Missing or stale receipts cannot confirm shutdown. These receipts and progress indicators require a build newer than the 18.44.4 preview.
+
 ## Install and remove
 
 This is an unsigned, per-user Windows x64 installer. Download both files from the release and use Windows PowerShell to check the file before opening it.

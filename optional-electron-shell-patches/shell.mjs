@@ -4,6 +4,7 @@
 // a close really ends it: an update, a data move, a failed start and the end of the
 // operating system's session all close the window for good.
 import { BackgroundNotice } from './background-notice.mjs'
+import { requestQuietExit } from './host-process.mjs'
 import { createTray } from './tray.mjs'
 
 export const SHELL_TEXT = {
@@ -11,7 +12,7 @@ export const SHELL_TEXT = {
     tooltip: 'DS Bot',
     open: 'Open DS Bot',
     quit: 'Quit DS Bot',
-    quiet: { start: 'Quit after current turns', pending: 'Waiting for current turns — cancel', failed: 'Could not quit safely — retry' },
+    quiet: { start: 'Quit after current turns', cancel: 'Cancel scheduled quit' },
     notice: 'DS Bot keeps running in the system tray. Its Bots go on working while the window is closed.',
     noticeConfirm: 'OK',
     fallback: 'The system tray is not available, so DS Bot cannot stay in the background. Do you want to end it?',
@@ -22,7 +23,7 @@ export const SHELL_TEXT = {
     tooltip: 'DS Bot',
     open: '打开 DS Bot',
     quit: '退出 DS Bot',
-    quiet: { start: '完成当前回合后退出', pending: '正在等待当前任务完成（点击取消）', failed: '未能安全退出（点击重试）' },
+    quiet: { start: '完成当前回合后退出', cancel: '取消本次退出' },
     notice: 'DS Bot 会留在系统托盘里继续运行，关掉窗口时 Bot 们照常工作。',
     noticeConfirm: '好',
     fallback: '系统托盘不可用，DS Bot 不能留在后台。要结束它吗？',
@@ -33,7 +34,7 @@ export const SHELL_TEXT = {
     tooltip: 'DS Bot',
     open: '打開 DS Bot',
     quit: '結束 DS Bot',
-    quiet: { start: '完成目前回合後結束', pending: '正在等候回合完成（按一下取消）', failed: '未能安全結束（按一下重試）' },
+    quiet: { start: '完成目前回合後結束', cancel: '取消這次結束' },
     notice: 'DS Bot 會留在系統匣裡繼續運行，關掉視窗時 Bot 們照常工作。',
     noticeConfirm: '好',
     fallback: '系統匣不可用，DS Bot 不能留在背景。要結束它嗎？',
@@ -44,7 +45,7 @@ export const SHELL_TEXT = {
     tooltip: 'DS Bot',
     open: 'DS Bot を開く',
     quit: 'DS Bot を終了',
-    quiet: { start: '現在のターンが完了したら終了', pending: '完了を待機中（クリックでキャンセル）', failed: '終了できませんでした（再試行）' },
+    quiet: { start: '現在のターンが完了したら終了', cancel: '終了をキャンセル' },
     notice: 'DS Bot はシステムトレイで動作し続けます。ウィンドウを閉じても Bot は作業を続けます。',
     noticeConfirm: 'OK',
     fallback: 'システムトレイが利用できないため、DS Bot をバックグラウンドに残せません。終了しますか？',
@@ -55,7 +56,7 @@ export const SHELL_TEXT = {
     tooltip: 'DS Bot',
     open: 'DS Bot 열기',
     quit: 'DS Bot 종료',
-    quiet: { start: '현재 작업 후 종료', pending: '작업 완료 대기 중 — 취소', failed: '종료하지 못했습니다 — 다시 시도' },
+    quiet: { start: '현재 작업 후 종료', cancel: '종료 취소' },
     notice: 'DS Bot은 시스템 트레이에서 계속 실행됩니다. 창을 닫아도 Bot은 계속 작업합니다.',
     noticeConfirm: '확인',
     fallback: '시스템 트레이를 사용할 수 없어 DS Bot을 백그라운드에 유지할 수 없습니다. 종료할까요?',
@@ -66,7 +67,7 @@ export const SHELL_TEXT = {
     tooltip: 'DS Bot',
     open: 'Abrir DS Bot',
     quit: 'Salir de DS Bot',
-    quiet: { start: 'Salir al finalizar los turnos', pending: 'Esperando los turnos — cancelar', failed: 'No se pudo salir — reintentar' },
+    quiet: { start: 'Salir al finalizar los turnos', cancel: 'Cancelar la salida programada' },
     notice: 'DS Bot sigue ejecutándose en la bandeja del sistema. Sus Bots continúan trabajando mientras la ventana está cerrada.',
     noticeConfirm: 'Aceptar',
     fallback: 'La bandeja del sistema no está disponible, por lo que DS Bot no puede permanecer en segundo plano. ¿Quieres cerrarlo?',
@@ -77,7 +78,7 @@ export const SHELL_TEXT = {
     tooltip: 'DS Bot',
     open: 'Ouvrir DS Bot',
     quit: 'Quitter DS Bot',
-    quiet: { start: 'Quitter à la fin des tours', pending: 'En attente des tours — annuler', failed: 'Échec de la fermeture — réessayer' },
+    quiet: { start: 'Quitter à la fin des tours', cancel: 'Annuler la fermeture programmée' },
     notice: 'DS Bot continue de fonctionner dans la barre d’état système. Ses Bots continuent de travailler lorsque la fenêtre est fermée.',
     noticeConfirm: 'OK',
     fallback: 'La barre d’état système n’est pas disponible, DS Bot ne peut donc pas rester en arrière-plan. Voulez-vous l’arrêter ?',
@@ -88,13 +89,88 @@ export const SHELL_TEXT = {
     tooltip: 'DS Bot',
     open: 'DS Bot öffnen',
     quit: 'DS Bot beenden',
-    quiet: { start: 'Nach den aktuellen Aufgaben beenden', pending: 'Warten auf Abschluss — abbrechen', failed: 'Beenden fehlgeschlagen — erneut versuchen' },
+    quiet: { start: 'Nach den aktuellen Aufgaben beenden', cancel: 'Geplantes Beenden abbrechen' },
     notice: 'DS Bot läuft im Systembereich weiter. Seine Bots arbeiten weiter, während das Fenster geschlossen ist.',
     noticeConfirm: 'OK',
     fallback: 'Der Systembereich ist nicht verfügbar, daher kann DS Bot nicht im Hintergrund bleiben. Möchtest du es beenden?',
     cancel: 'Abbrechen',
     stopAll: 'Alle stoppen',
   },
+}
+
+const quietProgress = {
+  en: {
+    waiting: n => n > 0 ? `Waiting for current turns (${n} remaining)` : 'Checking current turns',
+    saving: 'Saving sessions and queued work',
+    cancelling: 'Cancelling scheduled quit',
+    cancelled: 'Scheduled quit cancelled',
+    committing: 'Saved successfully. Closing DS Bot',
+    blocked: {
+      approval: 'Waiting for an approval',
+      continuation: 'Continuation requires attention',
+      'direct-request': 'A direct request requires attention',
+      'turn-not-completed': 'An interrupted turn requires attention',
+      'agent-unavailable': 'An agent is unavailable',
+      readonly: 'Cannot save while the host is read-only',
+      'host-disconnected': 'Host connection lost. Scheduled quit is paused',
+      'host-unavailable': 'Host is unavailable',
+      'desktop-not-ready': 'Desktop is still starting or moving data',
+      'no-tray': 'System tray is unavailable',
+      'cancel-unconfirmed': 'Cancellation unconfirmed. Try cancelling again',
+      save: 'Could not save all work. Scheduled quit is paused',
+      general: 'Could not verify a safe exit. Scheduled quit is paused',
+    },
+  },
+  zh: {
+    waiting: n => n > 0 ? `正在等待当前回合完成，剩余 ${n} 个` : '正在检查当前回合',
+    saving: '正在保存会话和排队任务',
+    cancelling: '正在取消本次退出',
+    cancelled: '已取消本次退出',
+    committing: '保存完成，正在退出 DS Bot',
+    blocked: {
+      approval: '等待审批完成',
+      continuation: '有续程需要处理，可取消退出后处理',
+      'direct-request': '有直接投递的请求需要处理',
+      'turn-not-completed': '有中断的回合需要处理',
+      'agent-unavailable': '有代理暂不可用',
+      readonly: '宿主处于只读状态，无法保存',
+      'host-disconnected': '宿主连接丢失，退出已暂停',
+      'host-unavailable': '宿主暂不可用',
+      'desktop-not-ready': '桌面正在启动或搬迁数据',
+      'no-tray': '系统托盘不可用',
+      'cancel-unconfirmed': '取消尚未确认，可再次取消',
+      save: '未能保存全部任务，退出已暂停',
+      general: '暂未确认可安全退出，退出已暂停',
+    },
+  },
+  'zh-TW': {
+    waiting: n => n > 0 ? `正在等候目前回合完成，剩餘 ${n} 個` : '正在檢查目前回合',
+    saving: '正在儲存工作階段與佇列工作',
+    cancelling: '正在取消這次結束',
+    cancelled: '已取消這次結束',
+    committing: '儲存完成，正在結束 DS Bot',
+    blocked: {
+      approval: '等候核准完成',
+      continuation: '有後續工作需要處理，可取消結束後處理',
+      'direct-request': '有直接傳送的請求需要處理',
+      'turn-not-completed': '有中斷的回合需要處理',
+      'agent-unavailable': '有代理暫時無法使用',
+      readonly: '主程序處於唯讀狀態，無法儲存',
+      'host-disconnected': '主程序連線中斷，已暫緩結束',
+      'host-unavailable': '主程序暫時無法使用',
+      'desktop-not-ready': '桌面正在啟動或搬移資料',
+      'no-tray': '系統匣無法使用',
+      'cancel-unconfirmed': '尚未確認取消，可再次取消',
+      save: '無法儲存全部工作，已暫緩結束',
+      general: '暫時無法確認安全結束，已暫緩結束',
+    },
+  },
+}
+const progressText = (locale, { state, remaining, reason }) => {
+  const t = quietProgress[locale] ?? quietProgress.en
+  if (state === 'waiting') return t.waiting(remaining)
+  if (state === 'blocked') return t.blocked[reason] ?? t.blocked[reason.endsWith('-save') ? 'save' : 'general']
+  return t[state]
 }
 
 /**
@@ -109,6 +185,7 @@ export const SHELL_TEXT = {
  *   build: () => any,
  *   reveal: (window: any) => void,
  *   quit: () => void,
+ *   onQuietCancelled?: () => void,
  *   busy: () => boolean,
  *   ready: () => boolean,
  *   notice: { marker: () => string, show: (options: object) => Promise<{ response: number }>, focus?: () => void },
@@ -127,6 +204,8 @@ export function createShell(options) {
   // A quit was asked for; the app may still refuse it (a first-run dialog, a copy).
   let quitAsked = false
   let sessionEnding = false
+  let quietRequest
+  let quietStatus
   // The windows the shell has hidden: they do not show themselves again.
   const hidden = new WeakSet()
   // The hides that wait for a fullscreen window to leave fullscreen.
@@ -185,9 +264,78 @@ export function createShell(options) {
    * first-run dialog is open, a copy is under way); then it says so with {@link cancelQuit}.
    */
   const quit = () => {
-    if (quitAsked) return
+    if (quitAsked || quietRequest) return
     quitAsked = true
     options.quit()
+  }
+
+  const canWait = () => !quitting && !quitAsked && !sessionEnding && options.ready() && (options.quietReady?.() ?? true) && !options.busy()
+  const status = (state, reason) => ({ state, remaining: null, reason })
+  const report = (next, observer = quietRequest?.observer) => {
+    if (next.state !== quietStatus?.state || next.reason !== quietStatus.reason || next.remaining !== quietStatus.remaining) {
+      quietStatus = next
+      try { tray?.setQuiet(next, Boolean(quietRequest)) } catch { log.warn('DS Bot: could not update the quit status in the tray') }
+      observer?.(next)
+    }
+  }
+
+  const quitWhenIdle = (observer) => {
+    if (quietRequest) {
+      // 重复发起者可查询当前状态，原有退出请求继续有效。
+      if (observer) quietRequest.observer = observer
+      observer?.(quietStatus)
+      return
+    }
+    if (tray === undefined || !canWait()) {
+      report(status('blocked', tray === undefined ? 'no-tray' : 'desktop-not-ready'), observer)
+      return
+    }
+    const request = quietRequest = { observer, transport: undefined, cancelTimer: undefined }
+    report(status('waiting', 'startup'))
+    try {
+      request.transport = requestQuietExit(next => {
+        if (quietRequest !== request) return
+        if (next.state === 'cancelled') {
+          clearTimeout(request.cancelTimer)
+          quietRequest = undefined
+          report(next, request.observer)
+          options.onQuietCancelled?.()
+        } else if (next.state === 'ready') {
+          if (request.cancelling) return
+          if (!canWait()) { report(status('blocked', 'desktop-not-ready')); return }
+          request.committing = true
+          report({ state: 'committing', remaining: 0, reason: 'persisted' })
+          quitAsked = true
+          try { options.quit() } catch {
+            quitAsked = false
+            request.committing = false
+            report(status('blocked', 'commit-failed'))
+          }
+        } else if (quietStatus.state !== 'committing') {
+          clearTimeout(request.cancelTimer)
+          report(next)
+        }
+      })
+    } catch {
+      quietRequest = undefined
+      report(status('blocked', 'host-unavailable'), observer)
+    }
+  }
+
+  const cancelQuiet = () => {
+    const request = quietRequest
+    if (!request?.transport || ['cancelling', 'committing'].includes(quietStatus.state)) return
+    request.cancelling = true
+    report(status('cancelling', 'user-cancel'))
+    request.cancelTimer = setTimeout(() => {
+      if (quietRequest === request && quietStatus.state === 'cancelling') report(status('blocked', 'cancel-unconfirmed'))
+    }, 5000)
+    request.transport.cancel()
+  }
+
+  const isQuietHeld = () => quietRequest !== undefined && !quietRequest.committing
+  const finishQuiet = () => {
+    if (quietStatus?.state === 'committing') report({ state: 'exiting', remaining: 0, reason: 'persisted' })
   }
 
   /** The app is on its way out; the window may close for good. */
@@ -202,8 +350,12 @@ export function createShell(options) {
       tray = createTray({
         Tray: electron.Tray, Menu: electron.Menu, platform,
         image, tooltip: text().tooltip,
-        quiet: text().quiet ?? SHELL_TEXT.en.quiet,
-        canWait: () => !quitting && !quitAsked && !sessionEnding && options.ready() && !options.busy(),
+        quiet: {
+          ...(text().quiet ?? SHELL_TEXT.en.quiet),
+          label: state => progressText(Object.keys(SHELL_TEXT).find(key => SHELL_TEXT[key] === text()), state),
+          run: () => { quitWhenIdle() },
+          abort: cancelQuiet,
+        },
         open: { label: text().open, run: () => { open() } },
         quit: { label: text().quit, run: () => { quit() } },
         computer: { onAction: (kind, botId) => { options.computer?.(kind, botId) }, stopAll: () => text().stopAll },
@@ -286,6 +438,8 @@ export function createShell(options) {
   const dispose = () => {
     notice?.dispose()
     notice = undefined
+    clearTimeout(quietRequest?.cancelTimer)
+    quietRequest?.transport?.dispose()
     tray?.dispose()
     tray = undefined
   }
@@ -296,7 +450,9 @@ export function createShell(options) {
     close,
     open,
     quit,
-    quitWhenIdle: () => { tray?.quitWhenIdle() },
+    quitWhenIdle,
+    finishQuiet,
+    isQuietHeld,
     beginQuit,
     cancelQuit,
     dispose,

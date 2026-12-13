@@ -39,11 +39,11 @@ When a resumed turn ends with only `[PASS]`, chat and history stay quiet. The si
 
 To refresh installed local model lists at startup, launch the app with `DS_BOT_PREFETCH_LOCAL_MODELS=1`. It queries registered local agents one at a time. A failed lookup leaves the remaining routes available. Windows launchers that set their own variables now run their setup before forwarding commands. [Setup and results](docs/windows-release.md#local-model-lists)
 
-## Safe shutdown in v18.44.2
+## Safe shutdown on the main branch
 
-**Quit after current turns** fixes a crash when the desktop host listed active agents. The app pauses new turns, lets current work finish and checks that sessions and queues are saved before quitting. Cancel the wait from the tray at any time. If the host cannot confirm readiness within 15 minutes, the app stays open.
+Choose **Quit after current turns** in the tray. The desktop pauses new work, shows how many sessions are still busy and checks saved sessions and queues twice. A long turn or a failed save keeps work paused. Use **Cancel scheduled quit** to resume. The desktop shows a reason when it needs attention.
 
-To request the same operation from a script, use `"DS Bot Enhanced.exe" --ds-bot-quit-when-idle`. Repeated requests leave the original wait in place. Check that the running instance has exited before installing an update.
+The [Windows guide](docs/windows-release.md#wait-for-work-before-updating) explains how to verify a scripted exit. These changes are newer than the 18.44.4 installer.
 
 ## Assignment progress in v18.44.1
 

@@ -2,6 +2,12 @@
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## Unreleased · Desktop shutdown
+
+- Keep intake paused through long turns and temporary save failures. Check every in-progress delivery, session flush, queue write and state save before exiting.
+- Show progress and cancellation in the tray. Report scripted requests with an instance-specific receipt. Block competing exit paths until the user cancels or the host confirms persistence.
+- [Host tests](ds-bot/test/quiet-exit.test.js) · [Desktop tests](ds-bot/test/quiet-shell.test.js)
+
 ## v18.44.4 · Silent restart receipts
 
 - Keep a standalone `[PASS]` acknowledgement out of chat bubbles, history and sidebar previews when a resumed turn ends silently. The original event stays in the session log.
