@@ -130,59 +130,59 @@ function LocalAgentContextWindow({ agent, onAction }) {
   agent.contextWindow ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy, onClick: () => { setText(''); commit('') } }, t('Reset')) : null)
 }
 
+const AGY_DESKTOP_STATUS = new Map([
+  ['unmatched', 'The desktop account is not authorized in either slot.'],
+  ['signed-out', 'Antigravity Desktop is signed out.'],
+  ['unavailable', 'Desktop sign-in status is unavailable.'],
+  ['switching', 'Switching AGY CLI to the desktop account…'],
+  ['sign-in-required', 'Run agy acp --login to authorize the desktop account in AGY CLI.'],
+  ['deferred', 'The desktop account switch is deferred.'],
+])
+
 function AgyAccountSlots({ agyAccounts, onAction }) {
-  const [busySlot, setBusySlot] = useState(null)
-  if (!agyAccounts?.supported || !Array.isArray(agyAccounts.slots)) return null
-  const savedCount = agyAccounts.slots.filter(item => item.saved).length
+  const [busy, setBusy] = useState(false)
+  const openSlot = agyAccounts.slots.some(item => !item.saved)
+  const desktopStatus = AGY_DESKTOP_STATUS.get(agyAccounts.desktopState)
   const act = (endpoint, slot) => {
-    if (busySlot !== null || typeof onAction !== 'function') return
-    setBusySlot(`${endpoint}:${slot}`)
-    Promise.resolve(onAction(endpoint, { slot })).finally(() => setBusySlot(null))
+    if (busy) return
+    setBusy(true)
+    Promise.resolve(onAction(endpoint, { slot })).finally(() => setBusy(false))
   }
-  return h('div', {
-    className: 'bt-la-agy-slots',
-    style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '8px', paddingTop: '8px', borderTop: '1px solid var(--bt-border, rgba(128,128,128,0.18))' },
-  },
-  h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' } },
-    agyAccounts.slots.map(item => h('div', {
-      key: item.slot,
-      style: {
-        display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '3px 8px', borderRadius: '6px',
-        background: item.active ? 'rgba(46, 160, 67, 0.14)' : 'rgba(128, 128, 128, 0.10)',
-        border: item.active ? '1px solid rgba(46, 160, 67, 0.4)' : '1px solid rgba(128, 128, 128, 0.18)',
-        fontSize: '12px',
-      },
-    },
-    h('strong', null, `${t('Account slot')} ${item.slot}`),
-    item.saved
-      ? h('span', { style: { opacity: 0.9 } }, item.mask || `#${item.slot}`)
-      : h('span', { style: { opacity: 0.6 } }, t('Empty slot')),
-    item.active
-      ? h('span', { style: { color: '#2ea043', fontWeight: 600 } }, t('Active slot'))
-      : null,
-    item.inCooldown
-      ? h('span', { style: { color: '#d29922' } }, t('429 cooldown'))
-      : null,
-    item.saved && !item.active && typeof onAction === 'function'
-      ? h('button', {
-        type: 'button',
-        className: 'bt-soft bt-soft-sm',
-        disabled: busySlot !== null,
-        onClick: () => act('local-agent-agy-switch-slot', item.slot),
-      }, t('Switch'))
-      : null,
-    (!item.saved || (!item.active && agyAccounts.activeSlot === null)) && agyAccounts.signedIn === true && typeof onAction === 'function'
-      ? h('button', {
-        type: 'button',
-        className: 'bt-soft bt-soft-sm',
-        disabled: busySlot !== null,
-        onClick: () => act('local-agent-agy-save-slot', item.slot),
-      }, t('Save current'))
-      : null))),
-  h('span', { className: 'bt-set-hint', style: { fontSize: '11.5px' } },
-    savedCount >= 2
-      ? t('Dual-account zero-injury hot-swap & 429 auto-failover ready.')
-      : t('Sign in to your second AGY account via "agy acp --login" and save it to Slot B to enable 1-click hot-swap & 429 auto-failover.')))
+  return h('div', { className: 'bt-la-agy-slots' },
+    h('div', { className: 'bt-la-agy-grid' },
+      agyAccounts.slots.map(item => {
+        const canSwitch = typeof onAction === 'function' && item.saved && !item.active
+        const canSave = typeof onAction === 'function' && agyAccounts.signedIn === true
+          && (!item.saved || (!item.active && agyAccounts.activeSlot === null))
+        return h('div', { key: item.slot, className: 'bt-la-agy-slot', 'data-active': item.active ? '' : undefined },
+          h('div', { className: 'bt-la-agy-meta' },
+            h('strong', null, `${t('Account slot')} ${item.slot}`),
+            item.active ? h('span', null, t('Active slot')) : null,
+            item.saved && item.slot === agyAccounts.desktopSlot ? h('span', null, t('Desktop account')) : null,
+            item.inCooldown ? h('span', { className: 'bt-la-agy-cooldown' }, t('429 cooldown')) : null),
+          item.saved && item.email ? h('span', { className: 'bt-la-agy-email', dir: 'ltr' }, item.email) : null,
+          !item.saved ? h('span', { className: 'bt-set-hint' }, t('Empty slot')) : null,
+          canSwitch || canSave ? h('div', { className: 'bt-la-agy-meta' },
+            canSwitch ? h('button', {
+              type: 'button',
+              className: 'bt-soft bt-soft-sm',
+              'aria-label': t('Switch to slot {slot}', { slot: item.slot }),
+              disabled: busy,
+              onClick: () => act('local-agent-agy-switch-slot', item.slot),
+            }, t('Switch')) : null,
+            canSave ? h('button', {
+              type: 'button',
+              className: 'bt-soft bt-soft-sm',
+              'aria-label': t('Save current account to slot {slot}', { slot: item.slot }),
+              disabled: busy,
+              onClick: () => act('local-agent-agy-save-slot', item.slot),
+            }, t('Save current')) : null) : null)
+      })),
+    desktopStatus ? h('span', { className: 'bt-set-hint', role: 'status' }, t(desktopStatus)) : null,
+    agyAccounts.desktopState ? h('span', { className: 'bt-set-hint' },
+      t('AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.')) : null,
+    openSlot && agyAccounts.desktopState !== 'sign-in-required' ? h('span', { className: 'bt-set-hint' },
+      t('To add an account, run agy acp --login, then save it in an empty slot.')) : null)
 }
 
 // A detected agent's row: logo, name + version, path, and sign-in state. An agent
@@ -209,7 +209,8 @@ export function AgentSignInRow({ agent, onAction }) {
   }, note.copied
     ? t('Sign-in command copied. Run it in a terminal: {command}', { command: note.command })
     : t('Could not copy the sign-in command. Run this in a terminal: {command}', { command: note.command }))
-  return h('div', { className: 'bt-set-row bt-la-row' },
+  const hasAgySlots = agent.agyAccounts?.supported && Array.isArray(agent.agyAccounts.slots)
+  return h('div', { className: hasAgySlots ? 'bt-set-row bt-la-row bt-la-agy-row' : 'bt-set-row bt-la-row' },
     h(AgentLogo, { route: agent.route, name: agent.name, size: 32, className: 'bt-cli-logo bt-la-logo' }),
     h('div', { className: 'bt-set-copy bt-la-copy' },
       h('span', { className: 'bt-la-head' },
@@ -217,12 +218,12 @@ export function AgentSignInRow({ agent, onAction }) {
         version ? h('span', { className: 'bt-la-ver' }, version) : null),
       agent.path ? h('span', { className: 'bt-la-path' }, agent.path) : null,
       h(LocalAgentContextWindow, { agent, onAction }),
-      message,
-      agent.agyAccounts?.supported ? h(AgyAccountSlots, { agyAccounts: agent.agyAccounts, onAction }) : null),
+      message),
     status !== null || canSignIn ? h('div', { className: 'bt-set-control bt-la-actions' },
       status !== null ? h('span', { className: 'bt-la-state', 'data-state': String(agent.signedIn) },
         h('i', { className: 'bt-cli-dot', 'aria-hidden': true }), status) : null,
-      canSignIn ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', title: t('Copies the sign-in command'), onClick: copy }, t('Sign in')) : null) : null)
+      canSignIn ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', title: t('Copies the sign-in command'), onClick: copy }, t('Sign in')) : null) : null,
+    hasAgySlots ? h(AgyAccountSlots, { agyAccounts: agent.agyAccounts, onAction }) : null)
 }
 
 export function LocalAgentsPage({ run, Row }) {
@@ -231,7 +232,7 @@ export function LocalAgentsPage({ run, Row }) {
   const [armedRemove, setArmedRemove] = useState(null)
   // run() reports a failure and resolves to whether it worked, so the page's
   // data is taken from the call itself.
-  const load = (endpoint, payload) => run(call(endpoint, payload).then(setView))
+  const load = (endpoint, payload) => run(call(endpoint, { ...payload, settings: true }).then(setView))
   const refresh = () => load('local-agent-refresh')
   useEffect(() => { void load('local-agents') }, [])
   if (view === null) return null

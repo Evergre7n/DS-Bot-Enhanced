@@ -2228,8 +2228,17 @@ var JA = {
   "Active slot": "使用中",
   "Save current": "現在のアカウントを保存",
   "429 cooldown": "429 による待機中",
-  "Dual-account zero-injury hot-swap & 429 auto-failover ready.": "処理を中断せずに 2 つのアカウントを切り替えられます。エラー 429 が発生すると自動で切り替わります。",
-  'Sign in to your second AGY account via "agy acp --login" and save it to Slot B to enable 1-click hot-swap & 429 auto-failover.': "ターミナルで「agy acp --login」を実行して 2 つ目の AGY アカウントにログインし、スロット B に保存してください。ワンクリックで切り替えられるようになり、エラー 429 が発生した場合は自動で切り替わります。",
+  "Desktop account": "デスクトップのアカウント",
+  "The desktop account is not authorized in either slot.": "デスクトップのアカウントはいずれのスロットでも認証されていません。",
+  "Antigravity Desktop is signed out.": "Antigravity Desktop にログインしていません。",
+  "Desktop sign-in status is unavailable.": "デスクトップのログイン状態を取得できません。",
+  "Switching AGY CLI to the desktop account…": "AGY CLI をデスクトップのアカウントに切り替えています…",
+  "Run agy acp --login to authorize the desktop account in AGY CLI.": "agy acp --login を実行して、デスクトップのアカウントを AGY CLI で認証してください。",
+  "The desktop account switch is deferred.": "デスクトップのアカウントへの切り替えは保留中です。",
+  "AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.": "デスクトップのログインが変わった場合や CLI が未ログインの場合、AGY CLI は保存済みのデスクトップアカウントを使用します。手動での切り替えと 429 発生後の待機は引き続き有効です。",
+  "To add an account, run agy acp --login, then save it in an empty slot.": "アカウントを追加するには、agy acp --login を実行してから、空いているスロットに保存してください。",
+  "Switch to slot {slot}": "スロット {slot} に切り替え",
+  "Save current account to slot {slot}": "現在のアカウントをスロット {slot} に保存",
   "Show in File Explorer": "エクスプローラーで表示",
   "Open with default app": "既定のアプリで開く",
   "View full image": "画像を拡大表示",
@@ -5143,8 +5152,17 @@ var KO = {
   "Active slot": "사용 중",
   "Save current": "현재 계정 저장",
   "429 cooldown": "429 오류로 대기 중",
-  "Dual-account zero-injury hot-swap & 429 auto-failover ready.": "작업을 중단하지 않고 두 계정을 전환할 수 있습니다. 429 오류가 발생하면 자동으로 전환됩니다.",
-  'Sign in to your second AGY account via "agy acp --login" and save it to Slot B to enable 1-click hot-swap & 429 auto-failover.': "터미널에서 ‘agy acp --login’을 실행해 두 번째 AGY 계정에 로그인한 뒤 슬롯 B에 저장하세요. 클릭 한 번으로 전환할 수 있고, 429 오류가 발생하면 자동으로 전환됩니다.",
+  "Desktop account": "데스크톱 계정",
+  "The desktop account is not authorized in either slot.": "데스크톱 계정은 어느 슬롯에도 인증되어 있지 않습니다.",
+  "Antigravity Desktop is signed out.": "Antigravity Desktop에 로그인되어 있지 않습니다.",
+  "Desktop sign-in status is unavailable.": "데스크톱 로그인 상태를 확인할 수 없습니다.",
+  "Switching AGY CLI to the desktop account…": "AGY CLI를 데스크톱 계정으로 전환하는 중…",
+  "Run agy acp --login to authorize the desktop account in AGY CLI.": "agy acp --login을 실행하여 AGY CLI에서 데스크톱 계정을 인증하세요.",
+  "The desktop account switch is deferred.": "데스크톱 계정으로의 전환이 보류 중입니다.",
+  "AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.": "데스크톱 로그인 계정이 바뀌거나 CLI에 로그인되어 있지 않으면 AGY CLI가 저장된 데스크톱 계정을 사용합니다. 수동 전환과 429 오류 후 대기 시간은 계속 적용됩니다.",
+  "To add an account, run agy acp --login, then save it in an empty slot.": "계정을 추가하려면 agy acp --login을 실행한 뒤 빈 슬롯에 저장하세요.",
+  "Switch to slot {slot}": "슬롯 {slot}(으)로 전환",
+  "Save current account to slot {slot}": "현재 계정을 슬롯 {slot}에 저장",
   "Show in File Explorer": "파일 탐색기에서 보기",
   "Open with default app": "기본 앱으로 열기",
   "View full image": "이미지 크게 보기",
@@ -8059,8 +8077,17 @@ var ES = {
   "Active slot": "Ranura activa",
   "Save current": "Guardar la cuenta actual",
   "429 cooldown": "En espera tras un error 429",
-  "Dual-account zero-injury hot-swap & 429 auto-failover ready.": "Puedes cambiar entre las dos cuentas sin interrumpir el trabajo. El cambio es automático si se produce un error 429.",
-  'Sign in to your second AGY account via "agy acp --login" and save it to Slot B to enable 1-click hot-swap & 429 auto-failover.': "Inicia sesión en tu segunda cuenta de AGY con «agy acp --login» y guárdala en la ranura B. Así podrás cambiar de cuenta con un clic y el cambio será automático si se produce un error 429.",
+  "Desktop account": "Cuenta de escritorio",
+  "The desktop account is not authorized in either slot.": "La cuenta de escritorio no está autorizada en ninguna ranura.",
+  "Antigravity Desktop is signed out.": "No hay una sesión abierta en Antigravity Desktop.",
+  "Desktop sign-in status is unavailable.": "El estado de inicio de sesión en el escritorio no está disponible.",
+  "Switching AGY CLI to the desktop account…": "Cambiando AGY CLI a la cuenta de escritorio…",
+  "Run agy acp --login to authorize the desktop account in AGY CLI.": "Ejecuta agy acp --login para autorizar la cuenta de escritorio en AGY CLI.",
+  "The desktop account switch is deferred.": "El cambio a la cuenta de escritorio está pendiente.",
+  "AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.": "AGY CLI usa la cuenta de escritorio guardada si cambia la sesión de escritorio o si la CLI no tiene una sesión abierta. Se mantienen los cambios manuales y los tiempos de espera tras un error 429.",
+  "To add an account, run agy acp --login, then save it in an empty slot.": "Para añadir una cuenta, ejecuta agy acp --login y guárdala en una ranura vacía.",
+  "Switch to slot {slot}": "Cambiar a la ranura {slot}",
+  "Save current account to slot {slot}": "Guardar la cuenta actual en la ranura {slot}",
   "Show in File Explorer": "Mostrar en el Explorador de archivos",
   "Open with default app": "Abrir con la aplicación predeterminada",
   "View full image": "Ver imagen en tamaño completo",
@@ -10931,8 +10958,17 @@ var FR = {
   "Active slot": "Emplacement actif",
   "Save current": "Enregistrer le compte actuel",
   "429 cooldown": "Attente après une erreur 429",
-  "Dual-account zero-injury hot-swap & 429 auto-failover ready.": "Vous pouvez basculer entre les deux comptes sans interrompre le travail. Le basculement est automatique en cas d’erreur 429.",
-  'Sign in to your second AGY account via "agy acp --login" and save it to Slot B to enable 1-click hot-swap & 429 auto-failover.': "Connectez-vous à votre deuxième compte AGY avec « agy acp --login », puis enregistrez-le dans l’emplacement B. Vous pourrez basculer d’un clic ou automatiquement en cas d’erreur 429.",
+  "Desktop account": "Compte de bureau",
+  "The desktop account is not authorized in either slot.": "Le compte de bureau n’est autorisé dans aucun des deux emplacements.",
+  "Antigravity Desktop is signed out.": "Aucune session n’est ouverte dans Antigravity Desktop.",
+  "Desktop sign-in status is unavailable.": "L’état de la connexion sur le bureau est indisponible.",
+  "Switching AGY CLI to the desktop account…": "Basculement d’AGY CLI vers le compte de bureau…",
+  "Run agy acp --login to authorize the desktop account in AGY CLI.": "Exécutez agy acp --login pour autoriser le compte de bureau dans AGY CLI.",
+  "The desktop account switch is deferred.": "Le basculement vers le compte de bureau est en attente.",
+  "AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.": "AGY CLI utilise le compte de bureau enregistré si la connexion de bureau change ou si la CLI est déconnectée. Les changements manuels et les délais après une erreur 429 restent en vigueur.",
+  "To add an account, run agy acp --login, then save it in an empty slot.": "Pour ajouter un compte, exécutez agy acp --login, puis enregistrez-le dans un emplacement vide.",
+  "Switch to slot {slot}": "Basculer vers l’emplacement {slot}",
+  "Save current account to slot {slot}": "Enregistrer le compte actuel dans l’emplacement {slot}",
   "Show in File Explorer": "Afficher dans l’Explorateur de fichiers",
   "Open with default app": "Ouvrir avec l’application par défaut",
   "View full image": "Afficher l’image en grand",
@@ -13846,8 +13882,17 @@ var DE = {
   "Active slot": "Aktiver Platz",
   "Save current": "Aktuelles Konto speichern",
   "429 cooldown": "Wartezeit nach Fehler 429",
-  "Dual-account zero-injury hot-swap & 429 auto-failover ready.": "Du kannst ohne Unterbrechung zwischen den beiden Konten wechseln. Bei Fehler 429 wird automatisch umgeschaltet.",
-  'Sign in to your second AGY account via "agy acp --login" and save it to Slot B to enable 1-click hot-swap & 429 auto-failover.': "Melde dich mit „agy acp --login“ bei deinem zweiten AGY-Konto an und speichere es auf Platz B. Dann kannst du per Klick wechseln. Bei Fehler 429 wird automatisch umgeschaltet.",
+  "Desktop account": "Desktop-Konto",
+  "The desktop account is not authorized in either slot.": "Das Desktop-Konto ist auf keinem der beiden Plätze autorisiert.",
+  "Antigravity Desktop is signed out.": "In Antigravity Desktop ist kein Konto angemeldet.",
+  "Desktop sign-in status is unavailable.": "Der Desktop-Anmeldestatus ist nicht verfügbar.",
+  "Switching AGY CLI to the desktop account…": "AGY CLI wechselt zum Desktop-Konto…",
+  "Run agy acp --login to authorize the desktop account in AGY CLI.": "Führe agy acp --login aus, um das Desktop-Konto für AGY CLI zu autorisieren.",
+  "The desktop account switch is deferred.": "Der Wechsel zum Desktop-Konto steht noch aus.",
+  "AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.": "AGY CLI übernimmt ein gespeichertes Desktop-Konto, wenn sich die Desktop-Anmeldung ändert oder die CLI abgemeldet ist. Manuelle Wechsel und Wartezeiten nach Fehler 429 gelten weiterhin.",
+  "To add an account, run agy acp --login, then save it in an empty slot.": "Führe agy acp --login aus und speichere das Konto auf einem freien Platz.",
+  "Switch to slot {slot}": "Zu Platz {slot} wechseln",
+  "Save current account to slot {slot}": "Aktuelles Konto auf Platz {slot} speichern",
   "Show in File Explorer": "Im Datei-Explorer anzeigen",
   "Open with default app": "Mit der Standard-App öffnen",
   "View full image": "Bild in voller Größe anzeigen",
@@ -15326,8 +15371,17 @@ var ZH = {
   "Active slot": "当前",
   "Save current": "存入当前",
   "429 cooldown": "429 冷却中",
-  "Dual-account zero-injury hot-swap & 429 auto-failover ready.": "双账号无伤热切与 429 自动无感容灾已就绪。",
-  'Sign in to your second AGY account via "agy acp --login" and save it to Slot B to enable 1-click hot-swap & 429 auto-failover.': "在终端执行 agy acp --login 登录第 2 个 AGY 账号后点击「存入当前」写入槽位 B，即可启用一键热切与 429 自动容灾。",
+  "Desktop account": "桌面账号",
+  "The desktop account is not authorized in either slot.": "桌面账号尚未授权到 A 或 B 槽位。",
+  "Antigravity Desktop is signed out.": "Antigravity 桌面端未登录。",
+  "Desktop sign-in status is unavailable.": "暂时无法读取桌面端的登录状态。",
+  "Switching AGY CLI to the desktop account…": "正在将 AGY CLI 切换到桌面账号…",
+  "Run agy acp --login to authorize the desktop account in AGY CLI.": "运行 agy acp --login，为桌面账号授权 AGY CLI。",
+  "The desktop account switch is deferred.": "桌面账号等待切换。",
+  "AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.": "桌面端更换登录账号或 CLI 未登录时，AGY CLI 会跟随已存入槽位的桌面账号。手动切换和 429 冷却仍有效。",
+  "To add an account, run agy acp --login, then save it in an empty slot.": "添加账号时，先运行 agy acp --login，再将当前账号存入空槽位。",
+  "Switch to slot {slot}": "切换到槽位 {slot}",
+  "Save current account to slot {slot}": "将当前账号存入槽位 {slot}",
   "Bring up related memory": "自动带上相关记忆",
   "Group memory size": "群记忆容量",
   "Bot memory size": "Bot 记忆容量",
@@ -20368,6 +20422,16 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-la-actions{gap:8px}
 .bt-la-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
 .bt-la-state[data-state=true] .bt-cli-dot{background:var(--bt-green)}
+.bt-la-agy-row{flex-wrap:wrap;row-gap:10px}
+.bt-la-agy-slots{flex:0 0 100%;display:grid;gap:6px;min-width:0;padding-top:10px;border-top:1px solid var(--bt-line);overflow-wrap:anywhere}
+.bt-la-agy-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:8px}
+.bt-la-agy-slot{display:grid;align-content:start;gap:6px;min-width:0;padding:8px 10px;border:1px solid var(--bt-line);border-radius:8px;background:var(--bt-hover);font-size:12px}
+.bt-la-agy-slot[data-active]{background:color-mix(in srgb,var(--bt-green) 9%,transparent);border-color:color-mix(in srgb,var(--bt-green) 40%,var(--bt-line))}
+.bt-la-agy-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;color:var(--bt-ink-2)}
+.bt-la-agy-meta strong,.bt-la-agy-email{color:var(--bt-ink)}
+.bt-la-agy-meta .bt-soft{max-width:100%;height:auto;min-height:28px;white-space:normal}
+.bt-la-agy-cooldown{color:var(--bt-warn)}
+.bt-la-agy-email{font-family:var(--bt-mono);user-select:text}
 .bt-set-form{display:flex;flex-direction:column;gap:12px;padding:14px 16px}
 .bt-set-form-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .bt-set-field{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2)}
@@ -44958,62 +45022,77 @@ function LocalAgentContextWindow({ agent, onAction }) {
     } }, t("Reset")) : null
   );
 }
+var AGY_DESKTOP_STATUS = /* @__PURE__ */ new Map([
+  ["unmatched", "The desktop account is not authorized in either slot."],
+  ["signed-out", "Antigravity Desktop is signed out."],
+  ["unavailable", "Desktop sign-in status is unavailable."],
+  ["switching", "Switching AGY CLI to the desktop account…"],
+  ["sign-in-required", "Run agy acp --login to authorize the desktop account in AGY CLI."],
+  ["deferred", "The desktop account switch is deferred."]
+]);
 function AgyAccountSlots({ agyAccounts, onAction }) {
-  const [busySlot, setBusySlot] = (0, import_react53.useState)(null);
-  if (!agyAccounts?.supported || !Array.isArray(agyAccounts.slots)) return null;
-  const savedCount = agyAccounts.slots.filter((item) => item.saved).length;
+  const [busy, setBusy] = (0, import_react53.useState)(false);
+  const openSlot = agyAccounts.slots.some((item) => !item.saved);
+  const desktopStatus = AGY_DESKTOP_STATUS.get(agyAccounts.desktopState);
   const act = (endpoint, slot) => {
-    if (busySlot !== null || typeof onAction !== "function") return;
-    setBusySlot(`${endpoint}:${slot}`);
-    Promise.resolve(onAction(endpoint, { slot })).finally(() => setBusySlot(null));
+    if (busy) return;
+    setBusy(true);
+    Promise.resolve(onAction(endpoint, { slot })).finally(() => setBusy(false));
   };
   return (0, import_react53.createElement)(
     "div",
-    {
-      className: "bt-la-agy-slots",
-      style: { display: "flex", flexDirection: "column", gap: "6px", marginTop: "8px", paddingTop: "8px", borderTop: "1px solid var(--bt-border, rgba(128,128,128,0.18))" }
-    },
+    { className: "bt-la-agy-slots" },
     (0, import_react53.createElement)(
       "div",
-      { style: { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" } },
-      agyAccounts.slots.map((item) => (0, import_react53.createElement)(
-        "div",
-        {
-          key: item.slot,
-          style: {
-            display: "inline-flex",
-            alignItems: "center",
-            gap: "6px",
-            padding: "3px 8px",
-            borderRadius: "6px",
-            background: item.active ? "rgba(46, 160, 67, 0.14)" : "rgba(128, 128, 128, 0.10)",
-            border: item.active ? "1px solid rgba(46, 160, 67, 0.4)" : "1px solid rgba(128, 128, 128, 0.18)",
-            fontSize: "12px"
-          }
-        },
-        (0, import_react53.createElement)("strong", null, `${t("Account slot")} ${item.slot}`),
-        item.saved ? (0, import_react53.createElement)("span", { style: { opacity: 0.9 } }, item.mask || `#${item.slot}`) : (0, import_react53.createElement)("span", { style: { opacity: 0.6 } }, t("Empty slot")),
-        item.active ? (0, import_react53.createElement)("span", { style: { color: "#2ea043", fontWeight: 600 } }, t("Active slot")) : null,
-        item.inCooldown ? (0, import_react53.createElement)("span", { style: { color: "#d29922" } }, t("429 cooldown")) : null,
-        item.saved && !item.active && typeof onAction === "function" ? (0, import_react53.createElement)("button", {
-          type: "button",
-          className: "bt-soft bt-soft-sm",
-          disabled: busySlot !== null,
-          onClick: () => act("local-agent-agy-switch-slot", item.slot)
-        }, t("Switch")) : null,
-        (!item.saved || !item.active && agyAccounts.activeSlot === null) && agyAccounts.signedIn === true && typeof onAction === "function" ? (0, import_react53.createElement)("button", {
-          type: "button",
-          className: "bt-soft bt-soft-sm",
-          disabled: busySlot !== null,
-          onClick: () => act("local-agent-agy-save-slot", item.slot)
-        }, t("Save current")) : null
-      ))
+      { className: "bt-la-agy-grid" },
+      agyAccounts.slots.map((item) => {
+        const canSwitch = typeof onAction === "function" && item.saved && !item.active;
+        const canSave = typeof onAction === "function" && agyAccounts.signedIn === true && (!item.saved || !item.active && agyAccounts.activeSlot === null);
+        return (0, import_react53.createElement)(
+          "div",
+          { key: item.slot, className: "bt-la-agy-slot", "data-active": item.active ? "" : void 0 },
+          (0, import_react53.createElement)(
+            "div",
+            { className: "bt-la-agy-meta" },
+            (0, import_react53.createElement)("strong", null, `${t("Account slot")} ${item.slot}`),
+            item.active ? (0, import_react53.createElement)("span", null, t("Active slot")) : null,
+            item.saved && item.slot === agyAccounts.desktopSlot ? (0, import_react53.createElement)("span", null, t("Desktop account")) : null,
+            item.inCooldown ? (0, import_react53.createElement)("span", { className: "bt-la-agy-cooldown" }, t("429 cooldown")) : null
+          ),
+          item.saved && item.email ? (0, import_react53.createElement)("span", { className: "bt-la-agy-email", dir: "ltr" }, item.email) : null,
+          !item.saved ? (0, import_react53.createElement)("span", { className: "bt-set-hint" }, t("Empty slot")) : null,
+          canSwitch || canSave ? (0, import_react53.createElement)(
+            "div",
+            { className: "bt-la-agy-meta" },
+            canSwitch ? (0, import_react53.createElement)("button", {
+              type: "button",
+              className: "bt-soft bt-soft-sm",
+              "aria-label": t("Switch to slot {slot}", { slot: item.slot }),
+              disabled: busy,
+              onClick: () => act("local-agent-agy-switch-slot", item.slot)
+            }, t("Switch")) : null,
+            canSave ? (0, import_react53.createElement)("button", {
+              type: "button",
+              className: "bt-soft bt-soft-sm",
+              "aria-label": t("Save current account to slot {slot}", { slot: item.slot }),
+              disabled: busy,
+              onClick: () => act("local-agent-agy-save-slot", item.slot)
+            }, t("Save current")) : null
+          ) : null
+        );
+      })
     ),
-    (0, import_react53.createElement)(
+    desktopStatus ? (0, import_react53.createElement)("span", { className: "bt-set-hint", role: "status" }, t(desktopStatus)) : null,
+    agyAccounts.desktopState ? (0, import_react53.createElement)(
       "span",
-      { className: "bt-set-hint", style: { fontSize: "11.5px" } },
-      savedCount >= 2 ? t("Dual-account zero-injury hot-swap & 429 auto-failover ready.") : t('Sign in to your second AGY account via "agy acp --login" and save it to Slot B to enable 1-click hot-swap & 429 auto-failover.')
-    )
+      { className: "bt-set-hint" },
+      t("AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.")
+    ) : null,
+    openSlot && agyAccounts.desktopState !== "sign-in-required" ? (0, import_react53.createElement)(
+      "span",
+      { className: "bt-set-hint" },
+      t("To add an account, run agy acp --login, then save it in an empty slot.")
+    ) : null
   );
 }
 function AgentSignInRow({ agent, onAction }) {
@@ -45038,9 +45117,10 @@ function AgentSignInRow({ agent, onAction }) {
     className: note.copied ? "bt-note bt-la-note" : "bt-note bt-la-note bt-danger",
     role: note.copied ? "status" : "alert"
   }, note.copied ? t("Sign-in command copied. Run it in a terminal: {command}", { command: note.command }) : t("Could not copy the sign-in command. Run this in a terminal: {command}", { command: note.command }));
+  const hasAgySlots = agent.agyAccounts?.supported && Array.isArray(agent.agyAccounts.slots);
   return (0, import_react53.createElement)(
     "div",
-    { className: "bt-set-row bt-la-row" },
+    { className: hasAgySlots ? "bt-set-row bt-la-row bt-la-agy-row" : "bt-set-row bt-la-row" },
     (0, import_react53.createElement)(AgentLogo, { route: agent.route, name: agent.name, size: 32, className: "bt-cli-logo bt-la-logo" }),
     (0, import_react53.createElement)(
       "div",
@@ -45053,8 +45133,7 @@ function AgentSignInRow({ agent, onAction }) {
       ),
       agent.path ? (0, import_react53.createElement)("span", { className: "bt-la-path" }, agent.path) : null,
       (0, import_react53.createElement)(LocalAgentContextWindow, { agent, onAction }),
-      message,
-      agent.agyAccounts?.supported ? (0, import_react53.createElement)(AgyAccountSlots, { agyAccounts: agent.agyAccounts, onAction }) : null
+      message
     ),
     status !== null || canSignIn ? (0, import_react53.createElement)(
       "div",
@@ -45066,14 +45145,15 @@ function AgentSignInRow({ agent, onAction }) {
         status
       ) : null,
       canSignIn ? (0, import_react53.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", title: t("Copies the sign-in command"), onClick: copy2 }, t("Sign in")) : null
-    ) : null
+    ) : null,
+    hasAgySlots ? (0, import_react53.createElement)(AgyAccountSlots, { agyAccounts: agent.agyAccounts, onAction }) : null
   );
 }
 function LocalAgentsPage({ run: run2, Row: Row4 }) {
   const [view, setView] = (0, import_react53.useState)(null);
   const [editing, setEditing] = (0, import_react53.useState)(null);
   const [armedRemove, setArmedRemove] = (0, import_react53.useState)(null);
-  const load = (endpoint, payload) => run2(call(endpoint, payload).then(setView));
+  const load = (endpoint, payload) => run2(call(endpoint, { ...payload, settings: true }).then(setView));
   const refresh = () => load("local-agent-refresh");
   (0, import_react53.useEffect)(() => {
     void load("local-agents");

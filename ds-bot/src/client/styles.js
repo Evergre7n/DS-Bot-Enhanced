@@ -899,6 +899,16 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-la-actions{gap:8px}
 .bt-la-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
 .bt-la-state[data-state=true] .bt-cli-dot{background:var(--bt-green)}
+.bt-la-agy-row{flex-wrap:wrap;row-gap:10px}
+.bt-la-agy-slots{flex:0 0 100%;display:grid;gap:6px;min-width:0;padding-top:10px;border-top:1px solid var(--bt-line);overflow-wrap:anywhere}
+.bt-la-agy-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:8px}
+.bt-la-agy-slot{display:grid;align-content:start;gap:6px;min-width:0;padding:8px 10px;border:1px solid var(--bt-line);border-radius:8px;background:var(--bt-hover);font-size:12px}
+.bt-la-agy-slot[data-active]{background:color-mix(in srgb,var(--bt-green) 9%,transparent);border-color:color-mix(in srgb,var(--bt-green) 40%,var(--bt-line))}
+.bt-la-agy-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;color:var(--bt-ink-2)}
+.bt-la-agy-meta strong,.bt-la-agy-email{color:var(--bt-ink)}
+.bt-la-agy-meta .bt-soft{max-width:100%;height:auto;min-height:28px;white-space:normal}
+.bt-la-agy-cooldown{color:var(--bt-warn)}
+.bt-la-agy-email{font-family:var(--bt-mono);user-select:text}
 .bt-set-form{display:flex;flex-direction:column;gap:12px;padding:14px 16px}
 .bt-set-form-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .bt-set-field{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2)}

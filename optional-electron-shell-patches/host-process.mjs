@@ -123,6 +123,9 @@ const progressReasons = new Set([
   'state-save', 'direct-request',
 ])
 
+// 容许两进程的时间戳相差一个 Windows 标称时钟周期（15.625 ms 向上取整）。
+const quietReadyClockToleranceMs = 16
+
 export function requestQuietExit(onState) {
   const child = quietHost
   if (!child?.connected) throw new Error('Host unavailable')
@@ -147,9 +150,9 @@ export function requestQuietExit(onState) {
     } else if (cancelAsked) {
       return
     } else if (m.state === 'ready') {
-      const age = Date.now() - m.at
+      const age = Number.isFinite(m.at) ? Date.now() - m.at : Infinity
       if (child === quietHost && child.connected && child.exitCode === null &&
-          Number.isFinite(m.at) && age >= 0 && age < 5000) {
+          age >= -quietReadyClockToleranceMs && age < 5000) {
         onState({ state: 'ready', remaining: 0, reason: 'persisted' })
       } else {
         blocked('stale-ready')

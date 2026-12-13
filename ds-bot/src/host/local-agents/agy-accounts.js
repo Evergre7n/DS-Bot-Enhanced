@@ -16,7 +16,8 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { rm, writeFile } from 'node:fs/promises'
+import { readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { replaceFile } from '../files.js'
@@ -42,18 +43,50 @@ export function maskAccountEmail(email, fallbackHash = '') {
   return `${maskedLocal}@${domain}`
 }
 
+function emailOf(blob) {
+  try {
+    const value = JSON.parse(blob.toString('utf8'))?.id_token_email
+    if (typeof value === 'string') return value.trim().toLowerCase()
+  } catch {
+    // 旧格式不含可显示的邮箱，仍以原有摘要识别。
+  }
+  return ''
+}
+
+const validEmail = email => typeof email === 'string' && email.length <= 254 && /^[^\s@<>]+@[^\s@<>]+$/.test(email)
+
+// 桌面退出后可能留下上次登录名。只认统一会话标记和已有槽位共同确认的身份。
+export function desktopAccountReader(profile = homedir(), roaming = process.env.APPDATA) {
+  if (!roaming || !isAbsolute(roaming)) return
+  const marker = join(profile, '.gemini', 'antigravity-unified-session')
+  const storage = join(roaming, 'Antigravity', 'app_storage.json')
+  let cached
+  return async () => {
+    let session
+    try { session = await stat(marker) } catch (error) {
+      cached = undefined
+      return { state: error.code === 'ENOENT' ? 'unavailable' : 'deferred' }
+    }
+    if (!session.isFile()) return { state: 'unavailable' }
+    const info = await stat(storage)
+    if (!info.isFile() || info.size > 4 * 1024 * 1024) return { state: 'unavailable' }
+    const key = [session.mtimeMs, info.mtimeMs, info.size].join('/')
+    if (key === cached?.key) return cached.value
+    const settings = JSON.parse(await readFile(storage, 'utf8'))
+    const username = settings['agy.onboarding.lastLoginUsername']
+    if (username === '' || username === null) return { state: 'signed-out' }
+    if (!validEmail(username?.trim?.())) return { state: 'unavailable' }
+    const accountId = sha16(`dsbot-agy-acct-v1:${username.trim().toLowerCase()}`)
+    const value = { accountId, generation: session.mtimeMs }
+    cached = { key, value }
+    return value
+  }
+}
+
 export function parseCredentialIdentity(blob) {
   if (!Buffer.isBuffer(blob) || blob.length === 0) return undefined
   const blobHash = sha16(blob)
-  let email = ''
-  try {
-    const parsed = JSON.parse(blob.toString('utf8'))
-    if (typeof parsed?.id_token_email === 'string') {
-      email = parsed.id_token_email.trim().toLowerCase()
-    }
-  } catch {
-    // Opaque binary credential payload; fall back to blob digest.
-  }
+  const email = emailOf(blob)
   const accountId = sha16(`dsbot-agy-acct-v1:${email || blobHash}`)
   const mask = maskAccountEmail(email, accountId)
   return { accountId, blobHash, mask, hasEmail: email !== '' }
@@ -302,6 +335,8 @@ export class AgyAccountManager {
   constructor({
     home,
     backend = createWin32CredBackend(),
+    desktopAccount,
+    canFollow = () => true,
     onAccountChanged,
     onError,
     quotaCooldownMs = DEFAULT_QUOTA_COOLDOWN_MS,
@@ -310,6 +345,8 @@ export class AgyAccountManager {
   } = {}) {
     this.vaultPath = typeof home === 'string' && home ? join(home, VAULT_FILE) : undefined
     this.backend = backend
+    this.desktopAccount = desktopAccount
+    this.canFollow = canFollow
     this.onAccountChanged = onAccountChanged
     this.onError = onError
     this.quotaCooldownMs = quotaCooldownMs
@@ -441,8 +478,11 @@ export class AgyAccountManager {
     let cred = null
     try {
       cred = await this.backend.readCred()
+      this.readFailed = false
     } catch {
-      cred = null
+      this.readFailed = true
+      this.desktopState = 'unavailable'
+      return this.statusView()
     }
     if (this.disposed) return this.statusView()
     const prevAccountId = this.activeAccountId
@@ -459,6 +499,7 @@ export class AgyAccountManager {
 
     const identity = parseCredentialIdentity(cred.blob)
     if (!identity) {
+      this.readFailed = true
       this.signedIn = null
       return this.statusView()
     }
@@ -508,8 +549,80 @@ export class AgyAccountManager {
     return this.statusView()
   }
 
+  async followDesktop() {
+    if (!this.desktopAccount || this.disposed || this.readFailed) return
+    const desktop = await this.desktopAccount().catch(() => ({ state: 'unavailable' }))
+    const id = desktop.accountId
+    const slot = this.slotOfAccount(id)
+    this.desktopSlot = slot
+    this.desktopState = desktop.state ?? (slot ? 'matched' : 'unmatched')
+    if (!slot || this.disposed) {
+      this.pendingLogin = null
+      return
+    }
+    const login = id + '/' + desktop.generation
+    if (id === this.activeAccountId) {
+      this.followedLogin = login
+      this.pendingLogin = null
+      this.failedLogin = null
+      return
+    }
+    // 同一次登录只跟随一次，手动选槽与自动切换均持续有效。
+    if (this.followedLogin === login && this.activeAccountId) return
+    if (this.failedLogin === login || (!this.activeAccountId && this.restoredLogin === login)) {
+      this.desktopState = 'sign-in-required'
+      return
+    }
+    if (this.pendingLogin !== login) {
+      this.pendingLogin = login
+      this.desktopState = 'switching'
+      return
+    }
+    if (!this.canFollow() || (this.cooldownUntil.get(id) ?? 0) > this.now()) {
+      this.desktopState = 'deferred'
+      return
+    }
+    try {
+      await this.switchToSlotInternal(slot, { reason: 'desktop-login' })
+      if (this.activeAccountId !== id) {
+        this.desktopState = 'deferred'
+        return
+      }
+      this.restoredLogin = login
+      this.followedLogin = login
+      this.pendingLogin = null
+      this.desktopState = 'matched'
+    } catch {
+      this.failedLogin = login
+      this.desktopState = 'sign-in-required'
+      this.onError?.('desktopLogin', new Error('Desktop account switch failed'))
+    }
+  }
+
   syncFromSystem(options) {
-    return this.serialized(() => this.syncFromSystemInternal(options))
+    return this.serialized(async () => {
+      await this.syncFromSystemInternal(options)
+      await this.followDesktop()
+      return this.statusView()
+    })
+  }
+
+  // 邮箱只加入本机设置页这一次响应，永远不回填到槽位或共享状态。
+  settingsView() {
+    return this.serialized(async () => {
+      const view = this.statusView()
+      for (const slot of view.slots) {
+        if (!slot.saved) continue
+        try {
+          const snapshot = await this.decryptSlotSnapshot(this.slots[slot.slot])
+          const email = emailOf(snapshot.blob)
+          if (validEmail(email)) slot.email = email
+        } catch {
+          this.onError?.('slotIdentity', new Error('Could not verify the saved account'))
+        }
+      }
+      return view
+    })
   }
 
   saveCurrentToSlot(slot) {
@@ -553,7 +666,18 @@ export class AgyAccountManager {
     if (!target) throw new Error(`Slot ${slot} has no saved Antigravity account yet`)
     const prevAccountId = this.activeAccountId
     const decrypted = await this.decryptSlotSnapshot(target)
+    if (reason === 'desktop-login') {
+      const current = await this.desktopAccount()
+      if (this.readFailed || this.disposed || !this.canFollow() || current.accountId !== target.accountId ||
+          this.pendingLogin !== current.accountId + '/' + current.generation) return this.statusView()
+    }
     await this.backend.writeCred(decrypted)
+    if (reason === 'desktop-login') {
+      const confirmed = await this.backend.readCred()
+      if (parseCredentialIdentity(confirmed?.blob)?.accountId !== target.accountId) {
+        throw new Error('Desktop sign-in was not confirmed')
+      }
+    }
     this.signedIn = true
     this.activeAccountId = decrypted.identity.accountId
     this.activeMask = decrypted.identity.mask
@@ -576,7 +700,12 @@ export class AgyAccountManager {
   }
 
   switchToSlot(slot, options) {
-    return this.serialized(() => this.switchToSlotInternal(slot, options))
+    return this.serialized(async () => {
+      const result = await this.switchToSlotInternal(slot, options)
+      if (this.pendingLogin) this.followedLogin = this.pendingLogin
+      this.pendingLogin = null
+      return result
+    })
   }
 
   failoverFromAccount(failedAccountId, reasonCode = 'LOCAL_AGENT_QUOTA') {
@@ -632,6 +761,7 @@ export class AgyAccountManager {
       activeAccountId: this.activeAccountId,
       activeMask: this.activeMask || null,
       activeSlot: this.activeSlot,
+      ...(this.desktopAccount ? { desktopState: this.desktopState, desktopSlot: this.desktopSlot } : {}),
       slots: SLOTS.map((slot) => {
         const entry = this.slots[slot]
         if (!entry) return { slot, saved: false }

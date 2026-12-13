@@ -348,7 +348,7 @@ export function install(rt) {
     if (body.defaultBotModel !== undefined) await rt.syncRoomSessions?.()
   }
 
-  const handle = async (endpoint, payload, signal) => {
+  const handle = async (endpoint, payload, signal, localSettings = false) => {
     try {
       if (endpoint !== 'state' || !payload?.since) {
         const now = Date.now()
@@ -1035,7 +1035,7 @@ export function install(rt) {
         case 'local-agent-agy-switch-slot':
         case 'local-agent-agy-clear-slot':
           await rt.load()
-          return ok(await rt.localAgentsEndpoint(endpoint, body))
+          return ok(await rt.localAgentsEndpoint(endpoint, body, localSettings))
         case 'bot-new-part': {
           await rt.load()
           const bot = rt.botOf(String(body.botId ?? ''))
@@ -1564,6 +1564,13 @@ export function install(rt) {
 
   Object.assign(rt, { sendUser, answerQuestion, answerView })
 
+  // 手机桥走独立的 handle 调用。账号标识只发给通过宿主认证的本机同源设置页。
+  function isLocalAccountSettings(request) {
+    const url = new URL(request.url)
+    return process.env.DS_BOT_APP === '1' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname) &&
+      request.headers.get('origin') === url.origin && request.headers.get('sec-fetch-site') === 'same-origin'
+  }
+
   // An exact Fetch route on the shared /api channel; the browser authenticates with its session cookie.
   ctx.effect(() => ctx.connection.fetch.register({
     path: ROUTE,
@@ -1572,7 +1579,8 @@ export function install(rt) {
     fetch: async (request) => {
       let body
       try { body = await request.json() } catch { body = {} }
-      const result = await handle(String(body?.endpoint ?? ''), body?.payload, request.signal)
+      const localSettings = body?.payload?.settings === true && isLocalAccountSettings(request)
+      const result = await handle(String(body?.endpoint ?? ''), body?.payload, request.signal, localSettings)
       return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } })
     },
   }), 'ds-bot: api route')

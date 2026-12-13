@@ -18,7 +18,7 @@ import { NATIVE_SIDE_RECOVERY } from '../native-aside.js'
 import { LocalAgentAdapter } from './adapter.js'
 import { AcpEngine, nativeHarnessRoot } from './acp.js'
 import { AntigravityEngine } from './antigravity.js'
-import { AgyAccountManager } from './agy-accounts.js'
+import { AgyAccountManager, desktopAccountReader } from './agy-accounts.js'
 import { CodexEngine } from './codex.js'
 import { ClaudeEngine } from './claude.js'
 import { ENGINES, customRoute, engineOf as engineOfRoute, isLocalAgentRoute, signInFor, validateCustom } from './engines.js'
@@ -219,19 +219,29 @@ export function install(rt) {
     }))
   }
   // A signed-out CLI or a slow one never holds back the list for long: each check is bounded.
-  async function freshList() {
+  async function freshList(showAccounts) {
     await Promise.all([
       probeVersions(),
       probeSignIns(),
       agyAccounts.syncFromSystem({ notify: true }).catch(() => undefined),
     ])
-    return { available: supported(), detected: detected(), custom: customView() }
+    const accounts = showAccounts ? await agyAccounts.settingsView() : undefined
+    return { available: supported(), detected: detected(accounts), custom: customView() }
   }
 
   let adapter
   let lastQueuePruneAt = 0
   const mcpSecret = loadOrCreateMcpSecret(hostHome)
   const agyAccounts = new AgyAccountManager({
+    desktopAccount: process.platform === 'win32' && process.env.DS_BOT_APP === '1' ? desktopAccountReader() : undefined,
+    canFollow: () => {
+      if (!adapter || disposed || globalThis[Symbol.for('ds-bot.quiet-exit.v1')]) return false
+      for (const worker of adapter.live.values()) {
+        if (!worker.dead && worker.spec?.nativeAntigravity && (worker.state !== 'idle' || worker.parked ||
+            worker.pending.size || worker.queue.length || worker.events.length)) return false
+      }
+      return true
+    },
     home: hostHome,
     onError: (op, error) => {
       rt.warn?.('ds-bot: agy account vault %s failed: %s', op, String(error?.message ?? error).slice(0, 200))
@@ -245,7 +255,7 @@ export function install(rt) {
       }
       await adapter?.onAgyAccountChanged?.(info?.accountId)
       void rt.catalog?.({ fresh: true }).catch(() => {})
-      rt.unblockBots?.({ localAgentRoute: 'local-antigravity', autoResume: info?.reason === 'manual-switch' || info?.reason === 'external-login' })
+      rt.unblockBots?.({ localAgentRoute: 'local-antigravity', autoResume: ['manual-switch', 'external-login', 'desktop-login'].includes(info?.reason) })
     },
   })
   agyAccounts.startWatching()
@@ -657,8 +667,8 @@ export function install(rt) {
     return readDesktopContextWindow({ route, spec, model: usedModel })?.contextWindow
   }
 
-  const detected = () => [...found.values()].filter(entry => registeredRoutes.has(entry.route)).map((entry) => {
-    const agyStatus = entry.route === 'local-antigravity' ? agyAccounts.statusView() : undefined
+  const detected = (settingsAccounts) => [...found.values()].filter(entry => registeredRoutes.has(entry.route)).map((entry) => {
+    const agyStatus = entry.route === 'local-antigravity' ? settingsAccounts ?? agyAccounts.statusView() : undefined
     const signedIn = agyStatus?.supported ? (agyStatus.signedIn ?? entry.signedIn ?? null) : (entry.signedIn ?? null)
     const customWin = rt.customContextWindowOf?.({ provider: entry.route })
     const reportedWin = adapter?.reportedWindowFor?.(entry.route) ?? desktopTierForRoute(entry.route, ENGINES[entry.route])
@@ -731,7 +741,7 @@ export function install(rt) {
     if (store().custom === previous) store().custom = next
   }
 
-  async function localAgentsEndpoint(endpoint, body) {
+  async function localAgentsEndpoint(endpoint, body, localSettings = false) {
     switch (endpoint) {
       case 'local-agent-minimax-readback': {
         if (engineOfRoute(body.route, customAgents())?.nativeMiniMax !== true) {
@@ -741,7 +751,7 @@ export function install(rt) {
       }
       case 'local-agents': {
         await scan()
-        return freshList()
+        return freshList(localSettings === true && body?.settings === true)
       }
       case 'local-agent-refresh': {
         clearDesktopContextWindowCache()
@@ -750,20 +760,20 @@ export function install(rt) {
         await agyAccounts.syncFromSystem({ notify: true }).catch(() => undefined)
         await scan()
         await rt.catalog?.({ fresh: true })
-        return freshList()
+        return freshList(localSettings === true && body?.settings === true)
       }
       case 'local-agent-agy-save-slot': {
         await agyAccounts.saveCurrentToSlot(String(body?.slot ?? '').toUpperCase())
-        return freshList()
+        return freshList(localSettings === true && body?.settings === true)
       }
       case 'local-agent-agy-switch-slot': {
         await agyAccounts.switchToSlot(String(body?.slot ?? '').toUpperCase(), { reason: 'manual-switch' })
         await rt.catalog?.({ fresh: true }).catch(() => {})
-        return freshList()
+        return freshList(localSettings === true && body?.settings === true)
       }
       case 'local-agent-agy-clear-slot': {
         await agyAccounts.clearSlot(String(body?.slot ?? '').toUpperCase())
-        return freshList()
+        return freshList(localSettings === true && body?.settings === true)
       }
       case 'local-agent-models': {
         const route = String(body.route ?? '')
@@ -804,7 +814,7 @@ export function install(rt) {
         }
         adapter.codexContexts?.clear?.()
         rt.dropCatalog?.()
-        return freshList()
+        return freshList(localSettings === true && body?.settings === true)
       })
       case 'local-agent-update': return writeRegistration(async () => {
         const registered = store().custom
