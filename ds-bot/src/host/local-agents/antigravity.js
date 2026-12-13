@@ -31,6 +31,9 @@ const MCP_SERVER = 'dsbot'
 const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|authentication/i
 const TIMEOUT_ERROR = /timed out|timeout/i
 const ANTIGRAVITY_NETWORK_RETRY_DELAYS_MS = [2_500, 6_000]
+// Antigravity 流式无进展超时（8 分钟纯空闲）与原生工具活跃但零状态更新的绝对静默上限（20 分钟）
+const AGY_STREAM_IDLE_STALL_MS = 480_000
+const AGY_ACTIVE_TOOL_STALL_MS = 1_200_000
 const ANTIGRAVITY_NON_RETRIABLE_RE = /(?:AUTH_ERROR|not signed in|not logged in|login required|unauthorized|authentication|RESOURCE_EXHAUSTED|\b429\b|\b401\b|\b403\b|quota|billing|rate\s+limit|permission\s+denied|invalid\s+argument|session\s+not\s+found)/i
 const ANTIGRAVITY_TRANSIENT_NETWORK_RE = /(?:network\s+issue\s+connecting\s+to\s+the\s+server|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|fetch\s+failed|socket\s+hang\s+up|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[234]\b|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
 const STALE_MCP_DIR_RE = /^dsbot_[0-9a-f]{8}$/i
@@ -460,18 +463,25 @@ export class AntigravityEngine {
     }
     if (method !== 'session/update') return
     const update = params?.update ?? {}
+    const watch = session.agyPromptWatch
     if (['agent_thought_chunk', 'plan', 'compaction_update'].includes(update.sessionUpdate)) session.nativeStatusOutput?.ordinary()
     switch (update.sessionUpdate) {
       case 'agent_message_chunk': {
         const text = textOf(update.content)
-        if (text) session.nativePromptProgress?.()
+        if (text) {
+          if (text.trim()) watch?.progress()
+          session.nativePromptProgress?.()
+        }
         if (session.nativeStatusOutput) session.nativeStatusOutput.write(text)
         else session.push({ type: 'text', text })
         break
       }
       case 'agent_thought_chunk': {
         const text = textOf(update.content)
-        if (text) session.nativePromptProgress?.()
+        if (text) {
+          if (text.trim()) watch?.progress()
+          session.nativePromptProgress?.()
+        }
         session.push({ type: 'thought', text })
         break
       }
@@ -482,6 +492,14 @@ export class AntigravityEngine {
         const known = id === undefined ? undefined : session.toolCalls.get(id)
         const call = mergeCall(known, update)
         if (id !== undefined) session.toolCalls.set(id, call)
+        if (watch && typeof id === 'string' && id) {
+          const prior = watch.toolStates.get(id)
+          const status = update.status ?? (update.sessionUpdate === 'tool_call' && prior === undefined ? 'pending' : undefined)
+          if (status && prior !== status && !['completed', 'failed', 'cancelled'].includes(prior)) {
+            watch.toolStates.set(id, status)
+            watch.progress()
+          }
+        }
         // A loaded session can stream historical calls. Only count calls opened by this prompt.
         const audit = session.activeToolAudit
         if (audit && typeof id === 'string' && (audit.nativeCalls.has(id) || (!known && update.sessionUpdate === 'tool_call'))) {
@@ -511,10 +529,13 @@ export class AntigravityEngine {
         }
         break
       }
-      case 'plan': session.push({ type: 'thought', text: planText(update.entries) }); break
+      case 'plan': watch?.change('plan', planText(update.entries)); session.push({ type: 'thought', text: planText(update.entries) }); break
       case 'usage_update': {
         if (update._meta?.['cognition.ai/subagent_context'] !== undefined) break
-        if (typeof update.used === 'number') session.push({ type: 'context', used: update.used, ...(typeof update.size === 'number' ? { size: update.size } : {}) })
+        if (typeof update.used === 'number') {
+          watch?.change('usage', String(update.used))
+          session.push({ type: 'context', used: update.used, ...(typeof update.size === 'number' ? { size: update.size } : {}) })
+        }
         break
       }
       case 'config_option_update': {
@@ -525,7 +546,7 @@ export class AntigravityEngine {
         }
         break
       }
-      case 'compaction_update': session.push({ type: 'compaction', status: compactionStatus(update.status) }); break
+      case 'compaction_update': watch?.change('compaction', String(update.status ?? '')); session.push({ type: 'compaction', status: compactionStatus(update.status) }); break
       default: break
     }
   }
@@ -545,7 +566,12 @@ export class AntigravityEngine {
       const action = describeCall(call)
       return new Promise((resolve) => {
         const id = `perm-${Math.random().toString(36).slice(2)}`
+        const watch = session.agyPromptWatch
+        watch?.approvals.add(id)
+        watch?.progress()
         const reply = (optionId) => {
+          watch?.approvals.delete(id)
+          watch?.progress()
           if (optionId === null) resolve({ outcome: { outcome: 'cancelled' } })
           else resolve({ outcome: { outcome: 'selected', optionId } })
         }
@@ -854,11 +880,11 @@ export class AntigravityEngine {
     throw hydrogenSelectionError()
   }
 
-  async prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress } = {}) {
+  async prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress, acpHostBusy } = {}) {
     if (this.engine.cwdPerProcess) {
       const worker = this.workerOf(session)
       if (worker !== undefined && worker !== this) {
-        return worker.prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress })
+        return worker.prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress, acpHostBusy })
       }
       if (session?.dshSessionId !== undefined && session?.openCwd !== undefined) {
         const reopened = await this.openInWorker(session.dshSessionId, {
@@ -879,12 +905,12 @@ export class AntigravityEngine {
         session._worker = reopened._worker
         session.dead = false
         reopened._worker.sessions.set(session.dshSessionId, session)
-        return reopened._worker.prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress })
+        return reopened._worker.prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress, acpHostBusy })
       }
     }
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) {
-      return worker.prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress })
+      return worker.prompt(session, blocks, { signal, effort, turnId, beforePrompt, onPromptWritten, onPromptReply, onPromptProgress, acpHostBusy })
     }
     if (session.promptPending) throw Object.assign(new Error('Antigravity still owns the previous native prompt; wait for its terminal result before another input.'), { code: 'LOCAL_AGENT_BUSY' })
     if (signal?.aborted) throw signal.reason ?? new Error('aborted')
@@ -972,9 +998,76 @@ export class AntigravityEngine {
     session.promptPending = true
     const cancel = () => this.cancel(session)
     signal?.addEventListener('abort', cancel, { once: true })
-    const sendNativePrompt = () => peer.request('session/prompt', { sessionId: session.acpSessionId, prompt }, {
-      timeout: 0, onWritten: onPromptWritten, onReply: onPromptReply,
-    })
+    const sendNativePrompt = async () => {
+      const timeoutMs = Number.isFinite(this.agyStreamStallTimeoutMs) ? this.agyStreamStallTimeoutMs : AGY_STREAM_IDLE_STALL_MS
+      const activeToolTimeoutMs = Number.isFinite(this.agyActiveToolStallTimeoutMs)
+        ? this.agyActiveToolStallTimeoutMs
+        : (timeoutMs > 0 ? Math.max(timeoutMs * 5, AGY_ACTIVE_TOOL_STALL_MS) : 0)
+      if (timeoutMs <= 0) {
+        return peer.request('session/prompt', { sessionId: session.acpSessionId, prompt }, {
+          timeout: 0, onWritten: onPromptWritten, onReply: onPromptReply,
+        })
+      }
+      const controller = new AbortController()
+      const attemptSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+      const startedAt = performance.now()
+      let lastProgress = startedAt
+      let lastRealActivity = startedAt
+      const markers = new Map()
+      const watch = {
+        approvals: new Set(),
+        toolStates: new Map(),
+        progress() {
+          const now = performance.now()
+          lastProgress = now
+          lastRealActivity = now
+        },
+        change(kind, value) {
+          if (value === undefined || markers.get(kind) === value) return
+          markers.set(kind, value)
+          this.progress()
+        },
+      }
+      session.agyPromptWatch = watch
+      const tickCandidates = [timeoutMs, ...(activeToolTimeoutMs > 0 ? [activeToolTimeoutMs] : [])]
+      const tickMs = Math.min(30_000, Math.max(250, Math.floor(Math.min(...tickCandidates) / 4)))
+      const timer = setInterval(() => {
+        if (attemptSignal.aborted) return
+        const now = performance.now()
+        if (watch.approvals.size > 0 || acpHostBusy?.()) {
+          watch.progress()
+          return
+        }
+        const hasActiveTool = [...watch.toolStates.values()].some(status => status === 'pending' || status === 'in_progress')
+        if (hasActiveTool) {
+          lastProgress = now
+          if (activeToolTimeoutMs <= 0 || now - lastRealActivity < activeToolTimeoutMs) return
+          const error = Object.assign(
+            new Error('Antigravity native tool stayed active with no progress past the absolute idle limit. Inspect the original turn before submitting it again.'),
+            { code: 'ACP_PROGRESS_TIMEOUT' },
+          )
+          try { this.cancel(session) } catch {}
+          controller.abort(error)
+          return
+        }
+        if (now - lastProgress < timeoutMs) return
+        const error = Object.assign(
+          new Error('No Antigravity progress was observed within the idle deadline. Inspect the original turn before submitting it again.'),
+          { code: 'ACP_PROGRESS_TIMEOUT' },
+        )
+        try { this.cancel(session) } catch {}
+        controller.abort(error)
+      }, tickMs)
+      timer.unref?.()
+      try {
+        return await peer.request('session/prompt', { sessionId: session.acpSessionId, prompt }, {
+          signal: attemptSignal, timeout: 0, onWritten: onPromptWritten, onReply: onPromptReply,
+        })
+      } finally {
+        clearInterval(timer)
+        if (session.agyPromptWatch === watch) session.agyPromptWatch = undefined
+      }
+    }
     const runNativePrompt = async () => {
       let sessionReloaded = false
       let networkAttempt = 0
@@ -985,7 +1078,7 @@ export class AntigravityEngine {
         try {
           return await sendNativePrompt()
         } catch (error) {
-          if (contentReviewCode(error)) throw error
+          if (contentReviewCode(error) || error?.code === 'ACP_PROGRESS_TIMEOUT') throw error
           const noActivityYet = !visibleText && audit.hostCalls === 0 && audit.calls.size === 0 && audit.nativeCalls.size === 0 && !signal?.aborted
           if (noActivityYet && !sessionReloaded && error?.code === -32602 && /session not found/i.test(String(error?.message ?? error))) {
             sessionReloaded = true

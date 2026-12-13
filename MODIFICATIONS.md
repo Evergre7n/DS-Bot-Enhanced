@@ -2,6 +2,13 @@
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## Unreleased · v18.45 stall watchdog, post-cancel busy retry & shutdown debloat
+
+- **Bounded native-tool stall recovery across ACP & Antigravity** (`src/host/local-agents/acp.js`, `antigravity.js`, `adapter.js`): separate real protocol/host activity from stuck `pending`/`in_progress` tool states (`ACP_ACTIVE_TOOL_STALL_MS = 20m` for ACP routes; `AGY_STREAM_IDLE_STALL_MS = 8m` / `AGY_ACTIVE_TOOL_STALL_MS = 20m` for Antigravity) so missed terminal tool updates can no longer hang a seat indefinitely; on `ACP_PROGRESS_TIMEOUT`, settle pending calls and recycle the stalled worker while preserving the persisted `cliSessionId`.
+- **Post-cancel MiniMax `ACP_SESSION_BUSY` race recovery** (`src/host/local-agents/acp.js`, `adapter.js`): track recent `session/cancel` timestamps and host-side MCP dispatches (`hostToolCalls`) so explicit active-turn refusals immediately after a user steer/cancel still execute backoff retries (`1.5s -> 3.5s -> 7s -> 14s`) instead of failing immediately on stale tail notifications from the cancelled turn.
+- **Shutdown & patrol debloat** (`src/host/local-agents/adapter.js`, `resume.js`, `channel.js`): remove read-only model probes, parked seats, and persisted `startUncertain`/`nativeOutbox` history markers from `quietNativeBusy`; log blocking seat names during `quiet-exit` waits; allow zero-progress `resumeLost`/AGY failover before patrol error wrapping and preserve underlying error codes/details in `NATIVE_DISPATCH_UNCONFIRMED`; accept loopback desktop settings requests without requiring a `sec-fetch-site` header.
+- [Stall, busy-retry and debloat regression tests](ds-bot/test/v18-45-stall-and-debloat.test.js)
+
 ## Unreleased · Desktop shutdown
 
 - Keep intake paused through long turns and temporary save failures. Check every in-progress delivery, session flush, queue write and state save before exiting.

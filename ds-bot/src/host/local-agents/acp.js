@@ -42,8 +42,11 @@ const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|auth
 const TIMEOUT_ERROR = /timed out|timeout/i
 const CANCEL_ACK_TIMEOUT_MS = 3_000
 const ACP_STREAM_IDLE_STALL_MS = 360_000
+// 原生工具处于 pending/in_progress 但长时间既无流事件也无工具状态更新时的绝对静默上限（防止漏发终态导致永久僵死）
+const ACP_ACTIVE_TOOL_STALL_MS = 1_200_000
 const MINIMAX_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
-const MINIMAX_BUSY_RETRY_DELAYS_MS = [3_000, 7_000, 14_000]
+const MINIMAX_BUSY_RETRY_DELAYS_MS = [1_500, 3_500, 7_000, 14_000]
+const EXPLICIT_ACTIVE_TURN_REFUSAL_RE = /(?:Session\s+already\s+has\s+an\s+active\s+Turn|A\s+prompt\s+is\s+already\s+active\s+for\s+this\s+session|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it)/i
 const ZCODE_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
 const MINIMAX_NON_RETRIABLE_RE = /(?:2056|\(1004\)|\(1008\)|\(1026\)|\(1027\)|用量上限|quota|insufficient\s+balance|content\s+review\s+blocked|invalid_request_error|authentication_error|permission_error|invalid\s+access\s+token|unauthorized|forbidden|\b401\b|\b403\b|invalid\s+api\s+key|billing|rate\s+limit\s+exceeded)/i
 const MINIMAX_TRANSIENT_RE = /(?:MiniMax\s+Code\s+Runtime\s+failed:\s*(?:terminated|fetch\s+failed|network\s+error|socket\s+hang\s+up|Internal\s+server\s+error\b[\s\S]*?\(50[0234]\))|"type"\s*:\s*"(?:api_error|overloaded_error)"|unknown\s+error,\s*\d+\s*\(1000\)|\((?:1000|1001|50[0234])\)|overloaded_error|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|socket\s+hang\s+up|\bterminated\b)/i
@@ -1759,6 +1762,9 @@ export class AcpEngine {
 
   async requestPrompt(peer, session, prompt, { signal, isHostBusy, onReply } = {}) {
     const timeoutMs = Number.isFinite(this.acpStreamStallTimeoutMs) ? this.acpStreamStallTimeoutMs : ACP_STREAM_IDLE_STALL_MS
+    const activeToolTimeoutMs = Number.isFinite(this.acpActiveToolStallTimeoutMs)
+      ? this.acpActiveToolStallTimeoutMs
+      : (timeoutMs > 0 ? Math.max(timeoutMs * 5, ACP_ACTIVE_TOOL_STALL_MS) : 0)
     const params = { sessionId: session.acpSessionId }
     if (timeoutMs <= 0) return peer.request('session/prompt', { ...params, prompt }, { signal, timeout: 0, onReply })
     if (session.acpPromptWatch) {
@@ -1766,13 +1772,19 @@ export class AcpEngine {
     }
     const controller = new AbortController()
     const attemptSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
-    let lastProgress = performance.now()
+    const startedAt = performance.now()
+    let lastProgress = startedAt
+    let lastRealActivity = startedAt
     const markers = new Map()
     const watch = {
       peer,
       approvals: new Set(),
       toolStates: new Map(),
-      progress() { lastProgress = performance.now() },
+      progress() {
+        const now = performance.now()
+        lastProgress = now
+        lastRealActivity = now
+      },
       change(kind, value) {
         if (value === undefined || markers.get(kind) === value) return
         markers.set(kind, value)
@@ -1780,14 +1792,28 @@ export class AcpEngine {
       },
     }
     session.acpPromptWatch = watch
+    const tickCandidates = [timeoutMs, ...(activeToolTimeoutMs > 0 ? [activeToolTimeoutMs] : [])]
+    const tickMs = Math.min(30_000, Math.max(250, Math.floor(Math.min(...tickCandidates) / 4)))
     const timer = setInterval(() => {
       if (attemptSignal.aborted) return
-      const hasActiveTool = [...watch.toolStates.values()].some(status => status === 'pending' || status === 'in_progress')
-      if (hasActiveTool || watch.approvals.size > 0 || isHostBusy?.()) {
+      const now = performance.now()
+      if (watch.approvals.size > 0 || isHostBusy?.()) {
         watch.progress()
         return
       }
-      if (performance.now() - lastProgress < timeoutMs) return
+      const hasActiveTool = [...watch.toolStates.values()].some(status => status === 'pending' || status === 'in_progress')
+      if (hasActiveTool) {
+        lastProgress = now
+        if (activeToolTimeoutMs <= 0 || now - lastRealActivity < activeToolTimeoutMs) return
+        const error = Object.assign(
+          new Error('Native ACP tool stayed active with no progress past the absolute idle limit. Inspect the original turn before submitting it again.'),
+          { code: 'ACP_PROGRESS_TIMEOUT' },
+        )
+        try { peer.notify('session/cancel', params) } catch {}
+        controller.abort(error)
+        return
+      }
+      if (now - lastProgress < timeoutMs) return
       // 只确认宿主等待超时，原生终态未知，所以不触发输入重放。
       const error = Object.assign(
         new Error('No native ACP progress was observed within the idle deadline. Inspect the original turn before submitting it again.'),
@@ -1795,7 +1821,7 @@ export class AcpEngine {
       )
       try { peer.notify('session/cancel', params) } catch {}
       controller.abort(error)
-    }, Math.min(30_000, Math.max(250, Math.floor(timeoutMs / 4))))
+    }, tickMs)
     timer.unref?.()
     try {
       return await peer.request('session/prompt', { ...params, prompt }, { signal: attemptSignal, timeout: 0, onReply })
@@ -2128,7 +2154,7 @@ export class AcpEngine {
     const requestSignal = turn ? turn.controller.signal : signal
     const isMiniMax = this.engine.nativeMiniMax === true
     const isZcode = this.engine.nativeZcode === true
-    const acpProgress = session.acpAttemptProgress = { textChars: 0, toolEvents: 0, acceptanceUncertain: false }
+    const acpProgress = session.acpAttemptProgress = { textChars: 0, toolEvents: 0, hostToolCalls: 0, acceptanceUncertain: false }
     const runPrompt = async () => {
       let currentPayload = promptPayload
       for (let attempt = 0; ; attempt += 1) {
@@ -2150,9 +2176,15 @@ export class AcpEngine {
           const busy = isMiniMaxTransientBusyError(error)
           const detail = extractAcpErrorDetail(error)
           if (!busy && (error?.code === 'ACP_SESSION_BUSY' || MINIMAX_BUSY_RE.test(detail))) throw error
+          // 上一轮刚被 steer/cancel 中断后的短暂窗口内，服务端明确同步拒绝新 prompt（active Turn 尚未退场），
+          // 期间到达的 session/update 通知属于旧 Turn 残影，只要宿主侧未为本轮派发工具，就应允许退避重试。
+          const recentCancelRefusal = busy && rejectedByNative
+            && EXPLICIT_ACTIVE_TURN_REFUSAL_RE.test(detail)
+            && Number.isFinite(session.lastCancelAt) && performance.now() - session.lastCancelAt <= 30_000
+            && acpProgress.hostToolCalls === 0 && !acpHostBusy?.()
           if (busy) {
             // 同一 RPC 明确拒绝接纳且未观察到本轮行为时，历史工具状态不阻挡退避。
-            if (!rejectedByNative || hadProgress || acpProgress.acceptanceUncertain || acpHostBusy?.()) throw error
+            if (!recentCancelRefusal && (!rejectedByNative || hadProgress || acpProgress.acceptanceUncertain || acpHostBusy?.())) throw error
             retryDelays = Array.isArray(this.miniMaxBusyRetryDelaysMs)
               ? this.miniMaxBusyRetryDelaysMs
               : (Array.isArray(this.acpRetryDelaysMs) ? this.acpRetryDelaysMs : MINIMAX_BUSY_RETRY_DELAYS_MS)
@@ -2185,12 +2217,17 @@ export class AcpEngine {
           await waitRetryDelay(retryDelays[attempt], requestSignal ?? signal)
           if (signal?.aborted || requestSignal?.aborted || turn?.cancelled || session.dead
               || this.peer !== peer || (this.child && this.child.exitCode !== null)
-              || (busy && (session.acpSessionId !== nativeSessionId || acpProgress.acceptanceUncertain
-                || acpProgress.toolEvents > 0 || acpHostBusy?.() || miniMaxPrompt?.pending
+              || (busy && (session.acpSessionId !== nativeSessionId
+                || (!recentCancelRefusal && (acpProgress.acceptanceUncertain || acpProgress.toolEvents > 0))
+                || acpProgress.hostToolCalls > 0 || acpHostBusy?.() || miniMaxPrompt?.pending
                 || miniMaxPrompt?.answer || miniMaxPrompt?.failure))) {
             throw error
           }
-          if (hadProgress) {
+          if (recentCancelRefusal) {
+            acpProgress.textChars = 0
+            acpProgress.toolEvents = 0
+            acpProgress.acceptanceUncertain = false
+          } else if (hadProgress) {
             currentPayload = [{ type: 'text', text: MINIMAX_TRANSPORT_RECOVERY_PROMPT }]
           }
         }
@@ -2267,6 +2304,7 @@ export class AcpEngine {
         session.push(failure
           ? { type: 'error', error: failure }
           : { type: 'done', reason: result?.stopReason ?? 'end_turn', ...(usageOf(result?.usage) ? { usage: usageOf(result.usage) } : {}) })
+        if (!failure && !cancelled) session.lastCancelAt = undefined
       },
       (error) => {
         if (turn?.cancelled) return
@@ -2326,6 +2364,7 @@ export class AcpEngine {
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) { worker.cancel(session); return }
     if (session.promptTurn !== undefined) session.promptTurn.cancelled = true
+    session.lastCancelAt = performance.now()
     this.peer?.notify('session/cancel', { sessionId: session.acpSessionId })
   }
 

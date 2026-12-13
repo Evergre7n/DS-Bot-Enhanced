@@ -1564,11 +1564,12 @@ export function install(rt) {
 
   Object.assign(rt, { sendUser, answerQuestion, answerView })
 
-  // 手机桥走独立的 handle 调用。账号标识只发给通过宿主认证的本机同源设置页。
+  // 手机桥走独立的 handle 调用。账号标识只发给通过宿主认证的本机 loopback 设置页（不卡死非必须的 sec-fetch-site 头）。
   function isLocalAccountSettings(request) {
     const url = new URL(request.url)
-    return process.env.DS_BOT_APP === '1' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname) &&
-      request.headers.get('origin') === url.origin && request.headers.get('sec-fetch-site') === 'same-origin'
+    if (process.env.DS_BOT_APP !== '1' || !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) return false
+    const origin = request.headers.get('origin')
+    return origin === null || origin === url.origin
   }
 
   // An exact Fetch route on the shared /api channel; the browser authenticates with its session cookie.

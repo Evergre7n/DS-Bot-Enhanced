@@ -151,17 +151,16 @@ export class LocalAgentAdapter extends LlmAdapter {
       ? deps.mcpSecret
       : randomBytes(32).toString('hex')
     this.disposed = false
-    // 手动维护时要求所有原生席位及工具回执都处于静止状态，包括仍在启动和等待审批的实例。
+    // 手动维护退出时仅检查内存中真正活跃的原生回合、工具调用、侧栏维护与待审批状态；
+    // 不再用只读模型探测(probes)、已让出的背景态(parked)或持久化历史字段(startUncertain/nativeOutbox)永久卡死整机退出。
     if (deps.rt && Object.isExtensible(deps.rt)) deps.rt.quietNativeBusy = () => {
-      if (this.disposed || this.probes.size || this.quietSideStarts || this.sideRequests.size || this.approvalParking.size) return true
-      for (const [key, live] of this.live) {
+      if (this.disposed || this.quietSideStarts || this.sideRequests.size || this.approvalParking.size) return true
+      for (const live of this.live.values()) {
         if (live.dead) continue
-        const saved = this.deps.record(key)
         if (live.state !== 'idle' || live.pending?.size || live.queue?.length || live.events?.length ||
-            live.mcp?.calls?.size || live.manualCompactionAbort || live.parked ||
+            live.mcp?.calls?.size || live.manualCompactionAbort ||
             live.engineSession?.running || live.engineSession?.promptPending || live.engineSession?.starting ||
-            live.engineSession?.turnStatus === 'inProgress' || saved?.startUncertain ||
-            Object.keys(saved?.nativeOutbox ?? {}).length) return true
+            live.engineSession?.turnStatus === 'inProgress') return true
       }
       return false
     }
@@ -1430,7 +1429,10 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.engineSession?.nativePromptProgress?.()
         }
         const acpProgress = live.engineSession?.acpAttemptProgress
-        if (acpProgress) acpProgress.acceptanceUncertain = true
+        if (acpProgress) {
+          acpProgress.acceptanceUncertain = true
+          acpProgress.hostToolCalls = (acpProgress.hostToolCalls ?? 0) + 1
+        }
         live.pending.set(dshCallId, { name, mcpCallId: callId, resolve, turnId, argumentsHash: recoveryArgumentHash(args) })
         live.push({ type: 'call', name, args, dshCallId, turnId })
       })
@@ -2329,17 +2331,21 @@ export class LocalAgentAdapter extends LlmAdapter {
       yield* this.drain(live, options)
     } catch (error) {
       this.rollbackUnread(live, sessionId)
-      if (patrol?.commit && hasBusinessInput) {
-        throw new LlmError('Patrol did not confirm completion after dispatch. No automatic resend.', 'NATIVE_DISPATCH_UNCONFIRMED')
-      }
-      if (live.resumeLost === true && options[RESUME_RETRIED] !== true) {
+      const zeroProgressBeforeFailure = live.nativeProgress !== true && live.pending.size === 0
+      if ((!patrol?.commit || zeroProgressBeforeFailure) && live.resumeLost === true && options[RESUME_RETRIED] !== true) {
         live.resumeLost = false
         yield* this.stream({ ...options, [RESUME_RETRIED]: true })
         return
       }
-      if (await this.tryAgyFailover(live, options, error)) {
+      if ((!patrol?.commit || zeroProgressBeforeFailure) && await this.tryAgyFailover(live, options, error)) {
         yield* this.stream({ ...options, [AGY_FAILOVER_RETRIED]: true })
         return
+      }
+      if (patrol?.commit && hasBusinessInput) {
+        const causeCode = error?.code ? String(error.code) : 'ERROR'
+        const causeMsg = String(error?.message ?? error ?? '').trim().slice(0, 220)
+        const detail = causeMsg ? ` (${causeCode}: ${causeMsg})` : ` (${causeCode})`
+        throw new LlmError(`Patrol did not confirm completion after dispatch${detail}. No automatic resend.`, 'NATIVE_DISPATCH_UNCONFIRMED', { cause: error })
       }
       throw error
     }
@@ -2463,7 +2469,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           ...observe,
           ...(miniMaxQuestion ? { miniMaxQuestion } : {}),
           ...(turnId === undefined ? {} : { turnId }),
-          ...(live.spec.kind === 'acp' ? {
+          ...(live.spec.kind === 'acp' || live.spec.nativeAntigravity === true ? {
             acpHostBusy: () => live.pending.size > 0,
           } : {}),
           ...(live.route === 'local-opencode' ? {
@@ -4056,6 +4062,14 @@ export class LocalAgentAdapter extends LlmAdapter {
               await this.deps.flushRecords?.()
             }
             await this.retainManagedDshFailure(live, options, event, failure)
+            // 无进展超时后清理悬挂调用并回收已僵死的原生子进程连接（保留磁盘 cliSessionId 供下一轮重建干净连接接续，防止底层会话锁死污染后续回合）
+            if (failure.code === 'ACP_PROGRESS_TIMEOUT' && !live.dead) {
+              for (const pending of live.pending.values()) {
+                pending.resolve?.({ text: 'The native session timed out with no progress.', isError: true })
+              }
+              live.pending.clear()
+              await this.closeLive(live, { idle: true }).catch(() => {})
+            }
             throw failure
           }
           default: break

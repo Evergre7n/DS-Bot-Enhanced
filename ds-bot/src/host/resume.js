@@ -397,9 +397,16 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
     try { channel.send({ type: 'ds-bot:quiet-state', id, state, at: Date.now(), ...progress }, () => {}) } catch { /* 断线由宿主退出流程接管 */ }
   }
   const current = a => a === attempt && globalThis[key] === a
-  const progress = (a, state, reason, remaining) => {
+  const progress = (a, state, reason, remaining, blockers) => {
     if (a.status?.state === state && a.status.reason === reason && a.status.remaining === remaining) return
     a.status = { state, reason, remaining }
+    if ((state === 'waiting' || state === 'blocked') && Array.isArray(blockers) && blockers.length > 0 && typeof rt.botOf === 'function') {
+      const names = blockers.slice(0, 6).map(id => {
+        const botId = rt.selfOf?.(id)
+        return rt.botOf?.(botId)?.name || id
+      })
+      console.info(`ds-bot: quiet-exit ${state} (${reason}, remaining=${remaining}): ${names.join(', ')}${blockers.length > 6 ? '…' : ''}`)
+    }
     notify(a.id, state, { remaining, reason })
   }
   const release = (a, reason, reopen = true) => {
@@ -439,7 +446,7 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
     const s = snapshot()
     const active = Object.entries(s.turns)
     const remaining = new Set([...active.map(([id]) => id), ...s.sending, ...a.failedSessions])
-    const status = (state, reason) => ({ state, reason, remaining: remaining.size })
+    const status = (state, reason) => ({ state, reason, remaining: remaining.size, blockers: [...remaining] })
     if (!s.ready) return status('waiting', 'startup')
     const agents = ctx.get('agents').list()
     let unavailable = false, continuation = false, direct = false
@@ -482,7 +489,7 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
     try {
       const before = inspect(a)
       if (!before.agents) {
-        progress(a, before.state, before.reason, before.remaining)
+        progress(a, before.state, before.reason, before.remaining, before.blockers)
         a.stable = undefined
         a.saveFailed = false
         return
@@ -517,7 +524,7 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
         a.stable = undefined
       }
       if (after.agents) progress(a, 'saving', 'persistence', 0)
-      else progress(a, after.state, after.reason, after.remaining)
+      else progress(a, after.state, after.reason, after.remaining, after.blockers)
     } catch {
       if (!current(a) || !channel.connected) return
       a.stable = undefined
