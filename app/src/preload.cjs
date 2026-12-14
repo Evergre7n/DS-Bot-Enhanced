@@ -739,8 +739,49 @@ function captionColors(mica) {
     queued = true
     requestAnimationFrame(() => { queued = false; send() })
   }
-  const observer = new MutationObserver(queue)
-  observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme', 'style'], childList: true, subtree: true })
+  let lastBodyBg = document.body?.style?.backgroundColor ?? ''
+  const isRelevantMutation = (records) => {
+    if (!Array.isArray(records) || records.length === 0) return true
+    for (const rec of records) {
+      if (rec.type === 'attributes') {
+        if (rec.target === document.body && rec.attributeName === 'style') {
+          const nextBg = document.body.style.backgroundColor ?? ''
+          if (nextBg === lastBodyBg) continue
+          lastBodyBg = nextBg
+        }
+        return true
+      }
+      if (rec.type === 'childList') {
+        if (rec.target === document.body) {
+          const changed = [...rec.addedNodes, ...rec.removedNodes]
+          const hitsOverlay = changed.some(node => node instanceof Element
+            && !node.classList.contains('bt-leftcol')
+            && !node.classList.contains('bt-reading')
+            && !node.classList.contains('bt-toast')
+            && !node.classList.contains('bt-tooltip'))
+          if (!hitsOverlay) continue
+        }
+        if (rec.target === document.head) {
+          const changed = [...rec.addedNodes, ...rec.removedNodes]
+          const hitsThemeStyle = changed.some(node => !(node instanceof HTMLStyleElement && node.dataset?.dshBot === 'chat-room'))
+          if (!hitsThemeStyle) continue
+        }
+        return true
+      }
+      if (rec.type === 'characterData') {
+        const parent = rec.target?.parentElement
+        if (parent instanceof HTMLStyleElement && parent.dataset?.dshBot === 'chat-room') continue
+        return true
+      }
+    }
+    return false
+  }
+  const observer = new MutationObserver((records) => {
+    if (isRelevantMutation(records)) queue()
+  })
+  // Observe direct children of body only (portal dialogs/masks mount directly under body);
+  // subtree:true caused per-token elementsFromPoint + Canvas getImageData layout thrashing!
+  observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme', 'style'], childList: true, subtree: false })
   observer.observe(document.head, { childList: true, subtree: true, characterData: true })
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-ds-theme-source', 'style'] })
   // A stylesheet link is added before it loads; its rules apply without another mutation.

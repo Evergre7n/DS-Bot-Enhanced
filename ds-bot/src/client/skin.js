@@ -106,6 +106,22 @@ export const contrastRatio = (foreground, background) => {
  * @param {{ minAlpha?: number }} [options] - the alpha floor.
  * @returns {Record<string, string>} the variables to set (possibly none).
  */
+let sharedColorCanvas = null
+let sharedColorCtx = null
+function sampleCssColor(doc, value) {
+  if (sharedColorCanvas === null || sharedColorCanvas.ownerDocument !== doc) {
+    sharedColorCanvas = doc.createElement('canvas')
+    sharedColorCanvas.width = sharedColorCanvas.height = 1
+    sharedColorCtx = sharedColorCanvas.getContext('2d', { willReadFrequently: true })
+  }
+  if (!sharedColorCtx) return ''
+  sharedColorCtx.clearRect(0, 0, 1, 1)
+  sharedColorCtx.fillStyle = value
+  sharedColorCtx.fillRect(0, 0, 1, 1)
+  const [r, g, b, a] = sharedColorCtx.getImageData(0, 0, 1, 1).data
+  return withAlpha({ r, g, b }, a / 255)
+}
+
 export function readSkinSurfaceVars(doc, theme, { minAlpha = MIN_SKIN_ALPHA } = {}) {
   const body = doc?.body
   if (body === undefined) return {}
@@ -120,13 +136,7 @@ export function readSkinSurfaceVars(doc, theme, { minAlpha = MIN_SKIN_ALPHA } = 
   const token = name => {
     const value = style?.getPropertyValue?.(name)?.trim() ?? ''
     if (value === '' || parseColor(value) !== undefined) return value
-    const canvas = doc.createElement('canvas')
-    canvas.width = canvas.height = 1
-    const paint = canvas.getContext('2d')
-    paint.fillStyle = value
-    paint.fillRect(0, 0, 1, 1)
-    const [r, g, b, a] = paint.getImageData(0, 0, 1, 1).data
-    return withAlpha({ r, g, b }, a / 255)
+    return sampleCssColor(doc, value)
   }
   return skinSurfaceVars({ main: token('--dsw-alias-bg-base'), sidebar: token('--dsw-specific-sidebar-fill'), colors }, { minAlpha })
 }
@@ -142,18 +152,25 @@ export function writeSkinSurfaceVars(doc, read) {
   const apply = () => {
     if (body === undefined) return
     const vars = read() ?? {}
+    const hasGetter = typeof body.style.getPropertyValue === 'function'
     for (const name of SKIN_VARIABLES) {
-      if (vars[name] === undefined) body.style.removeProperty(name)
+      const cur = hasGetter ? body.style.getPropertyValue(name) : undefined
+      if (vars[name] === undefined) {
+        if (!hasGetter || cur !== '') body.style.removeProperty(name)
+      }
       // Writing the value the body already has still mutates the style attribute and
       // notifies observers; a theme or DOM observer reacting to that could loop.
-      else if (body.style.getPropertyValue?.(name) !== vars[name]) body.style.setProperty(name, vars[name])
+      else if (cur !== vars[name]) body.style.setProperty(name, vars[name])
     }
   }
   return {
     apply,
     clear() {
       if (body === undefined) return
-      for (const name of SKIN_VARIABLES) body.style.removeProperty(name)
+      const hasGetter = typeof body.style.getPropertyValue === 'function'
+      for (const name of SKIN_VARIABLES) {
+        if (!hasGetter || body.style.getPropertyValue(name) !== '') body.style.removeProperty(name)
+      }
     },
   }
 }

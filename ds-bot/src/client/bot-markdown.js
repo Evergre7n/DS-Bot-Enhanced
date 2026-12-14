@@ -1,5 +1,5 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
-import { createElement as h, Fragment, useCallback, useMemo, useState } from 'react'
+import { createElement as h, Fragment, memo, useCallback, useMemo, useState } from 'react'
 import * as ui from './dsh-primitives.js'
 import { normalizeFileLinks } from './text.js'
 
@@ -20,7 +20,9 @@ export function buildLocalMediaUrl(rawPath, sessionId, actions) {
   return new URL(`api/file?path=${encodeURIComponent(clean)}`, base).href
 }
 
-export function BotMarkdown({ text, streaming, labels, variant, fileMentions, actions, sessionId }) {
+const memoize = typeof memo === 'function' ? memo : fn => fn
+
+export const BotMarkdown = memoize(function BotMarkdown({ text, streaming, labels, variant, fileMentions, actions, sessionId }) {
   const [lightbox, setLightbox] = useState(null)
   const closeLightbox = useCallback(() => setLightbox(null), [])
   const normalized = useMemo(() => normalizeFileLinks(text ?? ''), [text])
@@ -105,4 +107,4 @@ export function BotMarkdown({ text, streaming, labels, variant, fileMentions, ac
       },
       onClose: closeLightbox,
     }))
-}
+})

@@ -5,7 +5,7 @@ import { ViaTag } from './via-tag.js'
 import { mentionSpans } from '../shared/mentions.js'
 import { BotMark } from './mark.js'
 import { CellEmpty } from './cell-empty.js'
-import { EarlierParts, hasEarlierParts, isFirstSessionTurn } from './cells.js'
+import { EarlierParts, hasEarlierParts, isFirstSessionTurn, useChatRoster } from './cells.js'
 import { CheckIcon, CopyIcon } from './icons.js'
 import { dateLocale, t } from './i18n.js'
 import { noHover } from './motion.js'
@@ -118,9 +118,18 @@ function UserText({ text, bots, referenceLabels, skillNames, references, actions
 // A Bot mention in a bubble DSH draws itself (DSH 0.2.2-rc.1 and later draw user text by
 // rules; see user-text-rule.js). Only a Bot this chat can call is drawn as one: the rule
 // matches every Bot of the team, so any other name stays the text it was typed as.
+function sameBotVisual(a, b) {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.id === b.id && a.name === b.name && a.color === b.color
+    && a.avatar?.shape === b.avatar?.shape && a.avatar?.image === b.avatar?.image
+}
+
 export function BotMention({ node, raw, interactive, sessionId, useRoster, actions }) {
-  const roster = useRoster(value => value)
-  const bot = mentionableBots(roster, sessionId).find(item => item.id === node.data.botId)
+  const bot = useRoster(
+    roster => mentionableBots(roster, sessionId).find(item => item.id === node.data.botId) ?? null,
+    sameBotVisual,
+  )
   if (!bot) return raw
   const mark = h(BotMark, { bot, size: 16 })
   return interactive
@@ -192,12 +201,12 @@ function HostContent({ data, prepared, shown, folded, control, loadImage, render
 
 // A sent message, or one that joined a running turn ("steering").
 export function UserMessageCell({ node, sessionId, useRoster, useSessions, actions, renderMessageImages, openFile, openSkill, loadImage, renderFactorySlot }) {
-  const roster = useRoster(value => value)
+  const data = node.data ?? {}
+  const roster = useChatRoster(useRoster, sessionId, { includeEarlier: true, imViaSeq: data.seq })
   const order = useSessions?.(list => {
     const outline = list?.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list?.byId?.[sessionId]?.projectionValues?.turnOutline
     return Array.isArray(outline) ? outline.map(entry => entry.turn).join(',') : ''
   }) ?? ''
-  const data = node.data ?? {}
   const turn = node.location?.turn?.turn ?? data.turn
   const prepared = projects ? undefined : hostContent(data.content, data)
   const text = prepared?.text ?? contentParts(data.content).text

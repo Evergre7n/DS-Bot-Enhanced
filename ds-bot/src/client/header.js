@@ -81,16 +81,21 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     const first = openingTurn(state[sessionId], firstTurns, hiddenTurns)
     return first && !unseenSince(visit, first.start) ? clockLabel(first.start) : ''
   })
+  const setVarIfDiff = (el, prop, val) => {
+    if (!el?.style) return
+    if (val) {
+      if (el.style.getPropertyValue(prop) !== val) el.style.setProperty(prop, val)
+    } else if (el.style.getPropertyValue(prop) !== '') {
+      el.style.removeProperty(prop)
+    }
+  }
   useEffect(() => {
     const slotRoot = headRef.current?.closest?.('[data-dsbot-deck-slot],[class*="_root"]')
-    if (slotRoot?.style) {
-      if (opening) slotRoot.style.setProperty('--bt-first-sep', JSON.stringify(opening))
-      else slotRoot.style.removeProperty('--bt-first-sep')
-    }
+    const val = opening ? JSON.stringify(opening) : ''
+    setVarIfDiff(slotRoot, '--bt-first-sep', val)
     if (!isActiveMain) return undefined
-    if (opening) document.body.style.setProperty('--bt-first-sep', JSON.stringify(opening))
-    else document.body.style.removeProperty('--bt-first-sep')
-    return () => document.body.style.removeProperty('--bt-first-sep')
+    setVarIfDiff(document.body, '--bt-first-sep', val)
+    return () => setVarIfDiff(document.body, '--bt-first-sep', '')
   }, [opening, isActiveMain])
   const running = useSessionStatus(map => map.get(sessionId)?.running === true)
   useEffect(() => { if (!running) actions.clearLive?.(sessionId) }, [running, sessionId])
@@ -139,18 +144,18 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   useEffect(() => {
     const phVal = JSON.stringify(name ? t('Message {name}', { name }) : t('Message'))
     const slotRoot = headRef.current?.closest?.('[data-dsbot-deck-slot],[class*="_root"]')
-    if (slotRoot?.style) slotRoot.style.setProperty('--bt-placeholder', phVal)
+    setVarIfDiff(slotRoot, '--bt-placeholder', phVal)
     if (!isActiveMain) return undefined
-    document.body.style.setProperty('--bt-placeholder', phVal)
+    setVarIfDiff(document.body, '--bt-placeholder', phVal)
     return undefined
   }, [name, t('Message'), isActiveMain])
   // The unread label under a pending steering bubble reads its text from here.
   useEffect(() => {
     const unreadVal = JSON.stringify(t('Not read yet'))
     const slotRoot = headRef.current?.closest?.('[data-dsbot-deck-slot],[class*="_root"]')
-    if (slotRoot?.style) slotRoot.style.setProperty('--bt-steer-unread', unreadVal)
+    setVarIfDiff(slotRoot, '--bt-steer-unread', unreadVal)
     if (!isActiveMain) return undefined
-    document.body.style.setProperty('--bt-steer-unread', unreadVal)
+    setVarIfDiff(document.body, '--bt-steer-unread', unreadVal)
     return undefined
   }, [t('Not read yet'), isActiveMain])
   useEffect(() => {

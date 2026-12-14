@@ -160,25 +160,47 @@ function FileBox({ name, path, state, blocks }) {
         t(open ? 'Show less' : 'Show all {count} lines', { count: all.length }))) : null)
 }
 
+const EMPTY_LEARNING_LIST = []
+
+function selectLearningSlice(roster, sessionId) {
+  const bot = roster?.byId?.[sessionId]
+  const activePart = Boolean(bot && currentPart(bot) === sessionId)
+  return {
+    botId: bot?.id ?? null,
+    activePart,
+    proposals: bot ? (roster.learning?.[bot.id] ?? EMPTY_LEARNING_LIST) : EMPTY_LEARNING_LIST,
+    settled: bot ? (roster.learningSettled?.[bot.id] ?? EMPTY_LEARNING_LIST) : EMPTY_LEARNING_LIST,
+  }
+}
+
+function sameLearningSlice(a, b) {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (a.botId !== b.botId || a.activePart !== b.activePart) return false
+  if (a.proposals.length !== b.proposals.length || a.settled.length !== b.settled.length) return false
+  if (a.proposals.length === 0 && a.settled.length === 0) return true
+  return JSON.stringify(a.proposals) === JSON.stringify(b.proposals)
+    && JSON.stringify(a.settled) === JSON.stringify(b.settled)
+}
+
 function LearningProposals({ turn, dock, sessionId, useRoster, actions }) {
-  const roster = useRoster(value => value)
+  const slice = useRoster(value => selectLearningSlice(value, sessionId), sameLearningSlice)
   const facts = useTurnFacts(sessionId, actions)
   const [failed, setFailed] = useState({})
-  const bot = roster.byId?.[sessionId]
   // A proposal answered in another window or turn takes its failure with it, so this map
   // holds only the answers still waiting for another try (#1339).
-  const settledIds = (bot === undefined ? [] : roster.learningSettled?.[bot.id] ?? []).map(entry => entry.id)
+  const settledIds = slice.settled.map(entry => entry.id)
   useEffect(() => {
     if (settledIds.length === 0) return
     for (const id of settledIds) failedAnswers.delete(id)
     setFailed(current => settledIds.reduce((next, id) => withoutEntry(next, id), current))
   }, [settledIds.join('|')])
-  if (!bot || currentPart(bot) !== sessionId) return null
-  const proposals = roster.learning?.[bot.id] ?? []
+  if (!slice.botId || !slice.activePart) return null
+  const proposals = slice.proposals
   // Answered cards stay in place, read-only; a waiting copy of the same card wins.
-  const settled = roster.learningSettled?.[bot.id] ?? []
+  const settled = slice.settled
   const remembered = Object.fromEntries([...failedAnswers.values(), ...Object.values(failed)]
-    .filter(entry => entry.proposal.botId === bot.id)
+    .filter(entry => entry.proposal.botId === slice.botId)
     .map(entry => [entry.proposal.id, entry]))
   const visible = proposalCards({ proposals, settled, failures: remembered })
   const cards = visible.filter(proposal => {

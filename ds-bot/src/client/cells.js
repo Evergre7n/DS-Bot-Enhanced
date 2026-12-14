@@ -1,8 +1,9 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
-import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, createElement as h, Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import * as ui from './dsh-primitives.js'
 import { BotMarkdown, IMAGE_FILE_EXT, buildLocalMediaUrl } from './bot-markdown.js'
+import { isInsideInactiveDeck } from './ram-deck.js'
 import { inkText } from './inks.js'
 import { isStandalonePassText } from '../shared/native-human-restart.js'
 import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, currentPart, isBotOwnChat, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock, patrolSeq, patrolInputs, privatePatrol, userReports, contentSourceAudience, privateSourceContent, quietPeerPass, promoteOwnTurnTexts, HANDOFF_ACK_TEXT } from './text.js'
@@ -37,6 +38,155 @@ export { clockLabel }
 
 
 const useNullUi = () => null
+const FreezeGateContext = globalThis.__DS_BOT_FREEZE_GATE_CONTEXT__ ??= createContext(null)
+
+// 按 roster 快照引用缓存轻量摘要，避免 1.5s 团队轮询触发非本会话或无关轮次的整表重渲染
+const rosterSigCache = new WeakMap()
+const identityRoster = value => value
+
+function getRosterSig(roster) {
+  if (!roster || typeof roster !== 'object') return null
+  let cached = rosterSigCache.get(roster)
+  if (cached !== undefined) return cached
+  const bots = Array.isArray(roster.bots) ? roster.bots : []
+  const rooms = Array.isArray(roster.rooms) ? roster.rooms : []
+  let botsSig = ''
+  for (let i = 0; i < bots.length; i += 1) {
+    const b = bots[i]
+    if (!b) continue
+    const av = b.avatar
+    botsSig += `${b.id ?? ''}\x1f${b.name ?? ''}\x1f${b.color ?? ''}\x1f${av?.shape ?? ''}\x1f${av?.image ?? ''}\x1f${b.sessionId ?? ''}\x1e`
+  }
+  let roomsSig = ''
+  for (let i = 0; i < rooms.length; i += 1) {
+    const r = rooms[i]
+    if (!r) continue
+    roomsSig += `${r.id ?? ''}\x1f${r.name ?? ''}\x1f${r.color ?? ''}\x1f${r.icon ?? ''}\x1f${r.admin ?? ''}\x1f${r.sessionId ?? ''}\x1f${Array.isArray(r.members) ? r.members.join(',') : ''}\x1e`
+  }
+  const prefs = roster.prefs
+  const prefsSig = `${layoutOf(prefs)}|${stepsExpanded(prefs) ? 1 : 0}|${thinkingShown(prefs) ? 1 : 0}|${prefs?.enterToSend === false ? 0 : 1}`
+  const teamSig = `${roster.ready ? 1 : 0}|${roster.mainBotId ?? ''}|${botsSig}|${roomsSig}`
+  cached = {
+    botsSig,
+    teamSig,
+    prefsSig,
+    baseBySession: new Map(),
+    cardsBySession: new Map(),
+    earlierBySession: new Map(),
+    exchangeBySession: new Map(),
+    exchangeSetBySession: new Map(),
+  }
+  rosterSigCache.set(roster, cached)
+  return cached
+}
+
+function sessionBaseSig(roster, cache, sessionId) {
+  let sig = cache.baseBySession.get(sessionId)
+  if (sig !== undefined) return sig
+  const self = roster.byId?.[sessionId]
+  const room = roster.roomsById?.[sessionId]
+  const selfParts = Array.isArray(self?.parts) ? self.parts.join(',') : ''
+  const roomParts = Array.isArray(room?.ownParts) ? room.ownParts.join(',') : ''
+  const own = isBotOwnChat(roster, sessionId) ? 1 : 0
+  sig = `${own}|${self?.id ?? ''}|${self?.sessionId ?? ''}|${selfParts}|${room?.id ?? ''}|${room?.sessionId ?? ''}|${roomParts}`
+  cache.baseBySession.set(sessionId, sig)
+  return sig
+}
+
+function sessionExchangeSet(roster, cache, sessionId) {
+  let set = cache.exchangeSetBySession.get(sessionId)
+  if (set !== undefined) return set
+  const list = roster.exchangeTurns?.[sessionId]
+  set = Array.isArray(list) && list.length > 0 ? new Set(list) : null
+  cache.exchangeSetBySession.set(sessionId, set)
+  return set
+}
+
+function sessionExchangeFullSig(roster, cache, sessionId) {
+  let sig = cache.exchangeBySession.get(sessionId)
+  if (sig !== undefined) return sig
+  const list = roster.exchangeTurns?.[sessionId]
+  sig = Array.isArray(list) && list.length > 0 ? list.join(',') : ''
+  cache.exchangeBySession.set(sessionId, sig)
+  return sig
+}
+
+function sessionEarlierSig(roster, cache, sessionId) {
+  let sig = cache.earlierBySession.get(sessionId)
+  if (sig !== undefined) return sig
+  const parts = roster.byId?.[sessionId]?.parts
+  if (!Array.isArray(parts) || parts.length === 0) {
+    sig = ''
+  } else {
+    sig = JSON.stringify(parts.map(part => roster.closedCards?.[part] ?? null))
+  }
+  cache.earlierBySession.set(sessionId, sig)
+  return sig
+}
+
+function sessionCardsSig(roster, cache, sessionId) {
+  let sig = cache.cardsBySession.get(sessionId)
+  if (sig !== undefined) return sig
+  const selfId = roster.byId?.[sessionId]?.id ?? sessionId
+  const secretReqs = roster.secretRequests?.[selfId]
+  const connReqs = roster.connectorRequests?.[selfId]
+  const mailReqs = roster.mailRequests?.[selfId]
+  sig = JSON.stringify([
+    roster.closedCards?.[sessionId] ?? null,
+    roster.questions?.[sessionId] ?? null,
+    roster.views?.[sessionId] ?? null,
+    secretReqs ?? null,
+    Array.isArray(secretReqs) && secretReqs.length > 0 ? (roster.secrets ?? []).map(s => [s.name, s.scope]) : null,
+    connReqs ?? null,
+    mailReqs ?? null,
+    Array.isArray(mailReqs) && mailReqs.length > 0 ? (roster.connectors?.mail?.accounts ?? []).map(a => [a.id, a.address, a.label]) : null,
+  ])
+  cache.cardsBySession.set(sessionId, sig)
+  return sig
+}
+
+export function sameChatRoster(prev, next, sessionId, opts = null) {
+  if (prev === next) return true
+  if (!prev || !next) return false
+  const pc = getRosterSig(prev)
+  const nc = getRosterSig(next)
+  if (!pc || !nc) return false
+  if (pc.teamSig !== nc.teamSig || pc.prefsSig !== nc.prefsSig) return false
+  if (sessionBaseSig(prev, pc, sessionId) !== sessionBaseSig(next, nc, sessionId)) return false
+  const own = isBotOwnChat(next, sessionId)
+  if (opts?.turn !== undefined && own) {
+    const pHidden = sessionExchangeSet(prev, pc, sessionId)?.has(opts.turn) ?? false
+    const nHidden = sessionExchangeSet(next, nc, sessionId)?.has(opts.turn) ?? false
+    if (pHidden !== nHidden) return false
+  } else if (!own || opts?.fullExchange === true) {
+    if (sessionExchangeFullSig(prev, pc, sessionId) !== sessionExchangeFullSig(next, nc, sessionId)) return false
+  }
+  if (opts?.includeCards === true) {
+    if (sessionCardsSig(prev, pc, sessionId) !== sessionCardsSig(next, nc, sessionId)) return false
+  }
+  if (opts?.includeEarlier === true) {
+    if (sessionEarlierSig(prev, pc, sessionId) !== sessionEarlierSig(next, nc, sessionId)) return false
+  }
+  if (opts?.imViaSeq !== undefined) {
+    const pv = prev.imVia?.[sessionId]?.[opts.imViaSeq] ?? null
+    const nv = next.imVia?.[sessionId]?.[opts.imViaSeq] ?? null
+    if (pv !== nv) return false
+  }
+  return true
+}
+
+export function useChatRoster(useRoster, sessionId, opts) {
+  const turn = opts?.turn
+  const includeCards = opts?.includeCards === true
+  const includeEarlier = opts?.includeEarlier === true
+  const fullExchange = opts?.fullExchange === true
+  const imViaSeq = opts?.imViaSeq
+  const eq = useCallback(
+    (prev, next) => sameChatRoster(prev, next, sessionId, { turn, includeCards, includeEarlier, fullExchange, imViaSeq }),
+    [sessionId, turn, includeCards, includeEarlier, fullExchange, imViaSeq],
+  )
+  return useRoster(identityRoster, eq)
+}
 
 // `lead` (a sender avatar in group chats) sits beside the last bubble, in the same
 // row, so it lines up with the bubble whether or not reactions hang below it.
@@ -103,7 +253,12 @@ const foldArea = (body, code, codeHead, actions) => (code === undefined ? body
 function Bubble({ text, index, roster, selfId, actions, sessionId, msgKey, mentions, fold, picked, live, lead, whole, textInteractionSource }) {
   const { shown, folded, control, code, codeHead } = useFold(text, { limit: fold, whole, live })
   const key = msgKey ? `${msgKey}:${index}` : undefined
-  const body = shown === '' ? null : h(BotMarkdown, { text: linkMentions(normalizeFileLinks(shown), roster.bots, selfId), streaming: live, labels: mdLabels(), variant: 'compact', fileMentions: mentions, actions, sessionId })
+  const botsSig = getRosterSig(roster)?.botsSig ?? ''
+  const linkedText = useMemo(
+    () => (shown === '' ? '' : linkMentions(normalizeFileLinks(shown), roster?.bots ?? [], selfId)),
+    [shown, botsSig, selfId],
+  )
+  const body = linkedText === '' ? null : h(BotMarkdown, { text: linkedText, streaming: live, labels: mdLabels(), variant: 'compact', fileMentions: mentions, actions, sessionId })
   const row = useRef(null)
   // Touch has no hover: a tap on the bubble opens its tools, a tap elsewhere
   // closes them. Interactive targets keep their own meaning.
@@ -661,8 +816,8 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
 }
 
 export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnTools, useTurnContext, useTurnTrigger, useTurnUser, useTurnSteering, actions }) {
-  const roster = useRoster(value => value)
   const data = node.data
+  const roster = useChatRoster(useRoster, sessionId, { turn: data?.turn })
   const steps = useTurnSteps(String(data.turn))
   const rawTurnTools = useTurnTools?.(String(data.turn))
   const contexts = useTurnContext(String(data.turn))
@@ -928,10 +1083,20 @@ function rememberStepFoldView(key, value) {
 }
 const STEP_ANCHOR_SEL = '.bt-astack, .bt-ububble, .bt-urow, [data-chat-flow-kind=user], [data-chat-flow-kind=command-input], .bt-q-inline, .bt-btw, .bt-fail, .bt-new-sep, .bt-part-line'
 const STEP_FLOW_SCAN_SEL = `${STEP_ANCHOR_SEL}, details[data-steps-fold], details.bt-think, .bt-event, .bt-time-sep`
-const observedStepFlows = new WeakSet()
+const observedStepFlows = new WeakMap()
 const pendingStepFlows = new WeakSet()
 const stepFollowerControllers = new WeakMap()
 let syncingStepFlow = false
+let deckSwitchStepSyncInstalled = false
+
+function ensureDeckSwitchStepSync() {
+  if (deckSwitchStepSyncInstalled || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+  deckSwitchStepSyncInstalled = true
+  window.addEventListener('dsbot-deck-switch', () => {
+    const active = typeof document !== 'undefined' ? document.querySelector?.('[data-dsbot-deck-active="true"] [data-chat-flow]') : null
+    if (active) scheduleOwnChatStepFolds(active)
+  })
+}
 
 export function resolveRootChatFlow(el) {
   let cur = el?.closest?.('[data-chat-flow]') ?? null
@@ -958,7 +1123,7 @@ function noteBadgeLabel(noteCount) {
 
 export function syncOwnChatStepFolds(rawFlow) {
   const flow = resolveRootChatFlow(rawFlow) ?? rawFlow
-  if (!flow || syncingStepFlow || typeof flow.querySelectorAll !== 'function') return
+  if (!flow || syncingStepFlow || isInsideInactiveDeck(flow) || typeof flow.querySelectorAll !== 'function') return
   const isOwnChat = typeof flow.querySelector === 'function' && Boolean(flow.querySelector('[data-own-chat-step-anchor]'))
   if (!isOwnChat) return
   syncingStepFlow = true
@@ -1111,6 +1276,8 @@ export function syncOwnChatStepFolds(rawFlow) {
     releasePendingTimeSeps()
     flushRun(currentRun)
   } finally {
+    // 同步排空本轮折叠写入自身产生的 MutationRecord，彻底阻止 MutationObserver 微任务自激循环
+    try { observedStepFlows.get(flow)?.takeRecords?.() } catch {}
     syncingStepFlow = false
   }
 }
@@ -1131,23 +1298,24 @@ const deferStepPass = typeof requestAnimationFrame === 'function'
 
 function scheduleOwnChatStepFolds(rawFlow) {
   const flow = resolveRootChatFlow(rawFlow) ?? rawFlow
-  if (!flow || pendingStepFlows.has(flow)) return
+  if (!flow || pendingStepFlows.has(flow) || isInsideInactiveDeck(flow)) return
   pendingStepFlows.add(flow)
   deferStepPass(() => {
     pendingStepFlows.delete(flow)
-    if (flow.isConnected !== false) syncOwnChatStepFolds(flow)
+    if (flow.isConnected !== false && !isInsideInactiveDeck(flow)) syncOwnChatStepFolds(flow)
   })
 }
 
 function ensureOwnChatStepObserver(rawFlow) {
   const flow = resolveRootChatFlow(rawFlow) ?? rawFlow
   if (!flow || observedStepFlows.has(flow) || typeof MutationObserver !== 'function') return
-  observedStepFlows.add(flow)
+  ensureDeckSwitchStepSync()
   const observer = new MutationObserver((records) => {
-    if (syncingStepFlow) return
+    if (syncingStepFlow || isInsideInactiveDeck(flow)) return
     if (Array.isArray(records) && records.length > 0 && records.every(isIrrelevantStreamMutation)) return
     scheduleOwnChatStepFolds(flow)
   })
+  observedStepFlows.set(flow, observer)
   try {
     observer.observe(flow, { childList: true, subtree: true })
   } catch {}
@@ -1190,8 +1358,13 @@ function BackgroundNoteCard({ note, roster, selfId, sessionId, actions, mentions
       actions?.reportError?.(error, 'copy')
     }
   }
-  const mdBody = shown === '' ? null : h(BotMarkdown, {
-    text: linkMentions(normalizeFileLinks(shown), roster?.bots ?? [], selfId),
+  const botsSig = getRosterSig(roster)?.botsSig ?? ''
+  const linkedNote = useMemo(
+    () => (shown === '' ? '' : linkMentions(normalizeFileLinks(shown), roster?.bots ?? [], selfId)),
+    [shown, botsSig, selfId],
+  )
+  const mdBody = linkedNote === '' ? null : h(BotMarkdown, {
+    text: linkedNote,
     streaming: false,
     labels: mdLabels(),
     variant: 'compact',
@@ -1966,8 +2139,9 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDel
 }
 
 export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, useUi, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, actions }) {
-  const roster = useRoster(value => value)
   const data = node.data
+  const turn = node.location?.turn?.turn ?? data.turn
+  const roster = useChatRoster(useRoster, sessionId, { turn, includeEarlier: true })
   const source = data.source !== null && typeof data.source === 'object' ? data.source : {}
   // Team state (exchanges) is keyed by the Bot id; Session state by the part shown.
   const selfId = roster.byId[sessionId]?.id ?? sessionId
@@ -1976,7 +2150,6 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
   // that answers it adds no second line.
   const deferred = source.kind === 'bot' && source.deferred === true
   const relayed = isRelayContext(data)
-  const turn = node.location?.turn?.turn ?? data.turn
   const steps = useTurnSteps?.(String(turn)) ?? []
   const tools = useTurnTools?.(String(turn)) ?? []
   const hasAudienceSources = typeof useTurnTrigger === 'function'
@@ -2234,7 +2407,10 @@ export function TurnTailCell({ turn: location, sessionId, useTurnClock, useTurnT
   const time = location.end.time
   const endSeq = location.end.seq
   const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)), useTurnUser, useTurnSteering)
-  const humanStop = useRoster?.(roster => privateUserStopAtEnd(roster, sessionId, location, inputs, actions)) ?? null
+  const humanStop = useRoster?.(
+    roster => privateUserStopAtEnd(roster, sessionId, location, inputs, actions),
+    (a, b) => a === b || (a !== null && b !== null && a.name === b.name && a.inputSeq === b.inputSeq),
+  ) ?? null
   const tools = useTurnTools?.(String(turn)) ?? []
   const approval = tools.some(row => row?.root && callTree(row.root).some(call => toolName(call) === 'approve_agent_action'))
   const [loadedNotice, setNotice] = useState(null)
@@ -2279,17 +2455,26 @@ export function Shimmer({ children }) {
 // The time since `at`, from 1s. It ticks on its own whole seconds, so its parent does
 // not render again each second.
 export function Elapsed({ at, className }) {
+  const gate = useContext(FreezeGateContext)
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     let timer = 0
     const tick = () => {
+      if (gate?.isFrozen?.()) return
       const time = Date.now()
       setNow(time)
       timer = setTimeout(tick, 1000 - (((time - at) % 1000) + 1000) % 1000)
     }
+    const offUnfreeze = gate?.subscribeUnfreeze?.(() => {
+      clearTimeout(timer)
+      tick()
+    })
     tick()
-    return () => clearTimeout(timer)
-  }, [at])
+    return () => {
+      clearTimeout(timer)
+      offUnfreeze?.()
+    }
+  }, [at, gate])
   return h('span', { className }, `· ${elapsedLabel(Math.max(1000, now - at))}`)
 }
 
@@ -2445,7 +2630,8 @@ function RelayEvent({ reply, bot, sessionId, actions }) {
 // Rows a later call closed do not change: each is read from the group's book once per page.
 const settledRows = new Map()
 
-function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi, useWork }) {
+function GroupReplies({ sessionId, callId, done, content, roster, useRoster, actions, useUi, useWork }) {
+  const gate = useContext(FreezeGateContext)
   const [live, setLive] = useState({ replies: [], speaking: [] })
   useEffect(() => {
     if (done) return undefined
@@ -2453,16 +2639,21 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi
     let timer
     let seen = ''
     const tick = async () => {
+      if (stop || gate?.isFrozen?.()) return
       const result = await actions.roomProgress(sessionId)
-      if (stop) return
+      if (stop || gate?.isFrozen?.()) return
       const entry = (result ?? []).find(item => item.callId === callId) ?? (result ?? [])[0]
       const key = entry ? JSON.stringify([entry.replies, entry.speaking]) : ''
       if (entry && key !== seen) { seen = key; setLive({ replies: entry.replies ?? [], speaking: [entry.speaking ?? []].flat() }) }
       timer = setTimeout(tick, document.hidden ? 5000 : 1000)
     }
+    const offUnfreeze = gate?.subscribeUnfreeze?.(() => {
+      clearTimeout(timer)
+      if (!stop) void tick()
+    })
     void tick()
-    return () => { stop = true; clearTimeout(timer) }
-  }, [done, sessionId, callId])
+    return () => { stop = true; clearTimeout(timer); offUnfreeze?.() }
+  }, [done, sessionId, callId, gate])
   // A settled round names where its rows are in the group's book; one from before
   // the ledger carries them in its result.
   const resultText = done ? contentText(content) : ''
@@ -2480,7 +2671,10 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi
   const rowsKey = range === undefined ? undefined : `${sessionId}:${range.from}:${range.to ?? ''}:${range.anchor ?? ''}`
   const [view, setView] = useState(() => (rowsKey === undefined ? null : settledRows.get(rowsKey) ?? null))
   // An open cell that is quiet is read again when the team changes, not on a clock.
-  const quietKey = view?.open === true && view.active !== true ? roster.revision : undefined
+  const needsQuietRevision = view?.open === true && view.active !== true
+  const quietKey = useRoster
+    ? useRoster(value => (needsQuietRevision ? value?.revision : undefined))
+    : (needsQuietRevision ? roster.revision : undefined)
   useEffect(() => {
     if (rowsKey === undefined) return undefined
     const known = settledRows.get(rowsKey)
@@ -2491,8 +2685,9 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi
     let timer
     let seen = ''
     const tick = async () => {
+      if (stop || gate?.isFrozen?.()) return
       const next = await actions.groupRows(sessionId, range.from, range.to, range.anchor)
-      if (stop) return
+      if (stop || gate?.isFrozen?.()) return
       if (next !== null && Array.isArray(next?.rows)) {
         if (!next.open) setCappedMap(settledRows, rowsKey, next)
         const key = JSON.stringify(next)
@@ -2501,9 +2696,13 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi
       }
       timer = setTimeout(tick, document.hidden ? 5000 : 1000)
     }
+    const offUnfreeze = gate?.subscribeUnfreeze?.(() => {
+      clearTimeout(timer)
+      if (!stop) void tick()
+    })
     void tick()
-    return () => { stop = true; clearTimeout(timer) }
-  }, [rowsKey, quietKey])
+    return () => { stop = true; clearTimeout(timer); offUnfreeze?.() }
+  }, [rowsKey, quietKey, gate])
   let replies = live.replies
   let broken = false
   if (range !== undefined) {
@@ -2583,12 +2782,60 @@ export function callTree(root) {
   return calls
 }
 
+// 每个 [data-chat-flow] 共享单个 rAF 合并的 MutationObserver，避免每个 ToolCell 各建一份造成 O(N²) 回调风暴
+const shownCardFlows = new WeakMap()
+function subscribeShownCardFlow(root, listener) {
+  let entry = shownCardFlows.get(root)
+  if (!entry) {
+    const listeners = new Set()
+    let frame = 0
+    const flush = () => {
+      frame = 0
+      if (isInsideInactiveDeck(root)) return
+      for (const fn of [...listeners]) {
+        try { fn() } catch {}
+      }
+    }
+    const schedule = () => {
+      if (frame !== 0 || isInsideInactiveDeck(root)) return
+      if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(flush)
+      else { frame = 1; queueMicrotask(flush) }
+    }
+    const observer = new MutationObserver(schedule)
+    try {
+      observer.observe(root, { attributes: true, subtree: true, attributeFilter: ['hidden', 'data-turn-process-hidden', 'data-step-coalesced-hidden'] })
+    } catch {}
+    entry = {
+      observer,
+      listeners,
+      cancel: () => {
+        if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame)
+        frame = 0
+      },
+    }
+    shownCardFlows.set(root, entry)
+  }
+  entry.listeners.add(listener)
+  return () => {
+    entry.listeners.delete(listener)
+    if (entry.listeners.size === 0) {
+      entry.cancel()
+      try { entry.observer.disconnect() } catch {}
+      if (shownCardFlows.get(root) === entry) shownCardFlows.delete(root)
+    }
+  }
+}
+
 // Tells the docks which card calls the transcript draws, so a card shows in one place.
 // A layout effect: an untouched dock drops its copy before the first paint.
 function useShownCards(actions, sessionId, callIds, probeRef, suppressed = false) {
   const key = suppressed ? '[]' : JSON.stringify(callIds)
   const [hiddenAncestor, setHiddenAncestor] = useState(false)
   useLayoutEffect(() => {
+    if (key === '[]') {
+      if (hiddenAncestor) setHiddenAncestor(false)
+      return undefined
+    }
     const el = probeRef?.current
     if (!el || typeof el.closest !== 'function') {
       if (hiddenAncestor) setHiddenAncestor(false)
@@ -2601,11 +2848,7 @@ function useShownCards(actions, sessionId, callIds, probeRef, suppressed = false
     check()
     const root = resolveRootChatFlow(el)
     if (!root || typeof MutationObserver !== 'function') return undefined
-    const obs = new MutationObserver(check)
-    try {
-      obs.observe(root, { attributes: true, subtree: true, attributeFilter: ['hidden', 'data-turn-process-hidden', 'data-step-coalesced-hidden'] })
-    } catch {}
-    return () => obs.disconnect()
+    return subscribeShownCardFlow(root, check)
   }, [sessionId, key])
   useLayoutEffect(() => {
     if (hiddenAncestor) return undefined
@@ -2617,7 +2860,7 @@ function useShownCards(actions, sessionId, callIds, probeRef, suppressed = false
   return hiddenAncestor || suppressed
 }
 
-function renderCall(call, { sessionId, roster, actions, useUi, useWork, findBot, heldCards, inlineSuppressed = false, hooks }) {
+function renderCall(call, { sessionId, roster, useRoster, actions, useUi, useWork, findBot, heldCards, inlineSuppressed = false, hooks }) {
   const tool = toolName(call)
   const done = call.kind === 'tool-result'
   const { text: arg, value: argValue } = toolArgs(call)
@@ -2666,7 +2909,7 @@ function renderCall(call, { sessionId, roster, actions, useUi, useWork, findBot,
       return done && target ? h(EventLine, { prefix: t('Updated'), bots: [target], onOpen: bot => actions.openSession(bot.id) }) : h(CellEmpty)
     }
     case 'group_relay':
-      return h(GroupReplies, { sessionId, callId: call.callId, done, content: call.content, roster, actions, useUi, useWork })
+      return h(GroupReplies, { sessionId, callId: call.callId, done, content: call.content, roster, useRoster, actions, useUi, useWork })
     case 'create_group':
     case 'update_group':
     case 'delete_group':
@@ -2793,10 +3036,12 @@ function toolStepActivityLine(call) {
 }
 
 export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, actions }) {
-  const roster = useRoster(value => value)
-  const heldCards = useHeldCards?.(state => state[sessionId])
   const root = node.data.root
   const turn = node.location?.turn?.turn ?? root.turn
+  const allCalls = callTree(root)
+  const hasCardTool = allCalls.some(call => CARDS.has(toolName(call)) || isComputerCall(toolName(call)))
+  const roster = useChatRoster(useRoster, sessionId, { turn, includeCards: hasCardTool })
+  const heldCards = useHeldCards?.(state => state[sessionId])
   // Keep both subscriptions stable while the roster loads.
   const rawTurnSteps = useTurnSteps?.(String(turn)) ?? []
   const rawTurnTools = useTurnTools?.(String(turn))
@@ -2813,7 +3058,6 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
   const hidden = ownBotChat
     ? false
     : (patrol || (hasAudienceSources && privateSourceContent(roster, sessionId, inputs, turn, patrolSeq(root), actions)) || isHiddenTurn(roster, sessionId, turn))
-  const allCalls = callTree(root)
   const reports = userReports(allCalls)
   const findBot = nameOrId => roster.byId[nameOrId] ?? roster.bots.find(bot => bot.name.toLowerCase() === String(nameOrId ?? '').toLowerCase())
   const closed = roster.closedCards?.[sessionId]
@@ -2862,10 +3106,15 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
   // A running tool shows only as the activity row's phrase.
   useLiveNote(actions, sessionId, `tool:${root.callId ?? node.key}`, note)
   const toolFlowRef = useRef(null)
+  const cardCallIds = drawn.filter(call => (CARDS.has(toolName(call)) || isComputerCall(toolName(call))) && call.callId).map(call => call.callId)
   // If later colleague/background turns have already started after this turn, pin pending question cards
   // to QuestionDock above the composer so incoming colleague traffic can never push or fold the user's card away!
-  const turnMovedOffBottom = node.location?.turn?.status === 'closed' && Boolean(roster.work?.turns?.[sessionId] && Number.isInteger(turn) && Number(roster.work.turns[sessionId]?.turn) > turn)
-  const inlineSuppressed = useShownCards(actions, sessionId, drawn.filter(call => (CARDS.has(toolName(call)) || isComputerCall(toolName(call))) && call.callId).map(call => call.callId), toolFlowRef, turnMovedOffBottom)
+  const turnMovedOffBottom = useRoster(value => (
+    cardCallIds.length > 0
+    && node.location?.turn?.status === 'closed'
+    && Boolean(value?.work?.turns?.[sessionId] && Number.isInteger(turn) && Number(value.work.turns[sessionId]?.turn) > turn)
+  ))
+  const inlineSuppressed = useShownCards(actions, sessionId, cardCallIds, toolFlowRef, turnMovedOffBottom)
   useLayoutEffect(() => {
     if (!ownBotChat) return undefined
     const flow = resolveRootChatFlow(toolFlowRef.current)
@@ -2882,7 +3131,7 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
   }, [ownBotChat])
   if (drawn.length === 0 && stepLines.length === 0 && stepNotes.length === 0 && reports.length === 0) return h(CellEmpty)
   const selfId = roster.byId[sessionId]?.id ?? sessionId
-  const env = { sessionId, roster, actions, useUi, useWork, findBot, heldCards, inlineSuppressed, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } }
+  const env = { sessionId, roster, useRoster, actions, useUi, useWork, findBot, heldCards, inlineSuppressed, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } }
   return h(Fragment, null,
     ownBotChat ? h('span', { ref: toolFlowRef, 'data-own-chat-step-anchor': '', 'data-bt-empty': true, hidden: true }) : null,
     reportBubbles(reports, sessionId, roster, actions, useUi),

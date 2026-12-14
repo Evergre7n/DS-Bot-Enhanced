@@ -86,18 +86,26 @@ export function useTurnFacts(sessionId, actions) {
 
 // Cards whose turn is still open, or that no closed turn owns, sit in the
 // composer dock. No new cards can arrive, and old ones leave when deleted.
+function sameBtwList(a, b) {
+  if (a === b) return true
+  if (!Array.isArray(a) || !Array.isArray(b)) return false
+  if (a.length !== b.length) return false
+  if (a.length === 0) return true
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
 export function BtwDock({ sessionId, useRoster, actions }) {
-  const roster = useRoster(value => value)
+  const allCards = useRoster(value => sessionCards(value, sessionId), sameBtwList)
   const facts = useTurnFacts(sessionId, actions)
-  const cards = dockCards(sessionCards(roster, sessionId), facts)
+  const cards = dockCards(allCards, facts)
   if (cards.length === 0) return null
   return h('div', { className: 'bt-btw-dock' }, cards.map(card => h(BtwCardView, { key: card.id, card, compact: true, sessionId, actions })))
 }
 
 export function BtwTurnTail({ turn, sessionId, useRoster, actions }) {
-  const roster = useRoster(value => value)
+  const allCards = useRoster(value => sessionCards(value, sessionId), sameBtwList)
   const facts = useTurnFacts(sessionId, actions)
-  const cards = tailCards(sessionCards(roster, sessionId), turn, facts?.turns)
+  const cards = tailCards(allCards, turn, facts?.turns)
   if (cards.length === 0) return null
   return h('div', { className: 'bt-btw-stack' }, cards.map(card => h(BtwCardView, { key: card.id, card, sessionId, actions })))
 }

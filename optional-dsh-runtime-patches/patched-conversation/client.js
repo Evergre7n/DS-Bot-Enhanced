@@ -21226,19 +21226,17 @@ window.__ModuleLoader__.load({
 		}
 		const RamDeckSlot = (0, react.memo)(function RamDeckSlotInner({ sessionId, sessionRef, active, SessionProvider, renderSlot }) {
 			const slotRef = (0, react.useRef)(null);
-			const scrollMem = (0, react.useRef)({ top: 0, atBottom: true });
+			const scrollMem = (0, react.useRef)({ top: 0, atBottom: true, measured: false });
 			const warmedRef = (0, react.useRef)(active);
 			const gateRef = (0, react.useRef)(null);
 			if (gateRef.current === null) gateRef.current = createSlotFreezeGate(false);
 			if (active) {
 				warmedRef.current = true;
-				gateRef.current.setFrozen(false);
 			}
-			// Four-phase offscreen keep-alive state machine (`active` | `warming` | `hiding` | `frozen`):
-			// 1. `warming` (~60ms): offscreen `visibility:hidden` layout so <ChatView> renders & anchors to bottom.
-			// 2. `hiding` (1 frame): commits outer `display:none` cleanly & lets children run `isActiveMain=false` cleanup
-			//    BEFORE throwing `INFINITE_FREEZE_THENABLE` (avoiding React Suspense commit races & stale hook deps!).
-			// 3. `frozen`: suspends React subscriptions under `display:none` so idle Renderer & GPU CPU = 0.0%!
+			// 四阶段离屏保活状态机（`active` | `warming` | `hiding` | `frozen`）：
+			// 1. `warming`：等待 session 历史加载完成（openState === 'open' | 'error'，上限 2s）后再给 60ms 布局定锚，避免在 loading/blank 态提前冻结导致切换后中心区空白；
+			// 2. `hiding`（20ms）：先切 display:none 让子组件完成失活清理；
+			// 3. `frozen`：在 useLayoutEffect 中切换 FreezeGate，严禁在 React render 阶段同步触发 onStoreChange。
 			const [bgPhase, setBgPhase] = (0, react.useState)(active ? "active" : "warming");
 			(0, react.useEffect)(() => {
 				if (active) {
@@ -21248,17 +21246,51 @@ window.__ModuleLoader__.load({
 				}
 				if (!warmedRef.current) {
 					setBgPhase("warming");
-					const timer = setTimeout(() => {
+					let done = false;
+					let settleTimer = null;
+					let capTimer = null;
+					let unsubSession = null;
+					const sess = sessionRef?.binding?.session;
+					const isReady = () => {
+						const st = sess?.getSnapshot?.();
+						return !st || st.openState === "open" || st.openState === "error";
+					};
+					const finishWarm = (ready) => {
+						if (done) return;
+						done = true;
+						if (settleTimer !== null) clearTimeout(settleTimer);
+						if (capTimer !== null) clearTimeout(capTimer);
+						unsubSession?.();
 						const el = slotRef.current;
 						const sc = el?.querySelector?.("[data-conversation-scroll]");
-						if (sc instanceof HTMLElement && sc.scrollHeight > 0) {
+						const hasFlowContent = Boolean(el?.querySelector?.("[data-chat-flow]")?.childElementCount);
+						if (ready && sc instanceof HTMLElement && sc.scrollHeight > 0 && hasFlowContent) {
 							sc.scrollTop = sc.scrollHeight;
-							scrollMem.current = { top: sc.scrollTop, atBottom: true };
+							scrollMem.current = { top: sc.scrollTop, atBottom: true, measured: true };
 						}
 						warmedRef.current = true;
 						setBgPhase("hiding");
-					}, 60);
-					return () => clearTimeout(timer);
+					};
+					const scheduleSettle = () => {
+						if (done || settleTimer !== null) return;
+						settleTimer = setTimeout(() => finishWarm(true), 60);
+					};
+					if (isReady()) {
+						scheduleSettle();
+					} else {
+						if (typeof sess?.subscribe === "function") {
+							unsubSession = sess.subscribe(() => {
+								if (isReady()) scheduleSettle();
+							});
+						}
+						capTimer = setTimeout(() => finishWarm(isReady()), 2000);
+					}
+					return () => {
+						done = true;
+						if (settleTimer !== null) clearTimeout(settleTimer);
+						if (capTimer !== null) clearTimeout(capTimer);
+						unsubSession?.();
+					};
 				}
 				if (bgPhase === "active" || bgPhase === "warming") {
 					setBgPhase("hiding");
@@ -21270,7 +21302,7 @@ window.__ModuleLoader__.load({
 					}, 20);
 					return () => clearTimeout(freezeTimer);
 				}
-			}, [active, bgPhase]);
+			}, [active, bgPhase, sessionRef]);
 			(0, react.useEffect)(() => {
 				const el = slotRef.current;
 				if (!el) return;
@@ -21280,7 +21312,8 @@ window.__ModuleLoader__.load({
 					if (t.clientHeight <= 0) return;
 					scrollMem.current = {
 						top: t.scrollTop,
-						atBottom: t.scrollHeight - t.scrollTop - t.clientHeight <= 48
+						atBottom: t.scrollHeight - t.scrollTop - t.clientHeight <= 48,
+						measured: true
 					};
 				};
 				el.addEventListener("scroll", onScroll, { capture: true, passive: true });
@@ -21288,8 +21321,8 @@ window.__ModuleLoader__.load({
 			}, []);
 			const effectivePhase = active ? "active" : (warmedRef.current && bgPhase === "active" ? "hiding" : bgPhase);
 			const frozen = effectivePhase === "frozen";
-			if (!frozen) gateRef.current.setFrozen(false);
 			const slotStyle = effectivePhase === "active" ? DECK_ACTIVE_STYLE : (effectivePhase === "warming" ? DECK_WARMING_STYLE : DECK_HIDDEN_STYLE);
+			// 仅在 commit/layout 阶段切换 FreezeGate，绘制前同步唤醒冻结期间错过的订阅，彻底避免渲染期同步触发 onStoreChange
 			(0, react.useLayoutEffect)(() => {
 				gateRef.current.setFrozen(frozen);
 			}, [frozen]);
@@ -21309,16 +21342,21 @@ window.__ModuleLoader__.load({
 						const seat = el.querySelector("[data-composer-seat]");
 						if (sc instanceof HTMLElement) {
 							if (seat instanceof HTMLElement) {
-								// Refresh viewport & composer CSS vars and force Blink sticky constraint recalculation
-								// in case window height changed while this slot was hidden (e.g. 860px -> 1330px tall window).
-								seat.style.position = "static";
-								void seat.offsetHeight;
-								seat.style.position = "";
-								sc.style.setProperty("--dsh-composer-height", `${seat.offsetHeight}px`);
+								const nextComposerH = `${seat.offsetHeight}px`;
+								if (sc.style.getPropertyValue("--dsh-composer-height") !== nextComposerH) {
+									seat.style.position = "static";
+									void seat.offsetHeight;
+									seat.style.position = "";
+									sc.style.setProperty("--dsh-composer-height", `${seat.offsetHeight}px`);
+								}
 							}
-							sc.style.setProperty("--dsh-conversation-viewport-height", `${sc.clientHeight}px`);
+							const nextVpH = `${sc.clientHeight}px`;
+							if (sc.style.getPropertyValue("--dsh-conversation-viewport-height") !== nextVpH) {
+								sc.style.setProperty("--dsh-conversation-viewport-height", nextVpH);
+							}
 							if (sc.scrollHeight > 0) {
-								sc.scrollTop = scrollMem.current.atBottom ? sc.scrollHeight : scrollMem.current.top;
+								if (scrollMem.current.atBottom) sc.scrollTop = sc.scrollHeight;
+								else if (scrollMem.current.measured) sc.scrollTop = scrollMem.current.top;
 							}
 						}
 					};
@@ -22433,13 +22471,25 @@ window.__ModuleLoader__.load({
 		* @returns Disconnect the layout observers and font listener.
 		*/
 		function observeControlRow(row) {
+			let measuring = false;
 			const measure = () => {
-				row.removeAttribute("data-model-compact");
-				const style = getComputedStyle(row);
-				const available = row.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-				const widths = Array.from(row.children, (child) => child.getBoundingClientRect().width).filter((width) => width > 0);
-				const needed = widths.reduce((sum, width) => sum + width, 0) + Math.max(0, widths.length - 1) * parseFloat(style.columnGap);
-				row.toggleAttribute("data-model-compact", needed > available);
+				if (measuring || !row.isConnected) return;
+				if (row.closest?.('[data-dsbot-deck-inactive="true"]') !== null) return;
+				const rect = row.getBoundingClientRect();
+				if (rect.width <= 0) return;
+				measuring = true;
+				try {
+					const wasCompact = row.hasAttribute("data-model-compact");
+					if (wasCompact) row.removeAttribute("data-model-compact");
+					const style = getComputedStyle(row);
+					const available = row.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+					const widths = Array.from(row.children, (child) => child.getBoundingClientRect().width).filter((width) => width > 0);
+					const needed = widths.reduce((sum, width) => sum + width, 0) + Math.max(0, widths.length - 1) * parseFloat(style.columnGap);
+					const nextCompact = needed > available;
+					if (nextCompact) row.setAttribute("data-model-compact", "");
+				} finally {
+					measuring = false;
+				}
 			};
 			const resize = new ResizeObserver(measure);
 			resize.observe(row);

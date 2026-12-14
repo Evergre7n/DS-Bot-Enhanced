@@ -1,5 +1,4 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
-import { startTransition } from 'react'
 import { call } from './api.js'
 import { isHex, inkText, paintCss } from './inks.js'
 import { DEFAULT_MASK, SHAPES, markupCache, maskOf } from './characters.js'
@@ -474,15 +473,23 @@ export function apply(ctx) {
     // A third-party skin's glass sliders change DSH's background tokens; the surfaces
     // follow them through --bt-skin-*, and nothing is set while the tokens are opaque.
     const skin = writeSkinSurfaceVars(document, () => (activeTheme === null ? {} : readSkinSurfaceVars(document, activeTheme)))
-    const offTheme = ctx.on('theme/change', () => skin.apply())
+    let skinFrame = 0
+    const scheduleSkin = () => {
+      if (typeof requestAnimationFrame !== 'function') { skin.apply(); return }
+      if (skinFrame) return
+      skinFrame = requestAnimationFrame(() => { skinFrame = 0; skin.apply() })
+    }
+    const offTheme = ctx.on('theme/change', scheduleSkin)
     // A skin may write the tokens itself (some set them straight on the document); the
     // composed value is what counts, so re-read whenever the tokens may have moved.
-    const observer = typeof MutationObserver === 'function' ? new MutationObserver(() => skin.apply()) : null
+    const observer = typeof MutationObserver === 'function' ? new MutationObserver(scheduleSkin) : null
     if (observer !== null) {
       observer.observe(document.body, { attributes: true, attributeFilter: ['style', 'data-ds-dark-theme'] })
       observer.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] })
       observer.observe(document.head, { childList: true, subtree: true, characterData: true })
     }
+    const setBodyData = (prop, val) => { if (document.body.dataset[prop] !== val) document.body.dataset[prop] = val }
+    const setBodyVar = (prop, val) => { if (document.body.style.getPropertyValue(prop) !== val) document.body.style.setProperty(prop, val) }
     const render = () => {
       const snapshot = roster.getSnapshot()
       const prefs = snapshot.ready ? snapshot.prefs ?? {} : savedPrefs
@@ -494,15 +501,16 @@ export function apply(ctx) {
       const effects = effectsOf(prefs)
       const width = widthOf(prefs)
       const flatWidth = flatWidthOf(prefs)
-      document.body.dataset.btMotion = motion
-      document.body.dataset.btLayout = layout
-      document.body.dataset.btEffects = effects
-      if (WINDOWS) document.body.dataset.btOs = 'windows'
-      document.body.style.setProperty('--bt-msg-w', String(width / 100))
-      document.body.style.setProperty('--bt-flat-w', String(flatWidth / 100))
+      // 先判等再写 body.dataset / body.style，避免每 1.5s roster 轮询触发全页样式重算与 AXTree/GPU 回读风暴
       const next = `${id}|${accent ?? ''}|${motion}|${layout}|${effects}|${width}|${flatWidth}|${registry.getSnapshot()}`
       if (next === key) return
       key = next
+      setBodyData('btMotion', motion)
+      setBodyData('btLayout', layout)
+      setBodyData('btEffects', effects)
+      if (WINDOWS) setBodyData('btOs', 'windows')
+      setBodyVar('--bt-msg-w', String(width / 100))
+      setBodyVar('--bt-flat-w', String(flatWidth / 100))
       style.textContent = themeCss(themes[id], accent)
       activeTheme = themes[id]
       skin.apply()
@@ -517,6 +525,7 @@ export function apply(ctx) {
     const offRoster = roster.subscribe(render)
     const offRegistry = registry.subscribe(render)
     return () => {
+      if (skinFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(skinFrame)
       offRoster()
       offRegistry()
       offTheme()
@@ -688,9 +697,8 @@ export function apply(ctx) {
       setPlain(false)
       const target = partFor(id)
       ensureProjectionsRefreshed(target)
-      startTransition(() => {
-        show(target)
-      })
+      // 外部 store 切槽直接同步提交，避免 React 19 startTransition 与 RamDeckSlot 解冻互相打断导致白屏/撕裂
+      show(target)
     },
     // The conversation replacements withdraw for a plain Session; set the surface
     // before the navigation so the Bot skin never flashes.
