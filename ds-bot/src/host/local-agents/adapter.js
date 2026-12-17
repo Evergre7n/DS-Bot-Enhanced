@@ -1611,8 +1611,8 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     }
     let control = [...(options.messages ?? [])].reverse().find(message => message.role === 'user' && (['dsbot-continuation', 'user', 'user-question-reply', 'schedule', 'bot'].includes(message.source?.kind) || message.source?.audience === 'user'))
-    const patrol = !aside && !deferred && (control?.source?.kind === 'schedule' || control?.source?.scheduleRecovery)
-      ? this.deps.rt?.planPatrolDispatch?.(options, control) : undefined
+    // v18.45.9：统一使用标准 admittedIds + live.handed + 同脑抢占续跑通道处理定时巡检，不再启用易与 compaction/prune 死锁的 patrol 旁路限制。
+    const patrol = undefined
     if (patrol?.hold && control.source.kind === 'schedule') {
       throw new LlmError('Direct patrol input already in progress or unverifiable. No input was sent.', 'NATIVE_CONTINUATION_UNVERIFIED')
     }

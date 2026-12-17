@@ -197,3 +197,85 @@ test('v18.45.7: portable harness-launch.mjs creates managed runtime tmp director
     rmSync(workDir, { recursive: true, force: true })
   }
 })
+
+test('v18.45.9: platform-alert-outbox schedule turn after compaction/prune & model switch dispatches cleanly without Patrol follow-up NATIVE_CONTINUATION_UNVERIFIED', async () => {
+  const sentPrompts = []
+  let fakeLive
+  const adapter = Object.create(LocalAgentAdapter.prototype)
+  Object.assign(adapter, {
+    disposed: false,
+    approvalParking: new Map(),
+    engines: new Map(),
+    live: new Map(),
+    openCodePublicRecoveries: new Map(),
+    deps: {
+      customAgents: () => [],
+      rt: {
+        // Even if a legacy callers passed followup:true after compaction/prune tool/result replacement, adapter ignores fragile patrol gate
+        planPatrolDispatch: () => ({ followup: true }),
+      },
+      record: () => ({}),
+      saveRecord: () => {},
+      flushRecords: async () => {},
+      toolsFor: () => [],
+      cwdFor: async () => process.cwd(),
+      presetFor: () => 'danger-full-access',
+    },
+    deferredPeerReceipt: () => undefined,
+    captureApprovalOriginals: () => {},
+    ensureMcp: async () => ({ url: 'http://127.0.0.1:0/mcp', close() {}, failAll() {} }),
+    handedMessage: (msgs) => [...msgs].reverse().find(m => m.role === 'user'),
+    persistNativeCheckpoint: () => {},
+    onLiveTurnSettled: () => {},
+    trackNativeWork: (fn) => fn(),
+    async liveFor(opts) {
+      fakeLive = {
+        sessionId: opts.sessionId,
+        contextKey: opts.sessionId,
+        route: 'local-codex-cli',
+        spec: { kind: 'codex' },
+        state: 'idle',
+        dead: false,
+        parked: false,
+        pending: new Map(),
+        queue: [],
+        events: [],
+        waiters: [],
+        engineSession: { threadId: 'th_1', turnId: 1, dead: false },
+        cliSessionId: 'th_1',
+        engine: { canSteer: () => true },
+        push(ev) { this.events.push(ev) },
+        async shift() { return this.events.shift() },
+      }
+      return fakeLive
+    },
+    async sendInput(live, payload) {
+      sentPrompts.push(payload)
+      live.inputTurnId = 1
+      live.push({ type: 'text', text: '[PASS]', turnId: 1 })
+      live.push({ type: 'done', turnId: 1, reason: 'end_turn' })
+      return false
+    },
+  })
+
+  const chunks = []
+  for await (const ch of adapter.stream({
+    sessionId: 'session-9d103e4c-moss3',
+    provider: 'local-codex-cli',
+    model: 'gpt-6.3-astra',
+    nativeDelivery: { admittedIds: ['sched-moss3-2350'] },
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: 'You are MOSS3.' }] },
+      {
+        id: 'sched-moss3-2350',
+        role: 'user',
+        source: { kind: 'schedule', via: 'platform-alert-outbox', alertId: 'alert-2350' },
+        content: [{ type: 'text', text: '[SCHEDULE REMINDER] 0-Token patrol wake-up' }],
+      },
+    ],
+  })) {
+    chunks.push(ch)
+  }
+  assert.equal(sentPrompts.length, 1)
+  assert.equal(chunks.some(c => c.type === 'finish' && c.reason?.kind !== 'error'), true)
+})

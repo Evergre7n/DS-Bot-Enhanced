@@ -844,7 +844,8 @@ export function install(rt) {
   // 只对内部巡检记两阶段凭据。准备记录指明本次输入，发送记录须先持久化。
   // 仅有准备记录且整个原回合没有工具、输出或其他交接时，才能首次交给本地模型。
   const patrolEvent = 'plugin:ds-bot/patrol-dispatch'
-  rt.planPatrolDispatch = (options, control) => {
+  rt.planPatrolDispatch = (_options, _control) => undefined
+  const _retiredPlanPatrolDispatch = (options, control) => {
     const { sessionId: sid, nativeDelivery: bridge, provider, model, signal } = options
     const src = control?.source
     const direct = src?.kind === 'schedule' && src.via === 'platform-alert-outbox' && Boolean(src.alertId)
