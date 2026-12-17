@@ -105,7 +105,7 @@ const MAX_SPARES = Number.isFinite(configuredSpares) && configuredSpares >= 0 ? 
 const configuredBridgeIdleMs = Number(process.env.DSBOT_ACP_BRIDGE_IDLE_MS);
 const BRIDGE_IDLE_EXIT_MS = Number.isFinite(configuredBridgeIdleMs) && configuredBridgeIdleMs >= 0
   ? Math.floor(configuredBridgeIdleMs)
-  : 15 * 60_000;
+  : 5 * 60_000;
 const spares = [];
 const spareReady = new Set();
 let replenishTimer;
@@ -244,7 +244,7 @@ const startChild = (prime = true) => {
   });
 
   createInterface({ input: child.stdout }).on('line', (line) => {
-    touchBridgeActivity();
+    if (activePrompts.size > 0 || opening.size > 0 || childRequests.size > 0) touchBridgeActivity();
     trace('>', line);
     let message;
     try { message = JSON.parse(line); } catch {

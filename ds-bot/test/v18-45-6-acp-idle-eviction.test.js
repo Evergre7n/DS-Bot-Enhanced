@@ -213,3 +213,35 @@ test('v18.45.6: acp-effort.mjs boots cleanly without TDZ ReferenceError, proxies
     rmSync(workDir, { recursive: true, force: true })
   }
 })
+
+test('v18.45.8: trailing session/update events in live.events do NOT block isPureIdleLive LRU eviction or timer hibernation', async () => {
+  const closed = []
+  const adapter = Object.create(LocalAgentAdapter.prototype)
+  Object.assign(adapter, {
+    disposed: false,
+    maxIdleHeavyAcp: 2,
+    heavyAcpIdleCloseMs: 30,
+    live: new Map(),
+    async closeLive(target, opts) {
+      closed.push(target.contextKey)
+      clearTimeout(target.idle)
+      target.events.length = 0
+      target.dead = true
+      this.live.delete(target.contextKey)
+    },
+  })
+  const z1 = makeFakeHeavyLive('z1-trailing', 1000)
+  z1.events.push({ type: 'usage', inputTokens: 500 })
+  const z2 = makeFakeHeavyLive('z2-trailing', 2000)
+  z2.events.push({ type: 'activity', text: 'idle-telemetry' })
+  const z3 = makeFakeHeavyLive('z3-trailing', 3000)
+  z3.events.push({ type: 'usage', inputTokens: 800 })
+  for (const item of [z1, z2, z3]) adapter.live.set(item.contextKey, item)
+
+  assert.equal(adapter.isPureIdleLive(z1), true)
+  adapter.onLiveTurnSettled(z3)
+  await new Promise(r => setTimeout(r, 20))
+  assert.deepEqual(closed, ['z1-trailing'])
+  assert.equal(z1.events.length, 0)
+  for (const item of adapter.live.values()) clearTimeout(item.idle)
+})

@@ -226,16 +226,19 @@ export function launchOf(executable, args, { platform = process.platform, readFi
 
 export function terminateChild(child) {
   if (child === undefined) return
+  if (process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+    try { child.stdin?.end?.() } catch {}
+    try {
+      const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+      killer.on('error', () => {})
+      killer.unref?.()
+    } catch {}
+    setTimeout(() => { try { if (child.exitCode === null) child.kill('SIGKILL') } catch {} }, 1_500).unref?.()
+    return
+  }
   try { child.kill('SIGTERM') } catch {}
   setTimeout(() => {
     if (child.exitCode !== null) return
-    if (process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
-      try {
-        const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
-        killer.on('error', () => {})
-        killer.unref?.()
-      } catch {}
-    }
     try { child.kill('SIGKILL') } catch {}
   }, 5_000).unref?.()
 }

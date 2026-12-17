@@ -75,11 +75,11 @@ const REPLAY_BYTES_BRIDGED = 48 * 1024
 // 回收空闲子进程不会触发门闩重读；将通用空闲保活收敛至 12 分钟、重型隔离 ACP（ZCode/MiniMax/OpenCode）收敛至 10 分钟，
 // 并增设空闲隔离 ACP 进程树 LRU 驻留硬上限（默认最多保留 3 棵热树），根治 14+ 棵 app-server 常驻霸占 20GB 内存。
 const configuredIdleCloseMs = Number(process.env.DSBOT_IDLE_CLOSE_MS)
-const IDLE_CLOSE_MS = Number.isFinite(configuredIdleCloseMs) && configuredIdleCloseMs >= 5_000 ? Math.floor(configuredIdleCloseMs) : 12 * 60_000
+const IDLE_CLOSE_MS = Number.isFinite(configuredIdleCloseMs) && configuredIdleCloseMs >= 5_000 ? Math.floor(configuredIdleCloseMs) : 6 * 60_000
 const configuredHeavyIdleCloseMs = Number(process.env.DSBOT_HEAVY_ACP_IDLE_CLOSE_MS)
-const HEAVY_ACP_IDLE_CLOSE_MS = Number.isFinite(configuredHeavyIdleCloseMs) && configuredHeavyIdleCloseMs >= 5_000 ? Math.floor(configuredHeavyIdleCloseMs) : 10 * 60_000
+const HEAVY_ACP_IDLE_CLOSE_MS = Number.isFinite(configuredHeavyIdleCloseMs) && configuredHeavyIdleCloseMs >= 5_000 ? Math.floor(configuredHeavyIdleCloseMs) : 3 * 60_000
 const configuredMaxIdleHeavyAcp = Number(process.env.DSBOT_MAX_IDLE_HEAVY_ACP)
-const MAX_IDLE_HEAVY_ACP = Number.isFinite(configuredMaxIdleHeavyAcp) && configuredMaxIdleHeavyAcp >= 1 ? Math.floor(configuredMaxIdleHeavyAcp) : 3
+const MAX_IDLE_HEAVY_ACP = Number.isFinite(configuredMaxIdleHeavyAcp) && configuredMaxIdleHeavyAcp >= 1 ? Math.floor(configuredMaxIdleHeavyAcp) : 2
 const IDLE_RECHECK_MS = 30_000
 const APPROVE_TOOL = 'approve_agent_action'
 const COMPACT_START_MS = 15_000
@@ -1335,13 +1335,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     return Boolean(live && (live.spec?.nativeZcode === true || live.spec?.nativeMiniMax === true || live.route === 'local-opencode'))
   }
 
+  // v18.45.8：ZCode / MiniMax 每轮 end_turn 后会异步推送尾随 session/update (usage/title 等) 留在 live.events 中，
+  // 严禁把 live.events.length === 0 作为空闲前置条件，否则 isPureIdleLive 永远为 false 导致 12+ 棵进程树常驻不退！
   isPureIdleLive(live) {
     return Boolean(
       live && !live.dead && !this.disposed && !live.parked
       && live.state === 'idle'
       && (live.pending?.size ?? 0) === 0
       && (live.queue?.length ?? 0) === 0
-      && (live.events?.length ?? 0) === 0
       && (live.waiters?.length ?? 0) === 0
       && !live.manualCompactionAbort
       && live.engineSession !== undefined
@@ -1412,6 +1413,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.pending.clear()
     }
     if (idle) {
+      live.events.length = 0
       live.engineSession = undefined
       live.started = false
     }
