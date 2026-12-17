@@ -2295,9 +2295,12 @@ export function install(rt) {
           }
         }
 
+        // v18.45.5：当内部回执轮既无悬空/失败的发送调用（peerReceiptSendUnresolved === false），
+        // 又已通过 resolveStrandedColleagueReply 自动挽救了任何漏调 message_bot 的跨席位回复后，
+        // 席位自身的本地进度记录/台账归档小结直接静默收口，不再刷 PEER_REPLY_UNROUTED 假告警或强逼重跑一轮只为补写 [PASS]。
         const peerReplyUnrouted = peerReceiptQuiet && !autoRoutedColleague && !isCanceledDirectReceipt(info) && reason?.kind === 'completed'
           && !peerReceiptEscalated && !peerReceiptRouted
-          && ((!isPassReply && !isProgressReceipt) || peerReceiptSendUnresolved)
+          && peerReceiptSendUnresolved
         // 每个真实回合至多处理一次终结；重复 turn/end 不能重投校正。已切段归档的旧 Part 或跨段迁移无原始单据的闭合回执不重投校正。
         if (watched && peerReplyUnrouted) {
           rt.noteFailure?.({ source: 'turn', level: 'warn', code: 'PEER_REPLY_UNROUTED',

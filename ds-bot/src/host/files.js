@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 // reading the team's state, the search indexer, a virus scanner, a sync client. Those
 // readers let go within moments.
 const BUSY = new Set(['EPERM', 'EACCES', 'EBUSY'])
-const TRIES = 30
+const TRIES = 60
 const WAIT_MS = 40
 
 /**
@@ -22,7 +22,8 @@ export async function replaceFile(temp, path, check = () => {}) {
     } catch (error) {
       if (process.platform !== 'win32' || attempt >= TRIES || !BUSY.has(error?.code)) throw error
       // Real filesystem contention must clear even while tests freeze application timers.
-      await delay(Math.min(250, WAIT_MS * attempt))
+      const jitter = Math.floor(Math.random() * 25)
+      await delay(Math.min(350, WAIT_MS * attempt) + jitter)
       check()
     }
   }

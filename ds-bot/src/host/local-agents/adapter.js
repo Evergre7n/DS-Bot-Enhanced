@@ -2038,15 +2038,27 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.engineSession = undefined
     }
     if (live.engineSession === undefined) {
+      // v18.45.5：主动防膨胀分段——当 MiniMax 原生会话在完全空闲态重开且累计上下文已超 240K tokens（或已压缩 >=3 次）时，
+      // 主动开启清爽新原生会话段并桥接 DS Bot 近期历史摘要，避免单 mvs_* 会话膨胀至近万行 SQLite 记录卡死 session/load。
+      if (live.spec.nativeMiniMax === true && !aside && !schedulerResume && typeof live.cliSessionId === 'string'
+          && live.pending.size === 0 && !this.deps.record(live.contextKey)?.startUncertain
+          && !Object.keys(this.deps.record(live.contextKey)?.nativeOutbox ?? {}).length
+          && ((live.context?.used ?? 0) >= 240_000 || (live.compactions ?? 0) >= 3)) {
+        live.cliSessionId = undefined
+        live.handed = undefined
+        live.promptHash = undefined
+        live.engineBridged = true
+        freshCli = true
+      }
       if (live.route === 'local-cursor-cli' || live.spec.nativeMiniMax === true || live.spec.kind === 'acp') live.cursorToolNames = this.cursorToolNames(options)
       const openArgs = {
         cwd,
         mcp,
         resumeId: live.cliSessionId,
         ...(live.spec.nativeMiniMax === true && !aside && !schedulerResume
-          && options.schedulerAudience === 'human' && (options.schedulerLane ?? 'public') === 'public'
-          && options.schedulerContext === undefined && typeof live.cliSessionId === 'string'
-          && control?.source?.kind === 'user' && admittedHere?.size === 1 && admittedHere.has(control.id)
+          && typeof live.cliSessionId === 'string' && typeof control?.id === 'string' && control.id !== ''
+          && ['user', 'user-question-reply', 'bot', 'schedule'].includes(control?.source?.kind)
+          && (admittedHere === undefined || (admittedHere.size >= 1 && admittedHere.has(control.id)))
           && !options.signal?.aborted && live.handed !== control.id
           && live.pending.size === 0 && !this.deps.record(live.contextKey)?.startUncertain
           && !Object.keys(this.deps.record(live.contextKey)?.nativeOutbox ?? {}).length ? {
@@ -2180,9 +2192,14 @@ export class LocalAgentAdapter extends LlmAdapter {
       : [contextText, ...remaining.map(message => textOf(message.content))].filter(text => text !== '').join('\n\n')
     if (live.engineBridged === true && fresh) live.engineBridged = false
     if (miniMaxReplacement) {
+      const priorMessages = messages.filter(m => m.role !== 'system' && m.id !== control?.id)
+      const bridgedDigest = priorMessages.length > 0
+        ? renderReplayText(priorMessages, '', [], new Set(), { bridged: true }).trim()
+        : ''
       promptText = [
         instructions,
         'The earlier native conversation is unavailable. Handle only the current request and do not repeat earlier work.',
+        ...(bridgedDigest ? [`[Recent DS Bot transcript context for continuity]\n${bridgedDigest}`] : []),
         textOf(control.content),
       ].filter(Boolean).join('\n\n')
     }
@@ -3642,9 +3659,13 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const type = 'plugin:ds-bot/native-session-restore'
     const prior = session.snapshotEvents().filter(event => event.type === type
-      && event.data?.originalInputId === originalInputId && event.data.sessionId === live.sessionId)
-    if (status.state === 'confirmed-missing' ? prior.length !== 0
-      : prior.length !== 1 || prior[0].data.state !== 'confirmed-missing' || prior[0].data.contextKey !== live.contextKey
+      && event.data?.originalInputId === originalInputId
+      && event.data?.sessionId === live.sessionId
+      && event.data?.nativeSessionId === status.nativeSessionId)
+    const isInitialState = status.state === 'confirmed-missing' || status.state === 'confirmed-unrecoverable'
+    if (isInitialState ? prior.length !== 0
+      : prior.length !== 1 || !['confirmed-missing', 'confirmed-unrecoverable'].includes(prior[0].data.state)
+        || prior[0].data.contextKey !== live.contextKey
         || prior[0].data.nativeSessionId !== status.nativeSessionId) {
       throw new LlmError('MiniMax replacement receipt could not be tied to one attempt; no input was sent.', 'NATIVE_RESUME_RECEIPT_UNAVAILABLE')
     }

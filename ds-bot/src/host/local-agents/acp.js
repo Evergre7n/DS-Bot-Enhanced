@@ -45,12 +45,12 @@ const ACP_STREAM_IDLE_STALL_MS = 360_000
 // 原生工具处于 pending/in_progress 但长时间既无流事件也无工具状态更新时的绝对静默上限（防止漏发终态导致永久僵死）
 const ACP_ACTIVE_TOOL_STALL_MS = 1_200_000
 const MINIMAX_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
-const MINIMAX_BUSY_RETRY_DELAYS_MS = [1_500, 3_500, 7_000, 14_000]
+const MINIMAX_BUSY_RETRY_DELAYS_MS = [1_500, 3_500, 7_000, 12_000, 18_000, 25_000]
 const EXPLICIT_ACTIVE_TURN_REFUSAL_RE = /(?:Session\s+already\s+has\s+an\s+active\s+Turn|A\s+prompt\s+is\s+already\s+active\s+for\s+this\s+session|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it)/i
 const ZCODE_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
 const MINIMAX_NON_RETRIABLE_RE = /(?:2056|\(1004\)|\(1008\)|\(1026\)|\(1027\)|用量上限|quota|insufficient\s+balance|content\s+review\s+blocked|invalid_request_error|authentication_error|permission_error|invalid\s+access\s+token|unauthorized|forbidden|\b401\b|\b403\b|invalid\s+api\s+key|billing|rate\s+limit\s+exceeded)/i
-const MINIMAX_TRANSIENT_RE = /(?:MiniMax\s+Code\s+Runtime\s+failed:\s*(?:terminated|fetch\s+failed|network\s+error|socket\s+hang\s+up|Internal\s+server\s+error\b[\s\S]*?\(50[0234]\))|"type"\s*:\s*"(?:api_error|overloaded_error)"|unknown\s+error,\s*\d+\s*\(1000\)|\((?:1000|1001|50[0234])\)|overloaded_error|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|socket\s+hang\s+up|\bterminated\b)/i
-const MINIMAX_BUSY_RE = /(?:ACP_SESSION_BUSY|Session\s+already\s+has\s+an\s+active\s+Turn|A\s+prompt\s+is\s+already\s+active\s+for\s+this\s+session|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it|managed\s+OAuth\s+bearer\s+is\s+not\s+synced)/i
+const MINIMAX_TRANSIENT_RE = /(?:MiniMax\s+Code\s+Runtime\s+failed:\s*(?:terminated|fetch\s+failed|network\s+error|socket\s+hang\s+up|Internal\s+server\s+error\b[\s\S]*?\(50[0234]\))|managed\s+OAuth\s+bearer\s+is\s+not\s+synced|"type"\s*:\s*"(?:api_error|overloaded_error)"|unknown\s+error,\s*\d+\s*\(1000\)|\((?:1000|1001|50[0234])\)|overloaded_error|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|socket\s+hang\s+up|\bterminated\b)/i
+const MINIMAX_BUSY_RE = /(?:ACP_SESSION_BUSY|Session\s+already\s+has\s+an\s+active\s+Turn|A\s+prompt\s+is\s+already\s+active\s+for\s+this\s+session|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it)/i
 const ZCODE_NON_RETRIABLE_RE = /(?:MODEL_TLS_VALIDATION_FAILED|self[- ]signed|unable\s+to\s+verify\s+the\s+first\s+certificate|certificate\s+has\s+expired|quota|insufficient\s+balance|usage\s+limit|rate\s+limit\s+exceeded|invalid\s+api\s+key|invalid\s+access\s+token|unauthorized|forbidden|permission\s+denied|\b401\b|\b403\b|context\s+length|prompt\s+is\s+too\s+long)/i
 const ZCODE_TRANSIENT_RE = /(?:model_request_failed|Model\s+request\s+failed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ERR_INVALID_STATE|reader\s+dead|Cannot\s+connect\s+to\s+API|socket\s+hang\s+up|fetch\s+failed|network\s+error|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[0234]\b|Internal\s+server\s+error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
 const CURSOR_NON_RETRIABLE_RE = /(?:MODEL_TLS_VALIDATION_FAILED|unauthorized|forbidden|\b401\b|\b403\b|not\s+logged\s+in|login\s+required|quota|billing|permission\s+denied|LOCAL_AGENT_PERMISSION|LOCAL_AGENT_MODEL)/i
@@ -1392,20 +1392,46 @@ export class AcpEngine {
             }
           } catch (error) {
             if (this.route === 'local-opencode' && error?.nativeLoadAttempts) throw error
-            if (this.engine.nativeZcode) throw Object.assign(new Error('ZCode could not verify the original native session; no new session or business replay was started.'), { code: 'LOCAL_AGENT_RESUME_UNVERIFIED' })
+            if (this.engine.nativeZcode) {
+              const zDetail = error?.message ? ` (${String(error.message).slice(0, 140)})` : ''
+              throw Object.assign(new Error(`ZCode could not verify the original native session${zDetail}; no new session or business replay was started.`), { code: 'LOCAL_AGENT_RESUME_UNVERIFIED', cause: error })
+            }
             const missing = error?.data?.dsbotMiniMaxMissingSession
+            const errText = extractAcpErrorDetail(error)
+            const isConfirmedMissing = (error.code === -32602 || (error.code === 'ACP_MINIMAX_SESSION_MISSING' && error.data?.rpc_code === -32602))
+              && error.message === `session "${resumeId}" not found`
+              && missing?.version === 1 && missing.sessionId === resumeId
+            // v18.45.5：当已通过宿主项目归属校验的 MiniMax 原生会话因历史膨胀超过反序列化阈值触发 session/load 超时或会话记录缺失/损坏时，
+            // 先通过 session/close 终止卡死在 opening 阶段的旧子进程释放 SQLite 锁，再落盘审计收据并无缝轮换至全新原生会话，彻底根治席位永久锁死。
+            const isUnrecoverableLoadStall = !AUTH_ERROR.test(errText)
+              && error?.code !== 'LOCAL_AGENT_PROJECT_SCOPE_UNVERIFIED'
+              && error?.code !== 'LOCAL_AGENT_COMPATIBILITY'
+              && error?.data?.code !== 'LOCAL_AGENT_PROJECT_SCOPE_UNVERIFIED'
+              && (
+                TIMEOUT_ERROR.test(errText)
+                || error?.code === 'ACP_UPSTREAM_TIMEOUT'
+                || /session\/load timed out|Resource not found|session\b[^\n]*not found|SQLITE_CORRUPT/i.test(errText)
+              )
             if (!this.engine.nativeMiniMax || !this.openCodeIsolated || typeof onMiniMaxMissingResume !== 'function'
-                || (error.code !== -32602 && !(error.code === 'ACP_MINIMAX_SESSION_MISSING' && error.data?.rpc_code === -32602))
-                || error.message !== `session "${resumeId}" not found`
-                || missing?.version !== 1 || missing.sessionId !== resumeId) {
+                || (!isConfirmedMissing && !isUnrecoverableLoadStall)) {
               throw Object.assign(new Error('The original native ACP session could not be verified; no new session or business input was started.'), { code: 'LOCAL_AGENT_RESUME_UNVERIFIED', cause: error })
             }
-            await onMiniMaxMissingResume({ nativeSessionId: resumeId, state: 'confirmed-missing', vendorCode: -32002 })
+            if (!isConfirmedMissing) {
+              await peer.request('session/close', { sessionId: resumeId }, { timeout: 5_000 }).catch(() => {})
+            }
+            const vendorCode = isConfirmedMissing ? -32002 : (typeof error?.data?.rpc_code === 'number' ? error.data.rpc_code : -32603)
+            const initialState = isConfirmedMissing ? 'confirmed-missing' : 'confirmed-unrecoverable'
+            await onMiniMaxMissingResume({
+              nativeSessionId: resumeId,
+              state: initialState,
+              vendorCode,
+              ...(isConfirmedMissing ? {} : { reason: String(error?.message ?? 'session/load timed out').slice(0, 160) }),
+            })
             reply = await peer.request('session/new', params, { timeout: 60_000 })
             if (typeof reply?.sessionId !== 'string' || !reply.sessionId || reply.sessionId === resumeId) {
               throw Object.assign(new Error('MiniMax did not return a different verified native session; no business input was started.'), { code: 'LOCAL_AGENT_RESUME_UNVERIFIED' })
             }
-            await onMiniMaxMissingResume({ nativeSessionId: resumeId, newNativeSessionId: reply.sessionId, state: 'replacement-opened', vendorCode: -32002 })
+            await onMiniMaxMissingResume({ nativeSessionId: resumeId, newNativeSessionId: reply.sessionId, state: 'replacement-opened', vendorCode })
             replacement = resumeId
             loaded = false
           }

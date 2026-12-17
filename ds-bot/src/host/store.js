@@ -706,6 +706,12 @@ export function install(rt) {
     })
     writing = run.catch(() => {})
     const result = run.catch(error => {
+      if (['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) && !batch.required && !batch.targeted && !stopped) {
+        warn('ds-bot: state write deferred on transient Windows file lock (%s); scheduling background retry', error.code)
+        const retryTimer = setTimeout(() => { if (!stopped) void save().catch(() => {}) }, 600)
+        retryTimer.unref?.()
+        return
+      }
       warn('ds-bot: state write failed: %s', error)
       throw error
     })
