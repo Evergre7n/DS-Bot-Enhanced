@@ -1,4 +1,3 @@
-// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // The Agent Client Protocol engine: one child process per route (or per working
 // folder / isolated native context), ACP over stdio. A process multiplexes sessions
 // unless isolated per Bot/context (Cursor, OpenCode, ZCode, MiniMax, `cwdPerProcess`).
@@ -49,10 +48,10 @@ const MINIMAX_BUSY_RETRY_DELAYS_MS = [1_500, 3_500, 7_000, 12_000, 18_000, 25_00
 const EXPLICIT_ACTIVE_TURN_REFUSAL_RE = /(?:Session\s+already\s+has\s+an\s+active\s+Turn|A\s+prompt\s+is\s+already\s+active\s+for\s+this\s+session|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it)/i
 const ZCODE_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
 const MINIMAX_NON_RETRIABLE_RE = /(?:2056|\(1004\)|\(1008\)|\(1026\)|\(1027\)|用量上限|quota|insufficient\s+balance|content\s+review\s+blocked|invalid_request_error|authentication_error|permission_error|invalid\s+access\s+token|unauthorized|forbidden|\b401\b|\b403\b|invalid\s+api\s+key|billing|rate\s+limit\s+exceeded)/i
-const MINIMAX_TRANSIENT_RE = /(?:MiniMax\s+Code\s+Runtime\s+failed:\s*(?:terminated|fetch\s+failed|network\s+error|socket\s+hang\s+up|Internal\s+server\s+error\b[\s\S]*?\(50[0234]\))|managed\s+OAuth\s+bearer\s+is\s+not\s+synced|"type"\s*:\s*"(?:api_error|overloaded_error)"|unknown\s+error,\s*\d+\s*\(1000\)|\((?:1000|1001|50[0234])\)|overloaded_error|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|socket\s+hang\s+up|\bterminated\b)/i
+const MINIMAX_TRANSIENT_RE = /(?:MiniMax\s+Code\s+Runtime\s+failed:\s*(?:terminated|fetch\s+failed|network\s+error|socket\s+hang\s+up|open\s+platform\s+service\s+unavailable(?:,\s*please\s+retry)?|Internal\s+server\s+error\b[\s\S]*?\(50[0234]\))|open\s+platform\s+service\s+unavailable(?:,\s*please\s+retry)?|managed\s+OAuth\s+bearer\s+is\s+not\s+synced|"type"\s*:\s*"(?:api_error|overloaded_error)"|unknown\s+error,\s*\d+\s*\(1000\)|\((?:1000|1001|50[0234])\)|overloaded_error|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|socket\s+hang\s+up|\bterminated\b)/i
 const MINIMAX_BUSY_RE = /(?:ACP_SESSION_BUSY|Session\s+already\s+has\s+an\s+active\s+Turn|A\s+prompt\s+is\s+already\s+active\s+for\s+this\s+session|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it)/i
 const ZCODE_NON_RETRIABLE_RE = /(?:MODEL_TLS_VALIDATION_FAILED|self[- ]signed|unable\s+to\s+verify\s+the\s+first\s+certificate|certificate\s+has\s+expired|quota|insufficient\s+balance|usage\s+limit|rate\s+limit\s+exceeded|invalid\s+api\s+key|invalid\s+access\s+token|unauthorized|forbidden|permission\s+denied|\b401\b|\b403\b|context\s+length|prompt\s+is\s+too\s+long)/i
-const ZCODE_TRANSIENT_RE = /(?:model_request_failed|Model\s+request\s+failed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ERR_INVALID_STATE|reader\s+dead|Cannot\s+connect\s+to\s+API|socket\s+hang\s+up|fetch\s+failed|network\s+error|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[0234]\b|Internal\s+server\s+error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
+const ZCODE_TRANSIENT_RE = /(?:model_request_failed|Model\s+request\s+failed|\[code=upstream_error\]\s*The\s+request\s+could\s+not\s+be\s+completed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ERR_INVALID_STATE|reader\s+dead|Cannot\s+connect\s+to\s+API|socket\s+hang\s+up|fetch\s+failed|network\s+error|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[0234]\b|Internal\s+server\s+error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
 const CURSOR_NON_RETRIABLE_RE = /(?:MODEL_TLS_VALIDATION_FAILED|unauthorized|forbidden|\b401\b|\b403\b|not\s+logged\s+in|login\s+required|quota|billing|permission\s+denied|LOCAL_AGENT_PERMISSION|LOCAL_AGENT_MODEL)/i
 const CURSOR_TRANSIENT_RE = /(?:RetriableError|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|socket\s+hang\s+up|fetch\s+failed|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[234]\b|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
 const MINIMAX_TRANSPORT_RECOVERY_PROMPT = '[DS Bot transport recovery] The previous upstream stream was cut off mid-turn by a transient network/server error. Continue from the current session state without repeating already-completed tool calls or side-effecting edits, verify any partial state if needed, and output your complete final response.'
@@ -197,7 +196,7 @@ export function hostRootFromExecutable(execPath = process.env.DS_BOT_APP_EXEC ||
     return dirname(installed)
   }
   // Windows / Linux desktop binary: `DS Bot.exe`, `DS Bot`, or `ds-bot`
-  if (base === 'ds bot enhanced.exe' || base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot') {
+  if (base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot') {
     return isHostAppDirName(basename(installed)) && basename(dirname(installed)).toLowerCase() === 'app'
       ? dirname(dirname(installed))
       : installed
@@ -214,7 +213,7 @@ export function preferredNodeExecutable(execPath = process.env.DS_BOT_APP_EXEC |
   const base = basename(execPath).toLowerCase()
   return {
     command: execPath,
-    isElectron: Boolean(process.versions.electron) && (base === 'ds bot enhanced.exe' || base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot'),
+    isElectron: Boolean(process.versions.electron) && (base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot'),
   }
 }
 
@@ -1295,7 +1294,7 @@ export class AcpEngine {
     }
     if (this.engine.nativeZcode) {
       if (!this.projectScopeRoot) throw unverifiedProject()
-      if (!this.openCodeIsolated) return this.openOpenCode(dshSessionId, { cwd, mcp, resumeId, preset, model, hostSessionId, currentPreset })
+      if (!this.openCodeIsolated) return this.openOpenCode(dshSessionId, { cwd, mcp, resumeId, preset, model, hostSessionId, currentPreset, onMiniMaxMissingResume })
       if (typeof hostSessionId !== 'string' || !hostSessionId) throw unverifiedProject()
       this.nativeProjectMeta = { purpose: 'session', hostRoot: this.projectScopeRoot, hostPid: process.pid, hostSessionId, contextKey: dshSessionId }
     }
@@ -1395,22 +1394,20 @@ export class AcpEngine {
                 session.push({ type: 'activity', text: 'OpenCode directory metadata initially failed (-32603/directory). The same native session loaded on bounded attempt 2 before this input was sent; its failure receipt is retained.' })
               }
             } else {
-              reply = await peer.request('session/load', { ...params, sessionId: resumeId }, { timeout: this.route === 'local-cursor-cli' ? 120_000 : 60_000 })
+              const loadTimeoutMs = this.route === 'local-cursor-cli' ? 120_000 : (this.engine.nativeZcode ? 90_000 : 60_000)
+              reply = await peer.request('session/load', { ...params, sessionId: resumeId }, { timeout: loadTimeoutMs })
               loaded = true
             }
           } catch (error) {
             if (this.route === 'local-opencode' && error?.nativeLoadAttempts) throw error
-            if (this.engine.nativeZcode) {
-              const zDetail = error?.message ? ` (${String(error.message).slice(0, 140)})` : ''
-              throw Object.assign(new Error(`ZCode could not verify the original native session${zDetail}; no new session or business replay was started.`), { code: 'LOCAL_AGENT_RESUME_UNVERIFIED', cause: error })
-            }
             const missing = error?.data?.dsbotMiniMaxMissingSession
             const errText = extractAcpErrorDetail(error)
-            const isConfirmedMissing = (error.code === -32602 || (error.code === 'ACP_MINIMAX_SESSION_MISSING' && error.data?.rpc_code === -32602))
+            const isConfirmedMissing = this.engine.nativeMiniMax
+              && (error.code === -32602 || (error.code === 'ACP_MINIMAX_SESSION_MISSING' && error.data?.rpc_code === -32602))
               && error.message === `session "${resumeId}" not found`
               && missing?.version === 1 && missing.sessionId === resumeId
-            // v18.45.5：当已通过宿主项目归属校验的 MiniMax 原生会话因历史膨胀超过反序列化阈值触发 session/load 超时或会话记录缺失/损坏时，
-            // 先通过 session/close 终止卡死在 opening 阶段的旧子进程释放 SQLite 锁，再落盘审计收据并无缝轮换至全新原生会话，彻底根治席位永久锁死。
+            // v18.45.7：将已通过宿主项目归属校验的原生会话 session/load 不可恢复超时/损坏自愈轮换统一覆盖 MiniMax 与 ZCode，
+            // 消除空闲进程休眠重开满载长会话（如 DS0 / DS3）撞上 session/load timed out 或 Internal error 时的永久锁死。
             const isUnrecoverableLoadStall = !AUTH_ERROR.test(errText)
               && error?.code !== 'LOCAL_AGENT_PROJECT_SCOPE_UNVERIFIED'
               && error?.code !== 'LOCAL_AGENT_COMPATIBILITY'
@@ -1418,10 +1415,17 @@ export class AcpEngine {
               && (
                 TIMEOUT_ERROR.test(errText)
                 || error?.code === 'ACP_UPSTREAM_TIMEOUT'
-                || /session\/load timed out|Resource not found|session\b[^\n]*not found|SQLITE_CORRUPT/i.test(errText)
+                || /session\/load timed out|zcode resume failed|Resource not found|session\b[^\n]*not found|SQLITE_CORRUPT/i.test(errText)
+                || (this.engine.nativeZcode === true && /\bInternal error\b/i.test(errText))
               )
-            if (!this.engine.nativeMiniMax || !this.openCodeIsolated || typeof onMiniMaxMissingResume !== 'function'
-                || (!isConfirmedMissing && !isUnrecoverableLoadStall)) {
+            const supportsManagedRotation = (this.engine.nativeMiniMax === true || this.engine.nativeZcode === true)
+              && this.openCodeIsolated === true
+              && typeof onMiniMaxMissingResume === 'function'
+            if (!supportsManagedRotation || (!isConfirmedMissing && !isUnrecoverableLoadStall)) {
+              if (this.engine.nativeZcode) {
+                const zDetail = error?.message ? ` (${String(error.message).slice(0, 140)})` : ''
+                throw Object.assign(new Error(`ZCode could not verify the original native session${zDetail}; no new session or business replay was started.`), { code: 'LOCAL_AGENT_RESUME_UNVERIFIED', cause: error })
+              }
               throw Object.assign(new Error('The original native ACP session could not be verified; no new session or business input was started.'), { code: 'LOCAL_AGENT_RESUME_UNVERIFIED', cause: error })
             }
             if (!isConfirmedMissing) {
@@ -1437,7 +1441,8 @@ export class AcpEngine {
             })
             reply = await peer.request('session/new', params, { timeout: 60_000 })
             if (typeof reply?.sessionId !== 'string' || !reply.sessionId || reply.sessionId === resumeId) {
-              throw Object.assign(new Error('MiniMax did not return a different verified native session; no business input was started.'), { code: 'LOCAL_AGENT_RESUME_UNVERIFIED' })
+              const vendorLabel = this.engine.nativeZcode ? 'ZCode' : 'MiniMax'
+              throw Object.assign(new Error(`${vendorLabel} did not return a different verified native session; no business input was started.`), { code: 'LOCAL_AGENT_RESUME_UNVERIFIED' })
             }
             await onMiniMaxMissingResume({ nativeSessionId: resumeId, newNativeSessionId: reply.sessionId, state: 'replacement-opened', vendorCode })
             replacement = resumeId

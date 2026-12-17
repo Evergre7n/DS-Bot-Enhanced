@@ -1,4 +1,3 @@
-// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // The LlmAdapter that serves every local-agent route. A DS Bot Bot whose model
 // is one of these routes answers through a local agent CLI instead of a model
 // API: the loop, Sessions, tools and approvals are the ordinary ones; this
@@ -2103,9 +2102,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.engineSession = undefined
     }
     if (live.engineSession === undefined) {
-      // v18.45.5：主动防膨胀分段——当 MiniMax 原生会话在完全空闲态重开且累计上下文已超 240K tokens（或已压缩 >=3 次）时，
-      // 主动开启清爽新原生会话段并桥接 DS Bot 近期历史摘要，避免单 mvs_* 会话膨胀至近万行 SQLite 记录卡死 session/load。
-      if (live.spec.nativeMiniMax === true && !aside && !schedulerResume && typeof live.cliSessionId === 'string'
+      // v18.45.7：主动防膨胀分段——当 MiniMax 或 ZCode 原生会话在完全空闲态重开且累计上下文已超 240K tokens（或已压缩 >=3 次）时，
+      // 主动开启清爽新原生会话段并桥接 DS Bot 近期历史摘要，避免单原生会话膨胀卡死休眠唤醒后的 session/load。
+      if ((live.spec.nativeMiniMax === true || live.spec.nativeZcode === true) && !aside && !schedulerResume && typeof live.cliSessionId === 'string'
           && live.pending.size === 0 && !this.deps.record(live.contextKey)?.startUncertain
           && !Object.keys(this.deps.record(live.contextKey)?.nativeOutbox ?? {}).length
           && ((live.context?.used ?? 0) >= 240_000 || (live.compactions ?? 0) >= 3)) {
@@ -2120,7 +2119,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         cwd,
         mcp,
         resumeId: live.cliSessionId,
-        ...(live.spec.nativeMiniMax === true && !aside && !schedulerResume
+        ...((live.spec.nativeMiniMax === true || live.spec.nativeZcode === true) && !aside && !schedulerResume
           && typeof live.cliSessionId === 'string' && typeof control?.id === 'string' && control.id !== ''
           && ['user', 'user-question-reply', 'bot', 'schedule'].includes(control?.source?.kind)
           && (admittedHere === undefined || (admittedHere.size >= 1 && admittedHere.has(control.id)))
@@ -3858,6 +3857,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     const cursor = live.route === 'local-cursor-cli'
     const cancellable = codex || cursor || live.spec.nativeAntigravity === true
     let visibleText = false
+    let emptyTurnContinuations = 0
+    let attemptThoughtChars = 0
     const report = payload => this.deps.rt?.noteLocalAgentEvent?.(live.sessionId, payload)
     let orphanIdleSince
     try {
@@ -3985,6 +3986,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           case 'thought':
           case 'activity': {
             report(event)
+            if (typeof event.text === 'string') attemptThoughtChars += event.text.trim().length
             const text = event.type === 'activity' ? `${thinkBuf === '' || thinkBuf.endsWith('\n') ? '' : '\n'}${event.text}\n` : event.text
             if (thinkIndex === -1) {
               if (textIndex !== -1) { yield { type: 'block-end', index: textIndex, block: { type: 'text', text: textBuf } }; textIndex = -1; textBuf = '' }
@@ -4158,6 +4160,30 @@ export class LocalAgentAdapter extends LlmAdapter {
               break
             }
             if (!cursor && !visibleText && live.nativeProgress !== true) {
+              // v18.45.7：当上游思考模型（如 Antigravity gemini-4-neon）已输出非空思考块/内置只读轨迹但在切入正文或工具调用时提前截断 end_turn（仅吐空串或 "\n"），
+              // 且当前零未决宿主调用、零未决权限、非旁路提问时，在同一原生会话内自动发送零副作用轻量续接（最多 2 次），根治 Chief 偶发 LOCAL_AGENT_EMPTY_RESPONSE。
+              if (emptyTurnContinuations < 2
+                  && attemptThoughtChars > 0
+                  && !nativeAsideFor(options)
+                  && !options.signal?.aborted
+                  && !live.dead
+                  && live.engineSession !== undefined
+                  && live.pending.size === 0
+                  && !nativePermissionUnresolved(live)
+                  && (live.spec.nativeAntigravity === true || live.spec.kind === 'acp')) {
+                emptyTurnContinuations += 1
+                attemptThoughtChars = 0
+                await this.sendInput(
+                  live,
+                  '[System notice: Your previous turn ended right after thinking without emitting any visible reply or tool call. Continue directly from your prior thought and execute your intended tool call or emit your final reply without repeating earlier reads.]',
+                  options.signal,
+                  options.reasoningEffort,
+                  undefined,
+                )
+                inputTurnId = live.inputTurnId
+                visibleText = false
+                break
+              }
               throw new LlmError('The native turn ended without an assistant response or tool action. Inspect the native turn before retrying.', 'LOCAL_AGENT_EMPTY_RESPONSE')
             }
             if (cursor && live.cursorVisibleTurn !== inputTurnId) {

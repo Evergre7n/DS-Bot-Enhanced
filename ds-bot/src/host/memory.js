@@ -1,4 +1,3 @@
-// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Memory: what a Bot keeps across all its conversations, as Markdown in the Agent
 // Memory Repo format (github.com/AgentMemoryRepo/agentmemoryrepo): one entry per
 // bullet line ending in `[key: value; …]` metadata, and a MEMORY.md entry point whose
@@ -65,6 +64,7 @@ const JOURNAL_TAIL_BYTES = 64 * 1024
 const QUERY_TERMS_MAX = 6
 const SOURCE_READ_MS = 5_000
 const MODEL_TIMEOUT_MS = 240_000
+const LOCAL_MEMORY_TIDY_TIMEOUT_MS = 360_000
 const SUMMARY_MAX_TOKENS = 16_384
 const SUMMARY_RETRY_MAX_TOKENS = 32_768
 function providerFailure(failure) {
@@ -1404,7 +1404,9 @@ export function install(rt) {
     // A local agent CLI answers in a one-off read-only session; a fallback never
     // leaves the Bot's run mode.
     if (rt.isLocalAgentRoute?.(own.provider) === true) {
-      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: own.provider, model: own.model, system, prompt: text, kind: tag?.kind ?? 'memory', signal: AbortSignal.timeout(MODEL_TIMEOUT_MS) }) ?? '').trim()
+      const askKind = tag?.kind ?? 'memory'
+      const timeoutMs = askKind === 'memory' ? LOCAL_MEMORY_TIDY_TIMEOUT_MS : MODEL_TIMEOUT_MS
+      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: own.provider, model: own.model, system, prompt: text, kind: askKind, signal: AbortSignal.timeout(timeoutMs) }) ?? '').trim()
       // As on a model: an empty answer is no answer, so nothing saved is replaced by it.
       if (reply === '') throw new Error(`${own.provider}/${own.model} wrote nothing; no answer was written`)
       return reply

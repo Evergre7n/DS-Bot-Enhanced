@@ -1,4 +1,3 @@
-// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // The memory tidy. Once a day at most, for each memory that changed, a model reads all
 // its entries and merges repeats, settles what contradicts, and moves details to topics.
 // A merge loses words, so nothing is deleted: what leaves goes to retired.jsonl beside
@@ -20,6 +19,8 @@ const ITEMS_SHOWN = 20
 // 单次整理输入上限与失败退避：防止 200KB+ 超大记忆文件每次超时并队头阻塞后续全部 Bot/群/团队记忆。
 const MAX_TIDY_OFFERED_ENTRIES = 80
 const MAX_TIDY_OFFERED_BYTES = 32_000
+const LOCAL_AGENT_TIDY_ENTRIES = 48
+const LOCAL_AGENT_TIDY_BYTES = 18_000
 const FAIL_BACKOFF_MS = 4 * 60 * 60_000
 
 export function selectTidySlice(open, maxEntries = MAX_TIDY_OFFERED_ENTRIES, maxBytes = MAX_TIDY_OFFERED_BYTES) {
@@ -83,7 +84,9 @@ export function installTidy(rt, memory) {
     const offered = offeredOf(job, files)
     const ended = offered.filter(entry => isExpired(entry, day))
     const open = offered.filter(entry => !isExpired(entry, day))
-    const slice = selectTidySlice(open)
+    const keeperProvider = String(job.keeper?.model ?? '').split('/')[0]
+    const isLocalKeeper = rt.isLocalAgentRoute?.(keeperProvider) === true
+    const slice = selectTidySlice(open, isLocalKeeper ? LOCAL_AGENT_TIDY_ENTRIES : MAX_TIDY_OFFERED_ENTRIES, isLocalKeeper ? LOCAL_AGENT_TIDY_BYTES : MAX_TIDY_OFFERED_BYTES)
     let changes = []
     if (slice.length >= ENTRIES_MIN) {
       const max = Math.max(1, Math.floor(slice.length / SHARE_MAX))

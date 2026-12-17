@@ -426,13 +426,21 @@ export function install(rt) {
     // cold Session whose log grew since is read again.
     if (mark?.sealed && seal !== undefined && mark.listed === seal.listed) return
     let through = asOfSeq
+    let projectionFallback = false
     if (through === undefined) {
-      const projections = await ctx.sessionController.projections({ sessionId }, signal)
-      if (projections === null || projections === undefined) return
-      through = projections.asOfSeq
+      try {
+        const projections = await ctx.sessionController.projections({ sessionId }, signal)
+        if (projections === null || projections === undefined) return
+        through = projections.asOfSeq
+      } catch (projErr) {
+        if (signal.aborted) throw projErr
+        // v18.45.7：历史中断会话（如末尾含空名 tool/call 的冷分卷）可能导致 DSH projections() 抛 Session projection read failed；
+        // 回退至不带 throughSeq 的原始事件分页直读并按最新事件 seq 落账封印，彻底消除周期告警且不丢历史 token 账目。
+        projectionFallback = true
+      }
     }
     const from = mark?.through ?? -1
-    if (!Number.isSafeInteger(through) || through <= from) {
+    if (!projectionFallback && (!Number.isSafeInteger(through) || through <= from)) {
       // Nothing new to read: a warm Session's seal is cleared, and a cold one is sealed again at its watermark.
       if (mark !== undefined && (seal !== undefined || mark.sealed)) ledger.commit(sessionId, { rows: [], reset: false, mark: { ...mark, ...sealFields(seal) } })
       return
@@ -443,10 +451,18 @@ export function install(rt) {
     for (let reached = false; !reached;) {
       const page = await ctx.sessionController.page({
         address,
-        throughSeq: through,
+        ...(Number.isSafeInteger(through) ? { throughSeq: through } : {}),
         ...(beforeSeq === undefined ? {} : { beforeSeq }),
         maxMessages: PAGE_MESSAGES,
       }, AbortSignal.any([signal, AbortSignal.timeout(PAGE_TIMEOUT_MS)]))
+      if (projectionFallback && through === undefined) {
+        const tailEvt = page.records?.at(-1)?.event
+        through = Number.isSafeInteger(tailEvt?.seq) ? tailEvt.seq : from
+        if (through <= from) {
+          if (mark !== undefined && (seal !== undefined || mark.sealed)) ledger.commit(sessionId, { rows: [], reset: false, mark: { ...mark, ...sealFields(seal) } })
+          return
+        }
+      }
       const got = page.records.map(record => record.event)
       for (let index = got.length - 1; index >= 0; index -= 1) {
         const raw = got[index]
