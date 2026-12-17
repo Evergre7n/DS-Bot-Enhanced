@@ -168,3 +168,48 @@ test('v18.45.6: openOpenCode reaps dead exited driver shell without throwing LOC
     rmSync(workDir, { recursive: true, force: true })
   }
 })
+
+test('v18.45.6: acp-effort.mjs boots cleanly without TDZ ReferenceError, proxies JSON-RPC and exits 0 on bridge idle timeout', async () => {
+  const { spawn } = await import('node:child_process')
+  const { writeFileSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const workDir = mkdtempSync(join(tmpdir(), 'dsb-acp-effort-tdz-'))
+  try {
+    const mockLauncher = join(workDir, 'mock-launcher.mjs')
+    writeFileSync(
+      mockLauncher,
+      'import { createInterface } from "node:readline";\n' +
+      'createInterface({ input: process.stdin }).on("line", (l) => {\n' +
+      '  if (!l.trim()) return;\n' +
+      '  const m = JSON.parse(l);\n' +
+      '  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { ok: true } }) + "\\n");\n' +
+      '});\n',
+      'utf8',
+    )
+    const bridgePath = fileURLToPath(new URL('../../optional-bridges/zcode-native-bridge/acp-effort.mjs', import.meta.url))
+    const child = spawn(process.execPath, [bridgePath, 'zcode'], {
+      env: { ...process.env, DSBOT_HARNESS_LAUNCHER: mockLauncher, DSBOT_ACP_BRIDGE_IDLE_MS: '200' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    const firstLine = new Promise((resolve) => {
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk
+        if (stdout.includes('\n')) resolve(stdout.split('\n')[0].trim())
+      })
+    })
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    child.stdin.write('{"jsonrpc":"2.0","id":"tdz-check-1","method":"initialize","params":{}}\n')
+    const line = await firstLine
+    assert.match(line, /"id":"tdz-check-1"/)
+    const code = await new Promise((resolve) => child.on('exit', (c) => resolve(c)))
+    assert.equal(code, 0, `expected clean idle exit 0, got ${code}, stderr=${stderr}`)
+    assert.doesNotMatch(stderr, /ReferenceError/)
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
