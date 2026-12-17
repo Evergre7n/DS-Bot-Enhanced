@@ -35,14 +35,13 @@ for (const key of Object.keys(env)) {
   if (ACCOUNT_ENV.includes(key) && !keepAccountEnv.has(key)) { delete env[key]; delete process.env[key]; }
 }
 Object.assign(env, entry.environment);
-// v18.45.7：为受管原生 Harness 分配位于数据盘的持久化临时目录并在每次拉起前确保目录存在，
-// 彻底杜绝 Windows 系统清理 %TEMP%\minimax-* 导致的 ACP_LAUNCH_FAILED (ENOENT)。
+// v18.45.7：预创建位于数据盘的持久化临时目录并通过 DSBOT_MANAGED_HARNESS_TMP 传给内层运行时，
+// 同时保持外层门闩进程 os.tmpdir() 与宿主一致（确保 catalog dsb-probe-* 作用域核验 100% 兼容）。
 const managedTmp = env.DSBOT_MANAGED_HARNESS_TMP || (process.env.DSBOT_HOME ? `${process.env.DSBOT_HOME}/runtime/tmp/${id}` : '');
 try {
+  if (env.TEMP) mkdirSync(env.TEMP, { recursive: true });
   if (managedTmp) { mkdirSync(managedTmp, { recursive: true });
-  env.TEMP = managedTmp;
-  env.TMP = managedTmp;
-  env.TMPDIR = managedTmp; }
+  env.DSBOT_MANAGED_HARNESS_TMP = managedTmp; }
 } catch {}
 const child = spawn(entry.command, [...entry.args, ...process.argv.slice(3)], {
   env, stdio: 'inherit', windowsHide: true,

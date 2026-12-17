@@ -153,7 +153,7 @@ test('v18.45.7: selectTidySlice preserves default 80/32KB signature and supports
   assert.ok(totalBytes <= 18_400)
 })
 
-test('v18.45.7: portable harness-launch.mjs creates managed runtime tmp directory and injects TEMP/TMP/TMPDIR', async () => {
+test('v18.45.7: portable harness-launch.mjs creates managed runtime tmp directory while preserving outer os.tmpdir() for catalog probes', async () => {
   const workDir = mkdtempSync(join(tmpdir(), 'dsb-hl-tmp-'))
   try {
     const cfgPath = join(workDir, 'harnesses.json')
@@ -161,7 +161,7 @@ test('v18.45.7: portable harness-launch.mjs creates managed runtime tmp director
     const outJson = join(workDir, 'env-out.json')
     writeFileSync(
       dumpScript,
-      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(outJson)}, JSON.stringify({ TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR }));\n`,
+      `import { readFileSync, writeFileSync } from 'node:fs';\nimport os from 'node:os';\nwriteFileSync(${JSON.stringify(outJson)}, JSON.stringify({ managed: process.env.DSBOT_MANAGED_HARNESS_TMP, outerTmp: os.tmpdir() }));\n`,
       'utf8',
     )
     writeFileSync(
@@ -190,6 +190,9 @@ test('v18.45.7: portable harness-launch.mjs creates managed runtime tmp director
     assert.equal(code, 0)
     const expectedTmp = `${workDir}/runtime/tmp/minimaxCode`
     assert.equal(existsSync(expectedTmp), true)
+    const dumped = JSON.parse(writeFileSync ? (await import('node:fs')).readFileSync(outJson, 'utf8') : '{}')
+    assert.equal(dumped.managed, expectedTmp)
+    assert.equal(dumped.outerTmp, tmpdir())
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
