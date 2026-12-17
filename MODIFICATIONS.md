@@ -2,6 +2,12 @@
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## Unreleased · v18.45.6 Idle ACP worker hibernation, heavy-ACP LRU cap & dead-driver reaping
+
+- **Idle isolated heavy-ACP LRU cap (`MAX_IDLE_HEAVY_ACP = 3`) & shortened idle TTL** (`ds-bot/src/host/local-agents/adapter.js`): lower general idle worker keep-alive from `60m` to `12m` (`10m` for isolated heavy ACP routes `nativeZcode`, `nativeMiniMax`, and `local-opencode`, whose persistent opening gates and session records survive PID rotation on disk), re-arm `armIdleClose` with a `30s` recheck instead of dropping the timer when a turn is briefly non-idle, and evict excess oldest pure-idle heavy-ACP workers via `closeLive(victim, { idle: true })` upon turn completion (`onLiveTurnSettled`) while preserving `cliSessionId` for transparent `session/load` wake-up.
+- **Reap exited isolated `openCodeDrivers` shells before re-opening** (`ds-bot/src/host/local-agents/acp.js`): when an isolated driver's underlying process has already exited during idle hibernation (`!existing.peer && !existing.starting && (!existing.child || existing.child.exitCode !== null)`), clean up the stale driver entry in `openOpenCode` instead of throwing a false `LOCAL_AGENT_BUSY` error, while retaining strict `LOCAL_AGENT_BUSY` / `LOCAL_AGENT_CONTEXT_MISMATCH` protection for live processes.
+- [Idle ACP hibernation, LRU cap & dead-driver reaping regression tests](ds-bot/test/v18-45-6-acp-idle-eviction.test.js)
+
 ## Unreleased · v18.45.5 MiniMax bloated-session rotation, peer-receipt noise suppression & Windows EPERM hardening
 
 - **Auto-rotate unrecoverable/bloated MiniMax ACP sessions across colleague, schedule & user turns** (`ds-bot/src/host/local-agents/acp.js`, `adapter.js`): extend `onMiniMaxMissingResume` recovery beyond interactive public-lane user prompts to cover `user-question-reply`, `bot`, and `schedule` turns whenever no active prompt or uncertain outbox is pending; classify `session/load timed out` and corrupted/bloated history deserialization failures alongside `-32002 Resource not found`, issue `session/close` before rotating via `session/new` with durable `'confirmed-unrecoverable' -> 'replacement-opened'` receipts and bridged transcript context, and proactively rotate cold MiniMax sessions when `context.used >= 240,000` or `compactions >= 3`.

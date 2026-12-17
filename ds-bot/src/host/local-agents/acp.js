@@ -1143,7 +1143,15 @@ export class AcpEngine {
     let directory
     try { directory = realpathSync.native(openArgs.cwd) }
     catch (cause) { throw Object.assign(new Error('The OpenCode workspace could not be verified; no native process was started.'), { code: 'LOCAL_AGENT_WORKSPACE', cause }) }
-    const existing = this.openCodeDrivers.get(dshSessionId)
+    let existing = this.openCodeDrivers.get(dshSessionId)
+    // v18.45.6：若隔离 driver 底层子进程已在空闲期自休眠或退出（peer/starting 已清空且 child 已结束），
+    // 自动回收残留死壳以便下一轮通过持久化 cliSessionId 无缝重挂 session/load，避免误抛 LOCAL_AGENT_BUSY。
+    if (existing && !existing.peer && !existing.starting && (!existing.child || existing.child.exitCode !== null)) {
+      this.openCodeDrivers.delete(dshSessionId)
+      this.sessions.delete(dshSessionId)
+      await existing.close().catch(() => {})
+      existing = undefined
+    }
     if (existing) {
       const same = process.platform === 'win32' ? existing.openCodeWorkspace.toLowerCase() === directory.toLowerCase() : existing.openCodeWorkspace === directory
       const code = same && existing.openCodeMcp === openArgs.mcp ? 'LOCAL_AGENT_BUSY' : 'LOCAL_AGENT_CONTEXT_MISMATCH'

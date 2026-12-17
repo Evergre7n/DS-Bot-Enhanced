@@ -72,8 +72,16 @@ const REPLAY_MESSAGES = 12
 const REPLAY_BYTES = 24 * 1024
 const REPLAY_MESSAGES_BRIDGED = 24
 const REPLAY_BYTES_BRIDGED = 48 * 1024
-// v18.12：延长空闲进程保活至 60 分钟，避免每 10 分钟杀进程换 PID 导致门闩 bootId 失配重读。
-const IDLE_CLOSE_MS = 60 * 60_000
+// v18.45.6：原生门闩（zcode dsbot-persistent-v1 / MiniMax 项目会话表）均按原生 sessionId 持久化在盘，
+// 回收空闲子进程不会触发门闩重读；将通用空闲保活收敛至 12 分钟、重型隔离 ACP（ZCode/MiniMax/OpenCode）收敛至 10 分钟，
+// 并增设空闲隔离 ACP 进程树 LRU 驻留硬上限（默认最多保留 3 棵热树），根治 14+ 棵 app-server 常驻霸占 20GB 内存。
+const configuredIdleCloseMs = Number(process.env.DSBOT_IDLE_CLOSE_MS)
+const IDLE_CLOSE_MS = Number.isFinite(configuredIdleCloseMs) && configuredIdleCloseMs >= 5_000 ? Math.floor(configuredIdleCloseMs) : 12 * 60_000
+const configuredHeavyIdleCloseMs = Number(process.env.DSBOT_HEAVY_ACP_IDLE_CLOSE_MS)
+const HEAVY_ACP_IDLE_CLOSE_MS = Number.isFinite(configuredHeavyIdleCloseMs) && configuredHeavyIdleCloseMs >= 5_000 ? Math.floor(configuredHeavyIdleCloseMs) : 10 * 60_000
+const configuredMaxIdleHeavyAcp = Number(process.env.DSBOT_MAX_IDLE_HEAVY_ACP)
+const MAX_IDLE_HEAVY_ACP = Number.isFinite(configuredMaxIdleHeavyAcp) && configuredMaxIdleHeavyAcp >= 1 ? Math.floor(configuredMaxIdleHeavyAcp) : 3
+const IDLE_RECHECK_MS = 30_000
 const APPROVE_TOOL = 'approve_agent_action'
 const COMPACT_START_MS = 15_000
 const NO_TOOLS = 'Tools are not available for this request. Answer with text only.'
@@ -1294,12 +1302,8 @@ export class LocalAgentAdapter extends LlmAdapter {
         return
       }
       if (live.mute && live.state === 'idle' && (event?.type === 'text' || event?.type === 'thought' || event?.type === 'activity' || event?.type === 'status')) return
-      clearTimeout(live.idle)
-      live.idle = setTimeout(() => {
-        if (live.parked || live.state !== 'idle' || live.pending.size || live.queue.length || live.events.length) return
-        void this.closeLive(live, { idle: true })
-      }, IDLE_CLOSE_MS)
-      live.idle.unref?.()
+      live.lastIdleAt = Date.now()
+      this.armIdleClose(live)
       const waiter = live.waiters.shift()
       if (waiter !== undefined) waiter(event)
       else live.events.push(event)
@@ -1326,6 +1330,67 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.live.set(contextKey, live)
     this.openCodePublicRecoveries.delete(contextKey)
     return live
+  }
+
+  isHeavyIsolatedAcpLive(live) {
+    return Boolean(live && (live.spec?.nativeZcode === true || live.spec?.nativeMiniMax === true || live.route === 'local-opencode'))
+  }
+
+  isPureIdleLive(live) {
+    return Boolean(
+      live && !live.dead && !this.disposed && !live.parked
+      && live.state === 'idle'
+      && (live.pending?.size ?? 0) === 0
+      && (live.queue?.length ?? 0) === 0
+      && (live.events?.length ?? 0) === 0
+      && (live.waiters?.length ?? 0) === 0
+      && !live.manualCompactionAbort
+      && live.engineSession !== undefined
+      && !live.engineSession.dead
+    )
+  }
+
+  armIdleClose(live, customDelayMs) {
+    if (!live || live.dead || this.disposed) return
+    clearTimeout(live.idle)
+    const baseDelay = this.isHeavyIsolatedAcpLive(live)
+      ? (Number.isFinite(this.heavyAcpIdleCloseMs) ? this.heavyAcpIdleCloseMs : HEAVY_ACP_IDLE_CLOSE_MS)
+      : (Number.isFinite(this.idleCloseMs) ? this.idleCloseMs : IDLE_CLOSE_MS)
+    const delayMs = Number.isFinite(customDelayMs) && customDelayMs > 0 ? customDelayMs : baseDelay
+    const recheckMs = Number.isFinite(this.idleRecheckMs) && this.idleRecheckMs > 0 ? this.idleRecheckMs : IDLE_RECHECK_MS
+    live.idle = setTimeout(() => {
+      if (!live || live.dead || this.disposed) return
+      if (!this.isPureIdleLive(live)) {
+        if (live.engineSession !== undefined && !live.engineSession.dead) {
+          this.armIdleClose(live, recheckMs)
+        }
+        return
+      }
+      void this.closeLive(live, { idle: true }).catch(() => {})
+    }, delayMs)
+    live.idle.unref?.()
+  }
+
+  onLiveTurnSettled(live) {
+    if (!live || live.dead || this.disposed) return
+    live.lastIdleAt = Date.now()
+    this.armIdleClose(live)
+    const cap = Number.isFinite(this.maxIdleHeavyAcp) && this.maxIdleHeavyAcp >= 1 ? Math.floor(this.maxIdleHeavyAcp) : MAX_IDLE_HEAVY_ACP
+    const idleHeavy = []
+    for (const entry of this.live.values()) {
+      if (this.isHeavyIsolatedAcpLive(entry) && this.isPureIdleLive(entry)) {
+        idleHeavy.push(entry)
+      }
+    }
+    if (idleHeavy.length <= cap) return
+    idleHeavy.sort((a, b) => (a.lastIdleAt ?? 0) - (b.lastIdleAt ?? 0))
+    const excess = idleHeavy.length - cap
+    for (let i = 0; i < excess; i += 1) {
+      const victim = idleHeavy[i]
+      if (victim && !victim.dead) {
+        void this.closeLive(victim, { idle: true }).catch(() => {})
+      }
+    }
   }
 
   async closeLive(live, options) {
@@ -4168,6 +4233,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     } finally {
       report({ type: 'idle' })
+      this.onLiveTurnSettled(live)
     }
   }
 
