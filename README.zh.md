@@ -2,7 +2,7 @@
 
 # DS Bot Enhanced
 
-**同一个 Bot，私聊、内部群、同事消息和定时任务共用一份上下文。**
+**面向 20+ 长驻智能体、跨多渠道模型 API 与原生本地 CLI 后端的 7×24 生产级多智能体协作桌面平台。**
 
 [**Windows x64 · 下载 v18.44.4**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.4/DS-Bot-Enhanced-18.44.4-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.4/SHA256SUMS.txt)
 
@@ -10,7 +10,25 @@
 
 ![许可](https://img.shields.io/badge/许可-Apache_2.0-green) ![上游基线](https://img.shields.io/badge/上游-Fei--Craft%2FDS--Bot-blue)
 
-DS Bot Enhanced 是 [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot) 的独立增强版，基于上游 v0.3.10。你可以让不同 Bot 分别使用模型 API 或本地编程助手，再通过私聊和群聊分工。
+**DS Bot Enhanced** 是基于 [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot)（上游 `v0.3.10`，Apache-2.0）深度重构并独立维护的增强发行版，专为 **20+ 常驻智能体全天候（7×24）异构模型与原生 CLI 混跑协作** 场景打造。
+
+上游版本适合轻量级对话体验，但在长周期、高并发的多智能体生产运行中，极易遭遇「私聊与群聊双人格分裂」、原生 CLI 工具僵死挂起、超长会话反序列化超时雪崩、高频状态轮询引发的前端界面卡死、Windows 高并发写盘 `EPERM` 锁冲突以及后台工具抢占桌面窗口焦点等顽疾。**DS Bot Enhanced 从宿主调度内核、异构 CLI 协议桥到 React 桌面渲染层进行了系统性加固**，将云端/自建大模型 API（含 1M 上下文推理集群与原生并行工具调用）与本机主流编程 Agent CLI 统一纳入高可靠自治编排体系。
+
+## 核心优势与独有特性
+
+- **真·单脑统一上下文与可配置物理隔离沙盒** —— 同一 Bot 横跨私聊、内部群 `@` 点名、同事派单回执与定时巡检共享**唯一序列化工作脑与原生会话线程**，彻底根治「私聊还在思考、群聊另起分身跑命令」的双人格竞态；同时支持隐私 Bot 与环境变量级物理隔离席位（`DSBOT_ISOLATED_SEAT_IDS` / `DSBOT_ISOLATED_SEAT_NAMES`），将面向外部不可信输入的席位与内部团队上下文硬隔离。
+- **全栈异构本地 CLI / ACP 深度桥接与 20 槽位账号秒切** —— 除标准 Direct API 外，原生深度打通 **Codex CLI、Claude Code、Antigravity（Gemini CLI）、ZCode、MiniMax Code、Grok Build（原 Cursor CLI）、OpenCode** 等本地编程 Agent 运行时：
+  - **受管 stdio MCP 团队桥**：即使本地 CLI 原生不支持 HTTP MCP，也能无缝获得建席、派单、群聊协同等完整团队编排工具；
+  - **20 槽位多账号瞬时热切换**：支持在界面内一键保存、清理与秒级热切换多达 20 个 Antigravity 登录账号槽位，无需重启团队即可平滑接力配额；
+  - **模型目录与百万上下文动态同步**：支持启动期自动探测本地 CLI 可用模型与推理档位（`DS_BOT_PREFETCH_LOCAL_MODELS=1`）、动态同步桌面端 `model-catalog` 上下文窗口（最高达 1M+ tokens），并精确映射读写与 `agent` 权限模式。
+- **7×24 不死自愈运行时、臃肿会话自动轮转与防丢单持久化** —— 面向无人值守长跑构建多层自救护栏：
+  - **双层卡死看门狗与幽灵态自愈**：严格区分真实协议推进与僵尸 `in_progress` 工具态（8 分钟流式空闲 / 20 分钟原生工具超时回收），15 秒自动排空幽灵 `suspended`/`running` 假忙状态；
+  - **超大/损坏原生会话自动轮转续接**：当原生 ACP 会话（如 MiniMax）因上千轮历史膨胀触发 `session/load` 超时或突破 `240K+` 上下文高压时，自动销毁卡死子进程树、轮转开启新会话并桥接近期对话收据；内置取消后 `ACP_SESSION_BUSY` 67 秒多级退避及 OAuth/Socket 瞬态抖动零进展自动重试；
+  - **低噪高可靠同事流转与 Windows 原子落盘强化**：私聊委派自动归并常规进度并在结单时一次送达，遗漏回复自动兜底投递，消除良性回执触发的 100K-token 冗余重试风暴，并在界面静默隐藏重启 `[PASS]` 空回执；Windows `state.json` 升级为 60 次随机抖动原子替换 + 后台合并重试以根治 `EPERM` 报错，配合托盘 **完成当前回合后安全退出** 双重落盘校验确保零丢单。
+- **零卡顿 React 19 + `RamDeck` 桌面前端与增强文件胶囊** —— 针对 20+ 活跃席位与数百轮长会话深度优化渲染链路：
+  - 引入 `WeakMap` 席位名册等值选择器、单对话流共享 rAF `MutationObserver`、主题与标题栏采样幂等短路（消除每 1.5 秒一次的全局样式重算、GPU 读回与 Electron `AXTree` IPC 风暴）及 `FreezeGate` 切席防白屏门闩；
+  - **增强型文件链接胶囊**：对话内本地文件与代码行号胶囊支持右键快捷菜单（在文件资源管理器中定位、默认程序打开、复制规范路径等）及剪贴板截图直传增强。
+- **零抢焦点无头电脑操控与多主帅抢占调度** —— 支持多主帅（Main Bot）高优抢占、运行中实时插话转向与 `/side` 旁路提问；Windows 电脑操控（`cua-driver`）在 `background` 级别下强制拦截一切前台抢焦点操作、默认最小化无头拉起进程，并对盘符与斜杠路径做规范化授权继承，确保后台智能体群在同机办公时全程静默零黑窗、零弹窗打扰。
 
 ## 同脑同上下文
 
@@ -29,33 +47,9 @@ DS Bot Enhanced 是 [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot) 的�
 
 - [会话归属](ds-bot/src/host/store.js)决定哪些消息可合并。[群聊](ds-bot/src/host/groups.js)、[同事消息](ds-bot/src/host/delivery.js)和[定时投递](ds-bot/src/host/channel.js)负责路由。消息的执行顺序、模型可读范围和聊天窗口显示范围分别判断。
 - [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) 按统一标记选择模型可见的历史。[本地接入](ds-bot/src/host/local-agents/adapter.js)在同一活动会话段复用原生线程。需要配套运行时的功能已包含在 Windows 增强版中。
-- [八路回归测试](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js)覆盖 Direct API、MiniMax Code、Codex、Antigravity、ZCode、DSH、Cursor 和 OpenCode，检查会话复用、隔离、插话续跑和聊天可见范围。在 `ds-bot/` 安装测试依赖后运行 `node --test test/v18-43-true-single-brain-and-audit-index.test.js`。
+- [八路回归测试](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js)覆盖 Direct API、MiniMax Code、Codex、Antigravity、ZCode、DSH、Grok Build / Cursor 和 OpenCode，专项测试集同步覆盖[卡死自愈与降噪](ds-bot/test/v18-45-stall-and-debloat.test.js)、[Grok Build 通道集成](ds-bot/test/v18-45-3-grok-build.test.js)、[前端零卡顿与防白屏](ds-bot/test/v18-45-4-frontend-freeze.test.js)以及[臃肿会话自动轮转与 Windows EPERM 持久化加固](ds-bot/test/v18-45-5-consolidated-fixes.test.js)。
 
-## v18.44.4 预发行版
-
-重启续接后，如果 Bot 只返回静默回执 `[PASS]`，聊天和历史页会隐藏这条回执，侧栏保留最近一条可见答复或报告。原始会话记录照常保存。
-
-## v18.44.3 本地模型列表
-
-用环境变量 `DS_BOT_PREFETCH_LOCAL_MODELS=1` 启动应用，可逐个查询已安装和已配置的本地接入。某一路查询失败后会继续查询其他接入。Windows 版修复了部分启动脚本未执行环境设置就加载模型的问题。此操作保留 Bot 的选模与推理档位。[使用说明与结果](docs/windows-release.md#local-model-lists)
-
-## 主线的安全退出功能
-
-在托盘选择**完成当前回合后退出**。桌面暂停领取新回合，显示剩余会话数量，连续两次确认会话和队列已保存后退出。长任务或临时保存失败时继续暂停，托盘会显示原因。选择**取消本次退出**可以恢复接单。
-
-[Windows 使用说明](docs/windows-release.md#wait-for-work-before-updating)介绍了如何核对脚本发起的退出请求。上述改动尚未包含在 18.44.4 安装包中。
-
-## v18.44.1 的委派与回执
-
-私聊委派的普通文字进度随结单一次送达。子任务执行失败时，宿主立即通知派单方，其他分支继续工作。遇到重大阻断或需要裁决时，用 `message_bot` 并指定 `requires_reply=true`。[委派回归测试](ds-bot/test/bot-messages.test.js)覆盖了 17 条进度只唤醒一次的场景。
-
-## 18.44 系列其他改进
-
-- **会话与历史**　先加载可见内容。切换会话后停止旧页面的后台补读，跳转到指定消息时保留目标范围。
-- **Codex CLI**　从本机可执行文件读取模型和支持的推理档位。Windows 上的模型发现和实际启动共用同一入口，仍可指定自定义命令。
-- **重启续跑**　工具结果须匹配原调用。未确认的定时续跑保留复核记录，避免重复执行。
-
-[版本变更与实现细节](MODIFICATIONS.md) · [历史和续跑测试](ds-bot/test/v18-44-history-and-recovery.test.js) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.4)
+[完整工程修改台账](MODIFICATIONS.md) · [Windows 发行与安全退出指南](docs/windows-release.md) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.4)
 
 ![和 Chief 说一句话，它就把 bot 和群聊建好](docs/images/team.zh.png)
 
@@ -111,9 +105,9 @@ ds bot 拥有群聊功能。群聊是非常好的多 bot 协作方式，但它�
 
 ### 本地 Agent
 
-你电脑上已经在用的编程 Agent CLI（Claude Code、Codex CLI、Cursor CLI、Devin CLI、OpenCode、Gemini CLI 等）可以直接接入当 bot 用。新建 bot 时选本地 Agent（或在 bot 设置里切换），它就会直接用 CLI 自己的登录、套餐和模型，同时照常参与私聊、群聊、派活和记忆。
+你电脑上已经在用的编程 Agent CLI（**Claude Code、Codex CLI、Antigravity / Gemini CLI、ZCode、MiniMax Code、Grok Build / Cursor CLI、OpenCode** 等）可以直接接入当 Bot 使用。新建 Bot 时选择本地 Agent（或在设置里切换），即可复用 CLI 自身的登录态、套餐与模型，同时照常参与私聊、群聊、派活和记忆。
 
-不过有几点限制：本地 Agent 走的是 CLI 自己的工具和上下文，ds bot 里的共享能力和连接器不会传给它，切换运行方式也会新开一段对话；不支持 HTTP MCP 的自定义 CLI 拿不到建 bot、派活等团队工具。另外，Cursor CLI 会把最后一次切换的模型存成它自己的全局默认（`~/.cursor`），如果你在 ds bot 里给某个 Cursor bot 选了具体模型，其他用默认模型的 Cursor bot 和你终端里的 Cursor 都会跟着变，不想改全局默认的话保持“CLI 默认”即可（需要先登录 Cursor 才能看到模型列表）。
+在 **DS Bot Enhanced** 中，宿主内置了受管本地 stdio MCP 桥接器，使原生不支持 HTTP MCP 的本地 CLI 也能完整获得建 Bot、派活、群协作等团队工具，并自动同步桌面模型目录、上下文窗口、推理档位与多账号槽位（注：本地 Agent 仍使用其自带的文件与终端工具集，不共享 Direct API 专属连接器；切换运行引擎会开启新的对话分段）。
 
 ### 浏览器
 

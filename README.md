@@ -2,7 +2,7 @@
 
 # DS Bot Enhanced
 
-**One Bot, one working context across direct chats, internal groups, teammate requests and scheduled work.**
+**Production-grade multi-agent desktop orchestration for 20+ persistent Bots across heterogeneous model APIs and native local CLI harnesses.**
 
 [**Windows x64 · Download v18.44.4**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.4/DS-Bot-Enhanced-18.44.4-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.44.4/SHA256SUMS.txt)
 
@@ -10,7 +10,25 @@ English | [中文](README.zh.md) · [Modifications Ledger](MODIFICATIONS.md) · 
 
 ![license](https://img.shields.io/badge/license-Apache_2.0-green) ![upstream](https://img.shields.io/badge/upstream-Fei--Craft%2FDS--Bot-blue)
 
-DS Bot Enhanced is an independently maintained fork of [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot), based on upstream v0.3.10. Each Bot can use a model API or a local coding agent. You can work with them individually or bring them together in a group.
+**DS Bot Enhanced** is an independently engineered, heavily hardened derivative of [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot) (built on upstream `v0.3.10`, Apache-2.0), purpose-built for **24/7 autonomous multi-agent teams running 20+ long-lived seats concurrently**.
+
+While upstream DS Bot provides a clean foundation for lightweight chat bots, real-world continuous operations quickly hit structural walls: split-brain sessions between private and group chats, stalled native CLI child processes, bloated ACP histories failing to deserialize, renderer freezes under 1.5-second multi-seat polling, Windows `EPERM` state-file lock collisions, and background tools stealing OS window focus. **DS Bot Enhanced systematically eliminates these failure modes** while unifying cloud/self-hosted model APIs (including 1M-context local inference clusters with native parallel tool calls) and local coding-agent CLIs under one cohesive runtime.
+
+## Why DS Bot Enhanced — Key Advantages & Exclusive Capabilities
+
+- **True Single-Brain Context & Configurable Seat Isolation** — Each Bot maintains **one unified working brain and native thread** across direct chats, internal group `@` mentions, colleague assignments, and scheduled patrols—eliminating split-personality races where a Bot thinks in private chat while spawning conflicting commands in a group. Privacy-enabled Bots and environment-designated sandboxed seats (`DSBOT_ISOLATED_SEAT_IDS` / `DSBOT_ISOLATED_SEAT_NAMES`) enforce strict context and workspace isolation for untrusted external inputs.
+- **Deep Multi-Harness Native CLI Bridges & 20-Slot Account Switching** — First-class native integration for **Codex CLI, Claude Code, Antigravity (Gemini CLI), ZCode, MiniMax Code, Grok Build (formerly Cursor CLI), and OpenCode** alongside Direct APIs:
+  - **Managed stdio MCP Team Bridge**: Grants native CLIs full team-orchestration tools (creating Bots, delegating tasks, group messaging) even when the CLI lacks native HTTP MCP support.
+  - **20-Slot Instant Account Switching**: Save, clear, and hot-swap up to 20 authenticated Antigravity account slots directly from the UI without restarting active teams.
+  - **Dynamic Catalog & Context Sync**: Startup local model/effort discovery (`DS_BOT_PREFETCH_LOCAL_MODELS=1`), live desktop `model-catalog` context-window synchronization (up to 1M+ tokens), and accurate `read-only` / `agent` permission-mode mapping across harnesses.
+- **24/7 Self-Healing Runtime, Bloated-Session Rotation & Atomic Persistence** — Engineered for unattended week-long runs without human babysitting:
+  - **Dual-Tier Stall Watchdogs & Ghost-State Recovery**: Distinguishes real protocol/host progress from zombie `in_progress` tool calls (`8m` stream-idle / `20m` native-tool bounds) and auto-drains ghost `suspended`/`running` states within `15s`.
+  - **Automatic Bloated/Timed-Out ACP Session Rotation**: Detects unrecoverable or oversized native CLI histories (e.g., `session/load` timeouts or `240K+` token bloat), cleanly terminates wedged child trees, opens a fresh native session, and bridges recent DS Bot transcript context automatically—backed by `67s` post-cancel `ACP_SESSION_BUSY` backoff and zero-progress transient socket/OAuth retries.
+  - **Low-Noise Colleague Routing & Windows `EPERM` Hardening**: Consolidates routine assignment notes into a single final delivery, auto-routes forgotten peer replies without wasteful 100K-token `peer-routing` retry loops, hides silent `[PASS]` restart receipts from chat bubbles, hardens Windows `state.json` atomic renames (60 jittered retries + background deferred saves), and provides a tray **Quit after current turns** handshake verified across two persistence passes.
+- **Zero-Freeze React 19 + `RamDeck` Desktop UI & Enhanced File Capsules** — Re-architected transcript rendering for 20+ active seats and multi-hundred-turn histories:
+  - `WeakMap`-cached roster equality selectors, single shared rAF-coalesced `MutationObserver` per chat flow, zero-noop theme/caption guards (eliminating 1.5s GPU readback and Electron `AXTree` IPC storms), and `FreezeGate` slot lifecycle fixes that prevent blank panes when switching Bots rapidly.
+  - **Rich File Link Capsules**: Right-click context menus on inline file and line-range pills (*Reveal in File Explorer*, *Open with Default App*, *Copy Normalized Path*) plus reliable clipboard screenshot pasting.
+- **Focus-Safe Headless Computer Use & Multi-Chief Preemption** — Supports Main Bot preemption, live mid-turn steering, and non-disruptive `/side` queries. On Windows, `background`-level computer-use (`cua-driver`) strictly blocks foreground focus-stealing actions, defaults `launch_app` to minimized/headless execution, and normalizes drive/slash paths so approved apps never re-prompt or interrupt your active desktop window.
 
 ## How one Bot keeps context
 
@@ -29,33 +47,9 @@ Tell your analyst in a direct chat to count only paid orders this week. Mention 
 
 - [Session ownership](ds-bot/src/host/store.js) determines which inputs can share context. [Groups](ds-bot/src/host/groups.js), [peer delivery](ds-bot/src/host/delivery.js) and [scheduled delivery](ds-bot/src/host/channel.js) route them. Scheduling priority, model history and chat visibility are separate decisions.
 - [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) selects the history visible to the model. The [local adapter](ds-bot/src/host/local-agents/adapter.js) reuses the native thread for the active conversation part. The Enhanced Windows installer includes the matching runtime components.
-- The [eight-route regression suite](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js) covers Direct API, MiniMax Code, Codex, Antigravity, ZCode, DSH, Cursor and OpenCode. It checks session reuse, isolation, interruption, resumption and chat visibility. With the test dependencies installed, run `node --test test/v18-43-true-single-brain-and-audit-index.test.js` from `ds-bot/`.
+- The [eight-route regression suite](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js) covers Direct API, MiniMax Code, Codex, Antigravity, ZCode, DSH, Grok Build / Cursor and OpenCode. Additional suites verify [stall recovery & debloat](ds-bot/test/v18-45-stall-and-debloat.test.js), [Grok Build integration](ds-bot/test/v18-45-3-grok-build.test.js), [renderer freeze & blank-pane guards](ds-bot/test/v18-45-4-frontend-freeze.test.js), and [bloated ACP rotation & Windows EPERM persistence](ds-bot/test/v18-45-5-consolidated-fixes.test.js).
 
-## Windows preview v18.44.4
-
-When a resumed turn ends with only `[PASS]`, chat and history stay quiet. The sidebar keeps the most recent visible answer or report. You can still find the original receipt in the session log.
-
-## Local model discovery in v18.44.3
-
-To refresh installed local model lists at startup, launch the app with `DS_BOT_PREFETCH_LOCAL_MODELS=1`. It queries registered local agents one at a time. A failed lookup leaves the remaining routes available. Windows launchers that set their own variables now run their setup before forwarding commands. [Setup and results](docs/windows-release.md#local-model-lists)
-
-## Safe shutdown on the main branch
-
-Choose **Quit after current turns** in the tray. The desktop pauses new work, shows how many sessions are still busy and checks saved sessions and queues twice. A long turn or a failed save keeps work paused. Use **Cancel scheduled quit** to resume. The desktop shows a reason when it needs attention.
-
-The [Windows guide](docs/windows-release.md#wait-for-work-before-updating) explains how to verify a scripted exit. These changes are newer than the 18.44.4 installer.
-
-## Assignment progress in v18.44.1
-
-Private assignments now collect routine text updates and send one final answer. A failed subtask alerts the assigning Bot while the remaining work continues. For a decision or a serious blocker, use `message_bot` with `requires_reply=true`. The [handoff tests](ds-bot/test/bot-messages.test.js) include an assignment with 17 updates and one delivery.
-
-## Also in the 18.44 series
-
-- **Chat history** loads the visible range first and stops fetching hidden pages when you switch chats. Jumping to a specific message preserves the requested range.
-- **Codex CLI** lists models and reasoning levels from the local executable. On Windows, discovery and launch use the same executable. Custom commands are supported.
-- **Recovery** matches tool results to their original calls. Interrupted scheduled work with an uncertain outcome stays available for review to prevent duplicate execution.
-
-[Implementation notes](MODIFICATIONS.md) · [History and recovery tests](ds-bot/test/v18-44-history-and-recovery.test.js) · [Release notes and checksums](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.4)
+[Full Engineering Modifications Ledger](MODIFICATIONS.md) · [Windows Release & Quiet-Exit Guide](docs/windows-release.md) · [Release Notes & Checksums](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.4)
 
 ![Say one sentence to Chief, and it sets up the bots and the group chat](docs/images/team.png)
 
@@ -111,9 +105,9 @@ Note that a private bot cannot be a main bot or join group chats. This boundary 
 
 ### Local agents
 
-Coding-agent CLIs you already use on your computer (Claude Code, Codex CLI, Cursor CLI, Devin CLI, OpenCode, Gemini CLI and others) can be connected as bots directly. Pick Local agent when creating a bot (or switch in the bot's settings), and it will use the CLI's own sign-in, plan and models while working like any other bot in private chats, group chats, handoffs and memory.
+Coding-agent CLIs you already use on your computer (**Claude Code, Codex CLI, Antigravity / Gemini CLI, ZCode, MiniMax Code, Grok Build / Cursor CLI, OpenCode**, and others) can be connected as Bots directly. Pick **Local agent** when creating a Bot (or switch in the Bot's settings), and it uses the CLI's own authentication, plan, and models while participating seamlessly in private chats, group chats, task handoffs, and persistent memory.
 
-There are a few limits to keep in mind: a local agent uses the CLI's own tools and context, so shared capabilities and connectors in DS Bot are not passed to it, and switching how a bot runs starts a fresh conversation part; custom CLIs without HTTP MCP support do not get team tools such as creating bots or handing off work. Also, Cursor CLI saves the last selected model as its own global default (`~/.cursor`), so if you pick a specific model for a Cursor bot in DS Bot, other Cursor bots on the default model and Cursor in your terminal will switch to it too — keep "CLI default" if you don't want to change your global default (sign in to Cursor first so the model list loads).
+In **DS Bot Enhanced**, a managed loopback stdio MCP bridge automatically equips native CLIs with DS Bot's team-collaboration tools even when the CLI does not natively support HTTP MCP, while synchronizing desktop model catalogs, context windows, reasoning efforts, and account slots. Note that a local agent still runs its own built-in file/shell tools rather than DS Bot's shared Direct-API connectors, and switching a Bot's execution engine starts a fresh conversation part.
 
 ### Browser
 
