@@ -674,8 +674,24 @@ export function isOwnGroupReportInputs(inputs, sessionId) {
   return hasReport
 }
 
+// 前台回合内已调用 `report_to_user` 后紧跟的归档元回执尾注（如“已通过 report_to_user 通知用户……并记入 xxx.md”），自动折入步骤笔记防双气泡
+const TRAILING_REPORT_TO_USER_META_RE = /(?:已(?:经)?(?:通过|调用|使用|经由)\s*`?report_to_user`?|\b(?:reported|notified|sent)\b[^\n]{0,80}\b(?:via|through|using|with)\s+`?report_to_user`?)/iu
+
 export function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
-  if (!isNonUserOwnTurn) return { visibleTexts: rawTexts, bgTexts: [] }
+  if (!isNonUserOwnTurn) {
+    if (!ownBotChat || !turnHasUserReport || running) return { visibleTexts: rawTexts, bgTexts: [] }
+    const visibleTexts = []
+    const bgTexts = []
+    for (const text of rawTexts ?? []) {
+      const trimmed = text.trim()
+      if (trimmed === '[PASS]' || TRAILING_REPORT_TO_USER_META_RE.test(trimmed)) {
+        bgTexts.push(text)
+      } else {
+        visibleTexts.push(text)
+      }
+    }
+    return { visibleTexts, bgTexts }
+  }
   if (!ownBotChat) return { visibleTexts: [], bgTexts: rawTexts }
   const nonPass = (rawTexts ?? []).filter(text => text.trim() !== '[PASS]')
   if (isPeerRequestReply) return { visibleTexts: [], bgTexts: nonPass }

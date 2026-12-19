@@ -22,6 +22,8 @@ const COMPACT_TOP_DESCRIPTIONS = Object.freeze({
   ask_user: 'Show user a multiple-choice card (allowCustom in own chat only; ends turn until user replies).',
   read_bot_chats: 'Read/search another Bot chat (pass bot, query, last, chars, max_chars).',
   bot_remember: 'Save/update memory entry (scope="own"|"group"|"team"; replace existing; pin/always only if user asked).',
+  schedule_list: 'List persistent DS Bot scheduled tasks for this chat.',
+  schedule_create: 'Create a persistent DS Bot scheduled task/reminder (ALWAYS use this instead of native CLI schedule/timer tools, which block the turn).',
   schedule_edit: 'Update, pause, resume, or delete a scheduled task by id.',
   update_bot: 'Change Bot name, role, color, avatar, model, effort, workdir, or instructions (Main Bot may edit others).',
   update_group: 'Rename group, set notice, add/remove members, change admin or mode ("admin"|"everyone").',

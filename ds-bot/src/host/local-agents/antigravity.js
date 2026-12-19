@@ -495,6 +495,10 @@ export class AntigravityEngine {
         if (watch && typeof id === 'string' && id) {
           const prior = watch.toolStates.get(id)
           const status = update.status ?? (update.sessionUpdate === 'tool_call' && prior === undefined ? 'pending' : undefined)
+          if (isNativeAntigravityTimerCall(call)) {
+            const prevSpec = watch.nativeTimers.get(id) ?? {}
+            watch.nativeTimers.set(id, { ...prevSpec, ...extractNativeTimerSpec(call) })
+          }
           if (status && prior !== status && !['completed', 'failed', 'cancelled'].includes(prior)) {
             watch.toolStates.set(id, status)
             watch.progress()
@@ -1014,9 +1018,11 @@ export class AntigravityEngine {
       let lastProgress = startedAt
       let lastRealActivity = startedAt
       const markers = new Map()
+      const releasedNativeTimers = []
       const watch = {
         approvals: new Set(),
         toolStates: new Map(),
+        nativeTimers: new Map(),
         progress() {
           const now = performance.now()
           lastProgress = now
@@ -1038,8 +1044,14 @@ export class AntigravityEngine {
           watch.progress()
           return
         }
-        const hasActiveTool = [...watch.toolStates.values()].some(status => status === 'pending' || status === 'in_progress')
-        if (hasActiveTool) {
+        const hasActiveNonTimerTool = [...watch.toolStates.entries()].some(
+          ([id, status]) => (status === 'pending' || status === 'in_progress') && !watch.nativeTimers.has(id),
+        )
+        const activeTimerEntries = [...watch.nativeTimers.entries()].filter(([id]) => {
+          const st = watch.toolStates.get(id)
+          return st === undefined || st === 'pending' || st === 'in_progress'
+        })
+        if (hasActiveNonTimerTool) {
           lastProgress = now
           if (activeToolTimeoutMs <= 0 || now - lastRealActivity < activeToolTimeoutMs) return
           const error = Object.assign(
@@ -1048,6 +1060,22 @@ export class AntigravityEngine {
           )
           try { this.cancel(session) } catch {}
           controller.abort(error)
+          return
+        }
+        if (activeTimerEntries.length > 0) {
+          lastProgress = now
+          const timerSettleMs = Number.isFinite(this.agyNativeTimerSettleMs) ? this.agyNativeTimerSettleMs : 8_000
+          if (now - lastRealActivity < timerSettleMs) return
+          for (const [, spec] of activeTimerEntries) releasedNativeTimers.push(spec)
+          session.push({
+            type: 'activity',
+            text: '▸ Released native CLI in-turn timer so turn can finish (bridging to DS Bot schedule if one-shot)',
+          })
+          try { this.cancel(session) } catch {}
+          controller.abort(Object.assign(
+            new Error('Antigravity native in-turn schedule timer released at turn boundary.'),
+            { code: 'AGY_NATIVE_TIMER_RELEASED', releasedNativeTimers },
+          ))
           return
         }
         if (now - lastProgress < timeoutMs) return
@@ -1078,6 +1106,15 @@ export class AntigravityEngine {
         try {
           return await sendNativePrompt()
         } catch (error) {
+          if (error?.code === 'AGY_NATIVE_TIMER_RELEASED') {
+            if (visibleText || audit.hostCalls > 0) {
+              return { stopReason: 'end_turn', releasedNativeTimers: error.releasedNativeTimers ?? [] }
+            }
+            throw Object.assign(
+              new Error('Antigravity native schedule timer blocks the ACP turn without emitting a reply; call DS Bot schedule_create instead.'),
+              { code: 'LOCAL_AGENT_NATIVE_TIMER_UNSUPPORTED' },
+            )
+          }
           if (contentReviewCode(error) || error?.code === 'ACP_PROGRESS_TIMEOUT') throw error
           const noActivityYet = !visibleText && audit.hostCalls === 0 && audit.calls.size === 0 && audit.nativeCalls.size === 0 && !signal?.aborted
           if (noActivityYet && !sessionReloaded && error?.code === -32602 && /session not found/i.test(String(error?.message ?? error))) {
@@ -1127,7 +1164,16 @@ export class AntigravityEngine {
           this.verifiedMcpServers.clear()
           this.retireAfterPrompt = true
         }
-        session.push({ type: 'done', turnId, ...toolEvidence, reason: result?.stopReason ?? 'end_turn', ...(usageOf(result?.usage) ? { usage: usageOf(result.usage) } : {}) })
+        session.push({
+          type: 'done',
+          turnId,
+          ...toolEvidence,
+          ...(Array.isArray(result?.releasedNativeTimers) && result.releasedNativeTimers.length > 0
+            ? { releasedNativeTimers: result.releasedNativeTimers }
+            : {}),
+          reason: result?.stopReason ?? 'end_turn',
+          ...(usageOf(result?.usage) ? { usage: usageOf(result.usage) } : {}),
+        })
       },
       async (error) => { await nativeStatusOutput.finish(); session.push({ type: 'error', turnId, error }) },
     ).finally(() => {
@@ -1424,6 +1470,39 @@ const ownToolCall = (call) => {
     || DSBOT_QUALIFIED_PREFIX.test(String(call?._meta?.['cognition.ai/permissionRule'] ?? ''))
     || DSBOT_QUALIFIED_PREFIX.test(name)
     || (name === 'call_mcp_tool' && (isDsbotServer(input.ServerName) || isDsbotServer(args.ServerName)))
+}
+
+// Antigravity CLI 原生内置 `schedule` 定时器会在单次 ACP session/prompt 回合内阻塞等待直至倒计时结束（例如数小时），
+// 导致 DS Bot 席位长期卡在“思考中”并最终触发 20 分钟 ACP_PROGRESS_TIMEOUT。
+export function isNativeAntigravityTimerCall(call) {
+  if (!call || ownToolCall(call)) return false
+  const name = String(call?.name ?? call?.toolName ?? call?._meta?.['cognition.ai/toolName'] ?? '').trim()
+  if (/^schedule$/i.test(name)) return true
+  const input = inputOf(call)
+  if (input.DurationSeconds !== undefined || input.CronExpression !== undefined) return true
+  const title = String(call?.title ?? '').trim()
+  return /^(?:Timer|Cron):\s+\S/i.test(title)
+}
+
+export function extractNativeTimerSpec(call) {
+  const input = inputOf(call)
+  const durRaw = input.DurationSeconds ?? call?.args?.DurationSeconds
+  const cronRaw = input.CronExpression ?? call?.args?.CronExpression
+  let prompt = input.Prompt ?? call?.args?.Prompt
+  const durationSeconds = durRaw !== undefined && durRaw !== null && Number.isFinite(Number(durRaw))
+    ? Number(durRaw)
+    : undefined
+  const cronExpression = typeof cronRaw === 'string' && cronRaw.trim() !== '' ? cronRaw.trim() : undefined
+  if (typeof prompt !== 'string' || prompt.trim() === '') {
+    const title = String(call?.title ?? '')
+    const m = /Prompt:\s*([\s\S]+)$/i.exec(title)
+    if (m) prompt = m[1].trim()
+  }
+  return {
+    ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+    ...(cronExpression !== undefined ? { cronExpression } : {}),
+    ...(typeof prompt === 'string' && prompt.trim() !== '' ? { prompt: prompt.trim() } : {}),
+  }
 }
 
 function failedToolEvidence(audit) {

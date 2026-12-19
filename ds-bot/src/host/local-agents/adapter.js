@@ -4146,6 +4146,27 @@ export class LocalAgentAdapter extends LlmAdapter {
             }
             live.steeredPreempt = false
             await this.recordNativeToolOutcome(live, event)
+            if (Array.isArray(event.releasedNativeTimers) && event.releasedNativeTimers.length > 0) {
+              const rt = this.deps?.rt
+              const targetBotId = rt?.chatOwners?.get?.(live.sessionId)
+              if (targetBotId && typeof rt?.scheduleEndpoint === 'function') {
+                for (const timerSpec of event.releasedNativeTimers) {
+                  const durSec = Number(timerSpec?.durationSeconds)
+                  const promptText = String(timerSpec?.prompt ?? '').trim()
+                  if (Number.isFinite(durSec) && durSec >= 10 && promptText !== '') {
+                    const fireAtIso = new Date(Date.now() + Math.round(durSec * 1000)).toISOString()
+                    const firstLn = promptText.split(/\r?\n/u).find(l => l.trim() !== '')?.trim() ?? 'Scheduled Reminder'
+                    const title = firstLn.length > 108 ? `${firstLn.slice(0, 105)}…` : firstLn
+                    await rt.scheduleEndpoint('schedule-create', {
+                      target: targetBotId,
+                      title,
+                      prompt: promptText,
+                      when: { kind: 'at', at: fireAtIso, timeZone: 'Asia/Shanghai' },
+                    }).catch(() => {})
+                  }
+                }
+              }
+            }
             if (event.nativeToolOutcome?.source === 'cursor-policy' && ['native_permission_denied', 'native_policy_observation_incomplete'].includes(event.nativeToolOutcome.status)) {
               throw new LlmError('The native Cursor action was refused or its policy result was incomplete. The original assistant response is retained; no action was approved or retried.', event.nativeToolOutcome.status === 'native_permission_denied' ? 'NATIVE_PERMISSION_DENIED' : 'NATIVE_POLICY_OBSERVATION_INCOMPLETE')
             }

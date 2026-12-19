@@ -345,15 +345,27 @@ export function install(rt) {
     // v18.10：将 [Host note: ...] 改为首行内联附注（位于首个换行符之前，与 independentRequest 保持同一不变量），
     // 确保所有新投递信封均原生满足 delivered.endsWith('\n' + result) 与 body.slice(body.indexOf('\n') + 1) === result。
     const isOwnChatTarget = targetSessionId === rt.chatOf(toId) && !rt.groupOwners.has(targetSessionId)
+    const activeTurnEntry = steer ? rt.live?.get?.(targetSessionId) : undefined
+    const activeTurnSrc = activeTurnEntry?.info
+    const steeringIntoActiveUserTurn = Boolean(
+      steer && isOwnChatTarget && (
+        activeTurnSrc?.kind === 'user'
+        || activeTurnSrc?.kind === 'user-question-reply'
+        || activeTurnSrc?.audience === 'user'
+        || (activeTurnEntry !== undefined && agent?.inbox?.routeTurn === activeTurnEntry.turn && agent?.inbox?.turnLane === 'public')
+      ),
+    )
     const userReportFooter = !isOwnChatTarget || replay || progressOnAssignment
       ? ''
-      : internalReceipt
-        ? ' [Host note: Plain text in this turn stays in background notes; to report directly to the user or ask for a decision in the main chat, call report_to_user (or ask_user), or start your user-facing message with [TO_USER] if tools are unavailable; return only [PASS] if nothing needs user attention.]'
-        : (role === 'report' && work === undefined)
-          ? ' [Host note: To send a user-facing update or ask for a decision in the main chat, prefer report_to_user (or ask_user); return [PASS] if nothing needs user attention.]'
-          : (role === 'reply' && work === undefined && audience !== 'user')
-            ? ' [Host note: Plain text in this turn stays in background notes; call report_to_user (or ask_user) to message the user directly, or prefix with [TO_USER] if tools are unavailable; return only [PASS] if nothing needs user attention.]'
-            : ''
+      : steeringIntoActiveUserTurn
+        ? ' [Host note: This internal receipt arrived during an active foreground user turn whose final reply is already shown directly in the main chat; fold any user-relevant update into your single reply without calling report_to_user plus a separate trailing meta-note.]'
+        : internalReceipt
+          ? ' [Host note: Plain text in this turn stays in background notes; to report directly to the user or ask for a decision in the main chat, call report_to_user (or ask_user), or start your user-facing message with [TO_USER] if tools are unavailable; return only [PASS] if nothing needs user attention.]'
+          : (role === 'report' && work === undefined)
+            ? ' [Host note: To send a user-facing update or ask for a decision in the main chat, prefer report_to_user (or ask_user); return [PASS] if nothing needs user attention.]'
+            : (role === 'reply' && work === undefined && audience !== 'user')
+              ? ' [Host note: Plain text in this turn stays in background notes; call report_to_user (or ask_user) to message the user directly, or prefix with [TO_USER] if tools are unavailable; return only [PASS] if nothing needs user attention.]'
+              : ''
     // A steered message cuts into a running turn at its next step; a follow-up
     // queues for the next turn (see turns.js for how each is routed).
     const message = createUserMessage({

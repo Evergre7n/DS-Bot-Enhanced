@@ -729,7 +729,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
     })
     let bgLines = []
     let bgNotes = []
-    if (isNonUserOwnTurn && bgTexts.length > 0 && !stepRunning) {
+    if ((isNonUserOwnTurn || (ownBotChat && turnHasUserReport)) && bgTexts.length > 0 && !stepRunning) {
       const fullText = bgTexts.join('\n\n').trim()
       const firstLine = fullText.split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''
       if (firstLine) {
@@ -951,7 +951,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
     turnHasUserReport,
     running,
   })
-  const bgSummaryData = isNonUserOwnTurn && bgTexts.length > 0 && !running
+  const bgSummaryData = (isNonUserOwnTurn || (ownBotChat && turnHasUserReport)) && bgTexts.length > 0 && !running
     ? (() => {
         const fullText = bgTexts.join('\n\n').trim()
         const firstLine = fullText.split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? ''

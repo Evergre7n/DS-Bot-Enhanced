@@ -18905,8 +18905,22 @@ function isOwnGroupReportInputs(inputs, sessionId) {
   }
   return hasReport;
 }
+var TRAILING_REPORT_TO_USER_META_RE = /(?:已(?:经)?(?:通过|调用|使用|经由)\s*`?report_to_user`?|\b(?:reported|notified|sent)\b[^\n]{0,80}\b(?:via|through|using|with)\s+`?report_to_user`?)/iu;
 function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
-  if (!isNonUserOwnTurn) return { visibleTexts: rawTexts, bgTexts: [] };
+  if (!isNonUserOwnTurn) {
+    if (!ownBotChat || !turnHasUserReport || running) return { visibleTexts: rawTexts, bgTexts: [] };
+    const visibleTexts2 = [];
+    const bgTexts2 = [];
+    for (const text of rawTexts ?? []) {
+      const trimmed2 = text.trim();
+      if (trimmed2 === "[PASS]" || TRAILING_REPORT_TO_USER_META_RE.test(trimmed2)) {
+        bgTexts2.push(text);
+      } else {
+        visibleTexts2.push(text);
+      }
+    }
+    return { visibleTexts: visibleTexts2, bgTexts: bgTexts2 };
+  }
   if (!ownBotChat) return { visibleTexts: [], bgTexts: rawTexts };
   const nonPass = (rawTexts ?? []).filter((text) => text.trim() !== "[PASS]");
   if (isPeerRequestReply) return { visibleTexts: [], bgTexts: nonPass };
@@ -24339,7 +24353,7 @@ var COMPUTER_CSS = `
 .bt-cstep-shot-open img{max-height:280px;max-width:480px}
 `;
 
-// node_modules/deep-view/src/react/ui.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/ui.js
 var import_react14 = require("react");
 var FallbackMarkdown = ({ text }) => (0, import_react14.createElement)("span", null, String(text ?? ""));
 var ViewUi = (0, import_react14.createContext)({ t: (key) => key, Markdown: FallbackMarkdown });
@@ -24406,7 +24420,7 @@ function useOptionKeys2(count, onPick, ownRef) {
   return count > 0 && listening <= 1;
 }
 
-// node_modules/deep-view/src/core/formula.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/core/formula.js
 var FUNCTIONS = {
   min: { args: [1, Infinity], run: (...values) => Math.min(...values.map(num)) },
   max: { args: [1, Infinity], run: (...values) => Math.max(...values.map(num)) },
@@ -24687,7 +24701,7 @@ function evaluate(tree, lookup) {
   }
 }
 
-// node_modules/deep-view/src/core/views.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/core/views.js
 var LAYOUT = ["stack", "row"];
 var DISPLAY = ["text", "metric", "table", "chart", "progress", "callout", "sources", "html"];
 var INPUT_TYPES = ["slider", "choice", "toggle", "number"];
@@ -25319,7 +25333,7 @@ function validateForm(node, values) {
   return { fields };
 }
 
-// node_modules/deep-view/src/react/chart.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/chart.js
 var import_react15 = require("react");
 var PALETTE = ["var(--dv-accent)", "var(--dv-ink-tangerine)", "var(--dv-ink-green)", "var(--dv-ink-violet)", "var(--dv-ink-sky)", "var(--dv-ink-rose)", "var(--dv-ink-yellow)", "var(--dv-ink-cyan)", "var(--dv-ink-magenta)"];
 var colorAt = (index) => PALETTE[index % PALETTE.length];
@@ -25758,7 +25772,7 @@ var CHART_CSS = `
 @media (prefers-reduced-motion:reduce){.dv-chart-mark,.dv-chart-dot{transition:none}.dv-chart-tip{animation:none}}
 `;
 
-// node_modules/deep-view/src/react/frame.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/frame.js
 var import_react16 = require("react");
 var THEME_VARS = [
   ["--view-ink", "--bt-ink", "--dv-ink"],
@@ -25840,7 +25854,7 @@ var HTML_CSS = `
 .dv-view-frame-stopped{margin:0;font-size:13px;line-height:18px;color:var(--dv-ink-2)}
 `;
 
-// node_modules/deep-view/src/react/card.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/card.js
 var import_react17 = require("react");
 var mdLabels2 = (ui) => ({ code: { copyLabel: ui.t("Copy"), copiedLabel: ui.t("Copied") }, footnotes: ui.t("Footnotes") });
 var TONES2 = ["good", "warn", "bad"];
@@ -26582,7 +26596,7 @@ ${CHART_CSS}
 ${HTML_CSS}
 `;
 
-// node_modules/deep-view/src/react/styles.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/styles.js
 var THEME_CSS = `
 body{
 --dv-ink:var(--dsw-alias-label-primary);
@@ -26680,10 +26694,10 @@ button.dv-q-opt:active{background:var(--dv-active)}
 @media (prefers-reduced-motion:reduce){.dv-q,.dv-view-bare,.dv-q-submit,.dv-menu,.dv-q-check{animation:none}}
 `;
 
-// node_modules/deep-view/src/react/index.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/index.js
 var DEEP_VIEW_CSS = THEME_CSS + QUESTION_CSS + WIDGET_CSS;
 
-// node_modules/deep-view/src/core/reply.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/core/reply.js
 var REPLY_KIND = "user-question-reply";
 var REPLY_SOURCE_KIND = "deep-view-reply";
 function viewCardText(args) {
@@ -33953,7 +33967,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
     });
     let bgLines = [];
     let bgNotes = [];
-    if (isNonUserOwnTurn && bgTexts.length > 0 && !stepRunning) {
+    if ((isNonUserOwnTurn || ownBotChat && turnHasUserReport) && bgTexts.length > 0 && !stepRunning) {
       const fullText = bgTexts.join("\n\n").trim();
       const firstLine = fullText.split(/\r?\n/u).find((line) => line.trim() !== "")?.trim() ?? "";
       if (firstLine) {
@@ -34141,7 +34155,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     turnHasUserReport,
     running
   });
-  const bgSummaryData = isNonUserOwnTurn && bgTexts.length > 0 && !running ? (() => {
+  const bgSummaryData = (isNonUserOwnTurn || ownBotChat && turnHasUserReport) && bgTexts.length > 0 && !running ? (() => {
     const fullText = bgTexts.join("\n\n").trim();
     const firstLine = fullText.split(/\r?\n/u).find((line) => line.trim() !== "")?.trim() ?? "";
     if (!firstLine) return { lines: [], notes: [] };
@@ -41094,7 +41108,7 @@ var CONNECTORS_PAGE_CSS = `
 @media (prefers-reduced-motion:reduce){.bt-app[data-fresh]::after,.bt-app[data-fresh] .bt-app-icon,.bt-app[data-fresh] .bt-app-btn-done{animation:none}}
 `;
 
-// node_modules/qrcode-generator/dist/qrcode.mjs
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/qrcode-generator/dist/qrcode.mjs
 var qrcode = function(typeNumber, errorCorrectionLevel) {
   const PAD0 = 236;
   const PAD1 = 17;
