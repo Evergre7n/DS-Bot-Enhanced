@@ -175,7 +175,7 @@ def overlay(source, revision, target, listing):
         raise ValueError(f'Expected the clean {BASE_VERSION} base')
     manifest = json.loads(source['app/package.json'])
     version = manifest['version']
-    for key in ['version', 'name', 'productName', 'author', 'homepage', 'desktopName']:
+    for key in ['version', 'name', 'productName', 'author', 'homepage', 'desktopName', 'license']:
         package[key] = manifest[key]
     changes = {'package.json': encode(package)}
     shell_changes = shell_overlays(source, records, before)

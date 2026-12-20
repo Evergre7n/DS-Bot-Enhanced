@@ -7,7 +7,7 @@
   "author": "DS Bot Enhanced contributors",
   "homepage": "https://github.com/Evergre7n/DS-Bot-Enhanced",
   "desktopName": "dsbot-enhanced.desktop",
-  "license": "Apache-2.0",
+  "license": "(Apache-2.0 AND LicenseRef-Banthropic-1.0)",
   "type": "module",
   "main": "src/main.mjs",
   "scripts": {

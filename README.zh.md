@@ -8,7 +8,7 @@
 
 [English](README.md) | 中文 · [修改台账](MODIFICATIONS.md) · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md)
 
-![许可](https://img.shields.io/badge/许可-Apache_2.0-green) ![上游基线](https://img.shields.io/badge/上游-Fei--Craft%2FDS--Bot-blue)
+[![上游许可](https://img.shields.io/badge/upstream_license-Apache_2.0-green)](LICENSE) [![增强版原创增量](https://img.shields.io/badge/Enhanced-Banthropic_1.0-211F1C)](ENHANCED-NOTICE.md) ![上游基线](https://img.shields.io/badge/上游-Fei--Craft%2FDS--Bot-blue)
 
 **DS Bot Enhanced** 是基于 [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot)（上游 `v0.3.10`，Apache-2.0）深度重构并独立维护的增强发行版，专为 **20+ 常驻智能体全天候（7×24）异构模型与原生 CLI 混跑协作** 场景打造。
 
@@ -166,7 +166,7 @@ bot 可以直接创建、检查和修改 Word（`.docx`）、PowerPoint（`.pptx
 
 ## 许可
 
-[Apache License 2.0](LICENSE)。按“原样”提供，不附带任何担保。用到的第三方代码和它的许可见 [NOTICE](NOTICE)。
+上游项目沿用 [Apache License 2.0](LICENSE)。Evergre7n 的增强版原创增量采用 [Banthropic 1.0](LICENSE-Banthropic.zh-CN.txt)（[English](LICENSE-Banthropic.txt)）。详见[授权范围与署名](ENHANCED-NOTICE.md)、[修改台账](MODIFICATIONS.md)及[上游与第三方声明](NOTICE)。既有授权继续有效。按“原样”提供，不附带任何担保。
 
 ## 声明
 

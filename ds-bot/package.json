@@ -20,7 +20,7 @@
     "url": "git+https://github.com/Evergre7n/DS-Bot-Enhanced.git",
     "directory": "ds-bot"
   },
-  "license": "Apache-2.0",
+  "license": "(Apache-2.0 AND LicenseRef-Banthropic-1.0)",
   "type": "module",
   "main": "plugin.js",
   "exports": {
@@ -42,7 +42,9 @@
     "web-search.js",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "LICENSE-Banthropic.txt",
+    "NOTICE"
   ],
   "scripts": {
     "build": "node scripts/build-client.mjs && node scripts/build-link.mjs",

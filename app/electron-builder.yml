@@ -27,6 +27,15 @@ asarUnpack:
 # The Office payload that scripts/prepare-runtime.mjs writes in beforePack (see package.json's
 # `runtime` script). build/ is not in `files`, so nothing of it lands inside the asar.
 extraResources:
+  - from: ..
+    to: licenses/ds-bot-enhanced
+    filter:
+      - LICENSE
+      - NOTICE
+      - MODIFICATIONS.md
+      - ENHANCED-NOTICE.md
+      - LICENSE-Banthropic.txt
+      - LICENSE-Banthropic.zh-CN.txt
   - from: build/runtime/primary-runtime
     to: primary-runtime
   - from: build/runtime/office-skills

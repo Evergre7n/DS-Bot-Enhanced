@@ -14,7 +14,14 @@ PRODUCT = 'DS Bot Enhanced'
 SETUP_INPUTS = ('app/package.json', 'app/assets/icon.ico', 'scripts/windows/setup.nsi')
 ARCHIVE = 'resources/app.asar'
 STAMP = 'Enhanced.json'
-NOTICES = {'LICENSE': 'LICENSE.txt', 'NOTICE': 'NOTICE.txt', 'MODIFICATIONS.md': 'MODIFICATIONS.md'}
+NOTICES = {
+    'LICENSE': 'LICENSE.txt',
+    'NOTICE': 'NOTICE.txt',
+    'MODIFICATIONS.md': 'MODIFICATIONS.md',
+    'ENHANCED-NOTICE.md': 'ENHANCED-NOTICE.md',
+    'LICENSE-Banthropic.txt': 'LICENSE-Banthropic.txt',
+    'LICENSE-Banthropic.zh-CN.txt': 'LICENSE-Banthropic.zh-CN.txt',
+}
 ADDED_FILES = (f'{PRODUCT}.exe', *NOTICES.values())
 
 

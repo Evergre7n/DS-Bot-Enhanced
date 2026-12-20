@@ -1,5 +1,7 @@
 # Derivative Modifications Ledger (Apache-2.0 Section 4(b))
 
+Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE-Banthropic.txt) as described in [ENHANCED-NOTICE.md](ENHANCED-NOTICE.md). Upstream and third-party notices remain in force. This release adds the scope notices and carries the applicable licenses in the distribution manifests.
+
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
 ## Unreleased · v18.45.6 Idle ACP worker hibernation, heavy-ACP LRU cap & dead-driver reaping

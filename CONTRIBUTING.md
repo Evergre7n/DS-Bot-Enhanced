@@ -189,4 +189,4 @@ Issues are for bug reports. Questions, ideas and feature requests belong in [Dis
 
 ## License
 
-DS Bot is licensed under the [Apache License 2.0](LICENSE). When you submit a contribution, you agree that it is licensed under the same license, as section 5 of the license says.
+Upstream DS Bot uses the [Apache License 2.0](LICENSE). Contributions submitted by others remain under Apache-2.0 in accordance with Section 5. The [Banthropic 1.0 grant for Evergre7n’s modifications](ENHANCED-NOTICE.md) does not relicense your contribution.

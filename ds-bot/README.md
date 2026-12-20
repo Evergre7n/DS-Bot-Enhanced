@@ -278,4 +278,4 @@ dev/check.sh                             # all checks (see below)
 
 ## License
 
-[Apache-2.0](LICENSE)
+Upstream code retains [Apache-2.0](LICENSE). Evergre7n’s original Enhanced changes use [Banthropic 1.0](LICENSE-Banthropic.txt). See [NOTICE](NOTICE) for scope and credits.

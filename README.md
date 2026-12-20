@@ -8,7 +8,7 @@
 
 English | [中文](README.zh.md) · [Modifications Ledger](MODIFICATIONS.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md)
 
-![license](https://img.shields.io/badge/license-Apache_2.0-green) ![upstream](https://img.shields.io/badge/upstream-Fei--Craft%2FDS--Bot-blue)
+[![Upstream license](https://img.shields.io/badge/upstream_license-Apache_2.0-green)](LICENSE) [![Enhanced modifications](https://img.shields.io/badge/Enhanced-Banthropic_1.0-211F1C)](ENHANCED-NOTICE.md) ![upstream](https://img.shields.io/badge/upstream-Fei--Craft%2FDS--Bot-blue)
 
 **DS Bot Enhanced** is an independently engineered, heavily hardened derivative of [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot) (built on upstream `v0.3.10`, Apache-2.0), purpose-built for **24/7 autonomous multi-agent teams running 20+ long-lived seats concurrently**.
 
@@ -166,7 +166,7 @@ The plugin source is in [`ds-bot/`](ds-bot/). For options and internals, see [`d
 
 ## License
 
-[Apache License 2.0](LICENSE). Provided "as is", without any warranty. Third-party code and its license are listed in [NOTICE](NOTICE).
+The upstream project retains the [Apache License 2.0](LICENSE). Evergre7n’s original Enhanced changes use [Banthropic 1.0](LICENSE-Banthropic.txt) ([中文](LICENSE-Banthropic.zh-CN.txt)). See the [scope and credits](ENHANCED-NOTICE.md), [modification ledger](MODIFICATIONS.md) and [upstream and third-party notices](NOTICE). Earlier grants remain in effect. Provided "as is", without any warranty.
 
 ## Disclaimer
 

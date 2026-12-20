@@ -189,4 +189,4 @@ Issue 只用来报告 bug。提问、想法和功能建议请发到 [Discussions
 
 ## 许可
 
-DS Bot 使用 [Apache License 2.0](LICENSE)。提交贡献即表示你同意按同一许可授权，如该许可第 5 条所述。
+上游 DS Bot 使用 [Apache License 2.0](LICENSE)。其他作者的投稿继续按其第 5 条适用 Apache-2.0。[Evergre7n 原创增量的 Banthropic 1.0 授权](ENHANCED-NOTICE.md) 不改变你的贡献所适用的许可。

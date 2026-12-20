@@ -86,6 +86,14 @@ class StageTest(unittest.TestCase):
             sourceRevision=self.revision, listingSHA256=sha(self.listing), payloadSHA256=fingerprint,
         )), encoding='utf-8')
 
+    def test_installed_licenses_and_credits(self):
+        expected = {'LICENSE.txt', 'NOTICE.txt', 'MODIFICATIONS.md', 'ENHANCED-NOTICE.md',
+                    'LICENSE-Banthropic.txt', 'LICENSE-Banthropic.zh-CN.txt'}
+        self.assertTrue(expected.issubset(self.items))
+        root = Path(__file__).resolve().parents[2]
+        filename = 'LICENSE-Banthropic.txt'
+        self.assertEqual((root / filename).read_bytes(), (root / 'ds-bot' / filename).read_bytes())
+
     def test_verifies_unchanged_stage_and_returns_actual_size(self):
         items, size, stamp_hash = verify_stage(self.stage, self.version, self.revision, minimum=1)
         self.assertEqual(items, sorted([*self.items, STAMP]))
