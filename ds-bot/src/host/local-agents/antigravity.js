@@ -1002,7 +1002,7 @@ export class AntigravityEngine {
     } })
     session.nativeStatusOutput = nativeStatusOutput
     session.nativeStatusFresh = false
-    const audit = { calls: new Map(), nativeCalls: new Map(), hostCalls: 0 }
+    const audit = { calls: new Map(), nativeCalls: new Map(), hostCalls: 0, sawUserHandoff: false }
     session.activeToolAudit = audit
     session.promptPending = true
     const cancel = () => this.cancel(session)
@@ -1066,6 +1066,24 @@ export class AntigravityEngine {
           const st = watch.toolStates.get(id)
           return st === undefined || st === 'pending' || st === 'in_progress'
         })
+        const sawInteractiveHandoff = audit.sawUserHandoff === true
+          || [...audit.calls.values(), ...audit.nativeCalls.values()].some(c => /(?:browser_handoff|computer_handoff|ask_user|ask_question)$/i.test(String(c?.name ?? c?.title ?? '')))
+        if (!hasActiveNonTimerTool && activeBgTasks.length > 0 && sawInteractiveHandoff && visibleText) {
+          lastProgress = now
+          const handoffSettleMs = Number.isFinite(this.agyHandoffBgReleaseMs) ? this.agyHandoffBgReleaseMs : 3_000
+          if (now - lastRealActivity < handoffSettleMs) return
+          session.push({
+            type: 'activity',
+            text: '▸ 已向用户移交交互面板并输出说明，自动释放后台挂起回合以接收用户回复',
+          })
+          try { nativeStatusOutput.flush({ keepWitness: false }) } catch {}
+          try { this.cancel(session) } catch {}
+          controller.abort(Object.assign(
+            new Error('Antigravity interactive handoff released turn boundary while background helper stays detached.'),
+            { code: 'AGY_HANDOFF_BG_RELEASED' },
+          ))
+          return
+        }
         if (hasActiveNonTimerTool || activeBgTasks.length > 0) {
           lastProgress = now
           if (activeToolTimeoutMs <= 0 || now - lastRealActivity < activeToolTimeoutMs) return
@@ -1121,6 +1139,9 @@ export class AntigravityEngine {
         try {
           return await sendNativePrompt()
         } catch (error) {
+          if (error?.code === 'AGY_HANDOFF_BG_RELEASED') {
+            return { stopReason: 'end_turn' }
+          }
           if (error?.code === 'AGY_NATIVE_TIMER_RELEASED') {
             if (visibleText || audit.hostCalls > 0) {
               return { stopReason: 'end_turn', releasedNativeTimers: error.releasedNativeTimers ?? [] }
@@ -1370,6 +1391,7 @@ export class AntigravityEngine {
   cancel(session) {
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) { worker.cancel(session); return }
+    try { session?.nativeStatusOutput?.flush?.({ keepWitness: false }) } catch {}
     this.peer?.notify('session/cancel', { sessionId: session.acpSessionId })
   }
 

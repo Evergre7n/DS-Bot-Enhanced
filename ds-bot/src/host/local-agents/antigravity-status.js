@@ -406,7 +406,12 @@ export function createNativeStatusOutput({ witness, push, turnId }) {
       else {
         const combined = tail + value, at = combined.indexOf(PREFIX)
         if (at >= 0) { text(combined.slice(0, at)); held = combined.slice(at); tail = '' }
-        else { const end = Math.max(0, combined.length - PREFIX.length + 1); text(combined.slice(0, end)); tail = combined.slice(end) }
+        else {
+          const keep = combined.endsWith('\n⚠') ? 2 : (combined.endsWith('\n') ? 1 : 0)
+          const end = combined.length - keep
+          text(combined.slice(0, end))
+          tail = combined.slice(end)
+        }
       }
       if (held !== undefined) {
         if (Buffer.byteLength(held) > MAX_BUFFER) flush()
