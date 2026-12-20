@@ -703,14 +703,22 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
         || (b?.kind === 'reasoning' && /(?:^|\r?\n)▸\s+\S/u.test(String(b.text ?? '')))
         || (b?.kind === 'text' && stripToolCallTags(b.text).trim() !== '' && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT),
     ))
+    const userForegroundStepTexts = !isNonUserOwnTurn
+      ? (step?.blocks ?? [])
+          .filter(block => block?.kind === 'text')
+          .map(block => stripToolCallTags(block.text))
+          .filter(text => text.trim() !== '' && text.trim() !== HANDOFF_ACK_TEXT)
+      : null
     const { preToolBgTexts, tailTexts: rawStepTexts } = peerPass
       ? { preToolBgTexts: [], tailTexts: [] }
-      : splitPreToolStepTexts(step?.blocks ?? [], {
-          stripTags: stripToolCallTags,
-          suppressNonUserPass: isNonUserOwnTurn,
-          hasLaterStepWork,
-          preserveLastIfOnlyVisible: turnClosed && !isNonUserOwnTurn && !turnHasUserReport && idx === finalTextStepIdx && !hasLaterStepWork,
-        })
+      : (!isNonUserOwnTurn
+          ? { preToolBgTexts: [], tailTexts: userForegroundStepTexts }
+          : splitPreToolStepTexts(step?.blocks ?? [], {
+              stripTags: stripToolCallTags,
+              suppressNonUserPass: true,
+              hasLaterStepWork,
+              preserveLastIfOnlyVisible: false,
+            }))
     const isDeliveredFinalReply = turnClosed && !turnFailed && idx === finalTextStepIdx && !stepHasToolCall
     let peerSrc
     if (isNonUserOwnTurn && (rawStepTexts.length > 0 || preToolBgTexts.length > 0)) {
@@ -945,12 +953,12 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   )))
   const { preToolBgTexts, tailTexts: rawTexts } = (groupPart === 'reasoning' || repeated || (ownBotChat && peerPass))
     ? { preToolBgTexts: [], tailTexts: [] }
-    : (ownBotChat
+    : (ownBotChat && isNonUserOwnTurn
         ? splitPreToolStepTexts(data.blocks, {
             stripTags: stripToolCallTags,
-            suppressNonUserPass: isNonUserOwnTurn,
+            suppressNonUserPass: true,
             hasLaterStepWork: hasLaterMemberWork,
-            preserveLastIfOnlyVisible: turnClosed && !isNonUserOwnTurn && !turnHasUserReport && isFinalTextCell && !hasLaterMemberWork,
+            preserveLastIfOnlyVisible: false,
           })
         : { preToolBgTexts: [], tailTexts: allUnfilteredTexts })
   const peerInputSource = isNonUserOwnTurn && (rawTexts.length > 0 || preToolBgTexts.length > 0) ? (() => {

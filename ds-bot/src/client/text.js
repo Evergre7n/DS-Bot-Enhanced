@@ -812,11 +812,11 @@ export function publicTurnContent(chat, turn, roster, sessionId) {
     const hasLaterStepWork = stepIdx >= 0 && steps.slice(stepIdx + 1).some(later => (later?.blocks ?? []).some(
       b => isToolActionBlock(b) || (b?.kind === 'text' && stripToolCallTags(b.text).trim() !== '' && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT),
     ))
-    const pieces = (ownBotChat
+    const pieces = (ownBotChat && !isPublic
       ? splitPreToolStepTexts(step.blocks ?? [], {
           stripTags: stripToolCallTags,
           hasLaterStepWork,
-          preserveLastIfOnlyVisible: isPublic && step.status !== 'running' && !turnHasUserReport && !hasLaterStepWork,
+          preserveLastIfOnlyVisible: false,
         }).tailTexts
       : (step.blocks ?? []).filter(block => block.kind === 'text').map(block => stripToolCallTags(block.text))
     ).filter(piece => piece.trim() !== '' && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()))

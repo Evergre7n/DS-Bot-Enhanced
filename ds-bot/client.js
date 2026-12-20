@@ -19030,10 +19030,10 @@ function publicTurnContent(chat, turn, roster, sessionId) {
     const hasLaterStepWork = stepIdx >= 0 && steps.slice(stepIdx + 1).some((later) => (later?.blocks ?? []).some(
       (b) => isToolActionBlock(b) || b?.kind === "text" && stripToolCallTags(b.text).trim() !== "" && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT
     ));
-    const pieces = (ownBotChat ? splitPreToolStepTexts(step.blocks ?? [], {
+    const pieces = (ownBotChat && !isPublic ? splitPreToolStepTexts(step.blocks ?? [], {
       stripTags: stripToolCallTags,
       hasLaterStepWork,
-      preserveLastIfOnlyVisible: isPublic && step.status !== "running" && !turnHasUserReport && !hasLaterStepWork
+      preserveLastIfOnlyVisible: false
     }).tailTexts : (step.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text))).filter((piece) => piece.trim() !== "" && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()));
     if (pieces.length === 0) continue;
     if (isPublic) {
@@ -34017,11 +34017,12 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
     const hasLaterStepWork = stepHasToolCall || safeSteps.slice(idx + 1).some((later) => (later?.blocks ?? []).some(
       (b) => b?.kind === "tool_use" || b?.kind === "tool-call" || b?.type === "tool-call" || b?.kind === "reasoning" && /(?:^|\r?\n)▸\s+\S/u.test(String(b.text ?? "")) || b?.kind === "text" && stripToolCallTags(b.text).trim() !== "" && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT
     ));
-    const { preToolBgTexts, tailTexts: rawStepTexts } = peerPass ? { preToolBgTexts: [], tailTexts: [] } : splitPreToolStepTexts(step?.blocks ?? [], {
+    const userForegroundStepTexts = !isNonUserOwnTurn ? (step?.blocks ?? []).filter((block) => block?.kind === "text").map((block) => stripToolCallTags(block.text)).filter((text) => text.trim() !== "" && text.trim() !== HANDOFF_ACK_TEXT) : null;
+    const { preToolBgTexts, tailTexts: rawStepTexts } = peerPass ? { preToolBgTexts: [], tailTexts: [] } : !isNonUserOwnTurn ? { preToolBgTexts: [], tailTexts: userForegroundStepTexts } : splitPreToolStepTexts(step?.blocks ?? [], {
       stripTags: stripToolCallTags,
-      suppressNonUserPass: isNonUserOwnTurn,
+      suppressNonUserPass: true,
       hasLaterStepWork,
-      preserveLastIfOnlyVisible: turnClosed2 && !isNonUserOwnTurn && !turnHasUserReport && idx === finalTextStepIdx && !hasLaterStepWork
+      preserveLastIfOnlyVisible: false
     });
     const isDeliveredFinalReply = turnClosed2 && !turnFailed && idx === finalTextStepIdx && !stepHasToolCall;
     let peerSrc;
@@ -34225,11 +34226,11 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
   const hasLaterMemberWork = dataHasToolCall || memberIdx >= 0 && members.slice(memberIdx + 1).some((later) => (later?.blocks ?? []).some(
     (b) => b?.kind === "tool_use" || b?.kind === "tool-call" || b?.type === "tool-call" || b?.kind === "reasoning" && /(?:^|\r?\n)▸\s+\S/u.test(String(b.text ?? "")) || b?.kind === "text" && stripToolCallTags(b.text).trim() !== "" && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT
   ));
-  const { preToolBgTexts, tailTexts: rawTexts } = groupPart === "reasoning" || repeated || ownBotChat && peerPass ? { preToolBgTexts: [], tailTexts: [] } : ownBotChat ? splitPreToolStepTexts(data.blocks, {
+  const { preToolBgTexts, tailTexts: rawTexts } = groupPart === "reasoning" || repeated || ownBotChat && peerPass ? { preToolBgTexts: [], tailTexts: [] } : ownBotChat && isNonUserOwnTurn ? splitPreToolStepTexts(data.blocks, {
     stripTags: stripToolCallTags,
-    suppressNonUserPass: isNonUserOwnTurn,
+    suppressNonUserPass: true,
     hasLaterStepWork: hasLaterMemberWork,
-    preserveLastIfOnlyVisible: turnClosed2 && !isNonUserOwnTurn && !turnHasUserReport && isFinalTextCell && !hasLaterMemberWork
+    preserveLastIfOnlyVisible: false
   }) : { preToolBgTexts: [], tailTexts: allUnfilteredTexts };
   const peerInputSource = isNonUserOwnTurn && (rawTexts.length > 0 || preToolBgTexts.length > 0) ? (() => {
     for (let i = inputs.length - 1; i >= 0; i -= 1) {
