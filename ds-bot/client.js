@@ -17816,6 +17816,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     efforts: (ref) => call2("efforts", { ref }),
     // Model providers and their API keys; DSH keeps them, and a key only travels to the host.
     providers: () => call2("providers"),
+    refreshAllModels: () => after(call2("refresh-all-models")),
     setProviderKey: (provider, value) => after(call2("provider-key", { provider, value })),
     addProvider: (body) => after(call2("provider-add", body)),
     providerModels: (body) => call2("provider-models", body),
@@ -18907,6 +18908,61 @@ function isOwnGroupReportInputs(inputs, sessionId) {
 }
 var TRAILING_REPORT_TO_USER_META_RE = /(?:已(?:经)?(?:通过|调用|使用|经由)\s*`?report_to_user`?|\b(?:reported|notified|sent)\b[^\n]{0,80}\b(?:via|through|using|with)\s+`?report_to_user`?)/iu;
 var RAW_EXECUTOR_WARNING_BUBBLE_RE = /^⚠\uFE0F?\s+agent executor error:\s+[\s\S]+$/iu;
+var LOCAL_AGENT_ACTIVITY_LINE_RE = /(?:^|\r?\n)▸\s+\S/u;
+function isToolActionBlock(block) {
+  if (!block || typeof block !== "object") return false;
+  if (block.kind === "tool_use" || block.kind === "tool-call" || block.type === "tool-call") return true;
+  return block.kind === "reasoning" && LOCAL_AGENT_ACTIVITY_LINE_RE.test(String(block.text ?? ""));
+}
+function splitPreToolStepTexts(blocks, {
+  stripTags = (s) => String(s ?? ""),
+  handoffAck = HANDOFF_ACK_TEXT,
+  suppressNonUserPass = false,
+  hasLaterStepWork = false,
+  preserveLastIfOnlyVisible = false
+} = {}) {
+  const list = Array.isArray(blocks) ? blocks : [];
+  const preToolBgTexts = [];
+  const tailTexts = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const b = list[i];
+    if (!b || b.kind !== "text") continue;
+    const cleaned = stripTags(b.text);
+    const trimmed2 = cleaned.trim();
+    if (trimmed2 === "" || trimmed2 === handoffAck || suppressNonUserPass && trimmed2 === "[PASS]") continue;
+    let followedByTool = hasLaterStepWork;
+    let sawInterveningReasoning = false;
+    let followedBySeparatedText = false;
+    if (!followedByTool) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        const nb = list[j];
+        if (!nb) continue;
+        if (isToolActionBlock(nb)) {
+          followedByTool = true;
+          break;
+        }
+        if (nb.kind === "reasoning" && String(nb.text ?? "").trim() !== "") {
+          sawInterveningReasoning = true;
+        } else if (nb.kind === "text" && sawInterveningReasoning) {
+          const nt = stripTags(nb.text).trim();
+          if (nt !== "" && nt !== handoffAck && !(suppressNonUserPass && nt === "[PASS]")) {
+            followedBySeparatedText = true;
+            break;
+          }
+        }
+      }
+    }
+    if ((followedByTool || followedBySeparatedText) && splitExplicitUserReport(cleaned) === null) {
+      preToolBgTexts.push(cleaned);
+    } else {
+      tailTexts.push(cleaned);
+    }
+  }
+  if (preserveLastIfOnlyVisible && tailTexts.length === 0 && preToolBgTexts.length > 0) {
+    tailTexts.push(preToolBgTexts.pop());
+  }
+  return { preToolBgTexts, tailTexts };
+}
 function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
   if (!isNonUserOwnTurn) {
     if (!ownBotChat || running) return { visibleTexts: rawTexts, bgTexts: [] };
@@ -18970,7 +19026,15 @@ function publicTurnContent(chat, turn, roster, sessionId) {
     const effThrough = inputs.every((item) => !Number.isFinite(item?.seq) || item.seq <= stepSeq) ? Infinity : stepSeq;
     const isPublic = !privatePatrol(roster, sessionId, inputs, stepSeq) && sourceAudienceForTurn(turn, (n) => cachedChatPatrolInputs(chat, n, cache), sessionId, effThrough, void 0, memo3) === "public" && !hiddenTurn;
     if (quietPeerPass(inputs, step, roster, sessionId)) continue;
-    const pieces = (step.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((piece) => piece.trim() !== "" && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()));
+    const stepIdx = steps.indexOf(step);
+    const hasLaterStepWork = stepIdx >= 0 && steps.slice(stepIdx + 1).some((later) => (later?.blocks ?? []).some(
+      (b) => isToolActionBlock(b) || b?.kind === "text" && stripToolCallTags(b.text).trim() !== "" && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT
+    ));
+    const pieces = (ownBotChat ? splitPreToolStepTexts(step.blocks ?? [], {
+      stripTags: stripToolCallTags,
+      hasLaterStepWork,
+      preserveLastIfOnlyVisible: isPublic && step.status !== "running" && !turnHasUserReport && !hasLaterStepWork
+    }).tailTexts : (step.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text))).filter((piece) => piece.trim() !== "" && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()));
     if (pieces.length === 0) continue;
     if (isPublic) {
       visible.push({ seq: stepSeq, text: pieces.join("\n\n") });
@@ -32400,7 +32464,19 @@ function opensReply(steps, current2, withReasoning = true) {
 }
 var thinkingStep = (steps) => steps.find(thinkingLive);
 var thinkingLive = (step) => step.status === "running" && texts(step).length === 0 && step.blocks.some((block) => block.kind === "reasoning");
-var texts = (step) => step.blocks.filter((block) => block.kind === "text" && block.text.trim() !== "");
+var texts = (step) => {
+  const blocks = step?.blocks ?? [];
+  return blocks.filter((block, idx) => {
+    if (block?.kind !== "text" || block.text.trim() === "") return false;
+    for (let j = idx + 1; j < blocks.length; j += 1) {
+      const nb = blocks[j];
+      if (!nb) continue;
+      if (nb.kind === "tool_use" || nb.kind === "tool-call" || nb.type === "tool-call") return false;
+      if (nb.kind === "reasoning" && String(nb.text ?? "").split("\n").some(isActivity)) return false;
+    }
+    return true;
+  });
+};
 var visibleReasoning = (text) => {
   if (text[0] !== "<") return text;
   if ("<signature>".startsWith(text)) return "";
@@ -33936,12 +34012,20 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
     const key = stepNodeKey(step, idx);
     const seq = Number.isSafeInteger(step?.seq) ? step.seq : Number.isSafeInteger(step?.finalNode?.seq) ? step.finalNode.seq : Number.MAX_SAFE_INTEGER - 2e3 + idx;
     const peerPass = quietPeerPass(inputs, step, roster, sessionId);
-    const rawStepTexts = peerPass ? [] : (step?.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((text) => text.trim() !== "" && text.trim() !== HANDOFF_ACK_TEXT && !(isNonUserOwnTurn && text.trim() === "[PASS]"));
     const stepRunning = step?.status === "running";
     const stepHasToolCall = (step?.blocks ?? []).some((block) => block.kind === "tool_use" || block.kind === "tool-call" || block.type === "tool-call");
+    const hasLaterStepWork = stepHasToolCall || safeSteps.slice(idx + 1).some((later) => (later?.blocks ?? []).some(
+      (b) => b?.kind === "tool_use" || b?.kind === "tool-call" || b?.type === "tool-call" || b?.kind === "reasoning" && /(?:^|\r?\n)▸\s+\S/u.test(String(b.text ?? "")) || b?.kind === "text" && stripToolCallTags(b.text).trim() !== "" && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT
+    ));
+    const { preToolBgTexts, tailTexts: rawStepTexts } = peerPass ? { preToolBgTexts: [], tailTexts: [] } : splitPreToolStepTexts(step?.blocks ?? [], {
+      stripTags: stripToolCallTags,
+      suppressNonUserPass: isNonUserOwnTurn,
+      hasLaterStepWork,
+      preserveLastIfOnlyVisible: turnClosed2 && !isNonUserOwnTurn && !turnHasUserReport && idx === finalTextStepIdx && !hasLaterStepWork
+    });
     const isDeliveredFinalReply = turnClosed2 && !turnFailed && idx === finalTextStepIdx && !stepHasToolCall;
     let peerSrc;
-    if (isNonUserOwnTurn && rawStepTexts.length > 0) {
+    if (isNonUserOwnTurn && (rawStepTexts.length > 0 || preToolBgTexts.length > 0)) {
       for (let i = inputs.length - 1; i >= 0; i -= 1) {
         const src = inputs[i]?.source;
         if (!src) continue;
@@ -33956,7 +34040,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
       }
     }
     const replyBot = isDeliveredFinalReply && peerSrc?.role === "request" ? roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t("a Bot"), color: "gray" } : void 0;
-    const { visibleTexts, bgTexts } = promoteOwnTurnTexts({
+    const { visibleTexts, bgTexts: promotedBgTexts } = promoteOwnTurnTexts({
       rawTexts: rawStepTexts,
       isNonUserOwnTurn,
       ownBotChat,
@@ -33966,10 +34050,11 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
       turnHasUserReport,
       running: stepRunning
     });
+    const activeBgTexts = stepRunning ? preToolBgTexts : [...preToolBgTexts, ...promotedBgTexts];
     let bgLines = [];
     let bgNotes = [];
-    if ((isNonUserOwnTurn || ownBotChat) && bgTexts.length > 0 && !stepRunning) {
-      const fullText = bgTexts.join("\n\n").trim();
+    if ((isNonUserOwnTurn || ownBotChat) && activeBgTexts.length > 0) {
+      const fullText = activeBgTexts.join("\n\n").trim();
       const firstLine = fullText.split(/\r?\n/u).find((line) => line.trim() !== "")?.trim() ?? "";
       if (firstLine) {
         const clipped = firstLine.length > 96 ? `${firstLine.slice(0, 93)}…` : firstLine;
@@ -34101,7 +34186,6 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
   const currentMessage = projectedAssistantMessage(data);
   const priorMessage = projectedAssistantMessage(prior);
   const repeated = !hidden && currentMessage !== void 0 && priorMessage !== void 0 && repeatedToolAnswer(currentMessage, [priorMessage], () => !isNonUserOwnTurn && !privatePatrol(roster, sessionId, inputs, patrolSeq(prior)) && contentSourceAudience(sessionId, inputs, data.turn, patrolSeq(prior), actions) === "public" && !quietPeerPass(inputs, prior, roster, sessionId) && !inputs.some((input) => patrolSeq(input) > priorMessage.seq && patrolSeq(input) < currentMessage.seq));
-  const rawTexts = groupPart === "reasoning" || repeated || ownBotChat && peerPass ? [] : data.blocks.filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((text) => text.trim() !== "" && text.trim() !== HANDOFF_ACK_TEXT && !(isNonUserOwnTurn && text.trim() === "[PASS]"));
   const running = data.status === "running";
   const members = steps.length ? steps : [data];
   const shown = thinkingShown(roster.prefs);
@@ -34112,8 +34196,13 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
   const turnFailed = ["error", "aborted", "cancelled", "canceled", "blocked"].includes(turnEndReason?.kind) || members.some((step) => step?.error !== void 0 || step?.status === "error" || step?.status === "failed");
   const turnClosed2 = !turnStillOpen && !running;
   const dataHasToolCall = (data?.blocks ?? []).some((block) => block.kind === "tool_use" || block.kind === "tool-call" || block.type === "tool-call");
+  const turnHasUserReport = Array.isArray(rawTurnTools) && rawTurnTools.some((toolData) => {
+    const root = toolData?.root ?? toolData?.data?.root ?? toolData;
+    return root ? userReports(callTree(root)).length > 0 : false;
+  });
+  const allUnfilteredTexts = groupPart === "reasoning" || repeated || ownBotChat && peerPass ? [] : data.blocks.filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((text) => text.trim() !== "" && text.trim() !== HANDOFF_ACK_TEXT && !(isNonUserOwnTurn && text.trim() === "[PASS]"));
   const isFinalTextCell = (() => {
-    if (rawTexts.length === 0 || dataHasToolCall) return false;
+    if (allUnfilteredTexts.length === 0 || dataHasToolCall) return false;
     const mySeq = data?.finalNode?.seq ?? data?.seq;
     for (const s of members) {
       if (s === data) continue;
@@ -34132,7 +34221,17 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     }
     return true;
   })();
-  const peerInputSource = isNonUserOwnTurn && rawTexts.length > 0 ? (() => {
+  const memberIdx = members.indexOf(data);
+  const hasLaterMemberWork = dataHasToolCall || memberIdx >= 0 && members.slice(memberIdx + 1).some((later) => (later?.blocks ?? []).some(
+    (b) => b?.kind === "tool_use" || b?.kind === "tool-call" || b?.type === "tool-call" || b?.kind === "reasoning" && /(?:^|\r?\n)▸\s+\S/u.test(String(b.text ?? "")) || b?.kind === "text" && stripToolCallTags(b.text).trim() !== "" && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT
+  ));
+  const { preToolBgTexts, tailTexts: rawTexts } = groupPart === "reasoning" || repeated || ownBotChat && peerPass ? { preToolBgTexts: [], tailTexts: [] } : ownBotChat ? splitPreToolStepTexts(data.blocks, {
+    stripTags: stripToolCallTags,
+    suppressNonUserPass: isNonUserOwnTurn,
+    hasLaterStepWork: hasLaterMemberWork,
+    preserveLastIfOnlyVisible: turnClosed2 && !isNonUserOwnTurn && !turnHasUserReport && isFinalTextCell && !hasLaterMemberWork
+  }) : { preToolBgTexts: [], tailTexts: allUnfilteredTexts };
+  const peerInputSource = isNonUserOwnTurn && (rawTexts.length > 0 || preToolBgTexts.length > 0) ? (() => {
     for (let i = inputs.length - 1; i >= 0; i -= 1) {
       const src = inputs[i]?.source;
       if (!src) continue;
@@ -34142,11 +34241,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     return void 0;
   })() : void 0;
   const peerReplyBot = turnClosed2 && !turnFailed && isFinalTextCell && groupPart !== "reasoning" && peerInputSource?.role === "request" ? roster.byId[peerInputSource.senderSessionId] ?? { id: peerInputSource.senderSessionId, name: peerInputSource.senderName ?? t("a Bot"), color: "gray" } : void 0;
-  const turnHasUserReport = Array.isArray(rawTurnTools) && rawTurnTools.some((toolData) => {
-    const root = toolData?.root ?? toolData?.data?.root ?? toolData;
-    return root ? userReports(callTree(root)).length > 0 : false;
-  });
-  const { visibleTexts: texts2, bgTexts } = promoteOwnTurnTexts({
+  const { visibleTexts: texts2, bgTexts: promotedBgTexts } = promoteOwnTurnTexts({
     rawTexts,
     isNonUserOwnTurn,
     ownBotChat,
@@ -34156,8 +34251,9 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     turnHasUserReport,
     running
   });
-  const bgSummaryData = (isNonUserOwnTurn || ownBotChat) && bgTexts.length > 0 && !running ? (() => {
-    const fullText = bgTexts.join("\n\n").trim();
+  const allCellBgTexts = running ? preToolBgTexts : [...preToolBgTexts, ...promotedBgTexts];
+  const bgSummaryData = (isNonUserOwnTurn || ownBotChat) && allCellBgTexts.length > 0 ? (() => {
+    const fullText = allCellBgTexts.join("\n\n").trim();
     const firstLine = fullText.split(/\r?\n/u).find((line) => line.trim() !== "")?.trim() ?? "";
     if (!firstLine) return { lines: [], notes: [] };
     const clipped = firstLine.length > 96 ? `${firstLine.slice(0, 93)}…` : firstLine;
@@ -44570,15 +44666,27 @@ function ProvidersPage({ actions, run: run2, roster, Section: Section2, advanced
   const [view, setView] = (0, import_react52.useState)(null);
   const [open, setOpen] = (0, import_react52.useState)(null);
   const [adding, setAdding] = (0, import_react52.useState)(false);
+  const [refreshingAll, setRefreshingAll] = (0, import_react52.useState)(false);
   const apply2 = (promise) => run2(translated(promise).then((next) => {
     if (next?.providers) setView(next);
+    else if (next?.providersView?.providers) setView(next.providersView);
   }));
   (0, import_react52.useEffect)(() => {
     void apply2(actions.providers());
   }, []);
   if (view === null) return null;
   if (!view.available) return (0, import_react52.createElement)("p", { className: "bt-set-hint" }, t("This DSH cannot set up model providers."));
-  const addBtn = adding ? null : (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "data-tour": "provider-add", onClick: () => setAdding(true) }, (0, import_react52.createElement)(PlusIcon), t("Add a provider"));
+  const onRefreshAll = () => {
+    if (refreshingAll || typeof actions.refreshAllModels !== "function") return;
+    setRefreshingAll(true);
+    void apply2(actions.refreshAllModels()).finally(() => setRefreshingAll(false));
+  };
+  const addBtn = (0, import_react52.createElement)(
+    "div",
+    { style: { display: "flex", alignItems: "center", gap: "8px" } },
+    typeof actions.refreshAllModels === "function" ? (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: refreshingAll, "aria-busy": refreshingAll ? true : void 0, onClick: onRefreshAll }, refreshingAll ? t("Refreshing…") : t("Refresh all")) : null,
+    adding ? null : (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "data-tour": "provider-add", onClick: () => setAdding(true) }, (0, import_react52.createElement)(PlusIcon), t("Add a provider"))
+  );
   return [
     (0, import_react52.createElement)(
       Section2,

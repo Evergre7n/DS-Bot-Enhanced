@@ -22,7 +22,19 @@ export const thinkingStep = steps => steps.find(thinkingLive)
 
 const thinkingLive = step => step.status === 'running' && texts(step).length === 0 && step.blocks.some(block => block.kind === 'reasoning')
 
-const texts = step => step.blocks.filter(block => block.kind === 'text' && block.text.trim() !== '')
+const texts = (step) => {
+  const blocks = step?.blocks ?? []
+  return blocks.filter((block, idx) => {
+    if (block?.kind !== 'text' || block.text.trim() === '') return false
+    for (let j = idx + 1; j < blocks.length; j += 1) {
+      const nb = blocks[j]
+      if (!nb) continue
+      if (nb.kind === 'tool_use' || nb.kind === 'tool-call' || nb.type === 'tool-call') return false
+      if (nb.kind === 'reasoning' && String(nb.text ?? '').split('\n').some(isActivity)) return false
+    }
+    return true
+  })
+}
 
 // Reasoning can open with a `<signature>` block meant for the model, not the
 // reader; DSH's chat hides it since 0.2.1-rc.5 and the Bot chat strips it the

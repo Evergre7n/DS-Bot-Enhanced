@@ -132,12 +132,22 @@ export function ProvidersPage({ actions, run, roster, Section, advanced = null }
   const [view, setView] = useState(null)
   const [open, setOpen] = useState(null)
   const [adding, setAdding] = useState(false)
+  const [refreshingAll, setRefreshingAll] = useState(false)
   // Resolves true when the host took it; the page then shows the host's new view.
-  const apply = promise => run(translated(promise).then((next) => { if (next?.providers) setView(next) }))
+  const apply = promise => run(translated(promise).then((next) => { if (next?.providers) setView(next); else if (next?.providersView?.providers) setView(next.providersView) }))
   useEffect(() => { void apply(actions.providers()) }, [])
   if (view === null) return null
   if (!view.available) return h('p', { className: 'bt-set-hint' }, t('This DSH cannot set up model providers.'))
-  const addBtn = adding ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'data-tour': 'provider-add', onClick: () => setAdding(true) }, h(PlusIcon), t('Add a provider'))
+  const onRefreshAll = () => {
+    if (refreshingAll || typeof actions.refreshAllModels !== 'function') return
+    setRefreshingAll(true)
+    void apply(actions.refreshAllModels()).finally(() => setRefreshingAll(false))
+  }
+  const addBtn = h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+    typeof actions.refreshAllModels === 'function'
+      ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: refreshingAll, 'aria-busy': refreshingAll ? true : undefined, onClick: onRefreshAll }, refreshingAll ? t('Refreshing…') : t('Refresh all'))
+      : null,
+    adding ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'data-tour': 'provider-add', onClick: () => setAdding(true) }, h(PlusIcon), t('Add a provider')))
   return [
     h(Section, { key: 'list', title: t('Model providers · {count}', { count: view.providers.length }), action: addBtn, tour: 'provider-list' },
       view.providers.map(provider => h(ProviderRow, {

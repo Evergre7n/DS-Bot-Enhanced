@@ -533,5 +533,105 @@ export function install(rt) {
     return providersView()
   }
 
-  Object.assign(rt, { keyRefs, missingKeys, providersView, setProviderKey, clearProviderKey, addProvider, discoverModels, saveProviderModels, setProviderContextWindow, removeProvider })
+  // 无损刷新全部已配置 API 提供商的可用模型列表：
+  // 1) 上游新返回的模型全量合入并更新元数据；
+  // 2) 原有已声明但上游未返回的兼容别名与自定义上下文窗口 100% 原样保留，防止破坏在途席位绑定；
+  // 3) 单个提供商不可达或报错时仅记警告，绝不清空其已有模型列表。
+  async function refreshAllProvidersModels() {
+    const initial = await providersView()
+    if (!initial?.available) return { available: false, results: [], view: initial }
+    const results = []
+    for (const provider of initial.providers ?? []) {
+      const existing = Array.isArray(provider.declaredModels) && provider.declaredModels.length > 0
+        ? provider.declaredModels
+        : (provider.models ?? [])
+      if (provider.refreshable !== true) {
+        results.push({
+          id: provider.id,
+          name: provider.name,
+          status: 'builtin_or_static',
+          beforeCount: existing.length,
+          afterCount: provider.models?.length ?? existing.length,
+          models: (provider.models ?? []).map(m => m.id),
+        })
+        continue
+      }
+      if (provider.key && provider.key.configured === false) {
+        results.push({
+          id: provider.id,
+          name: provider.name,
+          status: 'skipped_missing_key',
+          beforeCount: existing.length,
+          afterCount: existing.length,
+          models: existing.map(m => m.id),
+        })
+        continue
+      }
+      try {
+        const discovered = await Promise.race([
+          discoverModels({ provider: provider.id }),
+          new Promise((_, reject) => {
+            const timer = setTimeout(() => reject(new Error('provider model discovery timeout (20s)')), 20_000)
+            timer.unref?.()
+          }),
+        ])
+        if (!Array.isArray(discovered) || discovered.length === 0) {
+          results.push({
+            id: provider.id,
+            name: provider.name,
+            status: 'kept_existing_empty_upstream',
+            beforeCount: existing.length,
+            discoveredCount: 0,
+            afterCount: existing.length,
+            models: existing.map(m => m.id),
+          })
+          continue
+        }
+        const existingIds = new Set(existing.map(m => m?.id).filter(Boolean))
+        const seen = new Set()
+        const merged = []
+        const addedIds = []
+        for (const item of discovered) {
+          const id = typeof item?.id === 'string' ? item.id.trim() : ''
+          if (!id || seen.has(id)) continue
+          seen.add(id)
+          if (!existingIds.has(id)) addedIds.push(id)
+          merged.push(item)
+        }
+        for (const item of existing) {
+          const id = typeof item?.id === 'string' ? item.id.trim() : ''
+          if (!id || seen.has(id)) continue
+          seen.add(id)
+          merged.push({ id })
+        }
+        await saveProviderModels({ provider: provider.id, models: merged.slice(0, MAX_MODELS) })
+        results.push({
+          id: provider.id,
+          name: provider.name,
+          status: 'refreshed',
+          beforeCount: existing.length,
+          discoveredCount: discovered.length,
+          afterCount: Math.min(merged.length, MAX_MODELS),
+          addedCount: addedIds.length,
+          addedIds: addedIds.slice(0, 50),
+          models: merged.slice(0, MAX_MODELS).map(m => m.id),
+        })
+      } catch (error) {
+        results.push({
+          id: provider.id,
+          name: provider.name,
+          status: 'kept_existing_on_error',
+          beforeCount: existing.length,
+          afterCount: existing.length,
+          error: String(error?.message ?? error).slice(0, 240),
+          models: existing.map(m => m.id),
+        })
+      }
+    }
+    rt.dropCatalog()
+    const view = await providersView()
+    return { available: true, results, view }
+  }
+
+  Object.assign(rt, { keyRefs, missingKeys, providersView, setProviderKey, clearProviderKey, addProvider, discoverModels, saveProviderModels, refreshAllProvidersModels, setProviderContextWindow, removeProvider })
 }

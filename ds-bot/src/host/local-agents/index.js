@@ -4,7 +4,7 @@
 // one DSH LLM adapter for the routes it found, keeps the custom agents and the
 // Session→CLI-session map in state, and serves the Settings page.
 import { randomBytes, randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -717,23 +717,44 @@ export function install(rt) {
     return includeDiscoveryStatus ? result : result.models
   }
 
-  async function warmCatalog() {
+  async function warmCatalog({ rescan = false } = {}) {
     await initialScan
+    if (rescan && !disposed) {
+      clearDesktopContextWindowCache()
+      adapter.dropModelCache()
+      for (const entry of found.values()) delete entry.signedIn
+      await agyAccounts.syncFromSystem({ notify: true }).catch(() => undefined)
+      await scan()
+    }
     const routes = [...found.keys(), ...customRouteId()].filter(route => registeredRoutes.has(route))
     const stopped = () => disposed || Boolean(globalThis[Symbol.for('ds-bot.quiet-exit.v1')])
     const results = await prefetchLocalModels(routes, async route => {
       const { warning } = await localAgentModels(route, true)
       // 只记引擎原生返回的模型，排除 CLI 默认项及旧会话引用。
-      const models = (adapter.modelCache.get(route) ?? []).map(({ id, reasoning }) => ({
-        id, efforts: reasoning?.efforts?.map(effort => effort.id),
+      const models = (adapter.modelCache.get(route) ?? []).map(({ id, name, reasoning }) => ({
+        id,
+        ...(name && name !== id ? { name } : {}),
+        ...(reasoning?.efforts ? { efforts: reasoning.efforts.map(effort => effort.id) } : {}),
       }))
       return { models, warning }
     }, stopped)
     if (!stopped()) await rt.catalog?.({ fresh: true })
+    const snapshot = { at: Date.now(), pid: process.pid, results }
     if (hostHome && !disposed) {
-      writeFileSync(join(hostHome, 'local-model-catalog-' + process.pid + '.json'),
-        JSON.stringify({ at: Date.now(), pid: process.pid, results }), { mode: 0o600 })
+      const currentName = 'local-model-catalog-' + process.pid + '.json'
+      const payloadJson = JSON.stringify(snapshot)
+      writeFileSync(join(hostHome, currentName), payloadJson, { mode: 0o600 })
+      writeFileSync(join(hostHome, 'local-model-catalog-latest.json'), payloadJson, { mode: 0o600 })
+      try {
+        for (const fname of readdirSync(hostHome)) {
+          if (fname.startsWith('local-model-catalog-') && fname.endsWith('.json')
+              && fname !== currentName && fname !== 'local-model-catalog-latest.json') {
+            try { rmSync(join(hostHome, fname), { force: true }) } catch {}
+          }
+        }
+      } catch {}
     }
+    return snapshot
   }
 
   async function commitCustomRegistration(previous, next) {
@@ -860,7 +881,7 @@ export function install(rt) {
 
   Object.assign(rt, {
     isLocalAgentRoute, isLocalAgentRef, engineOf, engineOfBot, localAgentOf, isLocalAgentSession,
-    localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels,
+    localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels, refreshAllLocalAgentModels: () => warmCatalog({ rescan: true }),
     isLocalAgentAvailable: route => registeredRoutes.has(route),
     isManagedZcode: route => engineOfRoute(route, customAgents())?.nativeZcode === true,
     zcodeModelReasoning: (route, model) => adapter.probeZcodeReasoning(route, model),

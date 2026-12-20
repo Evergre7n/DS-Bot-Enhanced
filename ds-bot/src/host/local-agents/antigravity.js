@@ -480,7 +480,10 @@ export class AntigravityEngine {
       case 'agent_thought_chunk': {
         const text = textOf(update.content)
         if (text) {
-          if (text.trim()) watch?.progress()
+          if (text.trim()) {
+            session.sawPromptThought = true
+            watch?.progress()
+          }
           session.nativePromptProgress?.()
         }
         session.push({ type: 'thought', text })
@@ -534,7 +537,7 @@ export class AntigravityEngine {
         }
         break
       }
-      case 'plan': watch?.change('plan', planText(update.entries)); session.push({ type: 'thought', text: planText(update.entries) }); break
+      case 'plan': session.sawPromptThought = true; watch?.change('plan', planText(update.entries)); session.push({ type: 'thought', text: planText(update.entries) }); break
       case 'usage_update': {
         if (update._meta?.['cognition.ai/subagent_context'] !== undefined) break
         if (typeof update.used === 'number') {
@@ -991,6 +994,7 @@ export class AntigravityEngine {
     const nativeStatusWitness = beginNativeStatusWitness({ ...nativeFiles, turnId, blocks: prompt, freshSession: session.nativeStatusFresh === true })
     const confirmCompaction = command ? beginNativeCompactionWitness(nativeFiles) : undefined
     session.nativeStatusWitness = nativeStatusWitness
+    session.sawPromptThought = false
     let visibleText = false
     const nativeStatusOutput = createAntigravityPromptOutput({ witness: nativeStatusWitness, turnId, effort: effort ?? session.effort ?? session.defaultEffort, push: (event) => {
       if (event.type === 'text' && event.text?.trim()) visibleText = true
@@ -1024,6 +1028,7 @@ export class AntigravityEngine {
         approvals: new Set(),
         toolStates: new Map(),
         nativeTimers: new Map(),
+        reportedBgTasks: new Set(),
         progress() {
           const now = performance.now()
           lastProgress = now
@@ -1045,6 +1050,15 @@ export class AntigravityEngine {
           watch.progress()
           return
         }
+        const activeBgTasks = session.nativeStatusWitness?.activeBackgroundTasks?.() ?? []
+        for (const bgId of activeBgTasks) {
+          if (!watch.reportedBgTasks.has(bgId)) {
+            watch.reportedBgTasks.add(bgId)
+            watch.progress()
+            const shortId = String(bgId).split('/').pop() || bgId
+            session.push({ type: 'activity', text: `▸ Waiting for background task (${shortId})…` })
+          }
+        }
         const hasActiveNonTimerTool = [...watch.toolStates.entries()].some(
           ([id, status]) => (status === 'pending' || status === 'in_progress') && !watch.nativeTimers.has(id),
         )
@@ -1052,7 +1066,7 @@ export class AntigravityEngine {
           const st = watch.toolStates.get(id)
           return st === undefined || st === 'pending' || st === 'in_progress'
         })
-        if (hasActiveNonTimerTool) {
+        if (hasActiveNonTimerTool || activeBgTasks.length > 0) {
           lastProgress = now
           if (activeToolTimeoutMs <= 0 || now - lastRealActivity < activeToolTimeoutMs) return
           const error = Object.assign(
@@ -1209,8 +1223,54 @@ export class AntigravityEngine {
           }
         }
         if (error) { session.push({ type: 'error', turnId, error }); return }
-        if (result?.stopReason === 'end_turn' && !visibleText && audit.hostCalls === 0 && !signal?.aborted
-          && await confirmCompaction?.() && !signal?.aborted) session.push({ type: 'text', text: 'Context compacted.', turnId })
+        if (result?.stopReason === 'end_turn' && !visibleText && audit.hostCalls === 0 && !signal?.aborted) {
+          if (await confirmCompaction?.() && !signal?.aborted) {
+            session.push({ type: 'text', text: 'Context compacted.', turnId })
+          } else if (noAnyTools
+              && !session.sawPromptThought
+              && !command
+              && !session.dead
+              && this.peer === peer
+              && (!this.child || this.child.exitCode === null)) {
+            session.push({
+              type: 'activity',
+              text: '▸ 上游模型返回空回合（0 输出 / 0 工具），正在自动退避重发…',
+            })
+            const emptyDelayMs = Number.isFinite(this.antigravityEmptyTurnRetryDelayMs)
+              ? this.antigravityEmptyTurnRetryDelayMs
+              : 1_500
+            await waitAntigravityRetry(emptyDelayMs, signal)
+            if (!signal?.aborted && !session.dead && this.peer === peer && (!this.child || this.child.exitCode === null)) {
+              const recWitness = beginNativeStatusWitness({ ...nativeFiles, turnId, blocks: prompt, freshSession: false })
+              const recOutput = createAntigravityPromptOutput({
+                witness: recWitness,
+                turnId,
+                effort: effort ?? session.effort ?? session.defaultEffort,
+                push: (event) => {
+                  if (event.type === 'text' && event.text?.trim()) visibleText = true
+                  session.push(event)
+                },
+              })
+              session.nativeStatusWitness = recWitness
+              session.nativeStatusOutput = recOutput
+              let retryErr
+              try {
+                result = await sendNativePrompt(prompt)
+                const recNoHost = audit.hostCalls === 0 && audit.calls.size === 0
+                retryErr = await recOutput.finish({
+                  stopReason: result?.stopReason,
+                  signal,
+                  noTools: recNoHost && audit.nativeCalls.size === 0,
+                  completedReads: [],
+                })
+              } catch (e) {
+                await recOutput.finish()
+                retryErr = e
+              }
+              if (retryErr) { session.push({ type: 'error', turnId, error: retryErr }); return }
+            }
+          }
+        }
         const toolEvidence = failedToolEvidence(audit)
         // 若 agy.exe 发起的平台工具全部在客户端侧失败且 0 次送达 DS Bot（典型为缓存的 stdio 桥已断），
         // 立刻失效本 worker 的 MCP 缓存并标记回合结束回收，避免下一轮继续撞上 NATIVE_MCP_ACTION_UNCONFIRMED 死循环。
@@ -1235,6 +1295,7 @@ export class AntigravityEngine {
       session.promptPending = false
       if (session.nativeStatusOutput === nativeStatusOutput) session.nativeStatusOutput = undefined
       if (session.nativeStatusWitness === nativeStatusWitness) session.nativeStatusWitness = undefined
+      session.sawPromptThought = false
       if (session.activeToolAudit === audit) session.activeToolAudit = undefined
       if (session.activePrompt === turnId) {
         session.nativePromptProgress = undefined

@@ -276,6 +276,41 @@ export function beginNativeStatusWitness({ nativeSessionId, turnId, blocks, fres
         return false
       } catch { return false }
     },
+    activeBackgroundTasks() {
+      try {
+        const turn = turnRows()
+        if (!turn) return []
+        const started = new Map()
+        const finished = new Set()
+        let stoppedAll = false
+        for (const row of turn.active) {
+          const content = typeof row.content === 'string' ? row.content : ''
+          const err = typeof row.error === 'string' ? row.error : ''
+          if (row.type === 'GENERIC' && row.status === 'RUNNING') {
+            const m = /Tool is running as a background task with task id:\s*([^\s\\"]+)/i.exec(content)
+            if (m && !/Task Description:\s*(?:Timer|Cron):/i.test(content)) {
+              started.set(m[1], row.step_index)
+            }
+          }
+          if (row.type === 'SYSTEM_MESSAGE') {
+            if (/All your subagents and background tasks have been stopped/i.test(content)) {
+              stoppedAll = true
+            }
+            const sm = /sender=([^\s]+)\s+priority=/i.exec(content)
+            if (sm) finished.add(sm[1])
+          }
+          if (row.type === 'GENERIC') {
+            const combined = `${content}\n${err}`
+            const km = /(?:cannot kill task|Killed background task)\s+"([^"]+)"/i.exec(combined)
+            if (km && (/not running/i.test(combined) || /Killed background task/i.test(combined))) {
+              finished.add(km[1])
+            }
+          }
+        }
+        if (stoppedAll) return []
+        return [...started.keys()].filter(id => !finished.has(id))
+      } catch { return [] }
+    },
     statuses(text) {
       issued = undefined
       if (retainAll) return []

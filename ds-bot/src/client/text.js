@@ -677,6 +677,68 @@ export function isOwnGroupReportInputs(inputs, sessionId) {
 // 前台回合内已调用 `report_to_user` 后紧跟的归档元回执尾注，或历史已落盘的 CLI `⚠ agent executor error: ...` 裸文本块，自动折入步骤笔记
 const TRAILING_REPORT_TO_USER_META_RE = /(?:已(?:经)?(?:通过|调用|使用|经由)\s*`?report_to_user`?|\b(?:reported|notified|sent)\b[^\n]{0,80}\b(?:via|through|using|with)\s+`?report_to_user`?)/iu
 export const RAW_EXECUTOR_WARNING_BUBBLE_RE = /^⚠\uFE0F?\s+agent executor error:\s+[\s\S]+$/iu
+const LOCAL_AGENT_ACTIVITY_LINE_RE = /(?:^|\r?\n)▸\s+\S/u
+
+function isToolActionBlock(block) {
+  if (!block || typeof block !== 'object') return false
+  if (block.kind === 'tool_use' || block.kind === 'tool-call' || block.type === 'tool-call') return true
+  return block.kind === 'reasoning' && LOCAL_AGENT_ACTIVITY_LINE_RE.test(String(block.text ?? ''))
+}
+
+// 在 ownBotChat 多步工具回合中，将后面紧跟工具执行（▸ ... 或 tool-call）或间隔思考后又有新回复的前序过渡独白拆入 preToolBgTexts（折叠进工作步骤），
+// 仅把末尾真正的最终结论保留在 tailTexts。
+export function splitPreToolStepTexts(
+  blocks,
+  {
+    stripTags = s => String(s ?? ''),
+    handoffAck = HANDOFF_ACK_TEXT,
+    suppressNonUserPass = false,
+    hasLaterStepWork = false,
+    preserveLastIfOnlyVisible = false,
+  } = {},
+) {
+  const list = Array.isArray(blocks) ? blocks : []
+  const preToolBgTexts = []
+  const tailTexts = []
+  for (let i = 0; i < list.length; i += 1) {
+    const b = list[i]
+    if (!b || b.kind !== 'text') continue
+    const cleaned = stripTags(b.text)
+    const trimmed = cleaned.trim()
+    if (trimmed === '' || trimmed === handoffAck || (suppressNonUserPass && trimmed === '[PASS]')) continue
+    let followedByTool = hasLaterStepWork
+    let sawInterveningReasoning = false
+    let followedBySeparatedText = false
+    if (!followedByTool) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        const nb = list[j]
+        if (!nb) continue
+        if (isToolActionBlock(nb)) {
+          followedByTool = true
+          break
+        }
+        if (nb.kind === 'reasoning' && String(nb.text ?? '').trim() !== '') {
+          sawInterveningReasoning = true
+        } else if (nb.kind === 'text' && sawInterveningReasoning) {
+          const nt = stripTags(nb.text).trim()
+          if (nt !== '' && nt !== handoffAck && !(suppressNonUserPass && nt === '[PASS]')) {
+            followedBySeparatedText = true
+            break
+          }
+        }
+      }
+    }
+    if ((followedByTool || followedBySeparatedText) && splitExplicitUserReport(cleaned) === null) {
+      preToolBgTexts.push(cleaned)
+    } else {
+      tailTexts.push(cleaned)
+    }
+  }
+  if (preserveLastIfOnlyVisible && tailTexts.length === 0 && preToolBgTexts.length > 0) {
+    tailTexts.push(preToolBgTexts.pop())
+  }
+  return { preToolBgTexts, tailTexts }
+}
 
 export function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
   if (!isNonUserOwnTurn) {
@@ -746,10 +808,18 @@ export function publicTurnContent(chat, turn, roster, sessionId) {
       && sourceAudienceForTurn(turn, n => cachedChatPatrolInputs(chat, n, cache), sessionId, effThrough, undefined, memo) === 'public'
       && !hiddenTurn
     if (quietPeerPass(inputs, step, roster, sessionId)) continue
-    const pieces = (step.blocks ?? [])
-      .filter(block => block.kind === 'text')
-      .map(block => stripToolCallTags(block.text))
-      .filter(piece => piece.trim() !== '' && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()))
+    const stepIdx = steps.indexOf(step)
+    const hasLaterStepWork = stepIdx >= 0 && steps.slice(stepIdx + 1).some(later => (later?.blocks ?? []).some(
+      b => isToolActionBlock(b) || (b?.kind === 'text' && stripToolCallTags(b.text).trim() !== '' && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT),
+    ))
+    const pieces = (ownBotChat
+      ? splitPreToolStepTexts(step.blocks ?? [], {
+          stripTags: stripToolCallTags,
+          hasLaterStepWork,
+          preserveLastIfOnlyVisible: isPublic && step.status !== 'running' && !turnHasUserReport && !hasLaterStepWork,
+        }).tailTexts
+      : (step.blocks ?? []).filter(block => block.kind === 'text').map(block => stripToolCallTags(block.text))
+    ).filter(piece => piece.trim() !== '' && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()))
     if (pieces.length === 0) continue
     if (isPublic) {
       visible.push({ seq: stepSeq, text: pieces.join('\n\n') })

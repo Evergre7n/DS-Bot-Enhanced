@@ -267,7 +267,7 @@ export function install(rt) {
   }
   // What a host that only reads the team may still answer.
   // Updates change the dsh profile, not the team, so a reading host may run them too.
-  const READS = new Set(['secret-store', 'secret-unlock', 'state', 'constitution-status', 'interrupted-approval', 'direct-empty-reply-notice', 'schedule-history', 'local-agent-minimax-readback', 'models', 'efforts', 'providers', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize'])
+  const READS = new Set(['secret-store', 'secret-unlock', 'state', 'constitution-status', 'interrupted-approval', 'direct-empty-reply-notice', 'schedule-history', 'local-agent-minimax-readback', 'models', 'refresh-all-models', 'efforts', 'providers', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize'])
 
   async function setPrefs(body) {
     if (body.theme !== undefined) {
@@ -389,6 +389,8 @@ export function install(rt) {
         case 'models':
           await rt.catalog({ fresh: true })
           return ok({ modelsKey: modelsKey() })
+        case 'refresh-all-models':
+          return ok(await refreshAllModelCatalogs())
         case 'efforts':
           return ok(await rt.reasoningOf(String(body.ref ?? '')) ?? { efforts: [] })
         // A Turn's exact thinking time, from the timed stream in its events; `ms`
@@ -1699,11 +1701,55 @@ export function install(rt) {
     } catch {}
   }
 
+  async function refreshAllModelCatalogs() {
+    const providersReport = (await rt.refreshAllProvidersModels?.()) ?? { available: false, results: [] }
+    const localAgentsReport = (await rt.refreshAllLocalAgentModels?.()) ?? { results: [] }
+    const catalog = await rt.catalog({ fresh: true })
+    const byChannel = {}
+    for (const entry of catalog) {
+      const ch = entry.provider ?? 'unknown'
+      byChannel[ch] ??= { provider: ch, providerName: entry.providerName ?? ch, needsKey: entry.needsKey === true, count: 0, models: [] }
+      byChannel[ch].count += 1
+      byChannel[ch].models.push(entry.id)
+    }
+    return {
+      refreshedAt: Date.now(),
+      totalCatalogModels: catalog.length,
+      modelsKey: modelsKey(),
+      providers: providersReport.results ?? [],
+      providersView: providersReport.view ?? null,
+      localAgents: localAgentsReport.results ?? [],
+      byChannel,
+    }
+  }
+
+  async function consumeRefreshModelsOutboxFile(outboxPath) {
+    if (rt.readOnly() !== undefined || !existsSync(outboxPath)) return
+    let spec
+    try { spec = JSON.parse(readFileSync(outboxPath, 'utf8')) } catch { spec = {} }
+    const reqId = typeof spec?.id === 'string' && spec.id.trim() !== ''
+      ? spec.id.trim().replace(/[^A-Za-z0-9._-]/g, '_')
+      : String(Date.now())
+    const claimedPath = join(rt.home, `platform-refresh-models-claimed-${reqId}.json`)
+    try { renameSync(outboxPath, claimedPath) } catch { return }
+    try {
+      const report = await refreshAllModelCatalogs()
+      const receipt = { id: reqId, ok: true, ...report }
+      writeFileSync(join(rt.home, `platform-refresh-models-receipt-${reqId}.json`), JSON.stringify(receipt, null, 2), 'utf8')
+      writeFileSync(join(rt.home, 'platform-refresh-models-receipt.json'), JSON.stringify(receipt, null, 2), 'utf8')
+    } catch (error) {
+      const failReceipt = { id: reqId, ok: false, finishedAt: Date.now(), error: String(error?.message ?? error) }
+      writeFileSync(join(rt.home, `platform-refresh-models-receipt-${reqId}.json`), JSON.stringify(failReceipt, null, 2), 'utf8')
+      writeFileSync(join(rt.home, 'platform-refresh-models-receipt.json'), JSON.stringify(failReceipt, null, 2), 'utf8')
+    }
+  }
+
   let outboxBusy = false
   async function consumePlatformBroadcastOutbox() {
     if (outboxBusy || rt.readOnly() !== undefined) return
     outboxBusy = true
     try {
+      await consumeRefreshModelsOutboxFile(join(rt.home, 'platform-refresh-models-outbox.json'))
       await consumeOutboxSpecFile(join(rt.home, 'platform-broadcast-outbox.json'))
       const alertDir = join(rt.home, 'platform-alert-outbox')
       if (existsSync(alertDir)) {
