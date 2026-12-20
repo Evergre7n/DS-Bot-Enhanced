@@ -18906,14 +18906,15 @@ function isOwnGroupReportInputs(inputs, sessionId) {
   return hasReport;
 }
 var TRAILING_REPORT_TO_USER_META_RE = /(?:已(?:经)?(?:通过|调用|使用|经由)\s*`?report_to_user`?|\b(?:reported|notified|sent)\b[^\n]{0,80}\b(?:via|through|using|with)\s+`?report_to_user`?)/iu;
+var RAW_EXECUTOR_WARNING_BUBBLE_RE = /^⚠\uFE0F?\s+agent executor error:\s+[\s\S]+$/iu;
 function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
   if (!isNonUserOwnTurn) {
-    if (!ownBotChat || !turnHasUserReport || running) return { visibleTexts: rawTexts, bgTexts: [] };
+    if (!ownBotChat || running) return { visibleTexts: rawTexts, bgTexts: [] };
     const visibleTexts2 = [];
     const bgTexts2 = [];
     for (const text of rawTexts ?? []) {
       const trimmed2 = text.trim();
-      if (trimmed2 === "[PASS]" || TRAILING_REPORT_TO_USER_META_RE.test(trimmed2)) {
+      if (RAW_EXECUTOR_WARNING_BUBBLE_RE.test(trimmed2) || turnHasUserReport && (trimmed2 === "[PASS]" || TRAILING_REPORT_TO_USER_META_RE.test(trimmed2))) {
         bgTexts2.push(text);
       } else {
         visibleTexts2.push(text);
@@ -18969,7 +18970,7 @@ function publicTurnContent(chat, turn, roster, sessionId) {
     const effThrough = inputs.every((item) => !Number.isFinite(item?.seq) || item.seq <= stepSeq) ? Infinity : stepSeq;
     const isPublic = !privatePatrol(roster, sessionId, inputs, stepSeq) && sourceAudienceForTurn(turn, (n) => cachedChatPatrolInputs(chat, n, cache), sessionId, effThrough, void 0, memo3) === "public" && !hiddenTurn;
     if (quietPeerPass(inputs, step, roster, sessionId)) continue;
-    const pieces = (step.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((piece) => piece.trim() !== "" && piece.trim() !== HANDOFF_ACK_TEXT);
+    const pieces = (step.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((piece) => piece.trim() !== "" && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()));
     if (pieces.length === 0) continue;
     if (isPublic) {
       visible.push({ seq: stepSeq, text: pieces.join("\n\n") });
@@ -33967,7 +33968,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
     });
     let bgLines = [];
     let bgNotes = [];
-    if ((isNonUserOwnTurn || ownBotChat && turnHasUserReport) && bgTexts.length > 0 && !stepRunning) {
+    if ((isNonUserOwnTurn || ownBotChat) && bgTexts.length > 0 && !stepRunning) {
       const fullText = bgTexts.join("\n\n").trim();
       const firstLine = fullText.split(/\r?\n/u).find((line) => line.trim() !== "")?.trim() ?? "";
       if (firstLine) {
@@ -34155,7 +34156,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     turnHasUserReport,
     running
   });
-  const bgSummaryData = (isNonUserOwnTurn || ownBotChat && turnHasUserReport) && bgTexts.length > 0 && !running ? (() => {
+  const bgSummaryData = (isNonUserOwnTurn || ownBotChat) && bgTexts.length > 0 && !running ? (() => {
     const fullText = bgTexts.join("\n\n").trim();
     const firstLine = fullText.split(/\r?\n/u).find((line) => line.trim() !== "")?.trim() ?? "";
     if (!firstLine) return { lines: [], notes: [] };

@@ -165,17 +165,29 @@ export function beginNativeStatusWitness({ nativeSessionId, turnId, blocks, fres
   try {
     file = nativePath(nativeSessionId, args, env, freshSession)
     if (!file) return undefined
-    try { baseline = snapshot(file) } catch (error) { if (freshSession === true && error?.code === 'ENOENT') baseline = { rows: [] }; else return undefined }
+    try { baseline = snapshot(file, true) } catch (error) { if (freshSession === true && error?.code === 'ENOENT') baseline = { rows: [] }; else return undefined }
     if (!baseline || (!baseline.rows.length && !freshSession)) return undefined
   } catch { return undefined }
-  const prior = baseline.rows.map(identity), last = baseline.rows.at(-1)?.step_index ?? -1
+  const priorByStep = new Map(baseline.rows.map(row => [row.step_index, identity(row)]))
+  const last = baseline.rows.at(-1)?.step_index ?? -1
   const promptSHA256 = sha(JSON.stringify(texts))
   const startedAt = Math.floor(Date.now() / 1000) * 1000
   let consumedThrough = last, issued, retainedBytes = 0, retainAll = false
   const retained = new Set()
   const turnRows = () => {
-    const current = snapshot(file)
-    if (!current || current.rows.length < prior.length || prior.some((v, i) => identity(current.rows[i]) !== v)) return undefined
+    const current = snapshot(file, true)
+    if (!current) return undefined
+    if (last >= 0) {
+      const lastIdx = current.rows.findIndex(row => row.step_index === last)
+      if (lastIdx < 0) return undefined
+      const firstCurStep = current.rows[0].step_index
+      const expectedOverlap = baseline.rows.filter(row => row.step_index >= firstCurStep).length
+      if (lastIdx + 1 !== expectedOverlap) return undefined
+      for (let i = 0; i <= lastIdx; i++) {
+        const expected = priorByStep.get(current.rows[i].step_index)
+        if (expected === undefined || identity(current.rows[i]) !== expected) return undefined
+      }
+    }
     const rows = current.rows.filter(row => row.step_index > last)
     const inputs = rows.filter(row => row.type === 'USER_INPUT')
     if (inputs.length !== 1) return undefined
@@ -248,6 +260,21 @@ export function beginNativeStatusWitness({ nativeSessionId, turnId, blocks, fres
         const code = afterReadTerminal(turn, completedReads, warning)
         return code === warning.code || afterPublicationWindow ? code : undefined
       } catch { return undefined }
+    },
+    terminalAfterSteps(warning) {
+      try {
+        if (warning?.executorError !== true) return false
+        const turn = turnRows()
+        if (!turn || turn.input.content.includes(warning.message)) return false
+        const meaningful = turn.active.filter(row => !nativeMetadata(row))
+        if (meaningful.length === 0) return false
+        const tailRow = meaningful.at(-1)
+        if (tailRow.source === 'MODEL' && tailRow.type === 'PLANNER_RESPONSE' && tailRow.status === 'ERROR') return true
+        if ((tailRow.source === 'SYSTEM' || tailRow.source === 'SYSTEM_SDK')
+            && tailRow.type === 'ERROR_MESSAGE' && tailRow.status === 'DONE'
+            && typeof tailRow.error === 'string' && tailRow.error.length > 0) return true
+        return false
+      } catch { return false }
     },
     statuses(text) {
       issued = undefined
@@ -385,6 +412,8 @@ const AUTH_WARNING = /^UNAUTHENTICATED \(code 401\): .+$/su
 const QUOTA_WARNING = /^RESOURCE_EXHAUSTED \(code 429\): .+$/su
 const STATUS_WARNING = /^(?:DEADLINE_EXCEEDED|UNAVAILABLE|INTERNAL|PERMISSION_DENIED|NOT_FOUND|FAILED_PRECONDITION|ABORTED|CANCELLED|UNKNOWN|INVALID_ARGUMENT) \(code \d{3}\): .+$/su
 const NETWORK_WARNING = 'There was a network issue connecting to the server, please try again.'
+const EXECUTOR_WARNING = /^agent executor error:\s+[\s\S]+$/iu
+const HARD_EXHAUSTED_EXECUTOR_RE = /Output retries exhausted after \d+ attempts/i
 
 function terminalWarning(frame, effort) {
   if (!frame.startsWith(PREFIX) || !frame.endsWith('\n')) return undefined
@@ -399,6 +428,7 @@ function terminalWarning(frame, effort) {
   if (QUOTA_WARNING.test(message)) return { message, code: 'LOCAL_AGENT_QUOTA', providerError: true, allowEmptyNativeTurn: true }
   if (STATUS_WARNING.test(message)) return { message, code: 'LOCAL_AGENT_ERROR', providerError: true, allowEmptyNativeTurn: true }
   if (message === NETWORK_WARNING) return { message, code: 'LOCAL_AGENT_ERROR', providerError: true, allowEmptyNativeTurn: false }
+  if (EXECUTOR_WARNING.test(message)) return { message, code: 'LOCAL_AGENT_ERROR', providerError: true, executorError: true, allowEmptyNativeTurn: false }
 }
 
 // ACP represents these AGY failures as one complete message chunk followed by end_turn.
@@ -413,8 +443,15 @@ export function createAntigravityPromptOutput({ witness, push, turnId, effort })
   return {
     write(frame) {
       if (typeof frame !== 'string' || !frame) return
+      const warning = terminalWarning(frame, effort)
+      if (warning?.executorError === true) {
+        ordinary()
+        held = { frame, warning, hadActivity: !first || sawAnswer }
+        sawAnswer = true
+        first = false
+        return
+      }
       if (!sawAnswer && witness) {
-        const warning = terminalWarning(frame, effort)
         if (warning && (first || warning.code === 'AGY_PROVIDER_THINKING_UNSUPPORTED' || warning.providerError === true)) {
           held = { frame, warning, hadActivity: !first }
           sawAnswer = true
@@ -432,24 +469,40 @@ export function createAntigravityPromptOutput({ witness, push, turnId, effort })
       output.flush(options)
     },
     async finish({ stopReason, signal, noTools, completedReads = [] } = {}) {
+      const isExec = held?.warning.executorError === true
       const cleanTurn = held && (!held.hadActivity || held.warning.providerError === true) && noTools === true
-      const afterReads = (held?.warning.code === 'AGY_PROVIDER_THINKING_UNSUPPORTED' || held?.warning.providerError === true) && completedReads.length > 0
-      if (held && stopReason === 'end_turn' && !signal?.aborted && (cleanTurn || afterReads)) {
-        for (let attempt = 0; attempt < 6; attempt++) {
-          if (!held || signal?.aborted) break
-          const afterPublicationWindow = attempt === 5
-          const code = afterReads
-            ? witness.terminalAfterReads?.(held.warning, completedReads, afterPublicationWindow)
-            : witness.terminalFailure?.(held.warning, { afterPublicationWindow }) === true ? held.warning.code : undefined
-          if (code !== undefined) {
-            const message = code === 'AGY_NATIVE_TERMINAL_UNCONFIRMED'
-              ? 'Antigravity reported an unsupported thinking level after the completed reads. The native final answer could not be confirmed. Completed tool results are retained.'
-              : held.warning.message
-            held = undefined
-            await output.finish()
-            return Object.assign(new Error(message), { code })
+      const afterReads = !isExec && (held?.warning.code === 'AGY_PROVIDER_THINKING_UNSUPPORTED' || held?.warning.providerError === true) && completedReads.length > 0
+      const afterExecSteps = isExec && noTools !== true
+      if (held && stopReason === 'end_turn' && !signal?.aborted && (cleanTurn || afterReads || afterExecSteps)) {
+        if (!witness && isExec && HARD_EXHAUSTED_EXECUTOR_RE.test(held.warning.message)) {
+          const errMsg = held.warning.message
+          const errCode = held.warning.code
+          held = undefined
+          await output.finish()
+          return Object.assign(new Error(errMsg), { code: errCode, executorError: true, executorRecoveryEligible: !noTools })
+        }
+        if (witness) {
+          for (let attempt = 0; attempt < 6; attempt++) {
+            if (!held || signal?.aborted) break
+            const afterPublicationWindow = attempt === 5
+            const code = afterExecSteps
+              ? (witness.terminalAfterSteps?.(held.warning) === true ? held.warning.code : undefined)
+              : afterReads
+                ? witness.terminalAfterReads?.(held.warning, completedReads, afterPublicationWindow)
+                : witness.terminalFailure?.(held.warning, { afterPublicationWindow }) === true ? held.warning.code : undefined
+            if (code !== undefined) {
+              const message = code === 'AGY_NATIVE_TERMINAL_UNCONFIRMED'
+                ? 'Antigravity reported an unsupported thinking level after the completed reads. The native final answer could not be confirmed. Completed tool results are retained.'
+                : held.warning.message
+              held = undefined
+              await output.finish()
+              return Object.assign(new Error(message), {
+                code,
+                ...(isExec ? { executorError: true, executorRecoveryEligible: !noTools } : {}),
+              })
+            }
+            if (!afterPublicationWindow) await new Promise(accept => setTimeout(accept, 40))
           }
-          if (!afterPublicationWindow) await new Promise(accept => setTimeout(accept, 40))
         }
       }
       ordinary()

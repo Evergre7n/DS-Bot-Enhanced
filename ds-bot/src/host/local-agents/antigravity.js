@@ -34,6 +34,7 @@ const ANTIGRAVITY_NETWORK_RETRY_DELAYS_MS = [2_500, 6_000]
 // Antigravity 流式无进展超时（8 分钟纯空闲）与原生工具活跃但零状态更新的绝对静默上限（20 分钟）
 const AGY_STREAM_IDLE_STALL_MS = 480_000
 const AGY_ACTIVE_TOOL_STALL_MS = 1_200_000
+const AGY_EXECUTOR_FINAL_RECOVERY_PROMPT = '[DS Bot transport recovery] Your final response after completing the tool calls in this turn was discarded due to a transient upstream provider stop reason. Do NOT repeat any already-completed tool calls, message_bot dispatches, or file edits; directly output your concise final response to the user based on the current conversation state.'
 const ANTIGRAVITY_NON_RETRIABLE_RE = /(?:AUTH_ERROR|not signed in|not logged in|login required|unauthorized|authentication|RESOURCE_EXHAUSTED|\b429\b|\b401\b|\b403\b|quota|billing|rate\s+limit|permission\s+denied|invalid\s+argument|session\s+not\s+found)/i
 const ANTIGRAVITY_TRANSIENT_NETWORK_RE = /(?:network\s+issue\s+connecting\s+to\s+the\s+server|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|fetch\s+failed|socket\s+hang\s+up|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[234]\b|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
 const STALE_MCP_DIR_RE = /^dsbot_[0-9a-f]{8}$/i
@@ -1002,13 +1003,13 @@ export class AntigravityEngine {
     session.promptPending = true
     const cancel = () => this.cancel(session)
     signal?.addEventListener('abort', cancel, { once: true })
-    const sendNativePrompt = async () => {
+    const sendNativePrompt = async (customPrompt = prompt) => {
       const timeoutMs = Number.isFinite(this.agyStreamStallTimeoutMs) ? this.agyStreamStallTimeoutMs : AGY_STREAM_IDLE_STALL_MS
       const activeToolTimeoutMs = Number.isFinite(this.agyActiveToolStallTimeoutMs)
         ? this.agyActiveToolStallTimeoutMs
         : (timeoutMs > 0 ? Math.max(timeoutMs * 5, AGY_ACTIVE_TOOL_STALL_MS) : 0)
       if (timeoutMs <= 0) {
-        return peer.request('session/prompt', { sessionId: session.acpSessionId, prompt }, {
+        return peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: customPrompt }, {
           timeout: 0, onWritten: onPromptWritten, onReply: onPromptReply,
         })
       }
@@ -1088,7 +1089,7 @@ export class AntigravityEngine {
       }, tickMs)
       timer.unref?.()
       try {
-        return await peer.request('session/prompt', { sessionId: session.acpSessionId, prompt }, {
+        return await peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: customPrompt }, {
           signal: attemptSignal, timeout: 0, onWritten: onPromptWritten, onReply: onPromptReply,
         })
       } finally {
@@ -1144,16 +1145,69 @@ export class AntigravityEngine {
       }
     }
     return runNativePrompt().then(
-      async (result) => {
+      async (initialResult) => {
+        let result = initialResult
         const noHostTools = audit.hostCalls === 0 && audit.calls.size === 0
+        const noAnyTools = noHostTools && audit.nativeCalls.size === 0
         const nativeReads = noHostTools ? [...audit.nativeCalls.values()].map(call =>
           (call.kind === 'read' && call.status === 'completed' ? nativeReadPath(call.rawInput) : undefined)) : []
-        const error = await nativeStatusOutput.finish({
+        let error = await nativeStatusOutput.finish({
           stopReason: result?.stopReason,
           signal,
-          noTools: noHostTools && audit.nativeCalls.size === 0,
+          noTools: noAnyTools,
           completedReads: nativeReads.every(Boolean) ? nativeReads : [],
         })
+        if (error?.executorError === true
+            && !command
+            && !signal?.aborted
+            && !session.dead
+            && this.peer === peer
+            && (!this.child || this.child.exitCode === null)) {
+          const canReplayCleanPrompt = noAnyTools && !visibleText
+          const canRecoverFinalReply = error.executorRecoveryEligible === true
+          if (canReplayCleanPrompt || canRecoverFinalReply) {
+            const retryBlocks = canReplayCleanPrompt
+              ? prompt
+              : [{ type: 'text', text: AGY_EXECUTOR_FINAL_RECOVERY_PROMPT }]
+            session.push({
+              type: 'activity',
+              text: canReplayCleanPrompt
+                ? '▸ 上游模型生成流瞬态中断（executor retries exhausted），正在自动退避重试…'
+                : '▸ 上游模型在工具执行完毕后因未指明停止原因中断收尾生成，正在自动补齐最终回复（不重复执行已完成工具）…',
+            })
+            const retryDelayMs = Number.isFinite(this.antigravityExecutorRecoveryDelayMs)
+              ? this.antigravityExecutorRecoveryDelayMs
+              : 2_000
+            await waitAntigravityRetry(retryDelayMs, signal)
+            if (!signal?.aborted && !session.dead && this.peer === peer && (!this.child || this.child.exitCode === null)) {
+              const recWitness = beginNativeStatusWitness({ ...nativeFiles, turnId, blocks: retryBlocks, freshSession: false })
+              const recOutput = createAntigravityPromptOutput({
+                witness: recWitness,
+                turnId,
+                effort: effort ?? session.effort ?? session.defaultEffort,
+                push: (event) => {
+                  if (event.type === 'text' && event.text?.trim()) visibleText = true
+                  session.push(event)
+                },
+              })
+              session.nativeStatusWitness = recWitness
+              session.nativeStatusOutput = recOutput
+              try {
+                result = await sendNativePrompt(retryBlocks)
+                const recNoHost = audit.hostCalls === 0 && audit.calls.size === 0
+                error = await recOutput.finish({
+                  stopReason: result?.stopReason,
+                  signal,
+                  noTools: recNoHost && audit.nativeCalls.size === 0,
+                  completedReads: [],
+                })
+              } catch (recErr) {
+                await recOutput.finish()
+                error = recErr
+              }
+            }
+          }
+        }
         if (error) { session.push({ type: 'error', turnId, error }); return }
         if (result?.stopReason === 'end_turn' && !visibleText && audit.hostCalls === 0 && !signal?.aborted
           && await confirmCompaction?.() && !signal?.aborted) session.push({ type: 'text', text: 'Context compacted.', turnId })

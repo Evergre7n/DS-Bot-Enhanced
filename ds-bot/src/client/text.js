@@ -674,17 +674,19 @@ export function isOwnGroupReportInputs(inputs, sessionId) {
   return hasReport
 }
 
-// 前台回合内已调用 `report_to_user` 后紧跟的归档元回执尾注（如“已通过 report_to_user 通知用户……并记入 xxx.md”），自动折入步骤笔记防双气泡
+// 前台回合内已调用 `report_to_user` 后紧跟的归档元回执尾注，或历史已落盘的 CLI `⚠ agent executor error: ...` 裸文本块，自动折入步骤笔记
 const TRAILING_REPORT_TO_USER_META_RE = /(?:已(?:经)?(?:通过|调用|使用|经由)\s*`?report_to_user`?|\b(?:reported|notified|sent)\b[^\n]{0,80}\b(?:via|through|using|with)\s+`?report_to_user`?)/iu
+export const RAW_EXECUTOR_WARNING_BUBBLE_RE = /^⚠\uFE0F?\s+agent executor error:\s+[\s\S]+$/iu
 
 export function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
   if (!isNonUserOwnTurn) {
-    if (!ownBotChat || !turnHasUserReport || running) return { visibleTexts: rawTexts, bgTexts: [] }
+    if (!ownBotChat || running) return { visibleTexts: rawTexts, bgTexts: [] }
     const visibleTexts = []
     const bgTexts = []
     for (const text of rawTexts ?? []) {
       const trimmed = text.trim()
-      if (trimmed === '[PASS]' || TRAILING_REPORT_TO_USER_META_RE.test(trimmed)) {
+      if (RAW_EXECUTOR_WARNING_BUBBLE_RE.test(trimmed)
+          || (turnHasUserReport && (trimmed === '[PASS]' || TRAILING_REPORT_TO_USER_META_RE.test(trimmed)))) {
         bgTexts.push(text)
       } else {
         visibleTexts.push(text)
@@ -747,7 +749,7 @@ export function publicTurnContent(chat, turn, roster, sessionId) {
     const pieces = (step.blocks ?? [])
       .filter(block => block.kind === 'text')
       .map(block => stripToolCallTags(block.text))
-      .filter(piece => piece.trim() !== '' && piece.trim() !== HANDOFF_ACK_TEXT)
+      .filter(piece => piece.trim() !== '' && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()))
     if (pieces.length === 0) continue
     if (isPublic) {
       visible.push({ seq: stepSeq, text: pieces.join('\n\n') })
