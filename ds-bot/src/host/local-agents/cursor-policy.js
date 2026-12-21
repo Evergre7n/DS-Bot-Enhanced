@@ -44,10 +44,8 @@ const WORKSPACE_WRITE_HOST_SET = new Set([...CURSOR_READ_ONLY_HOST_TOOLS, ...CUR
 
 function bareDsbotToolName(rawName) {
   if (typeof rawName !== 'string' || rawName === '') return undefined
-  for (const prefix of ['mcp__dsbot__', 'mcp_dsbot_', 'dsbot__', 'dsbot:', 'dsbot/', 'MCP:']) {
-    if (rawName.startsWith(prefix)) return rawName.slice(prefix.length)
-  }
-  return rawName
+  const m = /^(?:mcp__dsbot(?:_[0-9a-f]{8})?__|mcp_dsbot_(?:[0-9a-f]{8}_)?|dsbot(?:_[0-9a-f]{8})?(?:__|:|\/)|MCP:)(.+)$/i.exec(rawName)
+  return m ? m[1] : rawName
 }
 
 export function cursorAllowsHostTool(preset, rawToolName) {

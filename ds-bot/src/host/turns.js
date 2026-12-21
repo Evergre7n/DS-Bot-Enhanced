@@ -139,7 +139,7 @@ const isolatedSeatNames = () => new Set((process.env.DSBOT_ISOLATED_SEAT_NAMES |
 
 export function canonicalTeamToolName(rawName) {
   const s = String(rawName ?? '').trim()
-  const m = /^(?:mcp__dsbot__|mcp_dsbot_)(.+)$/i.exec(s)
+  const m = /^(?:mcp__dsbot(?:_[0-9a-f]{8})?__|mcp_dsbot_(?:[0-9a-f]{8}_)?|dsbot(?:_[0-9a-f]{8})?(?:__|:|\/))(.+)$/i.exec(s)
   return m ? m[1] : s
 }
 

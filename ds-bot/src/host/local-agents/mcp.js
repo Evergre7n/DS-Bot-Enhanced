@@ -154,6 +154,10 @@ export class LoopbackMcp {
     this.deterministicPipeSuffix = canDerive
       ? createHmac('sha256', deterministicSecret).update(`dsbot-mcp-pipe:v1:${deterministicKey}`).digest('hex').slice(0, 48)
       : undefined
+    this.serverSuffix = canDerive
+      ? createHmac('sha256', deterministicSecret).update(`dsbot-mcp-name:v1:${deterministicKey}`).digest('hex').slice(0, 8)
+      : randomBytes(4).toString('hex')
+    this.scopedServerName = `dsbot_${this.serverSuffix}`
     this.tools = tools
     this.onCall = onCall
     this.onDisconnect = onDisconnect

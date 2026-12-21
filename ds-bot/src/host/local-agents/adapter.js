@@ -80,6 +80,8 @@ const configuredHeavyIdleCloseMs = Number(process.env.DSBOT_HEAVY_ACP_IDLE_CLOSE
 const HEAVY_ACP_IDLE_CLOSE_MS = Number.isFinite(configuredHeavyIdleCloseMs) && configuredHeavyIdleCloseMs >= 5_000 ? Math.floor(configuredHeavyIdleCloseMs) : 3 * 60_000
 const configuredMaxIdleHeavyAcp = Number(process.env.DSBOT_MAX_IDLE_HEAVY_ACP)
 const MAX_IDLE_HEAVY_ACP = Number.isFinite(configuredMaxIdleHeavyAcp) && configuredMaxIdleHeavyAcp >= 1 ? Math.floor(configuredMaxIdleHeavyAcp) : 2
+const configuredMaxIdleAgyWorkers = Number(process.env.DSBOT_MAX_IDLE_AGY_WORKERS)
+const MAX_IDLE_AGY_WORKERS = Number.isFinite(configuredMaxIdleAgyWorkers) && configuredMaxIdleAgyWorkers >= 1 ? Math.floor(configuredMaxIdleAgyWorkers) : 3
 const IDLE_RECHECK_MS = 30_000
 const APPROVE_TOOL = 'approve_agent_action'
 const COMPACT_START_MS = 15_000
@@ -1371,6 +1373,13 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.idle.unref?.()
   }
 
+  resolveOwnerBotId(sessionId) {
+    const owner = this.deps.cursorOwnerFor?.(sessionId) ?? this.deps.rt?.selfOf?.(sessionId)
+    if (typeof owner === 'string' && owner.trim() !== '') return owner.trim()
+    if (this.deps.rt?.roomOf?.(sessionId)) return `room:${sessionId}`
+    return typeof sessionId === 'string' && sessionId.trim() !== '' ? sessionId.trim() : undefined
+  }
+
   onLiveTurnSettled(live) {
     if (!live || live.dead || this.disposed) return
     live.lastIdleAt = Date.now()
@@ -1382,13 +1391,42 @@ export class LocalAgentAdapter extends LlmAdapter {
         idleHeavy.push(entry)
       }
     }
-    if (idleHeavy.length <= cap) return
-    idleHeavy.sort((a, b) => (a.lastIdleAt ?? 0) - (b.lastIdleAt ?? 0))
-    const excess = idleHeavy.length - cap
-    for (let i = 0; i < excess; i += 1) {
-      const victim = idleHeavy[i]
-      if (victim && !victim.dead) {
-        void this.closeLive(victim, { idle: true }).catch(() => {})
+    if (idleHeavy.length > cap) {
+      idleHeavy.sort((a, b) => (a.lastIdleAt ?? 0) - (b.lastIdleAt ?? 0))
+      const excess = idleHeavy.length - cap
+      for (let i = 0; i < excess; i += 1) {
+        const victim = idleHeavy[i]
+        if (victim && !victim.dead) {
+          void this.closeLive(victim, { idle: true }).catch(() => {})
+        }
+      }
+    }
+    if (live.spec?.nativeAntigravity === true) {
+      const agyCap = Number.isFinite(this.maxIdleAgyWorkers) && this.maxIdleAgyWorkers >= 1 ? Math.floor(this.maxIdleAgyWorkers) : MAX_IDLE_AGY_WORKERS
+      const agyBySeat = new Map()
+      for (const entry of this.live.values()) {
+        if (!entry || entry.dead || entry.spec?.nativeAntigravity !== true || entry.engineSession === undefined || entry.engineSession.dead) continue
+        const seatKey = `${entry.cwd ?? ''}\0${this.resolveOwnerBotId(entry.sessionId) ?? entry.sessionId}`
+        let bucket = agyBySeat.get(seatKey)
+        if (!bucket) {
+          bucket = { entries: [], allIdle: true, lastIdleAt: 0 }
+          agyBySeat.set(seatKey, bucket)
+        }
+        bucket.entries.push(entry)
+        if (!this.isPureIdleLive(entry)) bucket.allIdle = false
+        bucket.lastIdleAt = Math.max(bucket.lastIdleAt, entry.lastIdleAt ?? 0)
+      }
+      const pureIdleBuckets = [...agyBySeat.values()].filter(b => b.allIdle && b.entries.length > 0)
+      if (pureIdleBuckets.length > agyCap) {
+        pureIdleBuckets.sort((a, b) => a.lastIdleAt - b.lastIdleAt)
+        const excessSeats = pureIdleBuckets.length - agyCap
+        for (let i = 0; i < excessSeats; i += 1) {
+          for (const victim of pureIdleBuckets[i].entries) {
+            if (victim && !victim.dead) {
+              void this.closeLive(victim, { idle: true }).catch(() => {})
+            }
+          }
+        }
       }
     }
   }
@@ -1484,6 +1522,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       const turnId = codex ? live.engineSession?.turnId : undefined
       if (codex && (!turnId || live.engineSession.turnStatus !== 'inProgress')) {
         return Promise.resolve({ text: 'This native turn has ended. The call was not dispatched.', isError: true })
+      }
+      if (live.spec.nativeAntigravity === true && live.engineSession?.promptPending !== true && live.state !== 'running') {
+        const expectedPrefix = live.mcp?.scopedServerName ? `mcp_${live.mcp.scopedServerName}_*` : 'your active session MCP tools'
+        return Promise.resolve({
+          text: `Refused out-of-turn or cross-session DS Bot MCP call: target session is idle (no active prompt). Call ONLY ${expectedPrefix} declared in your active tool list.`,
+          isError: true,
+        })
       }
       if (!live.tools().some(tool => tool.name === name)) {
         return Promise.resolve({ text: 'This tool is unavailable in the current DS Bot session.', isError: true })
@@ -2145,6 +2190,10 @@ export class LocalAgentAdapter extends LlmAdapter {
           currentPreset: this.deps.cursorPresetReader?.(sessionId, aside) ?? (() => preset),
         } : {}),
         model: options.model,
+        ...(live.spec.nativeAntigravity === true ? {
+          ownerBotId: this.resolveOwnerBotId(sessionId),
+          hostContextKey: live.contextKey ?? sessionId,
+        } : {}),
         defaultEffort: live.spec.nativeAntigravity === true ? live.nativeConfig?.defaultEffort : live.defaultEffort,
         effort: live.spec.nativeAntigravity === true ? live.nativeConfig?.effort : live.effort,
         ...(live.spec.nativeAntigravity === true && live.agyAccountSwitched ? { accountSwitched: true, allowFreshFallback: true } : {}),
@@ -4423,6 +4472,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         currentPreset: this.deps.cursorPresetReader?.(sessionId, false) ?? (() => preset),
       } : {}),
       model: live.model,
+      ...(live.spec.nativeAntigravity === true ? {
+        ownerBotId: this.resolveOwnerBotId(sessionId),
+        hostContextKey: live.contextKey ?? sessionId,
+      } : {}),
       defaultEffort: live.spec.nativeAntigravity === true
         ? (live.nativeConfig?.defaultEffort ?? live.defaultEffort)
         : (live.record === undefined || live.record.model === live.model ? live.defaultEffort : undefined),

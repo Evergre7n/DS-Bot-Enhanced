@@ -72,10 +72,10 @@ function waitAntigravityRetry(ms, signal) {
   })
 }
 
-// 定期回收超过 24h 的孤儿 dsbot_<8hex> MCP 缓存目录，绝不触碰基础 dsbot 或近期活跃目录
+// 定期回收超过 24h 的孤儿 dsbot_<8hex> MCP 缓存目录，并立即清除遗留的无后缀 `dsbot` 目录以杜绝跨会话无后缀残留
 export function pruneStaleAntigravityMcpDirs(
   mcpRoot = join(homedir(), '.gemini', 'antigravity-cli', 'mcp'),
-  { maxAgeMs = STALE_MCP_MAX_AGE_MS, maxDelete = 200, now = Date.now() } = {},
+  { maxAgeMs = STALE_MCP_MAX_AGE_MS, maxDelete = 200, now = Date.now(), removeUnsuffixed = true } = {},
 ) {
   if (!mcpRoot || !existsSync(mcpRoot)) {
     return { removed: 0, keptRecent: 0, keptOther: 0, errors: 0, skipped: true }
@@ -91,12 +91,22 @@ export function pruneStaleAntigravityMcpDirs(
     return { removed: 0, keptRecent: 0, keptOther: 0, errors: 1 }
   }
   for (const entry of entries) {
-    if (!entry.isDirectory() || !STALE_MCP_DIR_RE.test(entry.name)) {
+    if (!entry.isDirectory()) {
+      keptOther += 1
+      continue
+    }
+    const isLegacyUnsuffixed = removeUnsuffixed && entry.name.toLowerCase() === MCP_SERVER
+    if (!isLegacyUnsuffixed && !STALE_MCP_DIR_RE.test(entry.name)) {
       keptOther += 1
       continue
     }
     const target = join(mcpRoot, entry.name)
     try {
+      if (isLegacyUnsuffixed) {
+        rmSync(target, { recursive: true, force: true })
+        removed += 1
+        continue
+      }
       const st = statSync(target)
       if (now - st.mtimeMs >= maxAgeMs) {
         if (removed < maxDelete) {
@@ -598,7 +608,7 @@ export class AntigravityEngine {
   async openInWorker(dshSessionId, openArgs) {
     const existing = openArgs.ephemeral === true ? this.activeWorker() : undefined
     const baseCwd = openArgs.cwd ? resolve(openArgs.cwd) : ''
-    const ownerSeat = openArgs.ephemeral === true ? '' : String(openArgs.ownerBotId ?? '')
+    const ownerSeat = openArgs.ephemeral === true ? '' : String(openArgs.ownerBotId ?? '').trim()
     const key = ownerSeat ? `${baseCwd}\0${ownerSeat}` : baseCwd
     const reused = existing !== undefined
     let worker = existing ?? this.workers.get(key)
@@ -606,11 +616,14 @@ export class AntigravityEngine {
     if (created) {
       worker = this.spawnWorker(baseCwd)
       worker.poolParent = this
+      worker.ownerSeat = ownerSeat
       if (openArgs.ephemeral === true) worker.ephemeral = true
       this.workers.set(key, worker)
     }
     try {
       const session = await worker.open(dshSessionId, openArgs)
+      session.ownerBotId = ownerSeat || openArgs.ownerBotId
+      session.hostContextKey = openArgs.hostContextKey ?? dshSessionId
       session._worker = worker
       this.sessionWorkers.set(dshSessionId, worker)
       this.caps.image = worker.caps.image
@@ -720,6 +733,8 @@ export class AntigravityEngine {
       currentSession.acpSessionId = openedReply?.sessionId ?? resumeId
       currentSession.openCwd = cwd
       currentSession.openMcp = mcp
+      currentSession.ownerBotId = openArgs.ownerBotId
+      currentSession.hostContextKey = openArgs.hostContextKey ?? dshSessionId
       currentSession.replacedSessionOfOtherAccount = replacedSessionOfOtherAccount === true
       currentSession.accountSwitched = accountSwitched === true
       currentSession.nativeStatusFresh = !loaded
@@ -903,6 +918,8 @@ export class AntigravityEngine {
           model: session.modelKey || undefined,
           effort: effort ?? session.effort,
           defaultEffort: session.defaultEffort,
+          ownerBotId: session.ownerBotId,
+          hostContextKey: session.hostContextKey ?? session.dshSessionId,
         })
         const previousAcpSessionId = session.acpSessionId
         session.acpSessionId = reopened.acpSessionId
@@ -980,7 +997,7 @@ export class AntigravityEngine {
       if (!command && prompt.length > 0 && prompt[0]?.type === 'text' && typeof prompt[0].text === 'string') {
         prompt[0] = {
           ...prompt[0],
-          text: `[Runtime notice: This Antigravity session was reloaded after a worker refresh. Use ONLY the exact DS Bot MCP tool names currently declared in your active tool list (their mcp_dsbot_* prefix may have changed since earlier turns; never call old tool names from history).]\n\n${prompt[0].text}`,
+          text: `[Runtime notice: This Antigravity session was reloaded after a worker refresh. Use ONLY the exact "${session.openMcp?.scopedServerName ? `mcp_${session.openMcp.scopedServerName}_*` : 'mcp_dsbot_*'}" DS Bot MCP tool names currently declared in your active tool list; NEVER call unsuffixed mcp_dsbot_* or tool prefixes belonging to other sessions.]\n\n${prompt[0].text}`,
         }
       }
     }
@@ -1558,6 +1575,9 @@ export function modelsFromProbe(probe, perModelConfigs) {
 
 export function serversFor(mcp, mode = 'http') {
   if (mcp === undefined || mode === 'none') return []
+  const serverName = typeof mcp.scopedServerName === 'string' && /^dsbot_[0-9a-f]{8}$/i.test(mcp.scopedServerName)
+    ? mcp.scopedServerName
+    : MCP_SERVER
   const toolList = typeof mcp.tools === 'function' ? mcp.tools() : []
   const toolsRev = Array.isArray(toolList) && toolList.length > 0
     ? createHash('sha256').update(JSON.stringify(toolList.map(tool => tool?.name ?? ''))).digest('hex').slice(0, 12)
@@ -1566,7 +1586,7 @@ export function serversFor(mcp, mode = 'http') {
     const { command, electronAsNode } = resolveMcpNodeCommand()
     const hasPipe = mcp.pipeName !== undefined
     return [{
-      name: MCP_SERVER,
+      name: serverName,
       command,
       args: [stdioBridgePath()],
       env: [
@@ -1582,7 +1602,7 @@ export function serversFor(mcp, mode = 'http') {
   }
   return [{
     type: 'http',
-    name: MCP_SERVER,
+    name: serverName,
     url: mcp.url,
     headers: [
       { name: 'Authorization', value: `Bearer ${mcp.token}` },

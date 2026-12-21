@@ -2720,28 +2720,24 @@ async function serversFor(mcp, agentName, nativeManagedPipe = false, mode = 'htt
   return [{ type: 'http', name: MCP_SERVER, url: mcp.url, headers: [{ name: 'Authorization', value: `Bearer ${mcp.token}` }] }]
 }
 
-const isDsbotPrefixedName = value => typeof value === 'string' && (
-  value.startsWith(`mcp__${MCP_SERVER}__`)
-  || value.startsWith(`mcp_${MCP_SERVER}_`)
-  || value.startsWith(`${MCP_SERVER}__`)
-  || value.startsWith(`${MCP_SERVER}:`)
-  || value.startsWith(`${MCP_SERVER}/`)
-)
+const isDsbotServerId = value => typeof value === 'string' && (value === MCP_SERVER || /^dsbot_[0-9a-f]{8}$/i.test(value))
+const ACP_DSBOT_PREFIX_RE = /^(?:mcp__dsbot(?:_[0-9a-f]{8})?__|mcp_dsbot_(?:[0-9a-f]{8}_)?|dsbot(?:_[0-9a-f]{8})?(?:__|:|\/))(.+)$/i
+const isDsbotPrefixedName = value => typeof value === 'string' && ACP_DSBOT_PREFIX_RE.test(value)
 
 const ownToolCall = (call) => {
   const input = inputOf(call)
   const args = call?.args !== null && typeof call?.args === 'object' ? call.args : {}
   const name = String(call?.name ?? call?.toolName ?? '')
-  return input.providerIdentifier === MCP_SERVER
-    || input.serverName === MCP_SERVER
-    || input.mcpServer === MCP_SERVER
-    || call?._meta?.mcpServer === MCP_SERVER
-    || call?._meta?.serverName === MCP_SERVER
+  return isDsbotServerId(input.providerIdentifier)
+    || isDsbotServerId(input.serverName)
+    || isDsbotServerId(input.mcpServer)
+    || isDsbotServerId(call?._meta?.mcpServer)
+    || isDsbotServerId(call?._meta?.serverName)
     || isDsbotPrefixedName(String(call?._meta?.['cognition.ai/toolName'] ?? ''))
     || isDsbotPrefixedName(String(call?._meta?.['cognition.ai/permissionRule'] ?? ''))
     || isDsbotPrefixedName(name)
-    || (name === 'call_mcp_tool' && (input.ServerName === MCP_SERVER || args.ServerName === MCP_SERVER))
-    || (name === 'mcp_invoke' && (isDsbotPrefixedName(input.tool_name) || isDsbotPrefixedName(args.tool_name) || input.server === MCP_SERVER || args.server === MCP_SERVER))
+    || (name === 'call_mcp_tool' && (isDsbotServerId(input.ServerName) || isDsbotServerId(args.ServerName)))
+    || (name === 'mcp_invoke' && (isDsbotPrefixedName(input.tool_name) || isDsbotPrefixedName(args.tool_name) || isDsbotServerId(input.server) || isDsbotServerId(args.server)))
 }
 
 function ownToolBareName(call) {
@@ -2749,15 +2745,12 @@ function ownToolBareName(call) {
   const args = call?.args !== null && typeof call?.args === 'object' ? call.args : {}
   const explicit = input.toolName ?? input.tool_name ?? args.toolName ?? args.tool_name ?? input.ToolName ?? args.ToolName
   if (typeof explicit === 'string' && explicit !== '') {
-    for (const prefix of [`mcp__${MCP_SERVER}__`, `mcp_${MCP_SERVER}_`, `${MCP_SERVER}__`, `${MCP_SERVER}:`, `${MCP_SERVER}/`]) {
-      if (explicit.startsWith(prefix)) return explicit.slice(prefix.length)
-    }
-    return explicit
+    const mExp = ACP_DSBOT_PREFIX_RE.exec(explicit)
+    return mExp ? mExp[1] : explicit
   }
   const raw = String(call?.name ?? call?.toolName ?? call?._meta?.['cognition.ai/toolName'] ?? '')
-  for (const prefix of [`mcp__${MCP_SERVER}__`, `mcp_${MCP_SERVER}_`, `${MCP_SERVER}__`, `${MCP_SERVER}:`, `${MCP_SERVER}/`]) {
-    if (raw.startsWith(prefix)) return raw.slice(prefix.length)
-  }
+  const mRaw = ACP_DSBOT_PREFIX_RE.exec(raw)
+  if (mRaw) return mRaw[1]
   const title = typeof call?.title === 'string' ? call.title.trim() : ''
   const mcpTitle = /^mcp\s*:\s*([A-Za-z0-9_-]+)$/i.exec(title)
   if (mcpTitle) return mcpTitle[1]
