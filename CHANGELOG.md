@@ -4,6 +4,23 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added (DS Bot Enhanced `v18.45.1–v18.45.18`)
+
+- In-queue `platform-alert-outbox` patrol alert auto-coalescing and legacy multi-item backlog self-folding in `channel.js` (preserving original queue arrival ID and priority order, pinning `critical`/`P0` alerts, deduplicating repeated bursts, capping merged payloads at `16 KB`, and isolating human, peer, and calendar turns).
+- Host-level session tool circuit breaker (`tool-circuit-breaker.js`) with permanent critical-tool exemptions (`report_to_user`, `message_bot`, `post_to_group`, `schedule_*`, interactive handoffs, local file primitives) and fail-closed enum-only OpenTelemetry GenAI telemetry (`logs/tool-telemetry.jsonl`).
+- 5-slot hard-pointer compaction retention contract (`CHECKPOINT_PROMPT`) and prefix-cache-safe static 2-line `[Segment Tail Re-Anchor]` in `steward.js`, plus a `200K`-window cold-start memory budget fallback in `memory.js`.
+- Lossless all-channel model catalog refresh endpoint, UI trigger, and `platform-refresh-models-outbox.json` consumer across Direct API providers and local CLI harnesses.
+
+### Changed
+
+- Strict per-session `dsbot_<8hex>` MCP identity isolation and per-seat Antigravity worker residency (`cap = 10`, `120m` idle keep-alive, `maxWorkerMcpOpens = 64`), alongside `MAX_IDLE_HEAVY_ACP = 3` LRU hibernation and Windows `taskkill /T /F` subtree reaping for heavy ACP routes.
+- Smart coalesced work-step folding across background turns, settled thinking rows, and multi-phase `RamDeck` switches, plus `WeakMap`-cached roster selectors and shared rAF `MutationObserver` rendering optimizations.
+
+### Fixed
+
+- Bounded authoritative `_zcode/turnState` and `usage_update` ACP liveness heartbeats (preventing false `360s` `ACP_PROGRESS_TIMEOUT` kills during long CoT reasoning, large invisible delta streams, or background compaction waits) and zero-progress ZCode/MiniMax session-busy backoff retries.
+- `>4 MB` tail-window Antigravity transcript witness, 2-char CJK tail flush, automatic handoff turn release, DSH v4 `tool/result` status clearing, `240K+` bloated ZCode/MiniMax session rotation, raw `.zstd` token-usage recovery, Grok Build / Cursor mode & catalog discovery, and Windows `state.json` 60-retry jittered atomic replacement. See [MODIFICATIONS.md](MODIFICATIONS.md) for the full module-by-module ledger.
+
 ## [0.3.2] - 2026-11-09
 
 ### Added

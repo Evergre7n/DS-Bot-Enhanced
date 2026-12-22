@@ -18,16 +18,17 @@
 
 - **真·单脑统一上下文与可配置物理隔离沙盒** —— 同一 Bot 横跨私聊、内部群 `@` 点名、同事派单回执与定时巡检共享**唯一序列化工作脑与原生会话线程**，彻底根治「私聊还在思考、群聊另起分身跑命令」的双人格竞态；同时支持隐私 Bot 与环境变量级物理隔离席位（`DSBOT_ISOLATED_SEAT_IDS` / `DSBOT_ISOLATED_SEAT_NAMES`），将面向外部不可信输入的席位与内部团队上下文硬隔离。
 - **全栈异构本地 CLI / ACP 深度桥接与 20 槽位账号秒切** —— 除标准 Direct API 外，原生深度打通 **Codex CLI、Claude Code、Antigravity（Gemini CLI）、ZCode、MiniMax Code、Grok Build（原 Cursor CLI）、OpenCode** 等本地编程 Agent 运行时：
-  - **受管 stdio MCP 团队桥**：即使本地 CLI 原生不支持 HTTP MCP，也能无缝获得建席、派单、群聊协同等完整团队编排工具；
+  - **会话级严格隔离的受管 stdio MCP 团队桥**：即使本地 CLI 原生不支持 HTTP MCP，也能无缝获得建席、派单、群聊协同等完整团队编排工具；内置确定性 `dsbot_<8hex>` 会话级工具命名与活跃回合校验门禁，彻底根除多席位共享同一代码仓目录时的跨会话工具串号；
   - **20 槽位多账号瞬时热切换**：支持在界面内一键保存、清理与秒级热切换多达 20 个 Antigravity 登录账号槽位，无需重启团队即可平滑接力配额；
-  - **模型目录与百万上下文动态同步**：支持启动期自动探测本地 CLI 可用模型与推理档位（`DS_BOT_PREFETCH_LOCAL_MODELS=1`）、动态同步桌面端 `model-catalog` 上下文窗口（最高达 1M+ tokens），并精确映射读写与 `agent` 权限模式。
-- **7×24 不死自愈运行时、臃肿会话自动轮转与防丢单持久化** —— 面向无人值守长跑构建多层自救护栏：
-  - **双层卡死看门狗与幽灵态自愈**：严格区分真实协议推进与僵尸 `in_progress` 工具态（8 分钟流式空闲 / 20 分钟原生工具超时回收），15 秒自动排空幽灵 `suspended`/`running` 假忙状态；
-  - **超大/损坏原生会话自动轮转续接**：当原生 ACP 会话（如 MiniMax）因上千轮历史膨胀触发 `session/load` 超时或突破 `240K+` 上下文高压时，自动销毁卡死子进程树、轮转开启新会话并桥接近期对话收据；内置取消后 `ACP_SESSION_BUSY` 67 秒多级退避及 OAuth/Socket 瞬态抖动零进展自动重试；
-  - **低噪高可靠同事流转与 Windows 原子落盘强化**：私聊委派自动归并常规进度并在结单时一次送达，遗漏回复自动兜底投递，消除良性回执触发的 100K-token 冗余重试风暴，并在界面静默隐藏重启 `[PASS]` 空回执；Windows `state.json` 升级为 60 次随机抖动原子替换 + 后台合并重试以根治 `EPERM` 报错，配合托盘 **完成当前回合后安全退出** 双重落盘校验确保零丢单。
-- **零卡顿 React 19 + `RamDeck` 桌面前端与增强文件胶囊** —— 针对 20+ 活跃席位与数百轮长会话深度优化渲染链路：
-  - 引入 `WeakMap` 席位名册等值选择器、单对话流共享 rAF `MutationObserver`、主题与标题栏采样幂等短路（消除每 1.5 秒一次的全局样式重算、GPU 读回与 Electron `AXTree` IPC 风暴）及 `FreezeGate` 切席防白屏门闩；
-  - **增强型文件链接胶囊**：对话内本地文件与代码行号胶囊支持右键快捷菜单（在文件资源管理器中定位、默认程序打开、复制规范路径等）及剪贴板截图直传增强。
+  - **全通道模型目录一键热刷新与百万上下文同步**：支持一键无损刷新全部 API 渠道与本地 CLI 可用模型及推理档位（`platform-refresh-models-outbox.json` / 设置界面）、动态同步桌面端 `model-catalog` 上下文窗口（最高达 1M+ tokens），并在全量保留团队工具的前提下自动压缩超长描述以兼容各通道 Schema 上限。
+- **7×24 不死自愈运行时、后台告警队列自动合并与抗失忆压缩契约** —— 面向无人值守长跑构建多层抗熵增护栏：
+  - **后台接警队列原位自动合并与存量积压自愈折叠**：席位繁忙期间到达的 `platform-alert-outbox` 实时监控/巡检告警自动在队列内原位合并为 **1 条** 结构化汇总待办（严格复用首条待办 ID 与排队优先级时间戳、高危 `critical / P0` 告警 100% 置顶、重复同文告警折叠为 `[重复 ×N]`、16 KB 安全封顶，并在会话打开时自动将历史多条积压收拢为 1 条），绝不触碰真人消息、同事点对点消息与日历定时任务；
+  - **宿主级会话工具熔断器与零密钥枚举遥测**：按 `(conversationId, toolName)` 实施 60 秒滑窗 3 次外部瞬态失败自动熔断（`45s OPEN` → `HALF_OPEN` 单飞探测），阻断异常循环重试烧毁 Token；核心汇报、告警、同事通信与定时工具 100% 永久豁免，配合默认拒绝（Fail-Closed）枚举遥测（`logs/tool-telemetry.jsonl`）确保零 Prompt/密钥原文落盘；
+  - **五槽位抗压缩硬指针留存与零前缀污染段落尾重锚定**：上下文压缩强制按五大槽位保留活跃禁令、精确硬指针（任务 ID、`path:line`、SHA-256、字节数）、已证伪路径与未决风险信号，并在压缩边界静态注入两行 `[Segment Tail Re-Anchor]`，在不产生任何每轮 KV Prefix Cache 失效的前提下根治长程压缩失忆；
+  - **权威 ACP 存活心跳、臃肿会话自动轮转与 Windows 原子落盘强化**：通过受硬上限（`authoritativeCapMs`）约束的 `_zcode/turnState` / `usage_update` 存活心跳与 `>4 MB` 尾窗见证安全跨越超长推理、大文件隐形增量流与后台自动压缩静默期；原生支持 ZCode / MiniMax `240K+` 臃肿会话自动轮转与零进展忙锁多级退避重放，消除良性回执 100K-token 冗余重试风暴，配合 Windows `state.json` 60 次随机抖动原子替换与托盘 **完成当前回合后安全退出** 确保零丢单。
+- **零卡顿 React 19 + `RamDeck` 桌面前端、智能步骤合并折叠与增强文件胶囊** —— 针对 20+ 活跃席位与数百轮长会话深度优化渲染链路：
+  - 引入 `WeakMap` 席位名册等值选择器、单对话流共享 rAF `MutationObserver`、主题与标题栏采样幂等短路（消除每 1.5 秒一次的全局样式重算、GPU 读回与 Electron `AXTree` IPC 风暴）、`FreezeGate` 切席防白屏门闩，以及跨后台累积与切席瞬间的 **连续工作步骤智能合并折叠**；
+  - **增强型文件链接胶囊**：对话内本地文件与代码行号胶囊支持右键快捷菜单（在文件资源管理器中定位、默认程序打开、复制规范路径等）、无 Worker 直连防卡死文件上传及剪贴板截图直传增强。
 - **零抢焦点无头电脑操控与多主帅抢占调度** —— 支持多主帅（Main Bot）高优抢占、运行中实时插话转向与 `/side` 旁路提问；Windows 电脑操控（`cua-driver`）在 `background` 级别下强制拦截一切前台抢焦点操作、默认最小化无头拉起进程，并对盘符与斜杠路径做规范化授权继承，确保后台智能体群在同机办公时全程静默零黑窗、零弹窗打扰。
 
 ## 同脑同上下文
@@ -47,7 +48,7 @@
 
 - [会话归属](ds-bot/src/host/store.js)决定哪些消息可合并。[群聊](ds-bot/src/host/groups.js)、[同事消息](ds-bot/src/host/delivery.js)和[定时投递](ds-bot/src/host/channel.js)负责路由。消息的执行顺序、模型可读范围和聊天窗口显示范围分别判断。
 - [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) 按统一标记选择模型可见的历史。[本地接入](ds-bot/src/host/local-agents/adapter.js)在同一活动会话段复用原生线程。需要配套运行时的功能已包含在 Windows 增强版中。
-- [八路回归测试](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js)覆盖 Direct API、MiniMax Code、Codex、Antigravity、ZCode、DSH、Grok Build / Cursor 和 OpenCode，专项测试集同步覆盖[卡死自愈与降噪](ds-bot/test/v18-45-stall-and-debloat.test.js)、[Grok Build 通道集成](ds-bot/test/v18-45-3-grok-build.test.js)、[前端零卡顿与防白屏](ds-bot/test/v18-45-4-frontend-freeze.test.js)以及[臃肿会话自动轮转与 Windows EPERM 持久化加固](ds-bot/test/v18-45-5-consolidated-fixes.test.js)。
+- [八路回归测试](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js)覆盖 Direct API、MiniMax Code、Codex、Antigravity、ZCode、DSH、Grok Build / Cursor 和 OpenCode，专项测试集同步覆盖[卡死自愈与降噪](ds-bot/test/v18-45-stall-and-debloat.test.js)、[Grok Build 通道集成](ds-bot/test/v18-45-3-grok-build.test.js)、[前端零卡顿与防白屏](ds-bot/test/v18-45-4-frontend-freeze.test.js)、[臃肿会话自动轮转与 Windows EPERM 持久化加固](ds-bot/test/v18-45-5-consolidated-fixes.test.js)、[会话级 MCP 身份严格隔离](ds-bot/test/v18-45-15-mcp-session-isolation.test.js)、[工作步骤智能合并折叠与多席驻留](ds-bot/test/v18-45-16-agy-stability-and-smart-step-fold.test.js)、[权威 ACP 存活心跳、工具熔断器与五槽位抗失忆压缩](ds-bot/test/v18-45-17-host-5items-and-acp-keepalive.test.js)以及[后台告警队列自动合并与 ZCode 忙锁退避](ds-bot/test/v18-45-18-alert-coalesce-and-zcode-busy.test.js)。
 
 [完整工程修改台账](MODIFICATIONS.md) · [Windows 发行与安全退出指南](docs/windows-release.md) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.44.4)
 
