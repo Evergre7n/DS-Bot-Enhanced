@@ -67,7 +67,7 @@ registerHooks({
       const sub = specifier.slice(specifier.indexOf('@deepseek-ai/'))
       return { url: pathToFileURL(resolve(harness, 'node_modules', sub)).href, shortCircuit: true }
     }
-    if (specifier.startsWith('@deepseek-ai/') && context.parentURL?.startsWith(pluginUrl)) {
+    if ((specifier.startsWith('@deepseek-ai/') || specifier === 'deep-view' || specifier.startsWith('deep-view/')) && context.parentURL?.startsWith(pluginUrl)) {
       const parentURL = workspacePackages.get(packageNameOf(specifier)) ?? anchor
       return nextResolve(specifier, { ...context, parentURL })
     }

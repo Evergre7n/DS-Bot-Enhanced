@@ -77,7 +77,7 @@ test('v18.45.10: LocalAgentAdapter.drain bridges released one-shot native Antigr
     rt: {
       noteLocalAgentEvent: () => {},
       groupOwners: new Map(),
-      chatOwners: new Map([['sess-moss1', 'bot-moss1']]),
+      chatOwners: new Map([['sess-leadbot', 'bot-leadbot']]),
       scheduleEndpoint: async (ep, body) => {
         createdSchedules.push({ ep, body })
         return { available: true, tasks: [] }
@@ -91,8 +91,8 @@ test('v18.45.10: LocalAgentAdapter.drain bridges released one-shot native Antigr
   adapter.stageNativeDelivery = async () => undefined
   adapter.nextQueueBoundary = async (lv) => lv.events.shift()
   const live = {
-    sessionId: 'sess-moss1',
-    contextKey: 'sess-moss1',
+    sessionId: 'sess-leadbot',
+    contextKey: 'sess-leadbot',
     route: 'local-antigravity',
     spec: { kind: 'acp', nativeAntigravity: true },
     state: 'running',
@@ -113,12 +113,12 @@ test('v18.45.10: LocalAgentAdapter.drain bridges released one-shot native Antigr
     ],
   }
   const chunks = []
-  for await (const ch of adapter.drain(live, { sessionId: 'sess-moss1' })) {
+  for await (const ch of adapter.drain(live, { sessionId: 'sess-leadbot' })) {
     chunks.push(ch)
   }
   assert.equal(createdSchedules.length, 1)
   assert.equal(createdSchedules[0].ep, 'schedule-create')
-  assert.equal(createdSchedules[0].body.target, 'bot-moss1')
+  assert.equal(createdSchedules[0].body.target, 'bot-leadbot')
   assert.equal(createdSchedules[0].body.prompt, 'Publish V2EX post at 20:05:28')
   assert.equal(createdSchedules[0].body.when.kind, 'at')
 })

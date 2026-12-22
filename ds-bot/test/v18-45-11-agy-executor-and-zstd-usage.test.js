@@ -86,7 +86,7 @@ test('v18.45.11: tryRecoverCorruptZstdSessionUsage recovers token usage past emp
   try {
     const zstPath = join(root, 'session.v4.jsonl.zstd')
     const rows = [
-      { seq: 1, type: 'request/context', data: { provider: 'moss', model: 'claude-haiku' } },
+      { seq: 1, type: 'request/context', data: { provider: 'custom-gw', model: 'claude-haiku' } },
       { seq: 2, type: 'tool/call', data: { turn: 1, step: 1, callId: '', name: '', arguments: '{}' } },
       { seq: 3, type: 'assistant/message', time: 1796150676000, data: { turn: 1, step: 2, usage: { inputTokens: 1200, cacheReadTokens: 400, outputTokens: 85 } } },
     ]
@@ -112,7 +112,7 @@ test('v18.45.11: promoteOwnTurnTexts folds historical raw agent executor error b
     isNonUserOwnTurn: false,
     ownBotChat: true,
     inputs: [],
-    sessionId: 'sess-moss1',
+    sessionId: 'sess-leadbot',
     turnHasUserReport: false,
     running: false,
   })

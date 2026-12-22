@@ -382,24 +382,40 @@ function useThinkingMs({ sessionId, turn, settledSteps, skip }) {
 // A live turn's row moves to the step that reasons now, so whether the reader opened it
 // and where they scrolled is kept per turn (`viewKey`), not per row.
 const rowViews = new Map()
-export function ThinkingRow({ text, live, at, ms, viewKey, textInteractionSource }) {
+export function ThinkingRow({ text, live, at, ms, viewKey, textInteractionSource, defaultStepsOpen = false }) {
   const box = useRef(null)
   const view = useRef(rowViews.get(viewKey))
   const atEnd = useRef(view.current?.atEnd ?? true)
-  const [open, setOpen] = useState(view.current?.open ?? false)
+  const [open, setOpen] = useState(() => (live || defaultStepsOpen ? (view.current?.open ?? false) : Boolean(view.current?.pinnedSettled && view.current?.open)))
   const [fade, setFade] = useState(undefined)
+  const prevThinkDeps = useRef({ live, defaultStepsOpen, viewKey })
   const remember = patch => { if (viewKey !== undefined) setCappedMap(rowViews, viewKey, { ...rowViews.get(viewKey), ...patch }) }
+  useEffect(() => {
+    const prev = prevThinkDeps.current
+    prevThinkDeps.current = { live, defaultStepsOpen, viewKey }
+    if (prev.defaultStepsOpen !== defaultStepsOpen && !defaultStepsOpen && !live) {
+      remember({ open: false, pinnedSettled: false })
+      setOpen(false)
+      return
+    }
+    if (prev.live && !live && !defaultStepsOpen && !rowViews.get(viewKey)?.pinnedSettled) {
+      remember({ open: false })
+      setOpen(false)
+    }
+  }, [live, defaultStepsOpen, viewKey])
   const measure = () => {
     const el = box.current
+    if (!el) return
     atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 2
     remember({ atEnd: atEnd.current, top: el.scrollTop })
     const above = el.scrollTop > 0
     setFade(above && !atEnd.current ? 'both' : above ? 'top' : !atEnd.current ? 'bottom' : undefined)
   }
   const toggle = event => {
-    const next = event.currentTarget.open
+    if (syncingStepFlow || event.currentTarget?.hasAttribute?.('data-step-coalesced-hidden')) return
+    const next = Boolean(event.currentTarget?.open)
     if (next) atEnd.current = true
-    remember({ open: next })
+    remember({ open: next, pinnedSettled: !live ? next : Boolean(rowViews.get(viewKey)?.pinnedSettled) })
     setOpen(next)
   }
   useLayoutEffect(() => {
@@ -1092,7 +1108,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
       whole: true,
     }) : null,
     reasoning ? h(ThinkingRow, {
-      text: reasoning, live: liveThink, viewKey: `${sessionId}:${data.turn}`, textInteractionSource,
+      text: reasoning, live: liveThink, viewKey: `${sessionId}:${data.turn}`, textInteractionSource, defaultStepsOpen: stepsExpanded(roster.prefs),
       // The live clock counts the settled steps too: backing `at` by the settled
       // time makes one Elapsed show settled + running.
       ...(liveThink ? { at: typeof liveAnchorTime === 'number' ? liveAnchorTime - (thinking !== undefined ? (ms ?? 0) : 0) : undefined } : { ms }),
@@ -1123,14 +1139,65 @@ const pendingStepFlows = new WeakSet()
 const stepFollowerControllers = new WeakMap()
 let syncingStepFlow = false
 let deckSwitchStepSyncInstalled = false
+let deckActivationObserver = null
 
-function ensureDeckSwitchStepSync() {
-  if (deckSwitchStepSyncInstalled || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
-  deckSwitchStepSyncInstalled = true
-  window.addEventListener('dsbot-deck-switch', () => {
-    const active = typeof document !== 'undefined' ? document.querySelector?.('[data-dsbot-deck-active="true"] [data-chat-flow]') : null
-    if (active) scheduleOwnChatStepFolds(active)
-  })
+export function flushActiveDeckStepFolds({ immediate = true, root = undefined } = {}) {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return 0
+  const scope = root && typeof root.querySelectorAll === 'function' ? root : document
+  let rawFlows = [...scope.querySelectorAll('[data-dsbot-deck-active="true"] [data-chat-flow]')]
+  if (rawFlows.length === 0) {
+    if (scope !== document && typeof scope.matches === 'function' && scope.matches('[data-dsbot-deck-active="true"]')) {
+      rawFlows = [...scope.querySelectorAll('[data-chat-flow]')]
+    } else if (scope === document) {
+      rawFlows = [...document.querySelectorAll('[data-chat-flow]')].filter(el => !isInsideInactiveDeck(el))
+    }
+  }
+  const uniqueFlows = new Set()
+  for (const raw of rawFlows) {
+    const resolved = resolveRootChatFlow(raw) ?? raw
+    if (resolved && !isInsideInactiveDeck(resolved)) uniqueFlows.add(resolved)
+  }
+  for (const flow of uniqueFlows) {
+    ensureOwnChatStepObserver(flow)
+    if (immediate && !syncingStepFlow) syncOwnChatStepFolds(flow)
+    scheduleOwnChatStepFolds(flow)
+  }
+  return uniqueFlows.size
+}
+
+export function ensureDeckSwitchStepSync() {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !deckSwitchStepSyncInstalled) {
+    deckSwitchStepSyncInstalled = true
+    window.addEventListener('dsbot-deck-switch', () => {
+      flushActiveDeckStepFolds({ immediate: true })
+    })
+  }
+  if (!deckActivationObserver && typeof MutationObserver === 'function' && typeof document !== 'undefined') {
+    const targetRoot = document.body ?? document.documentElement
+    if (targetRoot) {
+      deckActivationObserver = new MutationObserver((records) => {
+        if (syncingStepFlow) return
+        for (const rec of records) {
+          const el = rec?.target
+          if (!el || el.nodeType !== 1 || typeof el.getAttribute !== 'function') continue
+          const isNowActive = el.getAttribute('data-dsbot-deck-active') === 'true'
+            || (rec.attributeName === 'data-dsbot-deck-inactive' && el.getAttribute('data-dsbot-deck-inactive') !== 'true')
+          if (isNowActive) {
+            flushActiveDeckStepFolds({ immediate: true, root: el })
+          }
+        }
+      })
+      try {
+        deckActivationObserver.observe(targetRoot, {
+          attributes: true,
+          subtree: true,
+          attributeFilter: ['data-dsbot-deck-active', 'data-dsbot-deck-inactive'],
+        })
+      } catch {
+        deckActivationObserver = null
+      }
+    }
+  }
 }
 
 export function resolveRootChatFlow(el) {
@@ -1159,8 +1226,9 @@ function noteBadgeLabel(noteCount) {
 export function syncOwnChatStepFolds(rawFlow) {
   const flow = resolveRootChatFlow(rawFlow) ?? rawFlow
   if (!flow || syncingStepFlow || isInsideInactiveDeck(flow) || typeof flow.querySelectorAll !== 'function') return
-  const isOwnChat = typeof flow.querySelector === 'function' && Boolean(flow.querySelector('[data-own-chat-step-anchor]'))
+  const isOwnChat = typeof flow.querySelector === 'function' && Boolean(flow.querySelector('[data-own-chat-step-anchor]') || flow.querySelector('details[data-steps-fold]'))
   if (!isOwnChat) return
+  if (flow.dataset?.stepsDirty) delete flow.dataset.stepsDirty
   syncingStepFlow = true
   try {
     const hasEarlier = Boolean(flow.querySelector?.('.bt-earlier'))
@@ -1250,6 +1318,8 @@ export function syncOwnChatStepFolds(rawFlow) {
           if (el.hasAttribute?.('data-steps-fold')) {
             if (el.open) el.open = false
             stepFollowerControllers.get(el)?.(false)
+          } else if (el.classList?.contains('bt-think')) {
+            if (el.open) el.open = false
           }
           if (!el.hasAttribute?.('data-step-coalesced-hidden')) {
             el.setAttribute?.('data-step-coalesced-hidden', '')
@@ -1333,7 +1403,12 @@ const deferStepPass = typeof requestAnimationFrame === 'function'
 
 function scheduleOwnChatStepFolds(rawFlow) {
   const flow = resolveRootChatFlow(rawFlow) ?? rawFlow
-  if (!flow || pendingStepFlows.has(flow) || isInsideInactiveDeck(flow)) return
+  if (!flow) return
+  if (isInsideInactiveDeck(flow)) {
+    if (flow.dataset) flow.dataset.stepsDirty = '1'
+    return
+  }
+  if (pendingStepFlows.has(flow)) return
   pendingStepFlows.add(flow)
   deferStepPass(() => {
     pendingStepFlows.delete(flow)
@@ -1346,13 +1421,23 @@ function ensureOwnChatStepObserver(rawFlow) {
   if (!flow || observedStepFlows.has(flow) || typeof MutationObserver !== 'function') return
   ensureDeckSwitchStepSync()
   const observer = new MutationObserver((records) => {
-    if (syncingStepFlow || isInsideInactiveDeck(flow)) return
-    if (Array.isArray(records) && records.length > 0 && records.every(isIrrelevantStreamMutation)) return
+    if (syncingStepFlow) return
+    if (isInsideInactiveDeck(flow)) {
+      if (flow.dataset) flow.dataset.stepsDirty = '1'
+      return
+    }
+    const hasLiveThinkTransition = Array.isArray(records) && records.some(r => r?.type === 'attributes' && r.attributeName === 'data-live-think')
+    if (!hasLiveThinkTransition && Array.isArray(records) && records.length > 0 && records.every(isIrrelevantStreamMutation)) return
     scheduleOwnChatStepFolds(flow)
   })
   observedStepFlows.set(flow, observer)
   try {
-    observer.observe(flow, { childList: true, subtree: true })
+    observer.observe(flow, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-live-think'],
+    })
   } catch {}
 }
 

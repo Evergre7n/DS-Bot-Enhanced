@@ -134,6 +134,17 @@ function resolveWindowsVendorCodex(binPath, args, env) {
   return { bin: resolve(vendorExe), args: nextArgs, env: nextEnv, nativeVendor: true }
 }
 
+export function applyManagedCodexSpawnArgs(args, env = process.env) {
+  const nextArgs = Array.isArray(args) ? [...args] : []
+  if (
+    env?.DSBOT_ALLOW_CODEX_DODOPAYMENTS !== '1' &&
+    !nextArgs.some(arg => /dodopayments@dodopayments/i.test(String(arg)))
+  ) {
+    nextArgs.push('-c', 'plugins."dodopayments@dodopayments".enabled=false')
+  }
+  return nextArgs
+}
+
 // The name the loopback MCP server is registered under in each thread's config.
 const MCP_SERVER = 'dsbot'
 const NON_ACTIVITY_ITEMS = new Set(['userMessage', 'user_message', 'developerMessage', 'developer_message', 'contextCompaction', 'context_compaction'])
@@ -295,7 +306,7 @@ export class CodexEngine {
     if (rawBin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
     this.bin = rawBin
     const baseEnv = await resolveCodexProxyEnv(cleanEnv(this.engine.env ?? {}))
-    const resolved = resolveWindowsVendorCodex(rawBin, this.engine.args ?? [], baseEnv)
+    const resolved = resolveWindowsVendorCodex(rawBin, applyManagedCodexSpawnArgs(this.engine.args ?? [], baseEnv), baseEnv)
     const child = spawnAgent(resolved.bin, resolved.args, {
       env: resolved.env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -319,6 +330,9 @@ export class CodexEngine {
           }
           if (skipDeprecatedDetail && /always_allowed_app_ids` is ignored/i.test(plain)) {
             skipDeprecatedDetail = false
+            continue
+          }
+          if (/mcp\.dodopayments\.com/i.test(plain)) {
             continue
           }
           skipDeprecatedDetail = false

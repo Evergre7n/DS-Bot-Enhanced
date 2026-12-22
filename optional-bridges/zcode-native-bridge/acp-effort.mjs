@@ -43,9 +43,9 @@ const trace = (dir, line) => {
 // 与 data.detail，数字 code 原样保留给协议侧，客户端仍能按 JSON-RPC 判。
 const ERROR_CODES = [
   [/content review blocked/i, 'ACP_CONTENT_REVIEW_BLOCKED'],
-  [/already has an active turn/i, 'ACP_SESSION_BUSY'],
+  [/(?:already has an active turn|a prompt is already (?:running|active) for this session|backend (?:still busy|auto-compaction in progress|swallowed send))/i, 'ACP_SESSION_BUSY'],
   [/timed? ?out|timeout/i, 'ACP_UPSTREAM_TIMEOUT'],
-  [/UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|model_request_failed|ECONNRESET|socket hang up/i, 'ACP_UPSTREAM_TRANSPORT'],
+  [/UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|body_read_timeout|headers_timeout|model_request_failed|ECONNRESET|socket hang up/i, 'ACP_UPSTREAM_TRANSPORT'],
   [/failed to start|spawn|ENOENT/i, 'ACP_LAUNCH_FAILED'],
 ];
 const normalizeError = (message) => {

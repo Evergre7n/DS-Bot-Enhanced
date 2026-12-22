@@ -126,7 +126,7 @@ test('v18.45.7: usage scan falls back to raw page reading when cold session proj
           page: async () => ({
             hasMore: false,
             records: [
-              { event: { seq: 0, type: 'request/context', data: { provider: 'moss', model: 'claude-4' } } },
+              { event: { seq: 0, type: 'request/context', data: { provider: 'custom-gw', model: 'claude-4' } } },
               { event: { seq: 1, type: 'assistant/message', time: 1797500000000, data: { turn: 1, step: 1, usage: { inputTokens: 120, outputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0 } } } },
               { event: { seq: 2, type: 'tool/call', time: 1797500001000, data: { turn: 1, step: 1, callId: '', name: '', arguments: '{}' } } },
             ],
@@ -260,14 +260,14 @@ test('v18.45.9: platform-alert-outbox schedule turn after compaction/prune & mod
 
   const chunks = []
   for await (const ch of adapter.stream({
-    sessionId: 'session-9d103e4c-moss3',
+    sessionId: 'session-9d103e4c-sitebot',
     provider: 'local-codex-cli',
     model: 'gpt-6.3-astra',
-    nativeDelivery: { admittedIds: ['sched-moss3-2350'] },
+    nativeDelivery: { admittedIds: ['sched-sitebot-2350'] },
     messages: [
-      { role: 'system', content: [{ type: 'text', text: 'You are MOSS3.' }] },
+      { role: 'system', content: [{ type: 'text', text: 'You are SiteBot.' }] },
       {
-        id: 'sched-moss3-2350',
+        id: 'sched-sitebot-2350',
         role: 'user',
         source: { kind: 'schedule', via: 'platform-alert-outbox', alertId: 'alert-2350' },
         content: [{ type: 'text', text: '[SCHEDULE REMINDER] 0-Token patrol wake-up' }],

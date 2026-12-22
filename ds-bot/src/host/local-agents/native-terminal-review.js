@@ -280,7 +280,7 @@ const approvedMiniMaxQA = '1d96b4fb25157eabce404b2795614d2727f182e40c5cbadd1618a
 const qaDirectory = 'qa-question-readback'
 const qaFiles = ['readback-worker.py','qa_snapshot_provider.py','managed_host_reader.py']
 const manifestName = 'minimax-question-readback.json'
-const profileName = 'I:/CodexMaintenance/MiniMaxCode-QA-CN'
+const profileName = process.env.DSBOT_MINIMAX_QA_PROFILE_DIR || 'MiniMaxCode-QA-CN'
 
 const exactPath = (value, expected) => samePath(value, expected) && samePath(realpathSync.native(value), expected)
 function readBounded(path, limit) {

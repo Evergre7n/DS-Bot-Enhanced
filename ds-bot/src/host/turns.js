@@ -946,11 +946,13 @@ export function install(rt) {
     else if (entry.turn !== undefined) setActivity(id, 'thinking')
   }
   const startCall = (id, entry, callId, name, args) => {
+    entry.lastActivityAt = Date.now()
     if (typeof callId === 'string') (entry.calls ??= new Map()).set(callId, { name, args })
     showCall(id, entry)
   }
   const endCall = (id, entry, callId) => {
-    entry.calls?.delete(callId)
+    entry.lastActivityAt = Date.now()
+    if (callId !== undefined) entry.calls?.delete(callId)
     showCall(id, entry)
   }
 
@@ -960,6 +962,7 @@ export function install(rt) {
   const noteLocalAgentEvent = (id, event) => {
     const entry = live.get(id)
     if (entry?.turn === undefined || event === undefined) return
+    entry.lastActivityAt = Date.now()
     if (event.type === 'idle') {
       if (entry.localDoing !== undefined) {
         entry.localDoing = undefined
@@ -1716,7 +1719,7 @@ export function install(rt) {
         if (card?.waits === true && message?.isError !== true && event.data?.isError !== true) {
           entry.peerReceiptEscalated = true
         }
-        endCall(id, entry, event.data?.callId)
+        endCall(id, entry, callId)
         break
       }
       case 'turn/start': {
@@ -1748,6 +1751,8 @@ export function install(rt) {
         entry.allSendCalls = undefined
         entry.messagedTargets = undefined
         entry.localDoing = undefined
+        entry.calls = undefined
+        entry.lastActivityAt = startAt
         entry.usage = undefined
         entry.suppressedSubagent = false
         // A turn turned away before its first step may end without a turn/end.

@@ -721,8 +721,18 @@ export function install(rt) {
     }
     const doing = (entry) => {
       const what = rt.doingOf?.(entry) ?? {}
-      if (what.tool) return `: running ${what.tool}${what.target ? ` on ${what.target}` : ''}`
-      return what.said ? `: "${what.said.slice(0, 100)}"` : ''
+      const now = Date.now()
+      const turnAgeMs = now - (entry?.since ?? now)
+      const actAgeSec = Number.isFinite(entry?.lastActivityAt) ? Math.max(0, Math.round((now - entry.lastActivityAt) / 1000)) : undefined
+      const pulse = turnAgeMs >= 60_000 && actAgeSec !== undefined ? ` [active ${actAgeSec}s ago, steps=${entry?.toolCount ?? 0}]` : ''
+      if (what.tool) {
+        const detail = what.target
+          ? ` on ${what.target}`
+          : ((what.tool === 'cli' || what.tool === 'read') && what.note ? ` (${what.note.slice(0, 80)})` : '')
+        return `: running ${what.tool}${detail}${pulse}`
+      }
+      if (what.said) return `: "${what.said.slice(0, 100)}"${pulse}`
+      return pulse ? `: thinking${pulse}` : ''
     }
     const lines = []
     const approval = (rt.approvalsView?.() ?? []).find(entry => entry.botId === botId)

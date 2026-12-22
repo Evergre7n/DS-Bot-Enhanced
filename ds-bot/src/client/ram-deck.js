@@ -384,7 +384,17 @@ export function installRamDeck({ ctx, roster, surface, currentPart, ensureProjec
     if (mainChanged && !notified) notify()
 
     if (mainChanged && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-      try { window.dispatchEvent(new CustomEvent('dsbot-deck-switch', { detail: { sessionId: mainId } })) } catch { /* ignore */ }
+      const fireDeckSwitch = (phase) => {
+        if (disposed) return
+        try { window.dispatchEvent(new CustomEvent('dsbot-deck-switch', { detail: { sessionId: mainId, phase } })) } catch { /* ignore */ }
+      }
+      fireDeckSwitch('sync')
+      const nextFrame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : fn => setTimeout(fn, 16)
+      nextFrame(() => {
+        fireDeckSwitch('raf1')
+        nextFrame(() => fireDeckSwitch('raf2'))
+      })
+      setTimeout(() => fireDeckSwitch('settled'), 96)
     }
   }
 

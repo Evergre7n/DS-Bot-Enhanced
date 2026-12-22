@@ -121,14 +121,16 @@ export function checkpointCount(messages) {
 
 export const CHECKPOINT_PROMPT = [
   'You are now writing a checkpoint of this conversation. This request comes from DS Bot, not from the user: do not answer or continue the messages above.',
-  'The messages above are about to be replaced by your checkpoint. What the user and other Bots sent you travels along word for word, so do not copy it; the full record also stays saved, and read_own_chat searches it. Write a summary that lets you carry on the work as if nothing had been cut:',
+  'The messages above are about to be replaced by your checkpoint. What the user and other Bots sent you travels along word for word, so do not copy it; the full record also stays saved, and read_own_chat searches it. Write a summary organized around the five mandatory retention slots below so you can carry on as if nothing had been cut:',
   '',
-  '- Where the work stands: what is done, and what is under way and how far it got.',
-  '- The results so far, item by item: every finding, answer, figure or list entry that the user may ask for again or that a later step builds on (a final summary, for one), each in one terse line with its number or name and its identifiers exactly as first written (full paths, names, figures). Do not fold them into themes or ranges.',
-  '- Decisions, with the reason; and what was rejected, so that it is not proposed again.',
-  '- What the work depends on: the constraints, preferences and corrections the user gave.',
-  '- What remains: every request not yet answered in your replies above, in the user\'s words; then the next steps, in order, and what finishes the current piece of work.',
-  '- Exact data still needed: names, numbers, dates, paths, commands, identifiers, links, and error messages word for word.',
+  '- [Active Goal & Hard Prohibitions]: the active goal, acceptance criteria, and every hard prohibition, scope boundary, preference, or stop/hold instruction from the user (never drop cross-turn prohibitions such as no-commit, no-upload, or isolation boundaries).',
+  '- [Hard Pointers & Verified Results]: item by item, every active task_id / request_id / session_id, exact file path:line, SHA-256 / hash prefix, exact byte count, port, version, figure, or finding that later steps build on — verbatim, never folded into themes or ranges.',
+  '- [Falsified & Failed Attempts]: hypotheses already disproved, rejected options with their reasons, and failed commands/parameters so they are never repeated in a loop.',
+  '- [Open Questions & Hazard Signals]: unresolved anomalies, warnings, race/timeout signals, blocked dependencies, and unverified assumptions.',
+  '- [Remaining Steps]: every unanswered part of the user\'s requests in the user\'s words, followed by the exact remaining steps in execution order.',
+  '',
+  'Deterministic Trim Order (when space is tight):',
+  '- Drop pleasantries, redundant narrative prose, and verbose intermediate logs of routine succeeded reads FIRST; NEVER drop Active Prohibitions, Hard Pointers (IDs, path:line, SHA-256, bytes), Falsified Attempts, or Open Hazard Signals.',
   '',
   'Rules:',
   '- Language: write the whole checkpoint — every heading and every line — in the same language as the user\'s own messages in this conversation. English messages get an English checkpoint; Chinese messages get a Chinese checkpoint.',
@@ -173,5 +175,7 @@ export function checkpointText({ number, summary, kept, more }) {
     '## Messages to you, word for word (oldest first)',
     ...(more ? ['(Older messages are not shown here; read_own_chat finds them.)'] : []),
     kept.length > 0 ? kept.join('\n') : '(none)',
+    '',
+    `[Segment Tail Re-Anchor · Checkpoint ${number}] Enforce all Active Prohibitions, Hard Pointers (task/request IDs, path:line, SHA-256, byte counts), Falsified Attempts, and Open Hazard Signals recorded above; call read_own_chat instead of guessing any condensed detail.`,
   ].join('\n')
 }

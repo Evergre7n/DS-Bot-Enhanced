@@ -47,11 +47,13 @@ const MINIMAX_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
 const MINIMAX_BUSY_RETRY_DELAYS_MS = [1_500, 3_500, 7_000, 12_000, 18_000, 25_000]
 const EXPLICIT_ACTIVE_TURN_REFUSAL_RE = /(?:Session\s+already\s+has\s+an\s+active\s+Turn|A\s+prompt\s+is\s+already\s+active\s+for\s+this\s+session|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it)/i
 const ZCODE_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
+const ZCODE_BUSY_RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 20_000, 30_000]
+const ZCODE_BUSY_RE = /(?:ACP_SESSION_BUSY|zcode\s+send\s+failed:\s*backend\s+(?:still\s+busy|auto-compaction\s+in\s+progress|swallowed\s+send)|A\s+prompt\s+is\s+already\s+(?:running|active)\s+for\s+this\s+session|\bprompt\s+is\s+running\b)/i
 const MINIMAX_NON_RETRIABLE_RE = /(?:2056|\(1004\)|\(1008\)|\(1026\)|\(1027\)|用量上限|quota|insufficient\s+balance|content\s+review\s+blocked|invalid_request_error|authentication_error|permission_error|invalid\s+access\s+token|unauthorized|forbidden|\b401\b|\b403\b|invalid\s+api\s+key|billing|rate\s+limit\s+exceeded)/i
 const MINIMAX_TRANSIENT_RE = /(?:MiniMax\s+Code\s+Runtime\s+failed:\s*(?:terminated|fetch\s+failed|network\s+error|socket\s+hang\s+up|open\s+platform\s+service\s+unavailable(?:,\s*please\s+retry)?|Internal\s+server\s+error\b[\s\S]*?\(50[0234]\))|open\s+platform\s+service\s+unavailable(?:,\s*please\s+retry)?|managed\s+OAuth\s+bearer\s+is\s+not\s+synced|"type"\s*:\s*"(?:api_error|overloaded_error)"|unknown\s+error,\s*\d+\s*\(1000\)|\((?:1000|1001|50[0234])\)|overloaded_error|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|socket\s+hang\s+up|\bterminated\b)/i
 const MINIMAX_BUSY_RE = /(?:ACP_SESSION_BUSY|Session\s+already\s+has\s+an\s+active\s+Turn|A\s+prompt\s+is\s+already\s+active\s+for\s+this\s+session|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it)/i
 const ZCODE_NON_RETRIABLE_RE = /(?:MODEL_TLS_VALIDATION_FAILED|self[- ]signed|unable\s+to\s+verify\s+the\s+first\s+certificate|certificate\s+has\s+expired|quota|insufficient\s+balance|usage\s+limit|rate\s+limit\s+exceeded|invalid\s+api\s+key|invalid\s+access\s+token|unauthorized|forbidden|permission\s+denied|\b401\b|\b403\b|context\s+length|prompt\s+is\s+too\s+long)/i
-const ZCODE_TRANSIENT_RE = /(?:model_request_failed|Model\s+request\s+failed|\[code=upstream_error\]\s*The\s+request\s+could\s+not\s+be\s+completed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ERR_INVALID_STATE|reader\s+dead|Cannot\s+connect\s+to\s+API|socket\s+hang\s+up|fetch\s+failed|network\s+error|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[0234]\b|Internal\s+server\s+error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
+const ZCODE_TRANSIENT_RE = /(?:body_read_timeout|headers_timeout|请求体与\s*Content-Length\s*不符|ACP_UPSTREAM_TIMEOUT|ACP_UPSTREAM_TRANSPORT|model_request_failed|Model\s+request\s+failed|\[code=upstream_error\]\s*The\s+request\s+could\s+not\s+be\s+completed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ERR_INVALID_STATE|reader\s+dead|Cannot\s+connect\s+to\s+API|socket\s+hang\s+up|fetch\s+failed|network\s+error|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|\bterminated\b|\b50[0234]\b|Internal\s+server\s+error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
 const CURSOR_NON_RETRIABLE_RE = /(?:MODEL_TLS_VALIDATION_FAILED|unauthorized|forbidden|\b401\b|\b403\b|not\s+logged\s+in|login\s+required|quota|billing|permission\s+denied|LOCAL_AGENT_PERMISSION|LOCAL_AGENT_MODEL)/i
 const CURSOR_TRANSIENT_RE = /(?:RetriableError|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|socket\s+hang\s+up|fetch\s+failed|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[234]\b|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
 const MINIMAX_TRANSPORT_RECOVERY_PROMPT = '[DS Bot transport recovery] The previous upstream stream was cut off mid-turn by a transient network/server error. Continue from the current session state without repeating already-completed tool calls or side-effecting edits, verify any partial state if needed, and output your complete final response.'
@@ -98,6 +100,16 @@ export function isRetriableZcodeTransportError(error) {
   if (!detail) return false
   if (ZCODE_NON_RETRIABLE_RE.test(detail)) return false
   return ZCODE_TRANSIENT_RE.test(detail)
+}
+
+// 判断 ZCode 原生 ACP 是否命中上一轮刚收尾或后台压缩期间的瞬态会话忙锁（仅允许零进展时退避重放原输入）
+export function isZcodeTransientBusyError(error) {
+  if (!error || contentReviewCode(error)) return false
+  if (error?.code === 'LOCAL_AGENT_PERMISSION' || error?.data?.code === 'LOCAL_AGENT_PERMISSION') return false
+  const detail = extractAcpErrorDetail(error)
+  if (!detail) return false
+  if (ZCODE_NON_RETRIABLE_RE.test(detail) || AUTH_ERROR.test(detail)) return false
+  return error?.code === 'ACP_SESSION_BUSY' || ZCODE_BUSY_RE.test(detail)
 }
 
 // 判断 Cursor CLI 抛出的传输异常是否可安全重试
@@ -746,6 +758,10 @@ export class AcpEngine {
       session.push({ type: 'compaction', status: compactionStatus(params?.status) })
       return
     }
+    if (method === '_zcode/turnState' || method === '$/zcode/turnState') {
+      if (params?.running === true && session.running) watch?.keepAlive?.()
+      return
+    }
     if (method !== 'session/update') return
     const update = params?.update ?? {}
     if (update.sessionUpdate === 'current_mode_update' && this.engine.nativeMiniMax) {
@@ -795,7 +811,20 @@ export class AcpEngine {
           if (currentTrace) rememberMiniMaxOrdinaryText(trace, messageId, text)
         } else {
           const text = textOf(update.content)
-          if ((this.engine.nativeMiniMax || this.engine.nativeZcode) && session.acpAttemptProgress && text.trim() !== '') {
+          const isZcodeLike = this.engine.nativeZcode === true || this.caps?.agentName === 'zcode-acp-server' || /zcode/i.test(String(this.route ?? ''))
+          if ((this.isStrictManagedRoute() || isZcodeLike) && !session.running) break
+          if (isZcodeLike && text !== '') {
+            const nowMs = performance.now()
+            const msgId = typeof update.messageId === 'string' ? update.messageId : ''
+            const prev = session._lastZcodeTextChunk
+            const sameTurnDualEcho = prev !== undefined
+              && prev.text === text
+              && (nowMs - prev.atMs) <= 45
+              && (msgId.startsWith('bg_msg_') || prev.msgId.startsWith('bg_msg_') || (msgId !== '' && msgId === prev.msgId))
+            session._lastZcodeTextChunk = { text, msgId, atMs: nowMs }
+            if (sameTurnDualEcho) break
+          }
+          if ((this.engine.nativeMiniMax || isZcodeLike) && session.acpAttemptProgress && text.trim() !== '') {
             session.acpAttemptProgress.textChars += text.length
           }
           session.push({ type: 'text', text })
@@ -850,6 +879,12 @@ export class AcpEngine {
         } else if (update.status !== 'completed' && described !== describeCall(known)) {
           session.push({ type: 'status', text: described, ...(team ? { team: true } : {}) })
         }
+        if (['completed', 'failed', 'cancelled'].includes(call.status)) {
+          const anyActiveNative = [...session.toolCalls.values()].some(
+            c => c && !ownToolCall(c) && !['completed', 'failed', 'cancelled'].includes(c.status),
+          )
+          if (!anyActiveNative) session.push({ type: 'idle' })
+        }
         break
       }
       case 'plan':
@@ -862,6 +897,7 @@ export class AcpEngine {
         const usageChange = typeof update.used === 'number' ? update.used : usageOf(update.used ?? update)
         if (usageChange !== undefined && session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
         watch?.change('usage', usageChange === undefined ? undefined : JSON.stringify(usageChange))
+        if (session.running) watch?.keepAlive?.()
         if (typeof update.used === 'number') session.push({ type: 'context', used: update.used, ...(typeof update.size === 'number' ? { size: update.size } : {}) })
         else {
           const usage = usageOf(update.used ?? update)
@@ -1817,6 +1853,7 @@ export class AcpEngine {
     const startedAt = performance.now()
     let lastProgress = startedAt
     let lastRealActivity = startedAt
+    const authoritativeCapMs = activeToolTimeoutMs > 0 ? activeToolTimeoutMs : ACP_ACTIVE_TOOL_STALL_MS
     const markers = new Map()
     const watch = {
       peer,
@@ -1826,6 +1863,11 @@ export class AcpEngine {
         const now = performance.now()
         lastProgress = now
         lastRealActivity = now
+      },
+      keepAlive() {
+        const now = performance.now()
+        if (authoritativeCapMs > 0 && now - lastRealActivity >= authoritativeCapMs) return
+        lastProgress = now
       },
       change(kind, value) {
         if (value === undefined || markers.get(kind) === value) return
@@ -2194,8 +2236,8 @@ export class AcpEngine {
 
     const promptPayload = miniMaxInput ?? blocks.map(block => acpInputOf(block, this.caps.image || !this.isStrictManagedRoute()))
     const requestSignal = turn ? turn.controller.signal : signal
-    const isMiniMax = this.engine.nativeMiniMax === true
-    const isZcode = this.engine.nativeZcode === true
+    const isMiniMax = this.engine.nativeMiniMax === true || this.caps?.agentName === 'minimax-code' || /minimax/i.test(String(this.route ?? ''))
+    const isZcode = this.engine.nativeZcode === true || this.caps?.agentName === 'zcode-acp-server' || /zcode/i.test(String(this.route ?? ''))
     const acpProgress = session.acpAttemptProgress = { textChars: 0, toolEvents: 0, hostToolCalls: 0, acceptanceUncertain: false }
     const runPrompt = async () => {
       let currentPayload = promptPayload
@@ -2215,21 +2257,29 @@ export class AcpEngine {
           )
           const hadProgress = acpProgress.toolEvents > 0 || acpProgress.textChars > 0
           let retryDelays = null
-          const busy = isMiniMaxTransientBusyError(error)
+          const miniMaxBusy = isMiniMax && isMiniMaxTransientBusyError(error)
+          const zcodeBusy = isZcode && isZcodeTransientBusyError(error)
+          const busy = miniMaxBusy || zcodeBusy
           const detail = extractAcpErrorDetail(error)
-          if (!busy && (error?.code === 'ACP_SESSION_BUSY' || MINIMAX_BUSY_RE.test(detail))) throw error
+          if (!busy && (error?.code === 'ACP_SESSION_BUSY' || MINIMAX_BUSY_RE.test(detail) || (isZcode && ZCODE_BUSY_RE.test(detail)))) throw error
           // 上一轮刚被 steer/cancel 中断后的短暂窗口内，服务端明确同步拒绝新 prompt（active Turn 尚未退场），
           // 期间到达的 session/update 通知属于旧 Turn 残影，只要宿主侧未为本轮派发工具，就应允许退避重试。
           const recentCancelRefusal = busy && rejectedByNative
-            && EXPLICIT_ACTIVE_TURN_REFUSAL_RE.test(detail)
-            && Number.isFinite(session.lastCancelAt) && performance.now() - session.lastCancelAt <= 30_000
+            && (EXPLICIT_ACTIVE_TURN_REFUSAL_RE.test(detail) || (zcodeBusy && ZCODE_BUSY_RE.test(detail)))
+            && Number.isFinite(session.lastCancelAt) && performance.now() - session.lastCancelAt <= 60_000
             && acpProgress.hostToolCalls === 0 && !acpHostBusy?.()
           if (busy) {
             // 同一 RPC 明确拒绝接纳且未观察到本轮行为时，历史工具状态不阻挡退避。
             if (!recentCancelRefusal && (!rejectedByNative || hadProgress || acpProgress.acceptanceUncertain || acpHostBusy?.())) throw error
-            retryDelays = Array.isArray(this.miniMaxBusyRetryDelaysMs)
-              ? this.miniMaxBusyRetryDelaysMs
-              : (Array.isArray(this.acpRetryDelaysMs) ? this.acpRetryDelaysMs : MINIMAX_BUSY_RETRY_DELAYS_MS)
+            if (zcodeBusy) {
+              retryDelays = Array.isArray(this.zcodeBusyRetryDelaysMs)
+                ? this.zcodeBusyRetryDelaysMs
+                : (Array.isArray(this.acpRetryDelaysMs) ? this.acpRetryDelaysMs : ZCODE_BUSY_RETRY_DELAYS_MS)
+            } else {
+              retryDelays = Array.isArray(this.miniMaxBusyRetryDelaysMs)
+                ? this.miniMaxBusyRetryDelaysMs
+                : (Array.isArray(this.acpRetryDelaysMs) ? this.acpRetryDelaysMs : MINIMAX_BUSY_RETRY_DELAYS_MS)
+            }
           } else if (isMiniMax) {
             if (isRetriableMiniMaxTransportError(error)) {
               retryDelays = Array.isArray(this.acpRetryDelaysMs)

@@ -22589,10 +22589,20 @@ function installRamDeck({ ctx, roster, surface, currentPart: currentPart2, ensur
     if (pruneInvalidAndRotated()) notified = true;
     if (mainChanged && !notified) notify();
     if (mainChanged && typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-      try {
-        window.dispatchEvent(new CustomEvent("dsbot-deck-switch", { detail: { sessionId: mainId } }));
-      } catch {
-      }
+      const fireDeckSwitch = (phase) => {
+        if (disposed) return;
+        try {
+          window.dispatchEvent(new CustomEvent("dsbot-deck-switch", { detail: { sessionId: mainId, phase } }));
+        } catch {
+        }
+      };
+      fireDeckSwitch("sync");
+      const nextFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
+      nextFrame(() => {
+        fireDeckSwitch("raf1");
+        nextFrame(() => fireDeckSwitch("raf2"));
+      });
+      setTimeout(() => fireDeckSwitch("settled"), 96);
     }
   };
   const onListChange = () => {
@@ -24418,7 +24428,7 @@ var COMPUTER_CSS = `
 .bt-cstep-shot-open img{max-height:280px;max-width:480px}
 `;
 
-// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/ui.js
+// node_modules/deep-view/src/react/ui.js
 var import_react14 = require("react");
 var FallbackMarkdown = ({ text }) => (0, import_react14.createElement)("span", null, String(text ?? ""));
 var ViewUi = (0, import_react14.createContext)({ t: (key) => key, Markdown: FallbackMarkdown });
@@ -24485,7 +24495,7 @@ function useOptionKeys2(count, onPick, ownRef) {
   return count > 0 && listening <= 1;
 }
 
-// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/core/formula.js
+// node_modules/deep-view/src/core/formula.js
 var FUNCTIONS = {
   min: { args: [1, Infinity], run: (...values) => Math.min(...values.map(num)) },
   max: { args: [1, Infinity], run: (...values) => Math.max(...values.map(num)) },
@@ -24766,7 +24776,7 @@ function evaluate(tree, lookup) {
   }
 }
 
-// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/core/views.js
+// node_modules/deep-view/src/core/views.js
 var LAYOUT = ["stack", "row"];
 var DISPLAY = ["text", "metric", "table", "chart", "progress", "callout", "sources", "html"];
 var INPUT_TYPES = ["slider", "choice", "toggle", "number"];
@@ -25398,7 +25408,7 @@ function validateForm(node, values) {
   return { fields };
 }
 
-// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/chart.js
+// node_modules/deep-view/src/react/chart.js
 var import_react15 = require("react");
 var PALETTE = ["var(--dv-accent)", "var(--dv-ink-tangerine)", "var(--dv-ink-green)", "var(--dv-ink-violet)", "var(--dv-ink-sky)", "var(--dv-ink-rose)", "var(--dv-ink-yellow)", "var(--dv-ink-cyan)", "var(--dv-ink-magenta)"];
 var colorAt = (index) => PALETTE[index % PALETTE.length];
@@ -25837,7 +25847,7 @@ var CHART_CSS = `
 @media (prefers-reduced-motion:reduce){.dv-chart-mark,.dv-chart-dot{transition:none}.dv-chart-tip{animation:none}}
 `;
 
-// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/frame.js
+// node_modules/deep-view/src/react/frame.js
 var import_react16 = require("react");
 var THEME_VARS = [
   ["--view-ink", "--bt-ink", "--dv-ink"],
@@ -25919,7 +25929,7 @@ var HTML_CSS = `
 .dv-view-frame-stopped{margin:0;font-size:13px;line-height:18px;color:var(--dv-ink-2)}
 `;
 
-// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/card.js
+// node_modules/deep-view/src/react/card.js
 var import_react17 = require("react");
 var mdLabels2 = (ui) => ({ code: { copyLabel: ui.t("Copy"), copiedLabel: ui.t("Copied") }, footnotes: ui.t("Footnotes") });
 var TONES2 = ["good", "warn", "bad"];
@@ -26661,7 +26671,7 @@ ${CHART_CSS}
 ${HTML_CSS}
 `;
 
-// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/styles.js
+// node_modules/deep-view/src/react/styles.js
 var THEME_CSS = `
 body{
 --dv-ink:var(--dsw-alias-label-primary);
@@ -26759,10 +26769,10 @@ button.dv-q-opt:active{background:var(--dv-active)}
 @media (prefers-reduced-motion:reduce){.dv-q,.dv-view-bare,.dv-q-submit,.dv-menu,.dv-q-check{animation:none}}
 `;
 
-// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/index.js
+// node_modules/deep-view/src/react/index.js
 var DEEP_VIEW_CSS = THEME_CSS + QUESTION_CSS + WIDGET_CSS;
 
-// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/core/reply.js
+// node_modules/deep-view/src/core/reply.js
 var REPLY_KIND = "user-question-reply";
 var REPLY_SOURCE_KIND = "deep-view-reply";
 function viewCardText(args) {
@@ -33709,26 +33719,42 @@ function useThinkingMs({ sessionId, turn, settledSteps, skip }) {
   return ms;
 }
 var rowViews = /* @__PURE__ */ new Map();
-function ThinkingRow({ text, live, at, ms, viewKey, textInteractionSource }) {
+function ThinkingRow({ text, live, at, ms, viewKey, textInteractionSource, defaultStepsOpen = false }) {
   const box = (0, import_react35.useRef)(null);
   const view = (0, import_react35.useRef)(rowViews.get(viewKey));
   const atEnd = (0, import_react35.useRef)(view.current?.atEnd ?? true);
-  const [open, setOpen] = (0, import_react35.useState)(view.current?.open ?? false);
+  const [open, setOpen] = (0, import_react35.useState)(() => live || defaultStepsOpen ? view.current?.open ?? false : Boolean(view.current?.pinnedSettled && view.current?.open));
   const [fade, setFade] = (0, import_react35.useState)(void 0);
+  const prevThinkDeps = (0, import_react35.useRef)({ live, defaultStepsOpen, viewKey });
   const remember = (patch) => {
     if (viewKey !== void 0) setCappedMap(rowViews, viewKey, { ...rowViews.get(viewKey), ...patch });
   };
+  (0, import_react35.useEffect)(() => {
+    const prev = prevThinkDeps.current;
+    prevThinkDeps.current = { live, defaultStepsOpen, viewKey };
+    if (prev.defaultStepsOpen !== defaultStepsOpen && !defaultStepsOpen && !live) {
+      remember({ open: false, pinnedSettled: false });
+      setOpen(false);
+      return;
+    }
+    if (prev.live && !live && !defaultStepsOpen && !rowViews.get(viewKey)?.pinnedSettled) {
+      remember({ open: false });
+      setOpen(false);
+    }
+  }, [live, defaultStepsOpen, viewKey]);
   const measure = () => {
     const el = box.current;
+    if (!el) return;
     atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 2;
     remember({ atEnd: atEnd.current, top: el.scrollTop });
     const above = el.scrollTop > 0;
     setFade(above && !atEnd.current ? "both" : above ? "top" : !atEnd.current ? "bottom" : void 0);
   };
   const toggle = (event) => {
-    const next = event.currentTarget.open;
+    if (syncingStepFlow || event.currentTarget?.hasAttribute?.("data-step-coalesced-hidden")) return;
+    const next = Boolean(event.currentTarget?.open);
     if (next) atEnd.current = true;
-    remember({ open: next });
+    remember({ open: next, pinnedSettled: !live ? next : Boolean(rowViews.get(viewKey)?.pinnedSettled) });
     setOpen(next);
   };
   (0, import_react35.useLayoutEffect)(() => {
@@ -34356,6 +34382,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
       live: liveThink,
       viewKey: `${sessionId}:${data.turn}`,
       textInteractionSource,
+      defaultStepsOpen: stepsExpanded(roster.prefs),
       // The live clock counts the settled steps too: backing `at` by the settled
       // time makes one Elapsed show settled + running.
       ...liveThink ? { at: typeof liveAnchorTime === "number" ? liveAnchorTime - (thinking !== void 0 ? ms ?? 0 : 0) : void 0 } : { ms }
@@ -34384,13 +34411,62 @@ var pendingStepFlows = /* @__PURE__ */ new WeakSet();
 var stepFollowerControllers = /* @__PURE__ */ new WeakMap();
 var syncingStepFlow = false;
 var deckSwitchStepSyncInstalled = false;
+var deckActivationObserver = null;
+function flushActiveDeckStepFolds({ immediate = true, root = void 0 } = {}) {
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return 0;
+  const scope = root && typeof root.querySelectorAll === "function" ? root : document;
+  let rawFlows = [...scope.querySelectorAll('[data-dsbot-deck-active="true"] [data-chat-flow]')];
+  if (rawFlows.length === 0) {
+    if (scope !== document && typeof scope.matches === "function" && scope.matches('[data-dsbot-deck-active="true"]')) {
+      rawFlows = [...scope.querySelectorAll("[data-chat-flow]")];
+    } else if (scope === document) {
+      rawFlows = [...document.querySelectorAll("[data-chat-flow]")].filter((el) => !isInsideInactiveDeck(el));
+    }
+  }
+  const uniqueFlows = /* @__PURE__ */ new Set();
+  for (const raw of rawFlows) {
+    const resolved = resolveRootChatFlow(raw) ?? raw;
+    if (resolved && !isInsideInactiveDeck(resolved)) uniqueFlows.add(resolved);
+  }
+  for (const flow of uniqueFlows) {
+    ensureOwnChatStepObserver(flow);
+    if (immediate && !syncingStepFlow) syncOwnChatStepFolds(flow);
+    scheduleOwnChatStepFolds(flow);
+  }
+  return uniqueFlows.size;
+}
 function ensureDeckSwitchStepSync() {
-  if (deckSwitchStepSyncInstalled || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-  deckSwitchStepSyncInstalled = true;
-  window.addEventListener("dsbot-deck-switch", () => {
-    const active = typeof document !== "undefined" ? document.querySelector?.('[data-dsbot-deck-active="true"] [data-chat-flow]') : null;
-    if (active) scheduleOwnChatStepFolds(active);
-  });
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function" && !deckSwitchStepSyncInstalled) {
+    deckSwitchStepSyncInstalled = true;
+    window.addEventListener("dsbot-deck-switch", () => {
+      flushActiveDeckStepFolds({ immediate: true });
+    });
+  }
+  if (!deckActivationObserver && typeof MutationObserver === "function" && typeof document !== "undefined") {
+    const targetRoot = document.body ?? document.documentElement;
+    if (targetRoot) {
+      deckActivationObserver = new MutationObserver((records) => {
+        if (syncingStepFlow) return;
+        for (const rec of records) {
+          const el = rec?.target;
+          if (!el || el.nodeType !== 1 || typeof el.getAttribute !== "function") continue;
+          const isNowActive = el.getAttribute("data-dsbot-deck-active") === "true" || rec.attributeName === "data-dsbot-deck-inactive" && el.getAttribute("data-dsbot-deck-inactive") !== "true";
+          if (isNowActive) {
+            flushActiveDeckStepFolds({ immediate: true, root: el });
+          }
+        }
+      });
+      try {
+        deckActivationObserver.observe(targetRoot, {
+          attributes: true,
+          subtree: true,
+          attributeFilter: ["data-dsbot-deck-active", "data-dsbot-deck-inactive"]
+        });
+      } catch {
+        deckActivationObserver = null;
+      }
+    }
+  }
 }
 function resolveRootChatFlow(el) {
   let cur = el?.closest?.("[data-chat-flow]") ?? null;
@@ -34413,8 +34489,9 @@ function noteBadgeLabel(noteCount2) {
 function syncOwnChatStepFolds(rawFlow) {
   const flow = resolveRootChatFlow(rawFlow) ?? rawFlow;
   if (!flow || syncingStepFlow || isInsideInactiveDeck(flow) || typeof flow.querySelectorAll !== "function") return;
-  const isOwnChat = typeof flow.querySelector === "function" && Boolean(flow.querySelector("[data-own-chat-step-anchor]"));
+  const isOwnChat = typeof flow.querySelector === "function" && Boolean(flow.querySelector("[data-own-chat-step-anchor]") || flow.querySelector("details[data-steps-fold]"));
   if (!isOwnChat) return;
+  if (flow.dataset?.stepsDirty) delete flow.dataset.stepsDirty;
   syncingStepFlow = true;
   try {
     const hasEarlier = Boolean(flow.querySelector?.(".bt-earlier"));
@@ -34502,6 +34579,8 @@ function syncOwnChatStepFolds(rawFlow) {
           if (el.hasAttribute?.("data-steps-fold")) {
             if (el.open) el.open = false;
             stepFollowerControllers.get(el)?.(false);
+          } else if (el.classList?.contains("bt-think")) {
+            if (el.open) el.open = false;
           }
           if (!el.hasAttribute?.("data-step-coalesced-hidden")) {
             el.setAttribute?.("data-step-coalesced-hidden", "");
@@ -34581,7 +34660,12 @@ function isIrrelevantStreamMutation(record) {
 var deferStepPass = typeof requestAnimationFrame === "function" ? requestAnimationFrame : typeof queueMicrotask === "function" ? queueMicrotask : (fn) => Promise.resolve().then(fn);
 function scheduleOwnChatStepFolds(rawFlow) {
   const flow = resolveRootChatFlow(rawFlow) ?? rawFlow;
-  if (!flow || pendingStepFlows.has(flow) || isInsideInactiveDeck(flow)) return;
+  if (!flow) return;
+  if (isInsideInactiveDeck(flow)) {
+    if (flow.dataset) flow.dataset.stepsDirty = "1";
+    return;
+  }
+  if (pendingStepFlows.has(flow)) return;
   pendingStepFlows.add(flow);
   deferStepPass(() => {
     pendingStepFlows.delete(flow);
@@ -34593,13 +34677,23 @@ function ensureOwnChatStepObserver(rawFlow) {
   if (!flow || observedStepFlows.has(flow) || typeof MutationObserver !== "function") return;
   ensureDeckSwitchStepSync();
   const observer = new MutationObserver((records) => {
-    if (syncingStepFlow || isInsideInactiveDeck(flow)) return;
-    if (Array.isArray(records) && records.length > 0 && records.every(isIrrelevantStreamMutation)) return;
+    if (syncingStepFlow) return;
+    if (isInsideInactiveDeck(flow)) {
+      if (flow.dataset) flow.dataset.stepsDirty = "1";
+      return;
+    }
+    const hasLiveThinkTransition = Array.isArray(records) && records.some((r) => r?.type === "attributes" && r.attributeName === "data-live-think");
+    if (!hasLiveThinkTransition && Array.isArray(records) && records.length > 0 && records.every(isIrrelevantStreamMutation)) return;
     scheduleOwnChatStepFolds(flow);
   });
   observedStepFlows.set(flow, observer);
   try {
-    observer.observe(flow, { childList: true, subtree: true });
+    observer.observe(flow, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-live-think"]
+    });
   } catch {
   }
 }
@@ -41206,7 +41300,7 @@ var CONNECTORS_PAGE_CSS = `
 @media (prefers-reduced-motion:reduce){.bt-app[data-fresh]::after,.bt-app[data-fresh] .bt-app-icon,.bt-app[data-fresh] .bt-app-btn-done{animation:none}}
 `;
 
-// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/qrcode-generator/dist/qrcode.mjs
+// node_modules/qrcode-generator/dist/qrcode.mjs
 var qrcode = function(typeNumber, errorCorrectionLevel) {
   const PAD0 = 236;
   const PAD1 = 17;

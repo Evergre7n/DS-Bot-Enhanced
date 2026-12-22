@@ -52,6 +52,343 @@ export function errorCode(error) {
   return isInternal(error) ? 'bot/internal' : 'bot/refused'
 }
 
+const PATROL_REMINDER_HEADER_RE = /^\[SCHEDULE REMINDER\]\r?\nreminder_prompt_json:[ \t]*([^\r\n]+)\r?\n\r?\n/u
+const PATROL_CRITICAL_RE = /(?:\bcritical\b|\bP0\b|\[P0\]|\[高优\]|model-all-legs-down|site-down|public-down|probe:(?:alive|healthz|down)(?!-recovered)|security)/iu
+const PATROL_MERGED_MAX_CHARS = 16_000
+const PATROL_KEEP_RECENT_NON_CRITICAL = 10
+const PATROL_SOURCE_ENTRY_CAP = 36
+const PATROL_ENTRY_TEXT_CAP = 2_400
+
+export function isCoalesceablePatrolMessage(message) {
+  const s = message?.source
+  return Boolean(
+    s &&
+    s.kind === 'schedule' &&
+    s.via === 'platform-alert-outbox' &&
+    s.noCoalesce !== true &&
+    Array.isArray(message?.content) &&
+    message.content.some(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== ''),
+  )
+}
+
+export function stripPatrolReminderEnvelope(rawText) {
+  const text = String(rawText ?? '').trim()
+  const m = PATROL_REMINDER_HEADER_RE.exec(text)
+  return m ? text.slice(m[0].length).trim() : text
+}
+
+export function isCriticalPatrolText(text) {
+  return PATROL_CRITICAL_RE.test(String(text ?? ''))
+}
+
+function firstNonEmptyLine(text, fallback = '0-Token 巡检后台唤醒') {
+  return String(text ?? '').split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? fallback
+}
+
+function extractSmartHeadline(text) {
+  const first = firstNonEmptyLine(text)
+  const titleMatch = /(?:^|\r?\n)[ \t]*-[ \t]*标题：([^\r\n]+)/u.exec(String(text ?? ''))
+  if (titleMatch && titleMatch[1]?.trim()) {
+    const sub = titleMatch[1].trim()
+    if (!first.includes(sub)) {
+      return truncateChars(`${first} · ${sub}`, 120)
+    }
+  }
+  return truncateChars(first, 120)
+}
+
+function truncateChars(text, maxChars) {
+  const s = String(text ?? '')
+  return s.length > maxChars ? `${s.slice(0, Math.max(0, maxChars - 1))}…` : s
+}
+
+export function extractPatrolEntriesFromMessage(message) {
+  const src = message?.source ?? {}
+  if (Array.isArray(src.coalescedEntries) && src.coalescedEntries.length > 0) {
+    return src.coalescedEntries
+      .filter(item => item && typeof item.text === 'string' && item.text.trim() !== '')
+      .map(item => ({
+        text: item.text.trim(),
+        headline: typeof item.headline === 'string' && item.headline.trim() !== ''
+          ? item.headline.trim()
+          : extractSmartHeadline(item.text),
+        critical: item.critical === true || isCriticalPatrolText(item.text),
+        count: Number.isInteger(item.count) && item.count >= 1 ? item.count : 1,
+        firstAt: Number.isFinite(item.firstAt) ? item.firstAt : Date.now(),
+        lastAt: Number.isFinite(item.lastAt) ? item.lastAt : Date.now(),
+        alertIds: Array.isArray(item.alertIds) ? item.alertIds.filter(x => typeof x === 'string' && x) : [],
+      }))
+  }
+  const joinedText = (message?.content ?? [])
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+  const clean = stripPatrolReminderEnvelope(joinedText)
+  if (!clean) return []
+  const now = Date.now()
+  return [{
+    text: clean,
+    headline: extractSmartHeadline(clean),
+    critical: isCriticalPatrolText(clean),
+    count: Number.isInteger(src.coalescedCount) && src.coalescedCount >= 1 ? src.coalescedCount : 1,
+    firstAt: now,
+    lastAt: now,
+    alertIds: typeof src.alertId === 'string' && src.alertId ? [src.alertId] : [],
+  }]
+}
+
+export function mergePatrolEntries(entries) {
+  const byKey = new Map()
+  const orderedKeys = []
+  let totalRawCount = 0
+  for (const raw of entries) {
+    const clean = String(raw?.text ?? '').trim()
+    if (!clean) continue
+    const inc = Number.isInteger(raw?.count) && raw.count >= 1 ? raw.count : 1
+    totalRawCount += inc
+    const key = clean
+    const firstAt = Number.isFinite(raw?.firstAt) ? raw.firstAt : Date.now()
+    const lastAt = Number.isFinite(raw?.lastAt) ? raw.lastAt : firstAt
+    const incomingIds = Array.isArray(raw?.alertIds) ? raw.alertIds : (raw?.alertId ? [String(raw.alertId)] : [])
+    const existing = byKey.get(key)
+    if (existing) {
+      existing.count += inc
+      existing.firstAt = Math.min(existing.firstAt, firstAt)
+      existing.lastAt = Math.max(existing.lastAt, lastAt)
+      existing.critical = existing.critical || raw?.critical === true || isCriticalPatrolText(clean)
+      const prevIdx = orderedKeys.indexOf(key)
+      if (prevIdx >= 0) orderedKeys.splice(prevIdx, 1)
+      orderedKeys.push(key)
+      for (const aid of incomingIds) {
+        if (typeof aid === 'string' && aid && !existing.alertIds.includes(aid) && existing.alertIds.length < 24) {
+          existing.alertIds.push(aid)
+        }
+      }
+    } else {
+      orderedKeys.push(key)
+      byKey.set(key, {
+        text: truncateChars(clean, PATROL_ENTRY_TEXT_CAP),
+        headline: extractSmartHeadline(clean),
+        critical: raw?.critical === true || isCriticalPatrolText(clean),
+        count: inc,
+        firstAt,
+        lastAt,
+        alertIds: incomingIds.filter(aid => typeof aid === 'string' && aid).slice(0, 24),
+      })
+    }
+  }
+  const unique = orderedKeys.map(k => byKey.get(k))
+  return { unique, totalRawCount }
+}
+
+export function renderPatrolReminderPayload(entries) {
+  const { unique, totalRawCount } = mergePatrolEntries(entries)
+  if (unique.length === 0) {
+    throw new Error('Empty internal patrol alert entries')
+  }
+  if (unique.length === 1 && totalRawCount === 1) {
+    const only = unique[0]
+    const summaryTitle = truncateChars(only.headline, 120)
+    const framedText = `[SCHEDULE REMINDER]\nreminder_prompt_json: ${JSON.stringify(summaryTitle)}\n\n${only.text}`
+    return {
+      summaryTitle,
+      framedText,
+      totalRawCount: 1,
+      uniqueCount: 1,
+      criticalCount: only.critical ? 1 : 0,
+      storedEntries: unique,
+    }
+  }
+
+  const criticalItems = unique.filter(item => item.critical)
+  const normalItems = unique.filter(item => !item.critical)
+  const repeatedNormals = normalItems.filter(item => item.count > 1)
+  const singleNormals = normalItems.filter(item => item.count <= 1)
+  const prioritizedNormals = [...singleNormals, ...repeatedNormals]
+  const keptNormals = prioritizedNormals.length > PATROL_KEEP_RECENT_NON_CRITICAL
+    ? prioritizedNormals.slice(-PATROL_KEEP_RECENT_NON_CRITICAL)
+    : prioritizedNormals
+  const foldedNormals = prioritizedNormals.length > PATROL_KEEP_RECENT_NON_CRITICAL
+    ? prioritizedNormals.slice(0, -PATROL_KEEP_RECENT_NON_CRITICAL)
+    : []
+
+  const critTotal = criticalItems.reduce((acc, it) => acc + it.count, 0)
+  const latestHeadline = (criticalItems.at(-1) ?? unique.at(-1))?.headline ?? '后台巡检接警'
+  const headPrefix = `【实时接警自动合并 · 共 ${totalRawCount} 条（${unique.length} 类${critTotal > 0 ? `，高优 ${critTotal} 条` : ''}）】`
+  const remainChars = Math.max(12, 120 - headPrefix.length - 1)
+  const summaryTitle = truncateChars(`${headPrefix} ${latestHeadline}`, 120)
+
+  const lines = [
+    `${headPrefix}`,
+    `- 排队收敛说明：本席位繁忙期间到达的 ${totalRawCount} 条后台告警已原位合并为单次待办（保留首条排队位点，不重复开轮）。`,
+  ]
+  if (foldedNormals.length > 0) {
+    const foldedCount = foldedNormals.reduce((acc, it) => acc + it.count, 0)
+    const digestPreview = foldedNormals
+      .slice(-6)
+      .map(it => `${truncateChars(it.headline, 48)}${it.count > 1 ? `×${it.count}` : ''}`)
+      .join('；')
+    lines.push(`- 早前非高优折叠（${foldedCount} 条 / ${foldedNormals.length} 类）：${digestPreview}${foldedNormals.length > 6 ? ' 等' : ''}`)
+  }
+
+  const detailItems = [...criticalItems, ...keptNormals]
+  lines.push(`- 待核查告警明细（高优置顶，共展示 ${detailItems.length} 类）：`)
+  for (let i = 0; i < detailItems.length; i += 1) {
+    const it = detailItems[i]
+    const badge = `${it.critical ? '[高优置顶] ' : ''}${it.count > 1 ? `[重复 ×${it.count}] ` : ''}`
+    lines.push(`\n--- [合并项 ${i + 1}/${detailItems.length}] ${badge}${it.headline} ---`)
+    lines.push(it.text)
+  }
+
+  let cleanBody = lines.join('\n')
+  if (cleanBody.length > PATROL_MERGED_MAX_CHARS - 260) {
+    cleanBody = `${cleanBody.slice(0, PATROL_MERGED_MAX_CHARS - 340)}\n\n…（合并告警正文已达 16KB 保护上限，完整流水请核读对应巡检状态文件或 VPS alerts.jsonl）`
+  }
+  const framedText = `[SCHEDULE REMINDER]\nreminder_prompt_json: ${JSON.stringify(summaryTitle)}\n\n${cleanBody}`
+  const storedNormals = normalItems.slice(-Math.max(PATROL_KEEP_RECENT_NON_CRITICAL, PATROL_SOURCE_ENTRY_CAP - criticalItems.length))
+  const storedEntries = [...criticalItems.slice(-PATROL_SOURCE_ENTRY_CAP), ...storedNormals].slice(-PATROL_SOURCE_ENTRY_CAP)
+  return {
+    summaryTitle,
+    framedText,
+    totalRawCount,
+    uniqueCount: unique.length,
+    criticalCount: critTotal,
+    storedEntries,
+  }
+}
+
+export function coalesceOrEnqueuePatrolWake(agent, incoming) {
+  const pendingNextTurn = Array.isArray(agent?.inbox?.nextTurn) ? [...agent.inbox.nextTurn] : []
+  const existingPatrols = pendingNextTurn.filter(isCoalesceablePatrolMessage)
+  const hasIncoming = incoming !== null && incoming !== undefined
+
+  if (!hasIncoming) {
+    if (existingPatrols.length <= 1) {
+      return { coalesced: false, mutated: false, count: existingPatrols.length }
+    }
+    const primary = existingPatrols[0]
+    const allEntries = existingPatrols.flatMap(extractPatrolEntriesFromMessage)
+    const rendered = renderPatrolReminderPayload(allEntries)
+    const allAlertIds = [...new Set(allEntries.flatMap(e => e.alertIds))].slice(0, 32)
+    const mergedMsg = {
+      ...primary,
+      id: primary.id,
+      content: [{ type: 'text', text: rendered.framedText }],
+      source: {
+        ...primary.source,
+        kind: 'schedule',
+        via: 'platform-alert-outbox',
+        coalescedCount: rendered.totalRawCount,
+        coalescedUniqueCount: rendered.uniqueCount,
+        coalescedEntries: rendered.storedEntries,
+        ...(allAlertIds.length > 0 ? { coalescedAlertIds: allAlertIds } : {}),
+      },
+    }
+    const replaced = agent.inbox.replace(primary.id, mergedMsg)
+    if (!replaced) return { coalesced: false, mutated: false, count: existingPatrols.length }
+    for (let i = 1; i < existingPatrols.length; i += 1) {
+      agent.inbox.remove(existingPatrols[i].id)
+    }
+    return {
+      coalesced: true,
+      mutated: true,
+      messageId: primary.id,
+      totalRawCount: rendered.totalRawCount,
+      removedDuplicates: existingPatrols.length - 1,
+    }
+  }
+
+  const cleanText = String(incoming.text ?? '').trim()
+  if (!cleanText) throw new Error('Empty internal patrol alert text')
+  const now = Date.now()
+  const incomingEntry = {
+    text: cleanText,
+    headline: extractSmartHeadline(cleanText),
+    critical: isCriticalPatrolText(cleanText),
+    count: 1,
+    firstAt: now,
+    lastAt: now,
+    alertIds: incoming.alertId ? [String(incoming.alertId)] : [],
+  }
+
+  if (incoming.noCoalesce === true || existingPatrols.length === 0) {
+    const rendered = renderPatrolReminderPayload([incomingEntry])
+    const freshMsg = createUserMessage({
+      content: [{ type: 'text', text: rendered.framedText }],
+      source: {
+        kind: 'schedule',
+        via: 'platform-alert-outbox',
+        ...(incoming.unifySchedule ? { unifiedBrain: true } : {}),
+        ...(incoming.alertId ? { alertId: String(incoming.alertId) } : {}),
+        ...(incoming.noCoalesce === true ? { noCoalesce: true } : {
+          coalescedCount: 1,
+          coalescedUniqueCount: 1,
+          coalescedEntries: rendered.storedEntries,
+        }),
+      },
+    })
+    agent.followup(freshMsg)
+    return {
+      coalesced: false,
+      mutated: true,
+      messageId: freshMsg.id,
+      totalRawCount: 1,
+      removedDuplicates: 0,
+    }
+  }
+
+  const primary = existingPatrols[0]
+  const allEntries = [...existingPatrols.flatMap(extractPatrolEntriesFromMessage), incomingEntry]
+  const rendered = renderPatrolReminderPayload(allEntries)
+  const allAlertIds = [...new Set(allEntries.flatMap(e => e.alertIds))].slice(0, 32)
+  const mergedMsg = {
+    ...primary,
+    id: primary.id,
+    content: [{ type: 'text', text: rendered.framedText }],
+    source: {
+      ...primary.source,
+      kind: 'schedule',
+      via: 'platform-alert-outbox',
+      ...(incoming.unifySchedule || primary.source?.unifiedBrain ? { unifiedBrain: true } : {}),
+      ...(incoming.alertId ? { alertId: String(incoming.alertId) } : {}),
+      coalescedCount: rendered.totalRawCount,
+      coalescedUniqueCount: rendered.uniqueCount,
+      coalescedEntries: rendered.storedEntries,
+      ...(allAlertIds.length > 0 ? { coalescedAlertIds: allAlertIds } : {}),
+    },
+  }
+  const replaced = agent.inbox.replace(primary.id, mergedMsg)
+  if (!replaced) {
+    // Race guard: primary was just claimed while we were merging; enqueue incoming normally
+    const fallbackRendered = renderPatrolReminderPayload([incomingEntry])
+    const fallbackMsg = createUserMessage({
+      content: [{ type: 'text', text: fallbackRendered.framedText }],
+      source: {
+        kind: 'schedule',
+        via: 'platform-alert-outbox',
+        ...(incoming.unifySchedule ? { unifiedBrain: true } : {}),
+        ...(incoming.alertId ? { alertId: String(incoming.alertId) } : {}),
+        coalescedCount: 1,
+        coalescedUniqueCount: 1,
+        coalescedEntries: fallbackRendered.storedEntries,
+      },
+    })
+    agent.followup(fallbackMsg)
+    return { coalesced: false, mutated: true, messageId: fallbackMsg.id, totalRawCount: 1, removedDuplicates: 0 }
+  }
+  for (let i = 1; i < existingPatrols.length; i += 1) {
+    agent.inbox.remove(existingPatrols[i].id)
+  }
+  return {
+    coalesced: true,
+    mutated: true,
+    messageId: primary.id,
+    totalRawCount: rendered.totalRawCount,
+    removedDuplicates: existingPatrols.length - 1,
+  }
+}
+
+
 // Unlike ask_user, a native form belongs to an open RPC. Keep its callback
 // and the temporary card together in memory. A cold restart cannot answer it.
 export function createMiniMaxQuestionCards(rt) {
@@ -1595,33 +1932,27 @@ export function install(rt) {
   // 严禁任何后台告警/巡检/自动唤醒占用用户的 sendUser 对话发送通道；
   // 统一走 DS Bot 原生后台定时静默通道（source.kind === 'schedule' -> patrolQuiet），
   // 绝不以用户蓝泡出现，普通结单正文自动收进后台巡检抽屉，仅 Bot 显式调 report_to_user 时才上主聊天流。
-  async function sendInternalPatrolWake({ botId, text, alertId }) {
+  async function sendInternalPatrolWake({ botId, text, alertId, noCoalesce = false }) {
     const sessionId = rt.chatOf(botId)
     if (!sessionId || rt.groupOwners?.has(sessionId) || rt.taskOwners?.has(sessionId)) {
       throw new Error(`No own-chat target session for Bot ${botId}`)
     }
     const cleanText = String(text ?? '').trim()
     if (!cleanText) throw new Error('Empty internal patrol alert text')
-    const firstLine = cleanText.split(/\r?\n/u).find(line => line.trim() !== '')?.trim() ?? '0-Token 巡检后台唤醒'
-    const summaryTitle = firstLine.length > 120 ? `${firstLine.slice(0, 117)}…` : firstLine
-    const framedText = `[SCHEDULE REMINDER]\nreminder_prompt_json: ${JSON.stringify(summaryTitle)}\n\n${cleanText}`
     await rt.ensureCapabilities(sessionId)
     const agent = await rt.resolveAgent(sessionId)
     const unifySchedule = rt.canUnifyScheduleBrain?.(rt.botOf(botId)) === true
-    agent.followup(createUserMessage({
-      content: [{ type: 'text', text: framedText }],
-      source: {
-        kind: 'schedule',
-        via: 'platform-alert-outbox',
-        ...(unifySchedule ? { unifiedBrain: true } : {}),
-        ...(alertId ? { alertId } : {}),
-      },
-    }))
+    coalesceOrEnqueuePatrolWake(agent, {
+      text: cleanText,
+      alertId,
+      unifySchedule,
+      noCoalesce: noCoalesce === true,
+    })
     await ctx.sessions.flush(agent.session)
     return sessionId
   }
 
-  async function consumeOutboxSpecFile(outboxPath) {
+  async function consumeOutboxSpecFile(outboxPath, { isAlertDir = false } = {}) {
     if (rt.readOnly() !== undefined || !existsSync(outboxPath)) return
     let spec
     try {
@@ -1679,10 +2010,12 @@ export function install(rt) {
       const text = custom !== undefined ? custom : defaultMsg
       if (!text) continue
       try {
+        const noCoalesce = isAlertDir ? spec?.noCoalesce === true : spec?.coalesce !== true
         const sid = await sendInternalPatrolWake({
           botId: bot.id,
           text,
           alertId: broadcastId,
+          noCoalesce,
         })
         results.push({ botId: bot.id, name: bot.name, sessionId: sid, channel: 'schedule-quiet', ok: true, at: Date.now() })
       } catch (error) {
@@ -1750,18 +2083,33 @@ export function install(rt) {
     outboxBusy = true
     try {
       await consumeRefreshModelsOutboxFile(join(rt.home, 'platform-refresh-models-outbox.json'))
-      await consumeOutboxSpecFile(join(rt.home, 'platform-broadcast-outbox.json'))
+      await consumeOutboxSpecFile(join(rt.home, 'platform-broadcast-outbox.json'), { isAlertDir: false })
       const alertDir = join(rt.home, 'platform-alert-outbox')
       if (existsSync(alertDir)) {
         const files = readdirSync(alertDir).filter(f => f.endsWith('.json') && !f.endsWith('.tmp.json')).sort()
         for (const fname of files) {
-          await consumeOutboxSpecFile(join(alertDir, fname))
+          await consumeOutboxSpecFile(join(alertDir, fname), { isAlertDir: true })
         }
       }
     } finally {
       outboxBusy = false
     }
   }
+
+  ctx.on('agent/created', async function foldPendingPatrolAlertsOnOpen({ agent } = {}) {
+    try {
+      if (rt.readOnly() !== undefined || !agent?.inbox || !agent?.session) return
+      await rt.load()
+      const bot = rt.botOf(agent.session.id)
+      if (!bot || isPhysicallyIsolatedBot(bot)) return
+      const res = coalesceOrEnqueuePatrolWake(agent, null)
+      if (res.coalesced && res.mutated) {
+        await ctx.sessions.flush(agent.session)
+      }
+    } catch (error) {
+      rt.warn?.('ds-bot: failed to fold patrol alert backlog on agent open: %s', error)
+    }
+  })
 
   ctx.effect(() => {
     void rt.load()

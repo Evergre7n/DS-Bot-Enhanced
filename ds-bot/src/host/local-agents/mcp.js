@@ -102,15 +102,22 @@ function compactSchemaNode(node) {
   return out
 }
 
-export function compactToolsForAntigravity(entries) {
+export function compactToolsPreserveAll(entries) {
   const ordered = [
     ...entries.filter(entry => CORE_ANTIGRAVITY_TOOL_PRIORITY.has(entry?.name)),
     ...entries.filter(entry => !CORE_ANTIGRAVITY_TOOL_PRIORITY.has(entry?.name)),
   ]
-  const compacted = ordered.map(entry => ({
+  return ordered.map(entry => ({
+    ...entry,
+    description: COMPACT_TOP_DESCRIPTIONS[entry.name] ?? trimText(entry.description ?? '', 160),
+    inputSchema: compactSchemaNode(entry.inputSchema),
+  }))
+}
+
+export function compactToolsForAntigravity(entries) {
+  const compacted = compactToolsPreserveAll(entries).map(entry => ({
     ...entry,
     description: COMPACT_TOP_DESCRIPTIONS[entry.name] ?? trimText(entry.description ?? '', 96),
-    inputSchema: compactSchemaNode(entry.inputSchema),
   }))
   const kept = []
   let usedBytes = 2
@@ -145,7 +152,7 @@ export function flattenSchema(node) {
 export class LoopbackMcp {
   // onCall(name, args) -> Promise<{text, isError}> runs while the adapter waits
   // for the DSH result; it resolves when the tool call settles.
-  constructor(tools, onCall, onDisconnect, { compactSchemas = false, deterministicSecret, deterministicKey } = {}) {
+  constructor(tools, onCall, onDisconnect, { compactSchemas = false, compactDescriptions = false, deterministicSecret, deterministicKey } = {}) {
     const canDerive = typeof deterministicSecret === 'string' && deterministicSecret.length >= 32
       && typeof deterministicKey === 'string' && deterministicKey !== ''
     this.token = canDerive
@@ -162,6 +169,7 @@ export class LoopbackMcp {
     this.onCall = onCall
     this.onDisconnect = onDisconnect
     this.compactSchemas = compactSchemas === true
+    this.compactDescriptions = compactDescriptions === true
     this.calls = new Map()
     this.server = createServer((request, response) => void this.serve(request, response).catch(() => {
       if (!response.headersSent) response.writeHead(500)
@@ -347,7 +355,10 @@ export class LoopbackMcp {
         return { jsonrpc: '2.0', id, result: {} }
       case 'tools/list': {
         const mapped = this.tools().map(tool => ({ name: tool.name, description: tool.description ?? '', inputSchema: flattenSchema(tool.parameters ?? { type: 'object', properties: {} }) }))
-        return { jsonrpc: '2.0', id, result: { tools: this.compactSchemas ? compactToolsForAntigravity(mapped) : mapped } }
+        const tools = this.compactSchemas
+          ? compactToolsForAntigravity(mapped)
+          : (this.compactDescriptions ? compactToolsPreserveAll(mapped) : mapped)
+        return { jsonrpc: '2.0', id, result: { tools } }
       }
       default:
         return { jsonrpc: '2.0', id, error: { code: -32601, message: `method not found: ${method}` } }

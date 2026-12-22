@@ -1,0 +1,432 @@
+// Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): host-level session tool circuit breaker,
+// retry token-waste fuse, and minimal fail-closed OpenTelemetry GenAI semantic telemetry.
+import { createHash, randomBytes } from 'node:crypto'
+import { appendFile, mkdir, rename, stat } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+
+export const DEFAULT_FAILURE_THRESHOLD = 3
+export const DEFAULT_FAILURE_WINDOW_MS = 60_000
+export const DEFAULT_COOLDOWN_MS = 45_000
+const TELEMETRY_LOG_MAX_BYTES = 2 * 1024 * 1024
+const TELEMETRY_RING_MAX = 200
+
+// Event × severity separation: urgent alerts, team communication, scheduling, secret cards,
+// interactive handoffs, memory, and deterministic local workspace read/edit primitives
+// are PERMANENTLY EXEMPT from circuit breaking so alerts and human wakeups are never suppressed.
+export const EXEMPT_CRITICAL_TOOLS = new Set([
+  'report_to_user',
+  'message_bot',
+  'post_to_group',
+  'list_bots',
+  'read_own_chat',
+  'read_group_chat',
+  'read_bot_chats',
+  'get_peer_reply_intent',
+  'attach_peer_reply_images',
+  'ask_user',
+  'show_view',
+  'approve_agent_action',
+  'request_secret',
+  'list_secrets',
+  'request_connector',
+  'schedule_create',
+  'schedule_edit',
+  'schedule_list',
+  'schedule_view',
+  'group_goal',
+  'stop_bot',
+  'create_bot',
+  'update_bot',
+  'create_group',
+  'update_group',
+  'delete_group',
+  'bot_recall',
+  'bot_remember',
+  'bot_forget',
+  'browser_handoff',
+  'browser_resume',
+  'computer_handoff',
+  'read',
+  'write',
+  'edit',
+  'glob',
+  'grep',
+  'skill',
+  'working_directory',
+  'str_replace_editor',
+  'image_attachments',
+  'task_start',
+  'task_send',
+  'task_stop',
+  'task_list',
+  'task_read',
+])
+
+const ALLOWED_OUTCOMES = new Set(['ok', 'error', 'short_circuit'])
+const ALLOWED_BREAKER_STATES = new Set(['closed', 'open', 'half_open', 'exempt'])
+const ALLOWED_FAILURE_CLASSES = new Set([
+  'NONE',
+  'TIMEOUT',
+  'RATE_LIMIT',
+  'UPSTREAM_5XX',
+  'TRANSPORT_UNAVAILABLE',
+  'AUTH_OR_PERMISSION',
+  'CLIENT_OR_TOOL_ERROR',
+  'CIRCUIT_OPEN',
+])
+const ALLOWED_TELEMETRY_KEYS = new Set([
+  'ts',
+  'gen_ai.conversation.id',
+  'gen_ai.operation.name',
+  'span_id',
+  'parent_span_id',
+  'span_layer',
+  'tool_name',
+  'outcome',
+  'failure_class',
+  'breaker_state',
+  'duration_ms',
+])
+
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9_.:/-]{1,96}$/
+const SAFE_HEX_SPAN_RE = /^[0-9a-f]{16,32}$/
+const SECRET_LIKE_RE = /(?:sk-[A-Za-z0-9_*.-]{6,}|Bearer\s+\S+|gh[pousr]_[A-Za-z0-9]{12,}|eyJ[A-Za-z0-9_-]{4,}\.|AIza[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{12,}|SYNTHETIC_CANARY)/i
+
+export function classifyToolFailure(error) {
+  if (!error) return 'CLIENT_OR_TOOL_ERROR'
+  const code = String(error?.code ?? '')
+  if (code === 'HOST_TOOL_CIRCUIT_OPEN') return 'CIRCUIT_OPEN'
+  const status = Number(error?.status ?? error?.statusCode ?? 0)
+  const msg = String(error?.message ?? '')
+  if (status === 429 || /\b429\b|rate[_\s-]?limit|too many requests/i.test(`${code} ${msg}`)) {
+    return 'RATE_LIMIT'
+  }
+  if (
+    /TIMEOUT|ETIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT|timed?\s*out|deadline exceeded/i.test(`${code} ${msg}`)
+  ) {
+    return 'TIMEOUT'
+  }
+  if (
+    (status >= 500 && status <= 599) ||
+    /\b50[0234]\b|bad gateway|service unavailable|gateway timeout|internal server error|overloaded/i.test(`${code} ${msg}`)
+  ) {
+    return 'UPSTREAM_5XX'
+  }
+  if (
+    /ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENOTFOUND|EPIPE|UND_ERR_SOCKET|socket hang up|fetch failed|transport channel closed/i.test(`${code} ${msg}`)
+  ) {
+    return 'TRANSPORT_UNAVAILABLE'
+  }
+  if (status === 401 || status === 403 || /\b(?:401|403)\b|unauthorized|forbidden|auth(?:entication)?\s+required/i.test(`${code} ${msg}`)) {
+    return 'AUTH_OR_PERMISSION'
+  }
+  return 'CLIENT_OR_TOOL_ERROR'
+}
+
+export function isCircuitCountableFailure(failureClass) {
+  return (
+    failureClass === 'TIMEOUT' ||
+    failureClass === 'RATE_LIMIT' ||
+    failureClass === 'UPSTREAM_5XX' ||
+    failureClass === 'TRANSPORT_UNAVAILABLE'
+  )
+}
+
+export function isToolExemptFromBreaker(toolName, { isUrgentAlert = false } = {}) {
+  if (isUrgentAlert === true) return true
+  if (typeof toolName !== 'string' || toolName === '') return true
+  return EXEMPT_CRITICAL_TOOLS.has(toolName)
+}
+
+function safeConversationId(raw) {
+  const s = String(raw ?? '').trim()
+  if (!s) return 'unknown'
+  if (SAFE_IDENTIFIER_RE.test(s) && !SECRET_LIKE_RE.test(s)) return s
+  return `conv_${createHash('sha256').update(s).digest('hex').slice(0, 16)}`
+}
+
+function safeSpanRef(raw) {
+  const s = String(raw ?? '').trim()
+  if (!s) return undefined
+  if (SAFE_HEX_SPAN_RE.test(s)) return s
+  return createHash('sha256').update(s).digest('hex').slice(0, 16)
+}
+
+function safeToolIdentifier(raw) {
+  const s = String(raw ?? '').trim()
+  if (SAFE_IDENTIFIER_RE.test(s) && !SECRET_LIKE_RE.test(s)) return s
+  return 'redacted_tool'
+}
+
+// Fail-closed telemetry sanitizer: never accepts prompt, arguments, tool output, or raw error text.
+// If any field violates strict enum/identifier whitelists or matches secret patterns, drop/degrade to enum-only.
+export function sanitizeTelemetryRecord(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const out = {
+    ts: Number.isFinite(raw.ts) ? Math.floor(raw.ts) : Date.now(),
+    'gen_ai.conversation.id': safeConversationId(raw['gen_ai.conversation.id']),
+    'gen_ai.operation.name': 'execute_tool',
+    span_id: SAFE_HEX_SPAN_RE.test(String(raw.span_id ?? '')) ? String(raw.span_id) : randomBytes(8).toString('hex'),
+    span_layer: 'host_tool',
+    tool_name: safeToolIdentifier(raw.tool_name),
+    outcome: ALLOWED_OUTCOMES.has(raw.outcome) ? raw.outcome : 'error',
+    failure_class: ALLOWED_FAILURE_CLASSES.has(raw.failure_class) ? raw.failure_class : 'CLIENT_OR_TOOL_ERROR',
+    breaker_state: ALLOWED_BREAKER_STATES.has(raw.breaker_state) ? raw.breaker_state : 'closed',
+    duration_ms: Number.isFinite(raw.duration_ms) && raw.duration_ms >= 0 ? Math.round(raw.duration_ms) : 0,
+  }
+  if (raw.parent_span_id !== undefined && raw.parent_span_id !== null && raw.parent_span_id !== '') {
+    const p = safeSpanRef(raw.parent_span_id)
+    if (p) out.parent_span_id = p
+  }
+  // Final fail-closed verification across serialized JSON
+  for (const k of Object.keys(out)) {
+    if (!ALLOWED_TELEMETRY_KEYS.has(k)) delete out[k]
+  }
+  const serialized = JSON.stringify(out)
+  if (SECRET_LIKE_RE.test(serialized)) {
+    return {
+      ts: out.ts,
+      'gen_ai.conversation.id': 'redacted',
+      'gen_ai.operation.name': 'execute_tool',
+      span_id: randomBytes(8).toString('hex'),
+      span_layer: 'host_tool',
+      tool_name: 'redacted_tool',
+      outcome: out.outcome,
+      failure_class: out.failure_class,
+      breaker_state: out.breaker_state,
+      duration_ms: out.duration_ms,
+    }
+  }
+  return out
+}
+
+export function createToolCircuitBreaker({
+  failureThreshold = DEFAULT_FAILURE_THRESHOLD,
+  windowMs = DEFAULT_FAILURE_WINDOW_MS,
+  cooldownMs = DEFAULT_COOLDOWN_MS,
+  now = () => Date.now(),
+  onTelemetry,
+} = {}) {
+  /** @type {Map<string, { state: 'closed'|'open'|'half_open', failures: number[], openedAt: number, halfOpenInFlight: boolean, lastFailureClass: string }>} */
+  const buckets = new Map()
+  const recentTelemetry = []
+  const deadLetters = []
+
+  const keyOf = (conversationId, toolName) => `${conversationId}\0${toolName}`
+
+  const emitTelemetry = (raw) => {
+    const clean = sanitizeTelemetryRecord(raw)
+    if (!clean) return null
+    recentTelemetry.push(clean)
+    if (recentTelemetry.length > TELEMETRY_RING_MAX) recentTelemetry.shift()
+    onTelemetry?.(clean)
+    return clean
+  }
+
+  function beforeCall({ conversationId, toolName, parentSpanId, manualWakeup = false, isUrgentAlert = false }) {
+    const t0 = now()
+    const spanId = randomBytes(8).toString('hex')
+    if (isToolExemptFromBreaker(toolName, { isUrgentAlert })) {
+      return { allowed: true, exempt: true, breakerState: 'exempt', spanId, parentSpanId, startedAt: t0 }
+    }
+    const key = keyOf(conversationId, toolName)
+    let entry = buckets.get(key)
+    if (!entry) {
+      return { allowed: true, exempt: false, breakerState: 'closed', spanId, parentSpanId, startedAt: t0 }
+    }
+    entry.failures = entry.failures.filter(ts => t0 - ts <= windowMs)
+    if (entry.state === 'open') {
+      const elapsed = t0 - entry.openedAt
+      // Authorized manual human wakeup or expired cooldown transitions to half-open single probe
+      if (manualWakeup === true || elapsed >= cooldownMs) {
+        entry.state = 'half_open'
+        entry.halfOpenInFlight = true
+        return { allowed: true, exempt: false, breakerState: 'half_open', spanId, parentSpanId, startedAt: t0 }
+      }
+      const remainSec = Math.max(1, Math.ceil((cooldownMs - elapsed) / 1000))
+      const record = emitTelemetry({
+        ts: t0,
+        'gen_ai.conversation.id': conversationId,
+        span_id: spanId,
+        parent_span_id: parentSpanId,
+        tool_name: toolName,
+        outcome: 'short_circuit',
+        failure_class: 'CIRCUIT_OPEN',
+        breaker_state: 'open',
+        duration_ms: 0,
+      })
+      if (record) {
+        deadLetters.push({
+          ts: record.ts,
+          'gen_ai.conversation.id': record['gen_ai.conversation.id'],
+          tool_name: record.tool_name,
+          failure_class: 'CIRCUIT_OPEN',
+        })
+        if (deadLetters.length > TELEMETRY_RING_MAX) deadLetters.shift()
+      }
+      const err = Object.assign(
+        new Error(
+          `[Circuit Breaker Open] External tool "${safeToolIdentifier(toolName)}" failed ${failureThreshold} consecutive times (${entry.lastFailureClass}) and is temporarily isolated for ${remainSec}s to prevent retry token waste. Do not retry it in a tight loop; use an alternative path or report status via report_to_user / message_bot.`,
+        ),
+        { code: 'HOST_TOOL_CIRCUIT_OPEN' },
+      )
+      return { allowed: false, exempt: false, breakerState: 'open', spanId, parentSpanId, startedAt: t0, error: err }
+    }
+    if (entry.state === 'half_open' && entry.halfOpenInFlight && !manualWakeup) {
+      const err = Object.assign(
+        new Error(`[Circuit Breaker Half-Open] A recovery probe for "${safeToolIdentifier(toolName)}" is already in flight.`),
+        { code: 'HOST_TOOL_CIRCUIT_OPEN' },
+      )
+      emitTelemetry({
+        ts: t0,
+        'gen_ai.conversation.id': conversationId,
+        span_id: spanId,
+        parent_span_id: parentSpanId,
+        tool_name: toolName,
+        outcome: 'short_circuit',
+        failure_class: 'CIRCUIT_OPEN',
+        breaker_state: 'half_open',
+        duration_ms: 0,
+      })
+      return { allowed: false, exempt: false, breakerState: 'half_open', spanId, parentSpanId, startedAt: t0, error: err }
+    }
+    return { allowed: true, exempt: false, breakerState: entry.state, spanId, parentSpanId, startedAt: t0 }
+  }
+
+  function afterSuccess({ conversationId, toolName, ticket }) {
+    const t1 = now()
+    if (!ticket.exempt) {
+      buckets.delete(keyOf(conversationId, toolName))
+    }
+    emitTelemetry({
+      ts: t1,
+      'gen_ai.conversation.id': conversationId,
+      span_id: ticket.spanId,
+      parent_span_id: ticket.parentSpanId,
+      tool_name: toolName,
+      outcome: 'ok',
+      failure_class: 'NONE',
+      breaker_state: ticket.exempt ? 'exempt' : 'closed',
+      duration_ms: Math.max(0, t1 - ticket.startedAt),
+    })
+  }
+
+  function afterFailure({ conversationId, toolName, ticket, error }) {
+    const t1 = now()
+    const failureClass = classifyToolFailure(error)
+    let stateAfter = ticket.exempt ? 'exempt' : 'closed'
+    if (!ticket.exempt) {
+      const key = keyOf(conversationId, toolName)
+      let entry = buckets.get(key)
+      if (!entry) {
+        entry = { state: 'closed', failures: [], openedAt: 0, halfOpenInFlight: false, lastFailureClass: failureClass }
+        buckets.set(key, entry)
+      }
+      entry.halfOpenInFlight = false
+      if (isCircuitCountableFailure(failureClass)) {
+        entry.lastFailureClass = failureClass
+        entry.failures = entry.failures.filter(ts => t1 - ts <= windowMs)
+        entry.failures.push(t1)
+        if (ticket.breakerState === 'half_open' || entry.failures.length >= failureThreshold) {
+          entry.state = 'open'
+          entry.openedAt = t1
+        }
+      }
+      stateAfter = entry.state
+    }
+    emitTelemetry({
+      ts: t1,
+      'gen_ai.conversation.id': conversationId,
+      span_id: ticket.spanId,
+      parent_span_id: ticket.parentSpanId,
+      tool_name: toolName,
+      outcome: 'error',
+      failure_class: failureClass,
+      breaker_state: stateAfter,
+      duration_ms: Math.max(0, t1 - ticket.startedAt),
+    })
+  }
+
+  return {
+    beforeCall,
+    afterSuccess,
+    afterFailure,
+    snapshotTelemetry: () => [...recentTelemetry],
+    snapshotDeadLetters: () => [...deadLetters],
+    resetSession: (conversationId) => {
+      const prefix = `${conversationId}\0`
+      for (const k of [...buckets.keys()]) {
+        if (k.startsWith(prefix)) buckets.delete(k)
+      }
+    },
+  }
+}
+
+export function install(rt) {
+  const { ctx, home, config } = rt
+  const toFile = config.telemetryFile !== false && config.diagnosticsFile !== false && typeof home === 'string' && home !== ''
+  const logPath = toFile ? join(home, 'logs', 'tool-telemetry.jsonl') : undefined
+  let writing = Promise.resolve()
+  let stopped = false
+
+  ctx.effect?.(() => () => {
+    stopped = true
+    return writing
+  }, 'ds-bot: minimal tool telemetry')
+
+  const appendRow = (cleanRow) => {
+    if (!toFile || stopped || !logPath) return
+    writing = writing.then(async () => {
+      await mkdir(dirname(logPath), { recursive: true })
+      const size = await stat(logPath).then(info => info.size, () => 0)
+      if (size > TELEMETRY_LOG_MAX_BYTES) await rename(logPath, `${logPath}.1`)
+      await appendFile(logPath, `${JSON.stringify(cleanRow)}\n`, 'utf8')
+    }).catch(() => {})
+  }
+
+  const breaker = createToolCircuitBreaker({
+    failureThreshold: Number.isInteger(config.toolBreakerThreshold) && config.toolBreakerThreshold >= 2
+      ? config.toolBreakerThreshold
+      : DEFAULT_FAILURE_THRESHOLD,
+    windowMs: Number.isInteger(config.toolBreakerWindowMs) && config.toolBreakerWindowMs >= 1_000
+      ? config.toolBreakerWindowMs
+      : DEFAULT_FAILURE_WINDOW_MS,
+    cooldownMs: Number.isInteger(config.toolBreakerCooldownMs) && config.toolBreakerCooldownMs >= 1_000
+      ? config.toolBreakerCooldownMs
+      : DEFAULT_COOLDOWN_MS,
+    onTelemetry: appendRow,
+  })
+
+  ctx.on('tools/execute', async (exec, next) => {
+    const toolName = String(exec?.name ?? '')
+    const sessionId = String(exec?.agent?.session?.id ?? exec?.agent?.id ?? 'unknown')
+    // Parent span correlation prevents double-counting when LoopbackMcp forwards a native CLI MCP call into DSH tools/execute.
+    const parentSpanId = typeof exec?.callId === 'string' ? exec.callId : undefined
+    const ticket = breaker.beforeCall({
+      conversationId: sessionId,
+      toolName,
+      parentSpanId,
+    })
+    if (!ticket.allowed) {
+      throw ticket.error
+    }
+    try {
+      const result = await next()
+      if (result && typeof result === 'object' && result.isError === true) {
+        const syntheticErr = Object.assign(new Error(String(result.code ?? 'tool_result_is_error')), {
+          code: result.code,
+          status: result.status,
+        })
+        breaker.afterFailure({ conversationId: sessionId, toolName, ticket, error: syntheticErr })
+      } else {
+        breaker.afterSuccess({ conversationId: sessionId, toolName, ticket })
+      }
+      return result
+    } catch (error) {
+      breaker.afterFailure({ conversationId: sessionId, toolName, ticket, error })
+      throw error
+    }
+  })
+
+  rt.toolCircuitBreaker = breaker
+}

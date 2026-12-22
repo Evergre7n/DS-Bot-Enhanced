@@ -76,12 +76,14 @@ const REPLAY_BYTES_BRIDGED = 48 * 1024
 // 并增设空闲隔离 ACP 进程树 LRU 驻留硬上限（默认最多保留 3 棵热树），根治 14+ 棵 app-server 常驻霸占 20GB 内存。
 const configuredIdleCloseMs = Number(process.env.DSBOT_IDLE_CLOSE_MS)
 const IDLE_CLOSE_MS = Number.isFinite(configuredIdleCloseMs) && configuredIdleCloseMs >= 5_000 ? Math.floor(configuredIdleCloseMs) : 6 * 60_000
+const configuredAgyIdleCloseMs = Number(process.env.DSBOT_AGY_IDLE_CLOSE_MS)
+const AGY_IDLE_CLOSE_MS = Number.isFinite(configuredAgyIdleCloseMs) && configuredAgyIdleCloseMs >= 5_000 ? Math.floor(configuredAgyIdleCloseMs) : 120 * 60_000
 const configuredHeavyIdleCloseMs = Number(process.env.DSBOT_HEAVY_ACP_IDLE_CLOSE_MS)
-const HEAVY_ACP_IDLE_CLOSE_MS = Number.isFinite(configuredHeavyIdleCloseMs) && configuredHeavyIdleCloseMs >= 5_000 ? Math.floor(configuredHeavyIdleCloseMs) : 3 * 60_000
+const HEAVY_ACP_IDLE_CLOSE_MS = Number.isFinite(configuredHeavyIdleCloseMs) && configuredHeavyIdleCloseMs >= 5_000 ? Math.floor(configuredHeavyIdleCloseMs) : 6 * 60_000
 const configuredMaxIdleHeavyAcp = Number(process.env.DSBOT_MAX_IDLE_HEAVY_ACP)
-const MAX_IDLE_HEAVY_ACP = Number.isFinite(configuredMaxIdleHeavyAcp) && configuredMaxIdleHeavyAcp >= 1 ? Math.floor(configuredMaxIdleHeavyAcp) : 2
+const MAX_IDLE_HEAVY_ACP = Number.isFinite(configuredMaxIdleHeavyAcp) && configuredMaxIdleHeavyAcp >= 1 ? Math.floor(configuredMaxIdleHeavyAcp) : 3
 const configuredMaxIdleAgyWorkers = Number(process.env.DSBOT_MAX_IDLE_AGY_WORKERS)
-const MAX_IDLE_AGY_WORKERS = Number.isFinite(configuredMaxIdleAgyWorkers) && configuredMaxIdleAgyWorkers >= 1 ? Math.floor(configuredMaxIdleAgyWorkers) : 3
+const MAX_IDLE_AGY_WORKERS = Number.isFinite(configuredMaxIdleAgyWorkers) && configuredMaxIdleAgyWorkers >= 1 ? Math.floor(configuredMaxIdleAgyWorkers) : 10
 const IDLE_RECHECK_MS = 30_000
 const APPROVE_TOOL = 'approve_agent_action'
 const COMPACT_START_MS = 15_000
@@ -1355,9 +1357,11 @@ export class LocalAgentAdapter extends LlmAdapter {
   armIdleClose(live, customDelayMs) {
     if (!live || live.dead || this.disposed) return
     clearTimeout(live.idle)
-    const baseDelay = this.isHeavyIsolatedAcpLive(live)
-      ? (Number.isFinite(this.heavyAcpIdleCloseMs) ? this.heavyAcpIdleCloseMs : HEAVY_ACP_IDLE_CLOSE_MS)
-      : (Number.isFinite(this.idleCloseMs) ? this.idleCloseMs : IDLE_CLOSE_MS)
+    const baseDelay = live.spec?.nativeAntigravity === true
+      ? (Number.isFinite(this.agyIdleCloseMs) ? this.agyIdleCloseMs : AGY_IDLE_CLOSE_MS)
+      : (this.isHeavyIsolatedAcpLive(live)
+          ? (Number.isFinite(this.heavyAcpIdleCloseMs) ? this.heavyAcpIdleCloseMs : HEAVY_ACP_IDLE_CLOSE_MS)
+          : (Number.isFinite(this.idleCloseMs) ? this.idleCloseMs : IDLE_CLOSE_MS))
     const delayMs = Number.isFinite(customDelayMs) && customDelayMs > 0 ? customDelayMs : baseDelay
     const recheckMs = Number.isFinite(this.idleRecheckMs) && this.idleRecheckMs > 0 ? this.idleRecheckMs : IDLE_RECHECK_MS
     live.idle = setTimeout(() => {
@@ -1554,6 +1558,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       pending?.resolve({ text: 'The Codex caller stopped waiting. Check the delivery record before retrying.', isError: true })
     } : undefined, {
       compactSchemas: live.spec.nativeAntigravity === true,
+      compactDescriptions: live.spec.nativeAntigravity !== true,
       ...(live.spec.nativeAntigravity === true ? {
         deterministicSecret: this.mcpSecret,
         deterministicKey: live.contextKey ?? `${live.sessionId}:${live.schedulerAudience ?? 'public'}`,

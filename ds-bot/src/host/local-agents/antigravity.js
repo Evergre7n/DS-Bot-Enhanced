@@ -229,7 +229,7 @@ function resolveMcpNodeCommand() {
 
 const maxWorkerMcpOpens = () => {
   const configured = Number(process.env.DSBOT_AGY_MAX_MCP_OPENS)
-  return Number.isFinite(configured) && configured >= 1 ? Math.floor(configured) : 6
+  return Number.isFinite(configured) && configured >= 1 ? Math.floor(configured) : 64
 }
 
 const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']

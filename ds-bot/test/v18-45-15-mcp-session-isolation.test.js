@@ -206,7 +206,7 @@ test('v18.45.15: onLiveTurnSettled evicts oldest pure-idle Antigravity seat work
   const makeAgyLive = (sid, state, lastIdleAt) => ({
     sessionId: sid,
     contextKey: `${sid}:public`,
-    cwd: 'G:/workspace',
+    cwd: '/workspace/project',
     spec: { kind: 'acp', nativeAntigravity: true },
     state,
     dead: false,

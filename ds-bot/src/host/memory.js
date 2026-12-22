@@ -760,6 +760,8 @@ export function install(rt) {
   // ---------------------------------------------------------------------------
   // The prompt section, frozen per Session.
 
+  // Fallback window (200k -> 4,000-token memory share) when model metadata has not resolved yet on cold start.
+  const DEFAULT_MEMORY_FALLBACK_WINDOW = 200_000
   // What a Bot's model leaves room for, from the last time it was asked.
   const windows = new Map()
   const windowAsked = new Map()
@@ -776,8 +778,9 @@ export function install(rt) {
     const ref = bot?.model ?? bot?.appliedModel
     const route = typeof ref === 'string' ? splitRef(ref) : undefined
     const customSize = rt.customContextWindowOf?.({ botId: bot?.id, provider: route?.provider, model: route?.model })
-    const usable = customSize ?? windows.get(bot.id)
-    return usable === undefined ? undefined : Math.floor(usable * WINDOW_SHARE)
+    const rawUsable = customSize ?? windows.get(bot?.id)
+    const usable = typeof rawUsable === 'number' && rawUsable > 0 ? rawUsable : DEFAULT_MEMORY_FALLBACK_WINDOW
+    return Math.floor(usable * WINDOW_SHARE)
   }
   function shownEntries(file, topics, budget) {
     const day = today()
