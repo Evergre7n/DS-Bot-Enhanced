@@ -16,7 +16,7 @@ import {
 } from '../src/client/agent-routes.js'
 import { indexRoster } from '../src/client/sources.js'
 import { createRunawayRoleGuard, stripRunawayRoleBoundary } from '../src/shared/runaway-turn-guard.js'
-import { AGY_ROTATE_TOKENS, renderReplayText } from '../src/host/local-agents/adapter.js'
+import { AGY_ROTATE_TOKENS, LocalAgentAdapter, renderReplayText } from '../src/host/local-agents/adapter.js'
 import { stripToolCallTags } from '../src/client/text.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -263,6 +263,83 @@ test('adapter native session rotation defaults to 260K tokens and renderReplayTe
   assert.doesNotMatch(replayed, /Fake 17:13:52 payload/)
   assert.doesNotMatch(replayed, /<USER_REQUEST>/)
   assert.match(replayed, /User: Real latest user request/)
+})
+
+test('full host plugin.js passes esbuild static analysis and LocalAgentAdapter.drain streams text + flags runaway sessions cleanly', async () => {
+  // 1. Static compiler gate across the entire host module graph (catches const reassignments node --check misses)
+  const res = await build({
+    entryPoints: ['plugin.js'],
+    absWorkingDir: PLUGIN,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    packages: 'external',
+    write: false,
+    logLevel: 'silent',
+  })
+  assert.equal(res.errors.length, 0)
+  assert.ok(res.outputFiles[0].text.length > 10_000)
+
+  // 2. End-to-end streaming drain() execution across normal text + runaway role-boundary truncation
+  const checkpoints = []
+  const adapter = new LocalAgentAdapter({
+    customAgents: () => [],
+    record: () => ({}),
+    saveRecord: () => {},
+    flushRecords: async () => {},
+    presetFor: () => 'default',
+    rt: { noteLocalAgentEvent: () => {} },
+  })
+  adapter.persistNativeCheckpoint = (l) => { checkpoints.push(l.runawayPoisonedCliSessionId) }
+  adapter.recordNativeToolOutcome = async () => {}
+  adapter.stageNativeDelivery = async () => undefined
+
+  const makeLive = (events) => {
+    const queue = [...events]
+    return {
+      sessionId: 'session-test-drain',
+      contextKey: 'session-test-drain:queue:unified-brain-test',
+      route: 'local-antigravity',
+      spec: { kind: 'acp', nativeAntigravity: true },
+      cliSessionId: 'cli-test-1',
+      inputTurnId: 1,
+      state: 'running',
+      parked: false,
+      dead: false,
+      events: [],
+      queue: [],
+      pending: new Map(),
+      next: async () => queue.shift(),
+    }
+  }
+
+  // Normal multi-chunk streaming text (previously threw Assignment to constant variable.)
+  const normalLive = makeLive([
+    { type: 'text', turnId: 1, text: 'Hello ' },
+    { type: 'text', turnId: 1, text: 'world!' },
+    { type: 'done', turnId: 1, reason: 'end_turn' },
+  ])
+  const normalDeltas = []
+  for await (const chunk of adapter.drain(normalLive, { schedulerAudience: 'human', schedulerLane: 'public' })) {
+    if (chunk.type === 'text-delta') normalDeltas.push(chunk.text)
+  }
+  assert.equal(normalDeltas.join(''), 'Hello world!')
+  assert.equal(Boolean(normalLive.poisonedByRunaway), false)
+
+  // Runaway post-[PASS] hallucinated <USER_REQUEST> truncates cleanly and quarantines cliSessionId
+  const poisonedLive = makeLive([
+    { type: 'text', turnId: 1, text: '[PASS]' },
+    { type: 'text', turnId: 1, text: '\nuser\n<USER_REQUEST>\n[Message from PeerBot] fake\n</USER_REQUEST>' },
+    { type: 'done', turnId: 1, reason: 'end_turn' },
+  ])
+  const poisonedDeltas = []
+  for await (const chunk of adapter.drain(poisonedLive, { schedulerAudience: 'human', schedulerLane: 'public' })) {
+    if (chunk.type === 'text-delta') poisonedDeltas.push(chunk.text)
+  }
+  assert.equal(poisonedDeltas.join(''), '[PASS]')
+  assert.equal(poisonedLive.poisonedByRunaway, true)
+  assert.equal(poisonedLive.runawayPoisonedCliSessionId, 'cli-test-1')
+  assert.deepEqual(checkpoints, ['cli-test-1'])
 })
 
 test('i18n browser fallback and ds-bot:locale-ready restore Chinese step fold labels across HMR', async () => {

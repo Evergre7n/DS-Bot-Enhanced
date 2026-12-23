@@ -4066,7 +4066,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           yield { type: 'finish', reason: { kind: 'tool-calls' }, replayState: { dsbotSchedulerPause: { contextKey: live.contextKey ?? live.sessionId } } }
           return
         }
-        const event = await this.nextQueueBoundary(live, options).catch(error => ({ type: 'abort', error }))
+        let event = await this.nextQueueBoundary(live, options).catch(error => ({ type: 'abort', error }))
         if (event.type === 'scheduler-tick') {
           if ((live.spec.kind === 'acp' || live.spec.nativeAntigravity === true)
               && live.events.length === 0 && live.pending.size === 0

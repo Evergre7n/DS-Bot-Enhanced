@@ -2,6 +2,12 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.27] - 2026-12-23
+
+### Fixed (DS Bot Enhanced `v18.45.1–v18.45.27`)
+
+- Fix `TypeError: Assignment to constant variable.` in `ds-bot/src/host/local-agents/adapter.js` (`drain()`) where `const event` was reassigned on filtered text chunks (`let event`); add full-host `esbuild` static bundle verification across `plugin.js` and an end-to-end `LocalAgentAdapter.drain()` streaming unit test to prevent runtime `const`-reassignment regressions.
+
 ## [18.45.26] - 2026-12-23
 
 ### Added (DS Bot Enhanced `v18.45.1–v18.45.26`)

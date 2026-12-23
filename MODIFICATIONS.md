@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.27 · Fix `drain()` `const event` hotfix & full-host `esbuild` static verification gate
+
+- **Streaming `drain()` hotfix** (`ds-bot/src/host/local-agents/adapter.js`): change `const event` to `let event` in `LocalAgentAdapter.drain()` so runaway-guard text filtering never throws `TypeError: Assignment to constant variable.` on local-agent text chunks.
+- **Full-host static & streaming gate** (`ds-bot/test/v18-45-25-local-agent-ui-polish.test.js`): run `esbuild` static analysis across `plugin.js` (`packages: 'external'`) plus an end-to-end `LocalAgentAdapter.drain()` streaming + runaway-quarantine test.
+
 ## v18.45.26 · Native Antigravity runaway-session quarantine, 260K seamless bridge rotation & replay scrubbing
 
 - **Direct envelope runaway truncation** (`ds-bot/src/shared/runaway-turn-guard.js`): extend streaming & static role-boundary detection to also catch direct `\n<USER_REQUEST>\n[Message|Private progress update|Group message|Scheduled task from/on ...` continuations without a preceding `user` line.
