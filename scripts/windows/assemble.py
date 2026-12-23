@@ -37,6 +37,11 @@ RUNTIME = {
     'patched-session-query': 'session-query',
     'patched-util-values': 'util-values',
 }
+RUNTIME_FILES = {
+    'optional-dsh-runtime-patches/patched-dsh-sandbox/lib/index.js': 'node_modules/@deepseek-ai/dsh-sandbox/lib/index.js',
+    'optional-dsh-runtime-patches/patched-dsh-tool-fs-search/lib/index.js': 'node_modules/@deepseek-ai/dsh-tool-fs-search/lib/index.js',
+    'optional-dsh-runtime-patches/patched-dsh-shutdown-drain/shutdown-drain.js': 'node_modules/@deepseek-ai/dsh/lib/shutdown-drain.js',
+}
 
 def read_asar(file):
     raw = file.read_bytes()
@@ -188,6 +193,8 @@ def overlay(source, revision, target, listing):
                     ['client.js','cordis.patch.yml','index.js','link.js','package.json','plugin.js','web-search.js']):
                 continue
             key = PLUGIN + rel
+        elif name in RUNTIME_FILES:
+            key = RUNTIME_FILES[name]
         elif name.startswith('optional-dsh-runtime-patches/') and q.parent.name in RUNTIME and q.suffix == '.js':
             key = MODULES + RUNTIME[q.parent.name] + '/lib/' + q.name
         else:

@@ -2,9 +2,11 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
-## [Unreleased]
+## [18.45.24] - 2026-12-23
 
-### Added (DS Bot Enhanced `v18.45.1–v18.45.23`)
+### Added (DS Bot Enhanced `v18.45.1–v18.45.24`)
+
+- Header TDZ hotfix & full Windows overlay packaging (`v18.45.24`): hoist `const tool = tools.at(-1)` above `M-1` pulse tracking in `src/client/activity-row.js` to prevent `ReferenceError` unmounting `HeaderPill` during running turns, add source+bundle TDZ regression guards, and map all 17 `optional-dsh-runtime-patches` modules (including `dsh-sandbox`, `dsh-tool-fs-search`, and `shutdown-drain`) in `scripts/windows/assemble.py`.
 
 - Tool circuit-breaker epoch isolation (`H4`), interactive handoff/question-reply audience restoration (`Problem A`), long-turn step pulse (`M-1`), wrapper-aware child liveness filtering (`M-2`), and ACP `usage_update` fallback + `usageView()` `asOf`/`watermark` completeness metadata (`M-3`) (`v18.45.23`): stamp `breakerEpoch` on breaker tickets to eliminate stale-epoch clears (`C6`) and half-open `403` floodgates (`C5`) while separating `parent_span_id` from `tool_call_id`; subscribe to `'user-question-reply'` turn nodes so foreground replies after `browser_handoff`/`computer_handoff`/`ask_user` completions never fold into `Background note`; add `>=15s` turn step-progress pulses via zero-dep `src/shared/turn-pulse.js`; exclude idle persistent MCP/bridge wrappers via `CommandLine` in `process-liveness.js`; extend `ZCODE_BUSY_RETRY_DELAYS_MS` to `186s` across 8 backoff steps.
 - Single-flight ACP preemption isolation, deterministic orphan watch abort & zero-progress busy guard (`v18.45.22`): block `mainBotPriority` mid-turn preemption on single-flight native ACP seats (preserving urgent human preemption), extend ACP preemption settle timeout to `12s` with mid-window `session/cancel` and deterministic `acpPromptWatch.abortForPreempt()` cleanup, include `acpPromptWatch` in `isNativeEngineActive`, wait for recently cancelled watches and retry zero-progress local `ACP_SESSION_BUSY` rejections cleanly (`6` backoff steps / `101s`), and inspect `error.data.details` / `detail` / `message` in `acp-effort.mjs` `normalizeError`.

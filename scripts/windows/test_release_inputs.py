@@ -5,7 +5,7 @@ import tarfile
 import tempfile
 import unittest
 
-from assemble import SHELL, SHELL_COMMON, SHELL_VARIANTS, shell_overlays
+from assemble import RUNTIME, RUNTIME_FILES, SHELL, SHELL_COMMON, SHELL_VARIANTS, shell_overlays
 from installer import verify_stage
 from release_inputs import (ARCHIVE, BASE_HASH, BASE_VERSION, PRODUCT, STAMP, fingerprint_payload,
                             payload_files, read_source, sha)
@@ -117,6 +117,16 @@ class StageTest(unittest.TestCase):
     def test_rejects_duplicate_windows_payload_names(self):
         with self.assertRaisesRegex(ValueError, 'Duplicate Windows payload name'):
             payload_files(listing_for('DS Bot.exe', 'resources\\app.asar', 'RESOURCES/APP.ASAR'), minimum=1)
+
+    def test_all_runtime_patches_are_mapped(self):
+        root = Path(__file__).resolve().parents[2]
+        patch_root = root / 'optional-dsh-runtime-patches'
+        js_files = sorted(p.relative_to(root).as_posix() for p in patch_root.rglob('*.js'))
+        self.assertGreaterEqual(len(js_files), 17)
+        for rel in js_files:
+            q = Path(rel)
+            mapped = (rel in RUNTIME_FILES) or (q.parent.name in RUNTIME)
+            self.assertTrue(mapped, f'Unmapped runtime patch: {rel}')
 
 
 if __name__ == '__main__':
