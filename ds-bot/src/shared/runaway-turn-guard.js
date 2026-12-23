@@ -4,10 +4,34 @@
 
 const RUNAWAY_ROLE_BOUNDARY_RE = /(?:\r?\n|^)[ \t]*(?:user|human)[ \t]*\r?\n<USER_REQUEST>(?:\r?\n|[\s\S])*$/u
 const PASS_DIRECT_USER_REQUEST_RE = /^([ \t]*\[PASS\])[ \t]*\r?\n<USER_REQUEST>(?:\r?\n|[\s\S])*$/u
+const DIRECT_DSBOT_ENVELOPE_RE = /\r?\n<USER_REQUEST>\r?\n\[(?:Message|Private progress update|Group message|Scheduled task) (?:from|on)\b(?:\r?\n|[\s\S])*$/u
 
 // 仅当末尾后缀可能是 `\nuser\n<USER_REQUEST>` / `\nhuman\n<USER_REQUEST>` / `[PASS]\n<USER_REQUEST>`
-// 的不完整前缀时，才暂存该精确前缀字节；所有普通文本零缓冲直通，不改变任何分块边界。
+// 或直出 `\n<USER_REQUEST>\n[Message|Private progress update|...` 的不完整前缀时，才暂存该精确前缀字节；
+// 所有普通文本零缓冲直通，不改变任何分块边界。
 const PARTIAL_SUFFIX_RE = /(?:\r?\n[ \t]*(?:u(?:s(?:e(?:r)?)?)?|h(?:u(?:m(?:a(?:n)?)?)?)?)[ \t]*(?:\r?\n(?:<(?:U(?:S(?:E(?:R(?:_(?:R(?:E(?:Q(?:U(?:E(?:S(?:T(?:>)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?|\r?\n?\[PASS\][ \t]*(?:\r?\n(?:<(?:U(?:S(?:E(?:R(?:_(?:R(?:E(?:Q(?:U(?:E(?:S(?:T(?:>)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?|\r)$/u
+const DIRECT_ENVELOPE_PREFIXES = [
+  '\n<USER_REQUEST>\n[Message from',
+  '\n<USER_REQUEST>\n[Message on',
+  '\n<USER_REQUEST>\n[Private progress update from',
+  '\n<USER_REQUEST>\n[Private progress update on',
+  '\n<USER_REQUEST>\n[Group message from',
+  '\n<USER_REQUEST>\n[Group message on',
+  '\n<USER_REQUEST>\n[Scheduled task from',
+  '\n<USER_REQUEST>\n[Scheduled task on',
+]
+
+function directEnvelopeTailStart(buffer) {
+  const maxLen = 56
+  const start = Math.max(0, buffer.length - maxLen)
+  for (let i = start; i < buffer.length; i += 1) {
+    if (buffer[i] !== '\n' && buffer[i] !== '\r') continue
+    const slice = buffer.slice(i).replace(/\r\n/g, '\n')
+    if (slice.length < 2) continue
+    if (DIRECT_ENVELOPE_PREFIXES.some(prefix => prefix.startsWith(slice))) return i
+  }
+  return buffer.length
+}
 
 export function stripRunawayRoleBoundary(text) {
   if (typeof text !== 'string' || !text.includes('<USER_REQUEST>')) return text
@@ -15,6 +39,8 @@ export function stripRunawayRoleBoundary(text) {
   if (passMatch) return passMatch[1]
   const roleMatch = RUNAWAY_ROLE_BOUNDARY_RE.exec(text)
   if (roleMatch) return text.slice(0, roleMatch.index)
+  const envMatch = DIRECT_DSBOT_ENVELOPE_RE.exec(text)
+  if (envMatch) return text.slice(0, envMatch.index)
   return text
 }
 
@@ -24,6 +50,8 @@ function findBoundaryIndex(buffer) {
   if (passMatch) return passMatch[1].length
   const roleMatch = RUNAWAY_ROLE_BOUNDARY_RE.exec(buffer)
   if (roleMatch) return roleMatch.index
+  const envMatch = DIRECT_DSBOT_ENVELOPE_RE.exec(buffer)
+  if (envMatch) return envMatch.index
   return -1
 }
 
@@ -31,7 +59,9 @@ function pendingTailStart(buffer) {
   // `[PASS]` 出现在开头且总长很短时暂存，等待下一块确认是否紧接 `\nuser\n<USER_REQUEST>` 或 `\n<USER_REQUEST>`
   if (/^[ \t]*\[PASS\][ \t]*$/u.test(buffer)) return 0
   const m = PARTIAL_SUFFIX_RE.exec(buffer)
-  return m ? m.index : buffer.length
+  const reIdx = m ? m.index : buffer.length
+  const envIdx = directEnvelopeTailStart(buffer)
+  return Math.min(reIdx, envIdx)
 }
 
 // 流式裁剪器：对逐块到达的 assistant 文本流仅在命中潜在伪边界后缀时暂存，

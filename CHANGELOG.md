@@ -2,6 +2,12 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.26] - 2026-12-23
+
+### Added (DS Bot Enhanced `v18.45.1–v18.45.26`)
+
+- Native Antigravity session quarantine, 260K proactive rotation & replay scrubbing (`v18.45.26`): extend `runaway-turn-guard.js` to catch direct `\n<USER_REQUEST>\n[Message|Private progress update|...` envelopes across chunk boundaries; quarantine any native `cliSessionId` whose stream triggers runaway truncation (`runawayPoisonedCliSessionId`) and proactively rotate native Antigravity sessions at `AGY_ROTATE_TOKENS = 260,000` tokens (`DSBOT_AGY_ROTATE_TOKENS`) at idle boundaries with seamless single-chat 24-message/48KB bridged replay; and scrub assistant tails via `stripRunawayRoleBoundary` inside `renderReplayText` and `digestChunks` so historical runaway tails never re-enter fresh native sessions.
+
 ## [18.45.25] - 2026-12-23
 
 ### Added (DS Bot Enhanced `v18.45.1–v18.45.25`)

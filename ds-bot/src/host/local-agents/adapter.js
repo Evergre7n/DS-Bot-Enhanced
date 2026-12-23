@@ -24,7 +24,7 @@ import { compactDeliveryFragments } from './native-delivery-fragments.js'
 import { independentPublicRecovery, publicRecoveryContext } from './opencode-public-recovery.js'
 import { publicApiFailure, failedPublicContext, openCodePublicFailurePreset } from './opencode-failed-public.js'
 import { contentReviewCode } from '../../shared/content-review.js'
-import { createRunawayRoleGuard } from '../../shared/runaway-turn-guard.js'
+import { createRunawayRoleGuard, stripRunawayRoleBoundary } from '../../shared/runaway-turn-guard.js'
 import { bindConversationScope } from './native-conversation-scope.js'
 import { agyQuestionFailure, armAgyQuestion, bindAgyCard, claimAgyAnswer, commitAgyCard, ownsAgyAnswer, rejectAgyCard, rejectsPostCardCall } from './agy-question-handoff.js'
 import { bindCodexProject, isolatedCodexHomeFor } from './codex-project-binding.js'
@@ -85,6 +85,10 @@ const configuredMaxIdleHeavyAcp = Number(process.env.DSBOT_MAX_IDLE_HEAVY_ACP)
 const MAX_IDLE_HEAVY_ACP = Number.isFinite(configuredMaxIdleHeavyAcp) && configuredMaxIdleHeavyAcp >= 1 ? Math.floor(configuredMaxIdleHeavyAcp) : 3
 const configuredMaxIdleAgyWorkers = Number(process.env.DSBOT_MAX_IDLE_AGY_WORKERS)
 const MAX_IDLE_AGY_WORKERS = Number.isFinite(configuredMaxIdleAgyWorkers) && configuredMaxIdleAgyWorkers >= 1 ? Math.floor(configuredMaxIdleAgyWorkers) : 10
+// v18.45.26：原生 Antigravity 长会话超过 260K tokens 时，在空闲回合边界主动无感轮转原生 cliSessionId
+// （经 24 条 / 48KB 清洗后历史无缝桥接，不拆段归档），防止 300K+ 上下文下出现 `[PASS]` 后漏停续写伪 `<USER_REQUEST>`。
+const configuredAgyRotateTokens = Number(process.env.DSBOT_AGY_ROTATE_TOKENS)
+export const AGY_ROTATE_TOKENS = Number.isFinite(configuredAgyRotateTokens) && configuredAgyRotateTokens >= 60_000 ? Math.floor(configuredAgyRotateTokens) : 260_000
 const IDLE_RECHECK_MS = 30_000
 const APPROVE_TOOL = 'approve_agent_action'
 const COMPACT_START_MS = 15_000
@@ -114,7 +118,9 @@ function digestChunks(messages) {
   const lines = []
   let used = 0
   for (const message of messages ?? []) {
-    const text = textOf(message.content).replace(/\s+/g, ' ').trim()
+    const rawText = textOf(message.content)
+    const cleaned = message.role === 'assistant' ? stripRunawayRoleBoundary(rawText) : rawText
+    const text = cleaned.replace(/\s+/g, ' ').trim()
     if (text === '') continue
     const line = `${message.role}: ${text.slice(0, 300)}`
     if (used + line.length > 8 * 1024) break
@@ -575,6 +581,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     else delete out.context
     if (live.compactions > 0) out.compactions = live.compactions
     else delete out.compactions
+    if (live.runawayPoisonedCliSessionId && live.runawayPoisonedCliSessionId === live.cliSessionId) {
+      out.runawayPoisonedCliSessionId = live.runawayPoisonedCliSessionId
+    } else {
+      delete out.runawayPoisonedCliSessionId
+    }
+    if (live.resetAgySavedSession === true && !live.cliSessionId && live.agyAccountId && out.agySessionsByAccount) {
+      delete out.agySessionsByAccount[live.agyAccountId]
+    }
     return out
   }
 
@@ -1115,6 +1129,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const currentAgyAccountId = specPreview?.nativeAntigravity === true
       ? (await this.deps.ensureAgyAccountId?.().catch(() => undefined) ?? this.deps.agyAccountId?.() ?? undefined)
       : undefined
+    let forceResetFromLive = false
     if (live !== undefined && !live.dead && live.route === route) {
       if (live.engineSession?.dead === true) {
         this.rollbackUnread(live, sessionId)
@@ -1164,6 +1179,15 @@ export class LocalAgentAdapter extends LlmAdapter {
         && live.pending.size === 0
         && Number.isInteger(live.context?.used)
         && live.context.used >= Math.max(Math.floor((live.context?.size || DEFAULT_CONTEXT_WINDOW) * 0.85), 160_000)
+      const runawayPoisonedLive = live.pending.size === 0 && !live.parked && (
+        live.poisonedByRunaway === true
+        || Boolean(live.cliSessionId && live.runawayPoisonedCliSessionId === live.cliSessionId)
+      )
+      const agyOverBudgetLive = live.spec.nativeAntigravity === true
+        && live.pending.size === 0
+        && !live.parked
+        && Number.isInteger(live.context?.used)
+        && live.context.used >= AGY_ROTATE_TOKENS
       const currentTurnIsHuman = ['user', 'user-question-reply'].includes(admitted?.source?.kind)
         || (admitted?.source?.kind === 'bot' && admitted.source.role === 'resume' && admitted.source.resumed === true && admitted.source.audience === 'user')
       const currentTurnIsUnified = audience === 'human' && (
@@ -1171,7 +1195,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         || (options.schedulerLane ?? 'public') !== 'public'
         || admitted?.source?.kind === 'schedule'
       )
-      if (live.model === options.model && !catalogChanged && !presetChanged && !agyAccountChanged && !pooledOverBudget) {
+      if (live.model === options.model && !catalogChanged && !presetChanged && !agyAccountChanged && !pooledOverBudget && !runawayPoisonedLive && !agyOverBudgetLive) {
         if (pooledReuse && live.state === 'idle') {
           live.schedulerAudience = audience
           live.schedulerLane = options.schedulerLane ?? 'public'
@@ -1183,32 +1207,50 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         return live
       }
+      if (pooledOverBudget || runawayPoisonedLive || agyOverBudgetLive) forceResetFromLive = true
       await this.closeLive(live, { idle: true })
     } else if (live !== undefined) await this.closeLive(live)
     const spec = specPreview
     if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
     const engine = this.engine(route)
-    const effectiveRecord = routeSwitched ? undefined : record
+    const latestRecord = this.deps.record(contextKey) ?? record
+    const effectiveRecord = routeSwitched ? undefined : latestRecord
     const isMiniMaxRoute = spec.nativeMiniMax === true || route === 'local-minimax-code'
     const miniMaxDesktopTier = isMiniMaxRoute ? readDesktopContextWindow({ route, spec, model: options.model }) : undefined
+    const safeToResetRecord = effectiveRecord?.startUncertain !== true
+      && Object.keys(effectiveRecord?.nativeOutbox ?? {}).length === 0
     const frozenSmallerWindow = Boolean(
       isMiniMaxRoute
       && effectiveRecord?.cliSessionId
       && Number.isInteger(effectiveRecord?.context?.size)
       && Number.isInteger(miniMaxDesktopTier?.contextWindow)
       && effectiveRecord.context.size < miniMaxDesktopTier.contextWindow
-      && effectiveRecord.startUncertain !== true
-      && Object.keys(effectiveRecord.nativeOutbox ?? {}).length === 0,
+      && safeToResetRecord,
     )
     const pooledRecordOverBudget = Boolean(
       isSharedPeerPoolKey
       && effectiveRecord?.cliSessionId
       && Number.isInteger(effectiveRecord?.context?.used)
       && effectiveRecord.context.used >= Math.max(Math.floor((effectiveRecord?.context?.size || DEFAULT_CONTEXT_WINDOW) * 0.85), 160_000)
-      && effectiveRecord.startUncertain !== true
-      && Object.keys(effectiveRecord.nativeOutbox ?? {}).length === 0,
+      && safeToResetRecord,
     )
-    const resetCliForWindow = frozenSmallerWindow || pooledRecordOverBudget
+    const runawayPoisonedRecord = Boolean(
+      effectiveRecord?.cliSessionId
+      && effectiveRecord.runawayPoisonedCliSessionId === effectiveRecord.cliSessionId
+      && safeToResetRecord,
+    )
+    const agyRecordOverBudget = Boolean(
+      spec.nativeAntigravity === true
+      && effectiveRecord?.cliSessionId
+      && Number.isInteger(effectiveRecord?.context?.used)
+      && effectiveRecord.context.used >= AGY_ROTATE_TOKENS
+      && safeToResetRecord,
+    )
+    const resetCliForWindow = (forceResetFromLive && safeToResetRecord)
+      || frozenSmallerWindow
+      || pooledRecordOverBudget
+      || runawayPoisonedRecord
+      || agyRecordOverBudget
     const priorAgyAccountId = spec.nativeAntigravity === true ? effectiveRecord?.agyAccountId : undefined
     const agyAccountSwitched = Boolean(
       spec.nativeAntigravity === true && currentAgyAccountId && priorAgyAccountId && priorAgyAccountId !== currentAgyAccountId,
@@ -1245,7 +1287,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     // 单段会话跨引擎无缝桥接：当同一 DSH sessionId 切换了底层引擎（API→CLI 或 CLI-A→CLI-B）或升级了被冻结的 MiniMax 旧窗口且尚未建新原生线程时，
     // 保留最近 24 条（48KB）上下文历史注入新引擎首轮，绝不拆段归档。
     const hasPriorSessionHistory = (options.messages ?? []).filter(message => message.role === 'user' || message.role === 'assistant').length > 1
-    const engineBridged = effectiveCliSessionId === undefined && (routeSwitched || frozenSmallerWindow || (hasPriorSessionHistory && !aside && (audience === 'human' || audience === 'public')))
+    const engineBridged = effectiveCliSessionId === undefined && (routeSwitched || resetCliForWindow || (hasPriorSessionHistory && !aside && (audience === 'human' || audience === 'public')))
     const initialTurnIsHuman = ['user', 'user-question-reply'].includes(admitted?.source?.kind)
       || (admitted?.source?.kind === 'bot' && admitted.source.role === 'resume' && admitted.source.resumed === true && admitted.source.audience === 'user')
     const initialUnifiedBrain = effectiveRecord?.unifiedBrain === true || (audience === 'human' && (
@@ -1290,7 +1332,8 @@ export class LocalAgentAdapter extends LlmAdapter {
       cwd: effectiveRecord?.cwd,
       model: options.model,
       preset: desiredPreset,
-      context: frozenSmallerWindow ? undefined : effectiveRecord?.context,
+      context: resetCliForWindow ? undefined : effectiveRecord?.context,
+      resetAgySavedSession: resetCliForWindow,
       compactions: effectiveRecord?.compactions ?? 0,
       mute: false,
       ...(spec.nativeAntigravity === true ? {
@@ -3930,12 +3973,21 @@ export class LocalAgentAdapter extends LlmAdapter {
     let thinkIndex = -1
     let usage
     let runawayGuard = createRunawayRoleGuard()
+    const markRunawayPoisoned = () => {
+      if (!runawayGuard.truncated || live.poisonedByRunaway) return
+      live.poisonedByRunaway = true
+      if (typeof live.cliSessionId === 'string' && live.cliSessionId !== '') {
+        live.runawayPoisonedCliSessionId = live.cliSessionId
+        this.persistNativeCheckpoint(live)
+      }
+    }
     const addUsage = (more) => {
       usage = usage === undefined ? { ...more } : Object.fromEntries([...new Set([...Object.keys(usage), ...Object.keys(more)])].map(key => [key, (usage[key] ?? 0) + (more[key] ?? 0)]))
       return { type: 'usage', usage }
     }
     const flushRunawayText = function* () {
       const tail = runawayGuard.flush()
+      markRunawayPoisoned()
       if (!tail) return
       const tailEvent = { type: 'text', text: tail, ...(inputTurnId !== undefined ? { turnId: inputTurnId } : {}) }
       report(tailEvent)
@@ -4077,6 +4129,7 @@ export class LocalAgentAdapter extends LlmAdapter {
             runawayGuard = createRunawayRoleGuard()
           }
           const filteredText = runawayGuard.push(event.text)
+          markRunawayPoisoned()
           if (filteredText.length === 0) continue
           event = { ...event, text: filteredText }
         }
@@ -4848,7 +4901,7 @@ function wholeReplayInput(message, latest, replayInputIds) {
     || replayInputIds?.has(message.id) === true
 }
 
-function renderReplayText(messages, system, selected, replayInputIds, { bridged = false } = {}) {
+export function renderReplayText(messages, system, selected, replayInputIds, { bridged = false } = {}) {
   const maxMessages = bridged ? REPLAY_MESSAGES_BRIDGED : REPLAY_MESSAGES
   const maxBytes = bridged ? REPLAY_BYTES_BRIDGED : REPLAY_BYTES
   const picked = []
@@ -4858,7 +4911,8 @@ function renderReplayText(messages, system, selected, replayInputIds, { bridged 
   let full = false
   for (const message of [...body].reverse()) {
     const whole = wholeReplayInput(message, latest, replayInputIds)
-    const text = textOf(message.content)
+    const rawText = textOf(message.content)
+    const text = message.role === 'assistant' ? stripRunawayRoleBoundary(rawText) : rawText
     const line = `${message.role === 'assistant' ? 'You' : message.role === 'tool' ? `Tool result (${message.toolCallId ?? 'call'})` : 'User'}: ${whole ? text : text.slice(0, bridged ? 3_000 : 2_000)}`
     if (whole) { picked.unshift(line); selected?.unshift(message); used += line.length; continue }
     full ||= picked.length >= maxMessages || used + line.length > maxBytes

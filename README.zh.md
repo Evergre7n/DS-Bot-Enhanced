@@ -4,7 +4,7 @@
 
 **面向 20+ 长驻智能体、跨多渠道模型 API 与原生本地 CLI 后端的 7×24 生产级多智能体协作桌面平台。**
 
-[**Windows x64 · 下载 v18.45.25**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.25/DS-Bot-Enhanced-18.45.25-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.25/SHA256SUMS.txt)
+[**Windows x64 · 下载 v18.45.26**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.26/DS-Bot-Enhanced-18.45.26-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.26/SHA256SUMS.txt)
 
 [English](README.md) | 中文 · [修改台账](MODIFICATIONS.md) · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md)
 
@@ -50,7 +50,7 @@
 - [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) 按统一标记选择模型可见的历史。[本地接入](ds-bot/src/host/local-agents/adapter.js)在同一活动会话段复用原生线程。需要配套运行时的功能已包含在 Windows 增强版中。
 - [八路回归测试](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js)覆盖 Direct API、MiniMax Code、Codex、Antigravity、ZCode、DSH、Grok Build / Cursor 和 OpenCode，专项测试集同步覆盖[卡死自愈与降噪](ds-bot/test/v18-45-stall-and-debloat.test.js)、[Grok Build 通道集成](ds-bot/test/v18-45-3-grok-build.test.js)、[前端零卡顿与防白屏](ds-bot/test/v18-45-4-frontend-freeze.test.js)、[臃肿会话自动轮转与 Windows EPERM 持久化加固](ds-bot/test/v18-45-5-consolidated-fixes.test.js)、[会话级 MCP 身份严格隔离](ds-bot/test/v18-45-15-mcp-session-isolation.test.js)、[工作步骤智能合并折叠与多席驻留](ds-bot/test/v18-45-16-agy-stability-and-smart-step-fold.test.js)、[权威 ACP 存活心跳、工具熔断器与五槽位抗失忆压缩](ds-bot/test/v18-45-17-host-5items-and-acp-keepalive.test.js)、[后台告警队列自动合并与 ZCode 忙锁退避](ds-bot/test/v18-45-18-alert-coalesce-and-zcode-busy.test.js)、[冷启动秒开与持久化头缓存](ds-bot/test/v18-45-20-cold-start-instant-open.test.js)、[单飞 ACP 抢占隔离](ds-bot/test/v18-45-22-acp-preempt-settle-and-busy-guard.test.js)以及[熔断代际隔离、交互交回前台与顶栏 TDZ 守卫](ds-bot/test/v18-45-23-breaker-epoch-liveness-pulse-and-usage.test.js)。
 
-[完整工程修改台账](MODIFICATIONS.md) · [Windows 发行与安全退出指南](docs/windows-release.md) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.45.25)
+[完整工程修改台账](MODIFICATIONS.md) · [Windows 发行与安全退出指南](docs/windows-release.md) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.45.26)
 
 ![和 Chief 说一句话，它就把 bot 和群聊建好](docs/images/team.zh.png)
 

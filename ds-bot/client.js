@@ -18533,13 +18533,37 @@ var isStandalonePassText = (text) => typeof text === "string" && text.trim() ===
 // src/shared/runaway-turn-guard.js
 var RUNAWAY_ROLE_BOUNDARY_RE = /(?:\r?\n|^)[ \t]*(?:user|human)[ \t]*\r?\n<USER_REQUEST>(?:\r?\n|[\s\S])*$/u;
 var PASS_DIRECT_USER_REQUEST_RE = /^([ \t]*\[PASS\])[ \t]*\r?\n<USER_REQUEST>(?:\r?\n|[\s\S])*$/u;
+var DIRECT_DSBOT_ENVELOPE_RE = /\r?\n<USER_REQUEST>\r?\n\[(?:Message|Private progress update|Group message|Scheduled task) (?:from|on)\b(?:\r?\n|[\s\S])*$/u;
 var PARTIAL_SUFFIX_RE = /(?:\r?\n[ \t]*(?:u(?:s(?:e(?:r)?)?)?|h(?:u(?:m(?:a(?:n)?)?)?)?)[ \t]*(?:\r?\n(?:<(?:U(?:S(?:E(?:R(?:_(?:R(?:E(?:Q(?:U(?:E(?:S(?:T(?:>)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?|\r?\n?\[PASS\][ \t]*(?:\r?\n(?:<(?:U(?:S(?:E(?:R(?:_(?:R(?:E(?:Q(?:U(?:E(?:S(?:T(?:>)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?|\r)$/u;
+var DIRECT_ENVELOPE_PREFIXES = [
+  "\n<USER_REQUEST>\n[Message from",
+  "\n<USER_REQUEST>\n[Message on",
+  "\n<USER_REQUEST>\n[Private progress update from",
+  "\n<USER_REQUEST>\n[Private progress update on",
+  "\n<USER_REQUEST>\n[Group message from",
+  "\n<USER_REQUEST>\n[Group message on",
+  "\n<USER_REQUEST>\n[Scheduled task from",
+  "\n<USER_REQUEST>\n[Scheduled task on"
+];
+function directEnvelopeTailStart(buffer) {
+  const maxLen = 56;
+  const start = Math.max(0, buffer.length - maxLen);
+  for (let i = start; i < buffer.length; i += 1) {
+    if (buffer[i] !== "\n" && buffer[i] !== "\r") continue;
+    const slice = buffer.slice(i).replace(/\r\n/g, "\n");
+    if (slice.length < 2) continue;
+    if (DIRECT_ENVELOPE_PREFIXES.some((prefix) => prefix.startsWith(slice))) return i;
+  }
+  return buffer.length;
+}
 function stripRunawayRoleBoundary(text) {
   if (typeof text !== "string" || !text.includes("<USER_REQUEST>")) return text;
   const passMatch = PASS_DIRECT_USER_REQUEST_RE.exec(text);
   if (passMatch) return passMatch[1];
   const roleMatch = RUNAWAY_ROLE_BOUNDARY_RE.exec(text);
   if (roleMatch) return text.slice(0, roleMatch.index);
+  const envMatch = DIRECT_DSBOT_ENVELOPE_RE.exec(text);
+  if (envMatch) return text.slice(0, envMatch.index);
   return text;
 }
 function findBoundaryIndex(buffer) {
@@ -18548,12 +18572,16 @@ function findBoundaryIndex(buffer) {
   if (passMatch) return passMatch[1].length;
   const roleMatch = RUNAWAY_ROLE_BOUNDARY_RE.exec(buffer);
   if (roleMatch) return roleMatch.index;
+  const envMatch = DIRECT_DSBOT_ENVELOPE_RE.exec(buffer);
+  if (envMatch) return envMatch.index;
   return -1;
 }
 function pendingTailStart(buffer) {
   if (/^[ \t]*\[PASS\][ \t]*$/u.test(buffer)) return 0;
   const m = PARTIAL_SUFFIX_RE.exec(buffer);
-  return m ? m.index : buffer.length;
+  const reIdx = m ? m.index : buffer.length;
+  const envIdx = directEnvelopeTailStart(buffer);
+  return Math.min(reIdx, envIdx);
 }
 function createRunawayRoleGuard() {
   let pending = "";

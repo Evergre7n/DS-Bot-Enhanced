@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.26 · Native Antigravity runaway-session quarantine, 260K seamless bridge rotation & replay scrubbing
+
+- **Direct envelope runaway truncation** (`ds-bot/src/shared/runaway-turn-guard.js`): extend streaming & static role-boundary detection to also catch direct `\n<USER_REQUEST>\n[Message|Private progress update|Group message|Scheduled task from/on ...` continuations without a preceding `user` line.
+- **Poisoned native session quarantine & proactive 260K rotation** (`ds-bot/src/host/local-agents/adapter.js`): persist `runawayPoisonedCliSessionId` immediately when runaway truncation fires in `drain()`, force idle-boundary native `cliSessionId` rotation for poisoned sessions or native Antigravity sessions at `>= 260,000` tokens (`AGY_ROTATE_TOKENS`, override via `DSBOT_AGY_ROTATE_TOKENS`), clear stale `context` and `agySessionsByAccount` pointers on reset, and bridge cleanly in a single continuous chat without splitting or archiving.
+- **Historical replay & digest scrubbing** (`ds-bot/src/host/local-agents/adapter.js`): apply `stripRunawayRoleBoundary()` to assistant messages in `renderReplayText` and `digestChunks` so previously persisted runaway tails replay cleanly without re-seeding fresh native sessions.
+- [Runaway guard, 260K rotation & replay scrubbing tests](ds-bot/test/v18-45-25-local-agent-ui-polish.test.js)
+
 ## v18.45.25 · Local-agent icon & card polish, HMR locale self-healing, runaway role-boundary guard & Windows `shutdown-drain` overlay
 
 - **Local-agent picker polish & custom ACP official icons** (`ds-bot/src/client/{agent-logos,agent-routes,agent-badge,agent-cards,local-agents-page,sources}.js`, `ds-bot/src/host/local-agents/engines.js`): embed official 64x64 `DSH` and `ZCode` icons, map custom ACP routes (`MiniMax Code`, `DSH`, `ZCode`) via `inferCustomCli` / `rememberCustomAgentClis` (fed from `indexRoster` and `local-agents`) across picker cards, Settings, Sidebar badges, and `HeaderPill` while preserving the generic `['AC', 'rose']` monogram for unknown custom routes; merge built-in `local-minimax-code` into the user's custom MiniMax Code route when configured; strip raw command/file paths from custom agent cards; and normalize `Gemini CLI` display name.
