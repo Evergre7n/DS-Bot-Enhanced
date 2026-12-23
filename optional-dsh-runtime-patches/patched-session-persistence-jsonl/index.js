@@ -2,7 +2,7 @@
 import z from "@deepseek-ai/schemastery";
 import { SessionFormatUnsupportedMigrationError, createSessionFormatCatalogWithChildren, historicalSessionFormatCatalog, sessionFormatCatalog } from "@deepseek-ai/dsh-session-format-catalog";
 import { readdirSync } from "node:fs";
-import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, truncate } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, parse, resolve, toNamespacedPath } from "node:path";
 import { performance } from "node:perf_hooks";
 import { scheduler } from "node:timers/promises";
@@ -2302,7 +2302,7 @@ function assertZstdHeaderFrame(plaintext) {
 /** Loader schema for the JSONL artifact's physical encoding. */
 const JsonlCompressionSchema = z.union([z.const("zstd"), z.const("none")]).default(DEFAULT_COMPRESSION);
 /** Default maximum listing filesystem operations in flight per backend. */
-const DEFAULT_LIST_CONCURRENCY = 3;
+const DEFAULT_LIST_CONCURRENCY = 16;
 /** Deep-freeze acyclic stored JSON; its arrays contain only indexed JSON values. */
 function freezeStoredEvent(event) {
 	const pending = [event];
@@ -2426,6 +2426,12 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	coldLogMemo = /* @__PURE__ */ new Map();
 	/** One joinable decode/migration operation per selected historical Session file revision. */
 	migrationPreparations = /* @__PURE__ */ new Map();
+	/** Persistent-backed header memo keyed by artifact path and guarded by stat fileRevision. */
+	headerMemo = /* @__PURE__ */ new Map();
+	headerCacheLoaded = false;
+	headerCacheDirty = false;
+	headerCacheTimer;
+	activeListPromise;
 	constructor(ctx, config, tracker) {
 		super(ctx);
 		this.config = config;
@@ -2605,49 +2611,115 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	* @param options - optional cancellation.
 	* @returns one snapshot per session, in no promised order.
 	*/
+	headerCachePath() {
+		// 严格放在 sessions 根目录之外（同级 cache 目录），避免污染 listProjectDirs / checkRootEncoding 布局校验。
+		return join(dirname(this.root), "cache", "jsonl-header-cache-v1.json");
+	}
+	async loadHeaderCacheOnce() {
+		if (this.headerCacheLoaded) return;
+		this.headerCacheLoaded = true;
+		try {
+			const raw = await readFile(this.headerCachePath(), "utf8");
+			const data = JSON.parse(raw);
+			if (data?.version !== 1 || data.root !== this.root || data.compression !== this.compression || typeof data.entries !== "object" || data.entries === null) return;
+			for (const [artifactPath, entry] of Object.entries(data.entries)) {
+				if (entry && typeof entry.rev === "string" && typeof entry.sourceVersion === "number" && entry.rawHeader && typeof entry.rawHeader.id === "string") {
+					this.headerMemo.set(artifactPath, entry);
+				}
+			}
+		} catch {}
+	}
+	scheduleHeaderCacheFlush() {
+		if (this.headerCacheTimer !== void 0) return;
+		this.headerCacheTimer = setTimeout(() => {
+			this.headerCacheTimer = void 0;
+			if (!this.headerCacheDirty) return;
+			this.headerCacheDirty = false;
+			void this.flushHeaderCache();
+		}, 500);
+		this.headerCacheTimer.unref?.();
+	}
+	async flushHeaderCache() {
+		try {
+			const cachePath = this.headerCachePath();
+			await mkdir(dirname(cachePath), { recursive: true });
+			const payload = JSON.stringify({
+				version: 1,
+				root: this.root,
+				compression: this.compression,
+				entries: Object.fromEntries(this.headerMemo)
+			});
+			const tmpPath = `${cachePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+			await writeFile(tmpPath, payload, "utf8");
+			try {
+				await rename(tmpPath, cachePath);
+			} catch {
+				await rm(tmpPath, { force: true }).catch(() => {});
+			}
+		} catch {}
+	}
 	async list(options) {
 		const signal = options?.signal;
-		const snapshots = [];
-		const listed = /* @__PURE__ */ new Set();
-		const pending = [...this.tracker.pendingEntries()];
-		const artifacts = await this.listArtifacts(signal);
-		const corpusRevision = artifacts.some((artifact) => artifact.sourceVersion < SESSION_FORMAT_VERSION) ? await this.historicalCorpusRevision(signal) : void 0;
-		const statted = settledValues(await settleLimited(this.listLimit, artifacts, async (artifact) => {
-			signal?.throwIfAborted();
-			try {
-				const identity = await stat(artifact.path, { bigint: true });
-				signal?.throwIfAborted();
-				return {
-					artifact,
-					identity
-				};
-			} catch (error) {
-				signal?.throwIfAborted();
-				if (!isENOENT(error)) throw error;
-				return;
-			}
-		}));
-		for (const entry of statted) {
-			if (entry === void 0) continue;
-			const { artifact, identity } = entry;
-			listed.add(artifact.header.id);
-			snapshots.push({
-				header: artifact.header,
-				formatStatus: artifact.formatStatus,
-				revision: artifact.sourceVersion < SESSION_FORMAT_VERSION ? SessionPersistenceRevision(`${fileRevision(identity)}:${corpusRevision}`) : fileRevision(identity),
-				sizeBytes: Number(identity.size),
-				location: {
-					kind: "jsonl",
-					path: artifact.path
-				}
-			});
+		if (signal === void 0 && this.activeListPromise !== void 0) {
+			const shared = await this.activeListPromise;
+			return shared.map((entry) => ({ ...entry }));
 		}
-		for (const [id, entry] of pending) if (!listed.has(id)) snapshots.push({
-			header: entry.header,
-			revision: entry.revision
-		});
-		signal?.throwIfAborted();
-		return snapshots;
+		const run = async () => {
+			const snapshots = [];
+			const listed = /* @__PURE__ */ new Set();
+			const pending = [...this.tracker.pendingEntries()];
+			const artifacts = await this.listArtifacts(signal);
+			const corpusRevision = artifacts.some((artifact) => artifact.sourceVersion < SESSION_FORMAT_VERSION) ? await this.historicalCorpusRevision(signal) : void 0;
+			const statted = settledValues(await settleLimited(this.listLimit, artifacts, async (artifact) => {
+				signal?.throwIfAborted();
+				if (artifact.identity !== void 0) return {
+					artifact,
+					identity: artifact.identity
+				};
+				try {
+					const identity = await stat(artifact.path, { bigint: true });
+					signal?.throwIfAborted();
+					return {
+						artifact,
+						identity
+					};
+				} catch (error) {
+					signal?.throwIfAborted();
+					if (!isENOENT(error)) throw error;
+					return;
+				}
+			}));
+			for (const entry of statted) {
+				if (entry === void 0) continue;
+				const { artifact, identity } = entry;
+				listed.add(artifact.header.id);
+				snapshots.push({
+					header: artifact.header,
+					formatStatus: artifact.formatStatus,
+					revision: artifact.sourceVersion < SESSION_FORMAT_VERSION ? SessionPersistenceRevision(`${fileRevision(identity)}:${corpusRevision}`) : fileRevision(identity),
+					sizeBytes: Number(identity.size),
+					location: {
+						kind: "jsonl",
+						path: artifact.path
+					}
+				});
+			}
+			for (const [id, entry] of pending) if (!listed.has(id)) snapshots.push({
+				header: entry.header,
+				revision: entry.revision
+			});
+			signal?.throwIfAborted();
+			return snapshots;
+		};
+		if (signal !== void 0) return run();
+		const promise = run();
+		this.activeListPromise = promise;
+		try {
+			const result = await promise;
+			return result.map((entry) => ({ ...entry }));
+		} finally {
+			if (this.activeListPromise === promise) this.activeListPromise = void 0;
+		}
 	}
 	/** Resolve and read one stored log, refusing loudly when the artifact is absent. */
 	async requireStoredLog(id, signal) {
@@ -3112,17 +3184,62 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		signal?.throwIfAborted();
 		await this.ensureRootEncoding();
 		signal?.throwIfAborted();
+		await this.loadHeaderCacheOnce();
+		signal?.throwIfAborted();
 		const generations = await this.listGenerations(signal);
+		const seenPaths = /* @__PURE__ */ new Set();
 		const headers = await settleLimited(this.listLimit, generations, async (selected) => {
 			signal?.throwIfAborted();
+			seenPaths.add(selected.sourcePath);
+			let identity;
 			try {
+				identity = await stat(selected.sourcePath, { bigint: true });
+				signal?.throwIfAborted();
+			} catch (error) {
+				signal?.throwIfAborted();
+				if (isENOENT(error)) return {
+					selected,
+					metadata: void 0
+				};
+				throw error;
+			}
+			const rev = fileRevision(identity);
+			const cached = this.headerMemo.get(selected.sourcePath);
+			if (cached !== void 0 && cached.rev === rev && cached.sourceVersion === selected.sourceVersion && cached.rawHeader !== void 0) {
+				try {
+					return {
+						selected,
+						identity,
+						metadata: {
+							header: this.currentHeader(cached.rawHeader),
+							formatStatus: cached.formatStatus
+						}
+					};
+				} catch {
+					this.headerMemo.delete(selected.sourcePath);
+					this.headerCacheDirty = true;
+				}
+			}
+			try {
+				const metadata = await this.readGenerationHeader(selected, void 0, signal);
+				if (metadata !== void 0) {
+					this.headerMemo.set(selected.sourcePath, {
+						rev,
+						sourceVersion: selected.sourceVersion,
+						formatStatus: metadata.formatStatus,
+						rawHeader: metadata.header
+					});
+					this.headerCacheDirty = true;
+				}
 				return {
 					selected,
-					metadata: await this.readGenerationHeader(selected, void 0, signal)
+					identity,
+					metadata
 				};
 			} catch (error) {
 				if (error instanceof SessionFormatUnsupportedError || error instanceof SessionPersistenceCorruptionError) return {
 					selected,
+					identity,
 					metadata: void 0
 				};
 				throw error;
@@ -3130,18 +3247,30 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		});
 		const artifacts = [];
 		const ids = /* @__PURE__ */ new Set();
+		this.sessionDirCache ??= /* @__PURE__ */ new Map();
 		for (const outcome of headers) {
 			if (outcome.status === "rejected") throw outcome.reason;
-			const { selected, metadata } = outcome.value;
+			const { selected, identity, metadata } = outcome.value;
 			if (metadata === void 0) continue;
 			if (ids.has(metadata.header.id)) throw new Error(`duplicate JSONL session id "${metadata.header.id}" appears in multiple project directories`);
 			ids.add(metadata.header.id);
+			if (this.sessionDirCache.size < 4096) this.sessionDirCache.set(metadata.header.id, dirname(dirname(selected.sourcePath)));
 			artifacts.push({
 				...metadata,
+				identity,
 				path: selected.sourcePath,
 				sourceVersion: selected.sourceVersion
 			});
 		}
+		if (generations.length > 0 && this.headerMemo.size > seenPaths.size) {
+			for (const cachedPath of this.headerMemo.keys()) {
+				if (!seenPaths.has(cachedPath)) {
+					this.headerMemo.delete(cachedPath);
+					this.headerCacheDirty = true;
+				}
+			}
+		}
+		if (this.headerCacheDirty) this.scheduleHeaderCacheFlush();
 		signal?.throwIfAborted();
 		return artifacts;
 	}

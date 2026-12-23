@@ -3329,6 +3329,30 @@ window.__ModuleLoader__.load({
 					if (available !== void 0) this.sessions.get(childId)?.handleSubagentParentAvailable(available);
 				}
 			}
+			/**
+			* Seed one already-known Session identity while the initial full session.list
+			* pull is still pending so callers can retain/follow it immediately without
+			* waiting for a cold multi-thousand-session header scan. Does not push into
+			* listMutations, so the first authoritative session.list response cleanly
+			* replaces it with real Host metadata (never leaving stale placeholders or
+			* overriding blank/running flags).
+			*/
+			seedKnownSession(sessionId, opts = {}) {
+				if (this.disposed || typeof sessionId !== "string" || sessionId.length === 0) return false;
+				if (this.sessions.has(sessionId) || this.summaries.some((s) => s.sessionId === sessionId)) return true;
+				if (opts.onlyWhilePending !== false && this.listPhase !== "pending") return false;
+				const summary = {
+					agentAvailable: true,
+					sessionId,
+					updatedAt: typeof opts.updatedAt === "number" ? opts.updatedAt : Date.now(),
+					running: opts.running === true,
+					blank: opts.blank === true,
+					...opts.cwd !== void 0 ? { cwd: opts.cwd } : {}
+				};
+				this.summaries = [summary, ...this.summaries];
+				this.notifier.markDirty();
+				return true;
+			}
 			/** Full refresh via session.list (single-flight within one Host generation). */
 			refreshList() {
 				if (this.listInflight !== null) return this.listInflight;
@@ -3993,6 +4017,15 @@ window.__ModuleLoader__.load({
 			*/
 			refresh() {
 				return this.manager.refreshList();
+			}
+			/**
+			* Seed an already-known Session identity while the initial list is pending so
+			* cold-start navigation can open/follow it immediately.
+			*/
+			seedKnownSession(sessionId, opts) {
+				const seeded = this.manager.seedKnownSession(sessionId, opts);
+				if (seeded) this.projectList();
+				return seeded;
 			}
 			/**
 			* Search the Host's visible message-content index. Results stay

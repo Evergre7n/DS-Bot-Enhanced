@@ -14,6 +14,7 @@ import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './di
 import { acpInputOf } from './acp.js'
 import { acpMode } from './engines.js'
 import { beginNativeCompactionWitness, beginNativeStatusWitness, createAntigravityPromptOutput, nativeReadPath } from './antigravity-status.js'
+import { probeWorkerLiveness } from './process-liveness.js'
 
 const CLIENT = { name: 'ds-bot', version: '1' }
 const HYDROGEN = 'gemini-4-hydrogen'
@@ -31,9 +32,15 @@ const MCP_SERVER = 'dsbot'
 const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|authentication/i
 const TIMEOUT_ERROR = /timed out|timeout/i
 const ANTIGRAVITY_NETWORK_RETRY_DELAYS_MS = [2_500, 6_000]
-// Antigravity 流式无进展超时（8 分钟纯空闲）与原生工具活跃但零状态更新的绝对静默上限（20 分钟）
+// Antigravity 流式无进展超时（8 分钟纯空闲）与原生工具活跃但零状态更新的绝对静默上限（20 分钟）；
+// 若无头子进程探针持续证实有真实业务子进程/进度推进，保护窗可顺延至 2 小时硬上限以防长上传/长编译被误杀。
 const AGY_STREAM_IDLE_STALL_MS = 480_000
 const AGY_ACTIVE_TOOL_STALL_MS = 1_200_000
+const AGY_LONG_WAIT_PROBE_AFTER_MS = 180_000
+const AGY_LONG_WAIT_PROBE_INTERVAL_MS = 60_000
+const AGY_BG_STATUS_HEARTBEAT_MS = 15_000
+const AGY_BG_TOOL_SHOW_AFTER_MS = 10_000
+const AGY_VERIFIED_BG_HARD_CAP_MS = 7_200_000
 const AGY_EXECUTOR_FINAL_RECOVERY_PROMPT = '[DS Bot transport recovery] Your final response after completing the tool calls in this turn was discarded due to a transient upstream provider stop reason. Do NOT repeat any already-completed tool calls, message_bot dispatches, or file edits; directly output your concise final response to the user based on the current conversation state.'
 const ANTIGRAVITY_NON_RETRIABLE_RE = /(?:AUTH_ERROR|not signed in|not logged in|login required|unauthorized|authentication|RESOURCE_EXHAUSTED|\b429\b|\b401\b|\b403\b|quota|billing|rate\s+limit|permission\s+denied|invalid\s+argument|session\s+not\s+found)/i
 const ANTIGRAVITY_TRANSIENT_NETWORK_RE = /(?:network\s+issue\s+connecting\s+to\s+the\s+server|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|fetch\s+failed|socket\s+hang\s+up|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[234]\b|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
@@ -515,7 +522,9 @@ export class AntigravityEngine {
           }
           if (status && prior !== status && !['completed', 'failed', 'cancelled'].includes(prior)) {
             watch.toolStates.set(id, status)
-            watch.progress()
+            const desc = describeCall(call)
+            if (desc) watch.toolNotes?.set(id, desc)
+            watch.progress(desc)
           }
         }
         // A loaded session can stream historical calls. Only count calls opened by this prompt.
@@ -1039,17 +1048,55 @@ export class AntigravityEngine {
       const startedAt = performance.now()
       let lastProgress = startedAt
       let lastRealActivity = startedAt
+      let lastMeaningfulWallAt = Date.now()
+      let lastMeaningfulNote = ''
+      let bgStartedAt
+      let lastStatusPushAt = 0
+      let lastLivenessProbeAt = 0
+      let lastLivenessSample
+      let livenessVerdict = 'waiting'
+      let activeChildren = []
+      let consecutiveStalledProbes = 0
+      let probeInFlight = false
+      const probeAfterMs = Number.isFinite(this.agyLongWaitProbeAfterMs) ? this.agyLongWaitProbeAfterMs : AGY_LONG_WAIT_PROBE_AFTER_MS
+      const probeIntervalMs = Number.isFinite(this.agyLongWaitProbeIntervalMs) ? this.agyLongWaitProbeIntervalMs : AGY_LONG_WAIT_PROBE_INTERVAL_MS
+      const statusHeartbeatMs = Number.isFinite(this.agyBgStatusHeartbeatMs) ? this.agyBgStatusHeartbeatMs : AGY_BG_STATUS_HEARTBEAT_MS
+      const bgShowAfterMs = Number.isFinite(this.agyBgToolShowAfterMs) ? this.agyBgToolShowAfterMs : AGY_BG_TOOL_SHOW_AFTER_MS
+      const verifiedHardCapMs = Number.isFinite(this.agyVerifiedBgHardCapMs) ? this.agyVerifiedBgHardCapMs : AGY_VERIFIED_BG_HARD_CAP_MS
+      const probeFn = typeof this.probeLivenessFn === 'function' ? this.probeLivenessFn : probeWorkerLiveness
       const markers = new Map()
       const releasedNativeTimers = []
+      const pushBgStatus = (force = false) => {
+        const nowWall = Date.now()
+        if (!force && nowWall - lastStatusPushAt < statusHeartbeatMs) return
+        lastStatusPushAt = nowWall
+        if (bgStartedAt === undefined) bgStartedAt = nowWall
+        session.push({
+          type: 'status',
+          waitingBg: true,
+          bgStartedAt,
+          lastProgressAt: lastMeaningfulWallAt,
+          lastProgressNote: lastMeaningfulNote,
+          livenessVerdict,
+          activeChildren,
+        })
+      }
       const watch = {
         approvals: new Set(),
         toolStates: new Map(),
+        toolNotes: new Map(),
         nativeTimers: new Map(),
         reportedBgTasks: new Set(),
-        progress() {
+        progress(note) {
           const now = performance.now()
           lastProgress = now
           lastRealActivity = now
+          lastMeaningfulWallAt = Date.now()
+          if (typeof note === 'string' && note.trim() !== '') lastMeaningfulNote = note.trim().slice(0, 120)
+          consecutiveStalledProbes = 0
+          if (bgStartedAt !== undefined) {
+            livenessVerdict = 'active'
+          }
         },
         change(kind, value) {
           if (value === undefined || markers.get(kind) === value) return
@@ -1058,8 +1105,42 @@ export class AntigravityEngine {
         },
       }
       session.agyPromptWatch = watch
+      const runLivenessCheck = () => {
+        if (probeInFlight || attemptSignal.aborted) return
+        probeInFlight = true
+        lastLivenessProbeAt = performance.now()
+        const transcriptPath = session.nativeStatusWitness?.transcriptFile?.()
+        void Promise.resolve(probeFn({
+          rootPid: this.child?.pid,
+          transcriptPath,
+          prevSample: lastLivenessSample,
+        })).then((sample) => {
+          if (attemptSignal.aborted || !sample) return
+          lastLivenessSample = sample
+          if (sample.verdict === 'normal_wait') {
+            consecutiveStalledProbes = 0
+            livenessVerdict = 'normal_wait'
+            activeChildren = Array.isArray(sample.activeChildNames) ? sample.activeChildNames.slice(0, 4) : []
+            lastProgress = performance.now()
+            if (sample.cpuDeltaSec > 0.02 || sample.transcriptAdvanced || sample.childCount > 0) {
+              lastMeaningfulWallAt = Date.now()
+              if (activeChildren.length > 0 && !lastMeaningfulNote) {
+                lastMeaningfulNote = activeChildren.join(', ')
+              }
+            }
+            pushBgStatus(true)
+          } else if (sample.verdict === 'stalled_suspect') {
+            consecutiveStalledProbes += 1
+            livenessVerdict = 'stalled_suspect'
+            activeChildren = []
+            if (bgStartedAt !== undefined) pushBgStatus(true)
+          }
+        }).catch(() => {}).finally(() => {
+          probeInFlight = false
+        })
+      }
       const tickCandidates = [timeoutMs, ...(activeToolTimeoutMs > 0 ? [activeToolTimeoutMs] : [])]
-      const tickMs = Math.min(30_000, Math.max(250, Math.floor(Math.min(...tickCandidates) / 4)))
+      const tickMs = Math.min(15_000, Math.max(25, Math.floor(Math.min(...tickCandidates) / 4)))
       const timer = setInterval(() => {
         if (attemptSignal.aborted) return
         const now = performance.now()
@@ -1067,18 +1148,26 @@ export class AntigravityEngine {
           watch.progress()
           return
         }
-        const activeBgTasks = session.nativeStatusWitness?.activeBackgroundTasks?.() ?? []
+        const activeBgDetails = session.nativeStatusWitness?.backgroundTaskDetails?.() ?? []
+        const activeBgTasks = activeBgDetails.length > 0
+          ? activeBgDetails.map(item => item.id)
+          : (session.nativeStatusWitness?.activeBackgroundTasks?.() ?? [])
         for (const bgId of activeBgTasks) {
           if (!watch.reportedBgTasks.has(bgId)) {
             watch.reportedBgTasks.add(bgId)
-            watch.progress()
-            const shortId = String(bgId).split('/').pop() || bgId
-            session.push({ type: 'activity', text: `▸ Waiting for background task (${shortId})…` })
+            const detail = activeBgDetails.find(item => item.id === bgId)
+            const shortId = detail?.shortId || String(bgId).split('/').pop() || bgId
+            const summary = detail?.commandSummary && detail.commandSummary !== shortId ? `${detail.commandSummary} (${shortId})` : shortId
+            watch.progress(summary)
+            if (bgStartedAt === undefined) bgStartedAt = detail?.startedAt ?? Date.now()
+            session.push({ type: 'activity', text: `▸ Waiting for background task (${summary})…` })
+            pushBgStatus(true)
           }
         }
-        const hasActiveNonTimerTool = [...watch.toolStates.entries()].some(
+        const activeNonTimerEntries = [...watch.toolStates.entries()].filter(
           ([id, status]) => (status === 'pending' || status === 'in_progress') && !watch.nativeTimers.has(id),
         )
+        const hasActiveNonTimerTool = activeNonTimerEntries.length > 0
         const activeTimerEntries = [...watch.nativeTimers.entries()].filter(([id]) => {
           const st = watch.toolStates.get(id)
           return st === undefined || st === 'pending' || st === 'in_progress'
@@ -1103,10 +1192,26 @@ export class AntigravityEngine {
         }
         if (hasActiveNonTimerTool || activeBgTasks.length > 0) {
           lastProgress = now
-          if (activeToolTimeoutMs <= 0 || now - lastRealActivity < activeToolTimeoutMs) return
+          const silentMs = now - lastRealActivity
+          if (activeBgTasks.length > 0 || silentMs >= bgShowAfterMs) {
+            if (!lastMeaningfulNote) {
+              const firstActiveId = activeNonTimerEntries.at(-1)?.[0]
+              lastMeaningfulNote = activeBgDetails.at(-1)?.commandSummary
+                || (firstActiveId ? watch.toolNotes.get(firstActiveId) : '')
+                || ''
+            }
+            pushBgStatus(false)
+          }
+          if (probeAfterMs > 0 && silentMs >= probeAfterMs && (lastLivenessProbeAt === 0 || now - lastLivenessProbeAt >= probeIntervalMs)) {
+            runLivenessCheck()
+          }
+          const verifiedNormalWait = livenessVerdict === 'normal_wait' && (now - startedAt) < verifiedHardCapMs
+          if (activeToolTimeoutMs <= 0 || silentMs < activeToolTimeoutMs || verifiedNormalWait || probeInFlight) return
           const error = Object.assign(
-            new Error('Antigravity native tool stayed active with no progress past the absolute idle limit. Inspect the original turn before submitting it again.'),
-            { code: 'ACP_PROGRESS_TIMEOUT' },
+            new Error(consecutiveStalledProbes >= 2
+              ? `Antigravity native tool stalled past limit (${Math.round(silentMs / 1000)}s) with 0 active child processes.`
+              : 'Antigravity native tool stayed active with no progress past the absolute idle limit. Inspect the original turn before submitting it again.'),
+            { code: consecutiveStalledProbes >= 2 ? 'EXECUTION_STALLED_TIMEOUT' : 'ACP_PROGRESS_TIMEOUT' },
           )
           try { this.cancel(session) } catch {}
           controller.abort(error)
@@ -1128,10 +1233,21 @@ export class AntigravityEngine {
           ))
           return
         }
-        if (now - lastProgress < timeoutMs) return
+        const idleSilentMs = now - lastProgress
+        if (probeAfterMs > 0 && idleSilentMs >= probeAfterMs && (lastLivenessProbeAt === 0 || now - lastLivenessProbeAt >= probeIntervalMs)) {
+          runLivenessCheck()
+        }
+        if (idleSilentMs < timeoutMs || probeInFlight) return
+        if (livenessVerdict === 'normal_wait' && activeChildren.length > 0 && (now - startedAt) < verifiedHardCapMs) {
+          pushBgStatus(false)
+          return
+        }
+        const isConfirmedStall = consecutiveStalledProbes >= 1
         const error = Object.assign(
-          new Error('No Antigravity progress was observed within the idle deadline. Inspect the original turn before submitting it again.'),
-          { code: 'ACP_PROGRESS_TIMEOUT' },
+          new Error(isConfirmedStall
+            ? `No Antigravity progress was observed for ${Math.round(idleSilentMs / 1000)}s and liveness probe confirmed 0 active child processes.`
+            : 'No Antigravity progress was observed within the idle deadline. Inspect the original turn before submitting it again.'),
+          { code: isConfirmedStall ? 'EXECUTION_STALLED_TIMEOUT' : 'ACP_PROGRESS_TIMEOUT' },
         )
         try { this.cancel(session) } catch {}
         controller.abort(error)
@@ -1143,6 +1259,7 @@ export class AntigravityEngine {
         })
       } finally {
         clearInterval(timer)
+        if (bgStartedAt !== undefined) session.push({ type: 'status', waitingBg: false })
         if (session.agyPromptWatch === watch) session.agyPromptWatch = undefined
       }
     }
@@ -1168,7 +1285,7 @@ export class AntigravityEngine {
               { code: 'LOCAL_AGENT_NATIVE_TIMER_UNSUPPORTED' },
             )
           }
-          if (contentReviewCode(error) || error?.code === 'ACP_PROGRESS_TIMEOUT') throw error
+          if (contentReviewCode(error) || error?.code === 'ACP_PROGRESS_TIMEOUT' || error?.code === 'EXECUTION_STALLED_TIMEOUT') throw error
           const noActivityYet = !visibleText && audit.hostCalls === 0 && audit.calls.size === 0 && audit.nativeCalls.size === 0 && !signal?.aborted
           if (noActivityYet && !sessionReloaded && error?.code === -32602 && /session not found/i.test(String(error?.message ?? error))) {
             sessionReloaded = true
@@ -1188,9 +1305,18 @@ export class AntigravityEngine {
             networkAttempt += 1
             await waitAntigravityRetry(delayMs, signal)
             if (signal?.aborted || session.dead || this.peer !== peer || (this.child && this.child.exitCode !== null)) {
+              if (signal?.aborted) {
+                throw Object.assign(new Error(error?.message || 'The turn was aborted by user or host stop.'), { code: 'TURN_ABORTED_BY_USER', cause: error })
+              }
               throw error
             }
             continue
+          }
+          if (signal?.aborted) {
+            throw Object.assign(new Error(error?.message || 'The turn was aborted by user or host stop.'), { code: 'TURN_ABORTED_BY_USER', cause: error })
+          }
+          if (isRetriableAntigravityNetworkError(error) && !error?.code) {
+            throw Object.assign(new Error(error?.message || 'Network connection disconnected during Antigravity turn.'), { code: 'LOCAL_AGENT_NETWORK_DISCONNECTED', cause: error })
           }
           throw error
         }

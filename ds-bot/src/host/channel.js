@@ -451,6 +451,10 @@ export function createMiniMaxQuestionCards(rt) {
 }
 
 export function install(rt) {
+  const bootNow = Date.now()
+  globalThis.__dsbotBootAt ??= bootNow
+  globalThis.__dsbotLastInteractiveAt = bootNow
+  rt.lastInteractiveClientAt = bootNow
   installBtw(rt)
   installSide(rt)
   const { ctx, state } = rt

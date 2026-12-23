@@ -2,7 +2,7 @@
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { BotMark, RoomAvatar } from './mark.js'
-import { Elapsed, Shimmer, PHRASES } from './cells.js'
+import { Elapsed, Shimmer, PHRASES, bgWaitLabel } from './cells.js'
 import { noteClientError } from './diagnostics.js'
 import { reducedEffects, reducedMotion } from './motion.js'
 import { t } from './i18n.js'
@@ -19,8 +19,8 @@ export { reducedMotion }
 
 // A turn that streams text first and runs a tool after keeps its row once the
 // tool starts: streaming alone hides it, but running work must not.
-export const rowVisible = ({ running, streaming, tools, relaying, bot, room }) =>
-  running && (!streaming || tools.length > 0) && !relaying && (bot !== undefined || room !== undefined)
+export const rowVisible = ({ running, streaming, tools, relaying, bot, room, waitingBg = false }) =>
+  running && (!streaming || tools.length > 0 || waitingBg) && !relaying && (bot !== undefined || room !== undefined)
 
 // A queued message waits for the next turn, so only a transcript or steering
 // send counts as fresh input; a steer the host saw counts from when it landed.
@@ -146,12 +146,23 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
     const entry = bot !== undefined ? work.bots?.[bot.id] : undefined
     return entry?.unified === true && entry.roomId ? (roster.roomsById?.[entry.roomId]?.name ?? '') : ''
   }) ?? ''
+  // v18.45.18：后台命令运行期间实时读取 work.bots[bot.id] 的长任务状态，防止 tools 清空后错误回退为“思考中”
+  const botWorkRaw = useWork?.((work) => JSON.stringify(bot !== undefined ? (work.bots?.[bot.id] ?? null) : null)) ?? 'null'
+  const botWork = useMemo(() => JSON.parse(botWorkRaw), [botWorkRaw])
+  const isBgWaiting = botWork?.waitingBg === true
+  const [bgNow, setBgNow] = useState(Date.now)
+  useEffect(() => {
+    if (!isBgWaiting) return undefined
+    setBgNow(Date.now())
+    const id = setInterval(() => setBgNow(Date.now()), 15_000)
+    return () => clearInterval(id)
+  }, [isBgWaiting])
   const entries = useMemo(() => Object.values(JSON.parse(liveKey)), [liveKey])
   const streaming = entries.some(entry => entry.text)
   const tools = entries.filter(entry => !entry.text).sort((a, b) => a.at - b.at)
   // Group chats show who is typing on their own while members speak.
   const relaying = tools.some(entry => entry.relay)
-  const visible = moveAt !== 0 || rowVisible({ running, streaming, tools, relaying, bot, room })
+  const visible = moveAt !== 0 || rowVisible({ running, streaming, tools, relaying, bot, room, waitingBg: isBgWaiting })
   const tool = tools.at(-1)
   const inputRef = useRef(0)
   const inputTurnRef = useRef(0)
@@ -164,12 +175,14 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
   // the newest activity, and the phrase and the clock restart from the send.
   const inputAt = (running || turnAt !== undefined) ? Math.max(inputRef.current, pendingInput) : 0
   inputRef.current = inputAt
+  const bgLabel = isBgWaiting ? bgWaitLabel(botWork, bgNow, { includeElapsed: false }) : ''
   const want = !visible ? null
     : moveAt !== 0 ? { key: 'move', label: t('Switching working folder'), state: 'thinking' }
-      : inputAt > (tool?.at ?? 0)
+      : inputAt > Math.max(tool?.at ?? 0, isBgWaiting ? (botWork.bgStartedAt ?? 0) : 0)
         ? { key: `input:${inputAt}`, pool: PHRASES.thinking, state: 'thinking' }
         : tool ? { key: tool.label ? `tool:${tool.label}` : 'working', label: tool.label, pool: PHRASES.working, state: tool.state ?? 'working' }
-          : { key: 'thinking', pool: PHRASES.thinking, state: 'thinking' }
+          : isBgWaiting ? { key: `bg:${bgLabel}`, label: bgLabel, state: 'working' }
+            : { key: 'thinking', pool: PHRASES.thinking, state: 'thinking' }
   const [shown, setShown] = useState(null)
   const wantKey = want?.key ?? null
   const markState = useRef('thinking')
@@ -219,5 +232,5 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
     bot ? h(BotMark, { bot, size: 28, state: markState.current, live: true, pokeable: true }) : h(RoomAvatar, { room, roster, size: 28 }),
     h('span', { className: 'bt-typing-text' },
       h('span', { key: `${shown.key}:${shown.at}`, className: 'bt-typing-label' }, h(Shimmer, null, unifiedRoomName ? `${t('in {name}', { name: unifiedRoomName })} · ${shown.text}…` : `${shown.text}…`)),
-      h(Elapsed, { at: moveAt !== 0 ? moveAt : Math.max(turnAt ?? runAt.current, inputAt), className: 'bt-typing-time' }))), host)
+      h(Elapsed, { at: moveAt !== 0 ? moveAt : (isBgWaiting && Number.isFinite(botWork.bgStartedAt) ? botWork.bgStartedAt : Math.max(turnAt ?? runAt.current, inputAt)), className: 'bt-typing-time' }))), host)
 }

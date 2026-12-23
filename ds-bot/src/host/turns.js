@@ -964,13 +964,43 @@ export function install(rt) {
     if (entry?.turn === undefined || event === undefined) return
     entry.lastActivityAt = Date.now()
     if (event.type === 'idle') {
-      if (entry.localDoing !== undefined) {
+      if (entry.localDoing !== undefined || entry.bgWait !== undefined) {
         entry.localDoing = undefined
+        entry.bgWait = undefined
         showCall(id, entry)
       }
       return
     }
     if (rt.activeRoomOf?.(id) !== undefined || rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
+    if (event.type === 'text') {
+      if (entry.bgWait !== undefined) {
+        entry.bgWait = undefined
+        showCall(id, entry)
+      }
+      return
+    }
+    if (event.type === 'status' && event.waitingBg === false) {
+      if (entry.bgWait !== undefined) {
+        entry.bgWait = undefined
+        showCall(id, entry)
+      }
+      return
+    }
+    if (event.type === 'status' && event.waitingBg === true) {
+      const now = Date.now()
+      const note = String(event.lastProgressNote ?? event.text ?? '').replace(/^\s*▸\s*/, '').replace(/\s+/g, ' ').trim().slice(0, 120)
+      entry.bgWait = {
+        waitingBg: true,
+        bgStartedAt: Number.isFinite(event.bgStartedAt) ? event.bgStartedAt : (entry.bgWait?.bgStartedAt ?? entry.since ?? now),
+        lastProgressAt: Number.isFinite(event.lastProgressAt) ? event.lastProgressAt : now,
+        lastProgressNote: note || entry.bgWait?.lastProgressNote || entry.localDoing?.note || '',
+        livenessVerdict: typeof event.livenessVerdict === 'string' ? event.livenessVerdict : (entry.bgWait?.livenessVerdict ?? 'waiting'),
+        activeChildren: Array.isArray(event.activeChildren) ? event.activeChildren.map(String).filter(Boolean).slice(0, 4) : (entry.bgWait?.activeChildren ?? []),
+      }
+      entry.localDoing = { tool: 'cli', note: entry.bgWait.lastProgressNote || 'Waiting for background command' }
+      showCall(id, entry)
+      return
+    }
     if (event.type !== 'activity' && event.type !== 'status') return
     const text = String(event.text ?? '').replace(/^\s*▸\s*/, '').trim()
     // A call to DS Bot's own MCP server is dispatched by DSH and counted there. An
@@ -982,6 +1012,9 @@ export function install(rt) {
     const doing = localActivityOf(text)
     if (doing === undefined) return
     entry.localDoing = doing
+    if (entry.bgWait !== undefined && !/^Waiting for background task/i.test(text)) {
+      entry.bgWait = undefined
+    }
     showCall(id, entry)
     if (event.type === 'activity' && event.failed !== true) {
       entry.toolCount = (entry.toolCount ?? 0) + 1
@@ -1133,7 +1166,20 @@ export function install(rt) {
   // that made it, the call's description, or the file, search or site it works on.
   const doingOf = (entry) => {
     const call = [...(entry.calls?.values() ?? [])].at(-1)
-    if (call === undefined) return entry.localDoing ?? {}
+    if (call === undefined) {
+      if (entry.bgWait?.waitingBg === true) {
+        return {
+          tool: 'cli',
+          waitingBg: true,
+          bgStartedAt: entry.bgWait.bgStartedAt,
+          lastProgressAt: entry.bgWait.lastProgressAt,
+          ...(entry.bgWait.lastProgressNote ? { lastProgressNote: entry.bgWait.lastProgressNote, note: entry.bgWait.lastProgressNote } : {}),
+          ...(entry.bgWait.livenessVerdict ? { livenessVerdict: entry.bgWait.livenessVerdict } : {}),
+          ...(entry.bgWait.activeChildren?.length ? { activeChildren: entry.bgWait.activeChildren } : {}),
+        }
+      }
+      return entry.localDoing ?? {}
+    }
     const said = entry.step?.replace(/\s+/g, ' ').trim().slice(0, 160)
     let args
     try { args = JSON.parse(call.args || '{}') } catch { args = {} }
@@ -1751,6 +1797,7 @@ export function install(rt) {
         entry.allSendCalls = undefined
         entry.messagedTargets = undefined
         entry.localDoing = undefined
+        entry.bgWait = undefined
         entry.calls = undefined
         entry.lastActivityAt = startAt
         entry.usage = undefined
@@ -2097,7 +2144,7 @@ export function install(rt) {
             if (Number.isSafeInteger(yieldedOrigin) && !map.has(yieldedOrigin)) map.set(yieldedOrigin, entry.since)
             entry.resumeTransitionSince = entry.since
           }
-          for (const key of ['turn', 'originTurn', 'info', 'step', 'since', 'physicalTurnStart', 'steeredAt', 'tool', 'localDoing', 'calls', 'lastText', 'lastCalled', 'usage', 'carry', 'pending', 'pendingText']) entry[key] = undefined
+          for (const key of ['turn', 'originTurn', 'info', 'step', 'since', 'physicalTurnStart', 'steeredAt', 'tool', 'localDoing', 'bgWait', 'calls', 'lastText', 'lastCalled', 'usage', 'carry', 'pending', 'pendingText']) entry[key] = undefined
           entry.texts = []; entry.shown = 0; entry.toolCount = 0; entry.joined = []; entry.later = []
           entry.opened = false; entry.answers = false; entry.carried = false
           entry.peerReceiptQuiet = false; entry.peerReceiptPublic = false; entry.peerReceiptEscalated = false
@@ -2166,6 +2213,7 @@ export function install(rt) {
         entry.steeredAt = undefined
         entry.tool = undefined
         entry.localDoing = undefined
+        entry.bgWait = undefined
         entry.calls = undefined
         entry.lastText = undefined
         entry.lastCalled = undefined

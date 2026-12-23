@@ -171,6 +171,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (live.state !== 'idle' || live.pending?.size || live.queue?.length || live.events?.length ||
             live.mcp?.calls?.size || live.manualCompactionAbort ||
             live.engineSession?.running || live.engineSession?.promptPending || live.engineSession?.starting ||
+            live.engineSession?.acpPromptWatch !== undefined ||
             live.engineSession?.turnStatus === 'inProgress') return true
       }
       return false
@@ -2513,6 +2514,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       || live?.engineSession?.running === true
       || live?.engineSession?.promptPending === true
       || live?.engineSession?.activePrompt !== undefined
+      || live?.engineSession?.acpPromptWatch !== undefined
       || live?.engineSession?.starting !== undefined
       || live?.engineSession?.turnStatus === 'inProgress'
     )
@@ -3640,7 +3642,15 @@ export class LocalAgentAdapter extends LlmAdapter {
         && live.activeTurnIsHuman !== false)
     if (runningHumanTurn) return false
     if ((live.contextKey ?? sid) === sid) return false
-    const allowMainBot = rt?.mainBotPreemptEnabled?.() === true && live.isMainBotPriorityTurn !== true
+    // 单飞行原生 ACP 会话（ZCode / MiniMax / OpenCode 或统一单大脑 ACP）不因主控同事消息中途打断，
+    // 防止触发底层串行锁竞争与 ACP_SESSION_BUSY 风暴；仅保留真人消息（user / user-question-reply）的紧急抢占权。
+    const singleFlightAcp = live.spec?.kind === 'acp'
+      && (live.unifiedBrain === true
+        || live.spec?.nativeZcode === true
+        || live.spec?.nativeMiniMax === true
+        || live.route === 'local-opencode'
+        || /zcode|minimax/i.test(String(live.route ?? '')))
+    const allowMainBot = !singleFlightAcp && rt?.mainBotPreemptEnabled?.() === true && live.isMainBotPriorityTurn !== true
     if (typeof this.deps.hasQueuedInput === 'function') {
       const hit = this.deps.hasQueuedInput(sid, {
         lane: options?.schedulerLane,
@@ -3681,17 +3691,27 @@ export class LocalAgentAdapter extends LlmAdapter {
         await Promise.resolve(live.engine.cancel?.(live.engineSession)).catch(() => {})
       } catch {}
     }
-    const deadline = Date.now() + (this.deps.preemptSettleTimeoutMs ?? 2500)
+    const settleTimeoutMs = this.deps.preemptSettleTimeoutMs ?? (live.spec?.kind === 'acp' ? 12_000 : 2_500)
+    const deadline = Date.now() + settleTimeoutMs
+    const recancelAt = Date.now() + Math.min(4_000, Math.floor(settleTimeoutMs / 2))
+    let recancelled = false
     while (Date.now() < deadline) {
       flushPending()
       const settledInQueue = live.events.some(ev => ev?.type === 'done' || ev?.type === 'error')
       const engineBusy = Boolean(
         live.engineSession?.running === true
         || live.engineSession?.promptPending === true
+        || live.engineSession?.acpPromptWatch !== undefined
         || live.engineSession?.starting === true
         || live.engineSession?.turnStatus === 'inProgress',
       )
       if (settledInQueue || (!engineBusy && live.state === 'idle')) break
+      if (!recancelled && live.engineSession !== undefined && Date.now() >= recancelAt) {
+        recancelled = true
+        try {
+          await Promise.resolve(live.engine.cancel?.(live.engineSession)).catch(() => {})
+        } catch {}
+      }
       const remain = Math.max(10, Math.min(80, deadline - Date.now()))
       const waitCtrl = new AbortController()
       const timer = setTimeout(() => waitCtrl.abort('preempt-tick'), remain)
@@ -3707,6 +3727,26 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     }
     flushPending()
+    // 结算窗口到期后若原生 ACP 仍遗留活着的 acpPromptWatch，必须确定性中止并等待其清理，
+    // 避免强制置 idle 后新回合在长达 360s 内反复撞上本地 ACP_SESSION_BUSY。
+    const orphanWatch = live.engineSession?.acpPromptWatch
+    if (orphanWatch) {
+      try {
+        await Promise.race([
+          Promise.resolve(orphanWatch.abortForPreempt?.()).catch(() => {}),
+          new Promise((resolve) => {
+            const t = setTimeout(resolve, 1_500)
+            t.unref?.()
+          }),
+        ])
+      } catch {}
+      if (live.engineSession && live.engineSession.acpPromptWatch === orphanWatch) {
+        live.engineSession.acpPromptWatch = undefined
+      }
+      if (live.engineSession) {
+        live.engineSession.lastCancelAt = performance.now()
+      }
+    }
     live.events = []
     live.queue.length = 0
     live.deferredDone = undefined
@@ -4195,7 +4235,8 @@ export class LocalAgentAdapter extends LlmAdapter {
               }
               live.steeredPreempt = false
               live.queue.length = 0
-              yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'the native turn was interrupted' } } }
+              const abortCode = options.signal?.aborted ? 'TURN_ABORTED_BY_USER' : 'ABORTED'
+              yield { type: 'finish', reason: { kind: 'aborted', failure: { code: abortCode, message: options.signal?.aborted ? 'the turn was aborted by user or host stop' : 'the native turn was interrupted' } } }
               return
             }
             live.steeredPreempt = false
@@ -4321,8 +4362,8 @@ export class LocalAgentAdapter extends LlmAdapter {
               await this.deps.flushRecords?.()
             }
             await this.retainManagedDshFailure(live, options, event, failure)
-            // 无进展超时后清理悬挂调用并回收已僵死的原生子进程连接（保留磁盘 cliSessionId 供下一轮重建干净连接接续，防止底层会话锁死污染后续回合）
-            if (failure.code === 'ACP_PROGRESS_TIMEOUT' && !live.dead) {
+            // 无进展超时或探针确认卡死后清理悬挂调用并回收已僵死的原生子进程连接（保留磁盘 cliSessionId 供下一轮重建干净连接接续，防止底层会话锁死污染后续回合）
+            if ((failure.code === 'ACP_PROGRESS_TIMEOUT' || failure.code === 'EXECUTION_STALLED_TIMEOUT') && !live.dead) {
               for (const pending of live.pending.values()) {
                 pending.resolve?.({ text: 'The native session timed out with no progress.', isError: true })
               }
@@ -4815,8 +4856,12 @@ export function toLlmError(error, live) {
   const inferredFromText = overflow.test(text) ? 'CONTEXT_WINDOW_EXCEEDED'
     : /not signed in|not logged in|login required|unauthorized|authentication|auth failed/i.test(text) ? 'LOCAL_AGENT_SIGNIN'
       : /quota|rate.?limit|usage limit|resource.?exhausted|no capacity available|\b429\b|\(2056\)|\bcode[:=\s]*2056\b|exceeded|已达到\s*Token Plan\s*用量上限|套餐.*上限|余额不足/i.test(text) ? 'LOCAL_AGENT_QUOTA'
-        : /exited|spawn|ENOENT/i.test(text) ? 'LOCAL_AGENT_EXIT'
-          : undefined
+        : /\bREMOTE_ABORTED_BY_SIGNAL\b|\bTURN_ABORTED_BY_USER\b|aborted by (?:user|signal)/i.test(text) ? 'TURN_ABORTED_BY_USER'
+          : /\bSSH_NETWORK_DISCONNECTED\b|\bLOCAL_AGENT_NETWORK_DISCONNECTED\b|ECONNRESET|EPIPE|Broken pipe|Connection reset by peer|socket hang up|network issue connecting to the server/i.test(text) ? 'LOCAL_AGENT_NETWORK_DISCONNECTED'
+            : /\bREMOTE_PROCESS_EXIT_NONZERO\b/i.test(text) ? 'REMOTE_PROCESS_EXIT_NONZERO'
+              : /\bEXECUTION_STALLED_TIMEOUT\b/i.test(text) ? 'EXECUTION_STALLED_TIMEOUT'
+                : /exited|spawn|ENOENT/i.test(text) ? 'LOCAL_AGENT_EXIT'
+                  : undefined
   const repairedUpstream = upstreamCode !== undefined ? repairCode(upstreamCode) : undefined
   const genericShellUpstream = upstreamCode !== undefined && /^(?:ACP_UPSTREAM_ERROR|INTERNAL_ERROR|RUNTIME_ERROR|UNKNOWN|ERR_UNKNOWN)$/i.test(upstreamCode)
   const code = contentReviewCode(error) ?? (error?.code === 'NO_ADAPTER' ? 'LOCAL_AGENT_MISSING'
@@ -4847,6 +4892,16 @@ function repairCode(code) {
       return 'LOCAL_AGENT_QUOTA'
     case 'context_length_exceeded':
       return 'CONTEXT_WINDOW_EXCEEDED'
+    case 'remote_aborted_by_signal':
+    case 'turn_aborted_by_user':
+      return 'TURN_ABORTED_BY_USER'
+    case 'ssh_network_disconnected':
+    case 'local_agent_network_disconnected':
+      return 'LOCAL_AGENT_NETWORK_DISCONNECTED'
+    case 'remote_process_exit_nonzero':
+      return 'REMOTE_PROCESS_EXIT_NONZERO'
+    case 'execution_stalled_timeout':
+      return 'EXECUTION_STALLED_TIMEOUT'
     default:
       return undefined
   }

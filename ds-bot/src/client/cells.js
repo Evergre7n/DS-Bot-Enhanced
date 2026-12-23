@@ -2655,10 +2655,34 @@ function toolActivity(name, arg, findBot, self) {
   }
 }
 
+// 长任务后台等待文案：清晰展示「等待后台命令」、可选已运行时长、最近一次有效进展及探针子进程状态。
+export function bgWaitLabel(doing, now = Date.now(), { includeElapsed = false } = {}) {
+  const parts = [t('Waiting for background command')]
+  if (includeElapsed && Number.isFinite(doing?.bgStartedAt)) {
+    parts.push(elapsedLabel(Math.max(1000, now - doing.bgStartedAt)))
+  }
+  const note = String(doing?.lastProgressNote ?? doing?.note ?? '').replace(/[\s.。…]+$/u, '').trim()
+  if (Number.isFinite(doing?.lastProgressAt)) {
+    const ago = elapsedLabel(Math.max(1000, now - doing.lastProgressAt))
+    parts.push(note ? t('Last progress {ago}: {note}', { ago, note }) : t('Last progress {ago}', { ago }))
+  } else if (note) {
+    parts.push(note)
+  }
+  if (Array.isArray(doing?.activeChildren) && doing.activeChildren.length > 0) {
+    parts.push(t('child active: {names}', { names: doing.activeChildren.slice(0, 3).join(', ') }))
+  } else if (doing?.livenessVerdict === 'stalled_suspect') {
+    parts.push(t('checking stall (no active child)'))
+  }
+  return parts.join(' · ')
+}
+
 // What a Bot busy elsewhere is doing: what it said in the step it is on, its running
 // call's own description, else the kind of tool and what it works on. `doing` is a work
 // entry, or just a tool name.
 export function workPhrase(doing) {
+  if (doing && typeof doing === 'object' && doing.waitingBg === true) {
+    return bgWaitLabel(doing, Date.now(), { includeElapsed: true })
+  }
   const { tool, said, note, target, switching, folder } = typeof doing === 'string' ? { tool: doing } : doing ?? {}
   if (switching) return folder === true ? t('Switching working folder') : t('Moving to a fresh conversation')
   const own = (said || note)?.replace(/[\s.。…]+$/u, '')

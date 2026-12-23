@@ -255,7 +255,9 @@ export class HostProcess {
             statSync(unpackedPnpm, { throwIfNoEntry: false })?.isFile() ? unpackedPnpm : pnpm,
           ]
         : ['--expose-internals', entry, pnpm]
-      const baseHeadlessEnv = this.#platform === 'win32' ? { DSBOT_HEADLESS_SUBPROCESS: '1' } : {}
+      const baseHeadlessEnv = this.#platform === 'win32'
+        ? { DSBOT_HEADLESS_SUBPROCESS: '1', UV_THREADPOOL_SIZE: env.UV_THREADPOOL_SIZE || '16' }
+        : { UV_THREADPOOL_SIZE: env.UV_THREADPOOL_SIZE || '16' }
       const spawnEnv = useNativeNode
         ? { ...baseHeadlessEnv, ...env, DS_BOT_APP_EXEC: process.execPath }
         : { ...baseHeadlessEnv, ...env, ELECTRON_RUN_AS_NODE: '1' }

@@ -2330,6 +2330,7 @@ export function install(rt) {
   const recoveryFlushedIds = new Set()
   let cachedSessionListAt = 0
   let cachedSessionRecords
+  let cachedSessionListPromise = null
   async function coldInboxKnownEmpty(id) {
     try {
       if (ctx.get('sessions')?.get?.(id) !== undefined || ctx.get('agents')?.get?.(id) !== undefined) return false
@@ -2337,10 +2338,16 @@ export function install(rt) {
       const query = ctx.get('sessionQuery')
       if (cache?.cachedSnapshot === undefined || typeof query?.listSessions !== 'function') return false
       if (cachedSessionRecords === undefined || Date.now() - cachedSessionListAt > 10_000) {
-        const map = new Map()
-        for (const rec of await query.listSessions()) map.set(rec.header.id, rec)
-        cachedSessionRecords = map
-        cachedSessionListAt = Date.now()
+        if (cachedSessionListPromise === null) {
+          cachedSessionListPromise = (async () => {
+            const map = new Map()
+            for (const rec of await query.listSessions()) map.set(rec.header.id, rec)
+            cachedSessionRecords = map
+            cachedSessionListAt = Date.now()
+            return map
+          })().finally(() => { cachedSessionListPromise = null })
+        }
+        await cachedSessionListPromise
       }
       const record = cachedSessionRecords.get(id)
       if (record === undefined || !record.persisted || record.live) return false
@@ -2353,13 +2360,22 @@ export function install(rt) {
     }
   }
   const coldEmptyVerified = new Set()
-  async function recoverMemberInbox(id, upgrade, prepareOnly = false) {
+  async function recoverMemberInbox(id, upgrade, prepareOnly = false, { activeRecovery = false } = {}) {
     if (stopped || rt.readOnly() !== undefined || !rt.isBotSession(id)) return
     const recIds = recoveryIds(id)
     if (prepareOnly && recIds.size === 0) return true
     try {
       let agent = ctx.get('agents').get(id)
       if (!agent && !upgrade[id]?.length) {
+        // 已暂停/已中断的后台任务线程若无待恢复项或队列升级项，冷启动绝不整本解压其 .zstd 日志并常驻内存。
+        if (!activeRecovery && recIds.size === 0 && rt.taskOwners?.has(id)) {
+          const ownerInfo = rt.taskOwners.get(id)
+          const taskRow = rt.botOf(ownerInfo?.botId)?.tasks?.find(task => task?.sessionId === id)
+          if (taskRow && taskRow.status !== 'running') {
+            coldEmptyVerified.add(id)
+            return true
+          }
+        }
         if (recIds.size === 0 && (coldEmptyVerified.has(id) || await coldInboxKnownEmpty(id))) {
           coldEmptyVerified.add(id)
           return true
@@ -2449,6 +2465,23 @@ export function install(rt) {
     if (!ctx.get('agents') || !ctx.get('sessions') || !ctx.get('sessionQuery')) return false
     if (stopped || rt.readOnly() !== undefined) return false
     if (startupRecoveryStarted) return true
+    // 生产桌面启动时优先让前台主会话完成首屏打开，再恢复后台多席长日志（无头模式 12s 自动放行，单测零等待）。
+    const isProdBoot = !process.env.NODE_TEST_CONTEXT && !process.env.DS_BOT_CHECK
+    if (isProdBoot) {
+      const bootOrigin = Number.isFinite(globalThis.__dsbotBootAt) ? globalThis.__dsbotBootAt : Date.now()
+      const uiGateDeadline = bootOrigin + 12_000
+      while (!stopped && rt.readOnly() === undefined) {
+        const now = Date.now()
+        const openedAt = globalThis.__dsbotUiMainOpenedAt
+        if ((Number.isFinite(openedAt) && now - openedAt >= 1_500) || now >= uiGateDeadline) break
+        await new Promise((resolve) => {
+          const waitTimer = setTimeout(resolve, 150)
+          waitTimer.unref?.()
+        })
+      }
+      if (stopped || rt.readOnly() !== undefined) return false
+      if (startupRecoveryStarted) return true
+    }
     startupRecoveryStarted = true
     const { queued: dropped } = interrupted
     interrupted = { turns: {}, queued: {}, scheduleRecoveries: {}, recoveryTurns: [] }
@@ -2577,7 +2610,8 @@ export function install(rt) {
           }
         }
         if (stopped) return
-        const prepared = await recoverMemberInbox(sessionId, upgrade, true)
+        const hasActiveRecovery = records.length > 0 || (deliveries.get(sessionId)?.length ?? 0) > 0
+        const prepared = await recoverMemberInbox(sessionId, upgrade, true, { activeRecovery: hasActiveRecovery })
         if (stopped || prepared === false) return
         const list = deliveries.get(sessionId)
         if (list?.length) {
@@ -2593,7 +2627,7 @@ export function install(rt) {
           }
         }
         if (stopped) return
-        const inboxRecovered = await recoverMemberInbox(sessionId, upgrade)
+        const inboxRecovered = await recoverMemberInbox(sessionId, upgrade, false, { activeRecovery: hasActiveRecovery })
         if (inboxRecovered !== false && Object.keys(scheduleRecoveries[sessionId] ?? {}).length === 0) {
           let retiredSched = false
           for (const [key, { record }] of recordsOf(sessionId)) {
@@ -2614,7 +2648,14 @@ export function install(rt) {
       let idx = 0
       const poolWorker = async () => {
         while (idx < bucket.length && !stopped && rt.readOnly() === undefined) {
-          await new Promise(resolve => setImmediate(resolve))
+          if (isProdBoot && Date.now() - (globalThis.__dsbotLastInteractiveAt ?? rt.lastInteractiveClientAt ?? 0) < 8_000) {
+            await new Promise((resolve) => {
+              const t = setTimeout(resolve, 40)
+              t.unref?.()
+            })
+          } else {
+            await new Promise(resolve => setImmediate(resolve))
+          }
           if (stopped || rt.readOnly() !== undefined) break
           const sid = bucket[idx++]
           await processOne(sid)
@@ -2622,8 +2663,8 @@ export function install(rt) {
       }
       await Promise.all(Array.from({ length: Math.min(concurrency, bucket.length) }, poolWorker))
     }
-    await runTier(tier1, 4)
-    await runTier(tier2, 2)
+    await runTier(tier1, isProdBoot ? 2 : 4)
+    await runTier(tier2, isProdBoot ? 1 : 2)
     firstTurn = undefined
     taken = undefined
     if (!stopped && rt.readOnly() === undefined) {

@@ -276,6 +276,85 @@ export function beginNativeStatusWitness({ nativeSessionId, turnId, blocks, fres
         return false
       } catch { return false }
     },
+    transcriptFile() {
+      return file
+    },
+    backgroundTaskDetails() {
+      try {
+        const turn = turnRows()
+        if (!turn) return []
+        const started = new Map()
+        const finished = new Set()
+        let stoppedAll = false
+        let lastCommandSummary = ''
+        const sanitizeCmd = (raw) => {
+          const text = String(raw ?? '').replace(/\s+/g, ' ').trim()
+          if (!text) return ''
+          // 脱敏：隐藏任何令牌/密钥片段，防止命令摘要泄露凭据
+          return text
+            .replace(/\bhf_[A-Za-z0-9_-]{6,}\b/g, 'hf_***')
+            .replace(/(Bearer\s+)[A-Za-z0-9._-]{8,}/gi, '$1***')
+            .replace(/(--?(?:token|password|secret|key)\s*=?\s*)\S+/gi, '$1***')
+            .slice(0, 80)
+        }
+        for (const row of turn.active) {
+          const content = typeof row.content === 'string' ? row.content : ''
+          const err = typeof row.error === 'string' ? row.error : ''
+          if (row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE' && Array.isArray(row.tool_calls)) {
+            for (const tc of row.tool_calls) {
+              if (!tc || !/^(?:run_command|bash|exec|terminal)$/i.test(String(tc.name ?? ''))) continue
+              let parsedArgs = tc.args
+              if (typeof parsedArgs === 'string') {
+                try { parsedArgs = JSON.parse(parsedArgs) } catch { parsedArgs = {} }
+              }
+              const summary = sanitizeCmd(parsedArgs?.toolSummary ?? parsedArgs?.CommandLine ?? parsedArgs?.command ?? '')
+              if (summary) lastCommandSummary = summary
+            }
+          }
+          if (row.type === 'GENERIC' && row.status === 'RUNNING') {
+            const m = /Tool is running as a background task with task id:\s*([^\s\\"]+)/i.exec(content)
+            if (m && !/Task Description:\s*(?:Timer|Cron):/i.test(content)) {
+              const id = m[1]
+              const shortId = String(id).split('/').pop() || id
+              const descMatch = /Task Description:\s*([^\r\n]+)/i.exec(content)
+              const cmdSummary = sanitizeCmd(descMatch?.[1] ?? lastCommandSummary)
+              const createdMs = Date.parse(row.created_at)
+              started.set(id, {
+                id,
+                shortId,
+                commandSummary: cmdSummary || shortId,
+                startedStep: row.step_index,
+                startedAt: Number.isFinite(createdMs) ? createdMs : Date.now(),
+              })
+            }
+          }
+          if (row.type === 'SYSTEM_MESSAGE') {
+            if (/All your subagents and background tasks have been stopped/i.test(content)) {
+              stoppedAll = true
+            }
+            const sm = /sender=([^\s]+)\s+priority=/i.exec(content)
+            if (sm) finished.add(sm[1])
+          }
+          if (row.type === 'GENERIC') {
+            const combined = `${content}\n${err}`
+            const km = /(?:cannot kill task|Killed background task)\s+"([^"]+)"/i.exec(combined)
+            if (km && (/not running/i.test(combined) || /Killed background task/i.test(combined))) {
+              finished.add(km[1])
+            }
+          }
+        }
+        if (stoppedAll) return []
+        const latestRow = turn.active.at(-1)
+        const latestAt = latestRow ? Date.parse(latestRow.created_at) : NaN
+        return [...started.values()]
+          .filter(item => !finished.has(item.id))
+          .map(item => ({
+            ...item,
+            latestActivityAt: Number.isFinite(latestAt) ? latestAt : item.startedAt,
+            latestNote: item.commandSummary,
+          }))
+      } catch { return [] }
+    },
     activeBackgroundTasks() {
       try {
         const turn = turnRows()

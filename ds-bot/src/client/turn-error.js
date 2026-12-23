@@ -48,6 +48,11 @@ export function failureText(code, { name, provider, status }) {
     case 'ACCOUNT_SIGNED_OUT':
     case 'ACCOUNT_TOKEN_INVALID': return t('The DeepSeek account sign-in has expired.')
     case 'TRANSPORT': return t('Could not reach the model service.')
+    case 'LOCAL_AGENT_NETWORK_DISCONNECTED': return t('The network connection was lost while running this task.')
+    case 'TURN_ABORTED_BY_USER': return t('This task was stopped before it finished.')
+    case 'REMOTE_PROCESS_EXIT_NONZERO': return t('The remote or background process exited with an error.')
+    case 'EXECUTION_STALLED_TIMEOUT': return t('Execution stalled: no output and no active child process were detected.')
+    case 'ACP_PROGRESS_TIMEOUT': return t('Execution timed out while waiting for progress.')
     case 'TIMEOUT': return t('The model took too long to answer.')
     case 'RATE_LIMIT': return t('Too many requests. Wait a moment, then try again.')
     case 'SERVER': return t('The model service failed.')

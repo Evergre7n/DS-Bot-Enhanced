@@ -2633,6 +2633,7 @@ var WebController = class {
 	* @returns an opening snapshot followed by uncovered queued increments.
 	*/
 	async *follow(request, signal) {
+		globalThis.__dsbotLastInteractiveAt = Date.now();
 		const env_1 = {
 			stack: [],
 			error: void 0,
@@ -2678,6 +2679,9 @@ var WebController = class {
 					throw error;
 				}
 			} else observation[Symbol.dispose]();
+			const openedNow = Date.now();
+			globalThis.__dsbotUiMainOpenedAt ||= openedNow;
+			globalThis.__dsbotLastInteractiveAt = openedNow;
 			yield opening;
 			yield* queue.items();
 		} catch (e_1) {
@@ -2827,6 +2831,7 @@ var ApiSessionList = class {
 	ctx;
 	workSliceMs;
 	listMetadata;
+	coldSummaryMemo = /* @__PURE__ */ new Map();
 	/**
 	* @param ctx - Host context carrying Session, query, persistence, and projection services.
 	* @param workSliceMs - Resolved positive integral list-work budget in milliseconds.
@@ -2898,17 +2903,24 @@ var ApiSessionList = class {
 	* @returns visible Session summaries ordered by activity.
 	*/
 	async list(signal) {
+		globalThis.__dsbotLastInteractiveAt = Date.now();
 		signal?.throwIfAborted();
 		const records = await this.ctx.sessionQuery.listSessions(signal);
 		signal?.throwIfAborted();
 		const items = [];
 		const cold = [];
+		const seenColdIds = /* @__PURE__ */ new Set();
 		let yieldDeadline = performance.now() + this.workSliceMs;
 		for (const record of records) {
 			signal?.throwIfAborted();
 			const live = this.ctx.sessions.get(record.header.id);
-			if (live !== void 0) items.push(this.summaryFor(live));
-			else if (record.header.cwd !== void 0) cold.push(record);
+			if (live !== void 0) {
+				this.coldSummaryMemo.delete(record.header.id);
+				items.push(this.summaryFor(live));
+			} else if (record.header.cwd !== void 0) {
+				seenColdIds.add(record.header.id);
+				cold.push(record);
+			}
 			if (performance.now() >= yieldDeadline) {
 				await scheduler.yield();
 				signal?.throwIfAborted();
@@ -2924,14 +2936,23 @@ var ApiSessionList = class {
 				yieldDeadline = performance.now() + this.workSliceMs;
 			}
 		}
+		if (this.coldSummaryMemo.size > seenColdIds.size) {
+			for (const id of this.coldSummaryMemo.keys()) if (!seenColdIds.has(id)) this.coldSummaryMemo.delete(id);
+		}
 		signal?.throwIfAborted();
 		items.sort((left, right) => right.updatedAt - left.updatedAt);
 		return items;
 	}
 	summarizeCold({ header, formatStatus }) {
+		const cache = this.ctx.get("sessionProjectionCache");
+		const rawRec = cache?.table?.get?.(header.id);
+		const prev = this.coldSummaryMemo.get(header.id);
+		if (prev !== void 0 && prev.rawRec === rawRec && prev.formatStatus === formatStatus && prev.createdAt === header.createdAt && prev.cwd === header.cwd && prev.parentSession === header.parentSession && prev.origin === header.origin) {
+			return { ...prev.summary };
+		}
 		const projections = this.projectionsFor(header, void 0);
 		const metadata = projections?.values.sessionListMetadata;
-		return {
+		const summary = {
 			sessionId: header.id,
 			updatedAt: updatedAt(header, metadata),
 			agentAvailable: false,
@@ -2941,6 +2962,16 @@ var ApiSessionList = class {
 			...listFields(header),
 			...projections === void 0 ? {} : { projections }
 		};
+		this.coldSummaryMemo.set(header.id, {
+			rawRec,
+			formatStatus,
+			createdAt: header.createdAt,
+			cwd: header.cwd,
+			parentSession: header.parentSession,
+			origin: header.origin,
+			summary
+		});
+		return { ...summary };
 	}
 	/**
 	* Search current visible message content without activating any matching Session.

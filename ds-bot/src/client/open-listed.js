@@ -12,12 +12,20 @@ export function listedOpener({ list, open, refresh, current, begin, done }) {
     done?.(request.target)
   }
   const show = (target) => {
+    const listed = () => list.getSnapshot().byId?.[target] !== undefined
+    // 已在等待同一个 target 时保持幂等，避免 1.5s 名册轮询反复 finish/begin 重置打开态与计时器。
+    if (waiting !== null && waiting.target === target && latest?.target === target) {
+      if (listed()) {
+        finish(waiting)
+        open(target)
+      }
+      return
+    }
     const request = { target, unsubscribe: null }
     latest = request
     if (waiting) finish(waiting)
     if (latest !== request) return
 
-    const listed = () => list.getSnapshot().byId?.[target] !== undefined
     if (listed()) { open(target); return }
     const from = current?.()
     waiting = request

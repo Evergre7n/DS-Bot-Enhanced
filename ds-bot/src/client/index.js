@@ -637,6 +637,16 @@ export function apply(ctx) {
   const ramDeck = installRamDeck({ ctx, roster, surface, currentPart, ensureProjectionsRefreshed })
   ctx.effect(() => () => ramDeck.dispose(), 'ds-bot: ram deck')
   const show = listedOpener({ list: ctx.sessions.list, refresh: () => Promise.resolve(ctx.sessions.refresh?.()).catch(quietly('refresh sessions')), open: (target) => { expected = target; ramDeck.ensureImmediate(target); ctx.uiWorkspace.openSession(target) }, current: mainView, begin: beginOpening, done: endOpening })
+  // 冷启动 session.list 尚未抵达前，先就地注入已知团队会话占位摘要以便立即发起单会话 follow，同时后台触发列表刷新。
+  const seedKnownTeamSession = (target) => {
+    if (!target) return
+    const snap = ctx.sessions.list.getSnapshot()
+    if (snap.byId?.[target] !== undefined) return
+    const seeded = ctx.sessions.seedKnownSession?.(target, { cwd: roster.getSnapshot().teamFolder })
+    if (seeded && snap.phase === 'pending') {
+      void Promise.resolve(ctx.sessions.refresh?.()).catch(quietly('refresh sessions'))
+    }
+  }
   ctx.effect(() => show.cancel, 'ds-bot: Session opening')
   // Whether the open Bot panel is folded away for lack of room: its opener then
   // means "show it" (the column yields), not "close it". A panel shown because
@@ -655,7 +665,7 @@ export function apply(ctx) {
     const snapshot = roster.getSnapshot()
     if (!snapshot.ready || !snapshot.mainBotId) return
     const main = mainView()
-    if (main !== undefined && snapshot.byId[main] === undefined && snapshot.roomsById[main] === undefined) {
+    if (main !== undefined && ownerOfSession(main) === undefined) {
       actions.openSession(snapshot.mainBotId)
     }
   }
@@ -697,6 +707,7 @@ export function apply(ctx) {
       setPlain(false)
       const target = partFor(id)
       ensureProjectionsRefreshed(target)
+      seedKnownTeamSession(target)
       // 外部 store 切槽直接同步提交，避免 React 19 startTransition 与 RamDeckSlot 解冻互相打断导致白屏/撕裂
       show(target)
     },
@@ -771,6 +782,7 @@ export function apply(ctx) {
       setPlain(false)
       const target = bot && currentPart(bot) !== last.sessionId ? currentPart(bot) : partFor(id)
       ensureProjectionsRefreshed(target)
+      seedKnownTeamSession(target)
       show(target)
     },
     selectPanel: (id) => { ctx.layout.selectPanel(id) },

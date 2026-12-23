@@ -81,7 +81,9 @@ const useGroupWork = (useWork, pick) => {
   const raw = useReadWork(work => JSON.stringify(pick(work.rooms ?? {})))
   return useMemo(() => JSON.parse(raw), [raw])
 }
-const doingOf = ({ tool, said, note, target, switching }) => ({ tool, said, note, target, switching })
+const doingOf = ({ tool, said, note, target, switching, waitingBg, bgStartedAt, lastProgressAt, lastProgressNote, livenessVerdict, activeChildren }) => ({
+  tool, said, note, target, switching, waitingBg, bgStartedAt, lastProgressAt, lastProgressNote, livenessVerdict, activeChildren,
+})
 const workLine = (lead, doing, more) => h(Shimmer, null, `${lead} · ${workPhrase(doing)}…${more > 0 ? ` +${more}` : ''}`)
 // The row already names the Bot; its own-chat preview is just what it is doing.
 const doingLine = doing => h(Shimmer, null, `${workPhrase(doing)}…`)
@@ -130,7 +132,12 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useSess
   const waitLine = blockingApproval ? t('Waiting for your approval') : pending.question ? t('Waiting for your answer') : null
   const deferredWaitLine = nonBlockingApproval ? t('Waiting for your approval') : null
   // A Bot running in its own chat previews what it is doing, like a group's row.
-  const runningLine = running && doing && doing !== 'alert' ? doingLine(doing) : null
+  const useReadBotWork = useWork ?? useNullJson
+  const botWorkRaw = useReadBotWork(work => JSON.stringify(work.bots?.[id] ?? null))
+  const botWork = useMemo(() => JSON.parse(botWorkRaw), [botWorkRaw])
+  const runningLine = running && (botWork?.waitingBg === true || (doing && doing !== 'alert'))
+    ? doingLine(botWork?.waitingBg === true ? botWork : doing)
+    : null
   const awayLine = away ? workLine(roster.roomsById[groups[0].id]?.name ?? t('a group chat'), groups[0], groups.length - 1) : null
   const useReadWaits = useWork ?? useNullJson
   const waitsRaw = useReadWaits(work => JSON.stringify(work.waiting?.[id] ?? null))
@@ -1293,32 +1300,45 @@ function useLandOnMainBot(roster, useSessions, actions) {
     return row ? `${row.id}|${row.blank ? 1 : 0}` : ''
   })
   const lastBot = useRef(null)
+  const latestRef = useRef({ roster, actions })
+  latestRef.current = { roster, actions }
+  const rosterReady = roster.ready === true
+  const mainBotId = roster.mainBotId ?? ''
+  const mainBotTarget = mainBotId && roster.byId?.[mainBotId] ? currentPart(roster.byId[mainBotId]) : ''
+  // 收敛依赖项，防止每 1.5s 轮询新生成的 roster 引用打断落地定时器或重复触发 landOn。
   useEffect(() => {
-    if (!roster.ready || !roster.mainBotId) return undefined
+    const { roster: curRoster, actions: curActions } = latestRef.current
+    if (!curRoster.ready || !curRoster.mainBotId) return undefined
     const [id, blank] = mainView.split('|')
-    const bot = id === '' ? undefined : roster.byId[id]
+    const bot = id === ''
+      ? undefined
+      : (curRoster.byId[id] ?? Object.values(curRoster.byId ?? {}).find(b => currentPart(b) === id))
     if (bot !== undefined) {
       lastBot.current = { botId: bot.id, sessionId: id }
-      if (currentPart(bot) !== id) actions.landOn(bot.id)
+      if (currentPart(bot) !== id) curActions.landOn(bot.id)
       return undefined
     }
     // The group's own Session moves on like a Bot's chat does: the part it archived
     // is cleared, and the view goes on in the fresh one.
-    const room = id === '' ? undefined : roster.roomsById[id]
+    const room = id === ''
+      ? undefined
+      : (curRoster.roomsById[id] ?? Object.values(curRoster.roomsById ?? {}).find(r => (r.sessionId ?? r.id) === id))
     if (room !== undefined) {
       lastBot.current = null
-      if ((room.sessionId ?? room.id) !== id) actions.openSession(room.id)
+      if ((room.sessionId ?? room.id) !== id) curActions.openSession(room.id)
       return undefined
     }
     // A DSH Agent Session, blank or not, is a real destination: it stays.
-    if (id !== '' && ((actions.isAgentSession?.(id) ?? roster.agentOf[id] !== undefined) || blank !== '1')) {
+    if (id !== '' && ((curActions.isAgentSession?.(id) ?? curRoster.agentOf[id] !== undefined) || blank !== '1')) {
       lastBot.current = null
       return undefined
     }
     const last = lastBot.current
-    const timer = setTimeout(() => actions.landOn(roster.mainBotId, last), last ? 0 : 400)
+    // 冷启动主视口为空（id === ''）或刚切换分片（last 非空）时 0ms 立即落地，不再平白等待 400ms。
+    const delayMs = (last || id === '') ? 0 : 400
+    const timer = setTimeout(() => latestRef.current.actions.landOn(curRoster.mainBotId, last), delayMs)
     return () => clearTimeout(timer)
-  }, [mainView, roster])
+  }, [mainView, rosterReady, mainBotId, mainBotTarget])
 }
 
 // The Plugins icon beside the foot's account gear: it opens the shell's plugin

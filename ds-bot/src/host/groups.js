@@ -2253,7 +2253,19 @@ export function install(rt) {
       if (query === '' && number !== undefined) {
         const part = parts[number - 1]
         if (part === undefined) return `Your own chat has no part ${number}.${partsNote}`
-        if (part.endedAt === undefined) return `Part ${number} is the current one; it is in your context.${partsNote}`
+        if (part.endedAt === undefined) {
+          const inbox = exec.agent?.inbox
+          const end = inbox?.turnSourceClass === 'schedule' ? inbox.turnHistory?.prefixEndSeq : undefined
+          const through = Number.isSafeInteger(end) && end >= 0 ? end : undefined
+          const lines = await rt.latestOwnChat(botId, { askingId: lookupSession, through })
+          return lines.length === 0
+            ? `Part ${number} is the current part and has no earlier messages yet.${partsNote}`
+            : ownChatHistoryData(
+                `Part ${number} is the current part (started ${rt.clock(part.startedAt)}); latest messages in it (oldest first):\n${lines.join('\n')}${partsNote}`,
+                through,
+                { instruction: 'Use a message anchor as around for earlier messages in this part, or with offset:0 for full uncut text.' },
+              )
+        }
         return ownChatHistoryData(`Part ${number} of your own chat (${rt.clock(part.startedAt)} – ${rt.clock(part.endedAt)}). The handoff note that closed it:\n${await rt.readHandoffNote(part) ?? '(none: the part ended on a context overflow)'}${partsNote}`)
       }
       if (query === '') {

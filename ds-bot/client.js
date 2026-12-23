@@ -14661,6 +14661,21 @@ var ZH = {
   "A new reply is waiting": "有一条新回复",
   "Waiting for your answer": "等你回答",
   "Waiting for {names}": "等 {names} 交回",
+  "Waiting for background command": "等待后台命令",
+  "Last progress {ago}: {note}": "最近进展 {ago} 前：{note}",
+  "Last progress {ago}": "最近进展 {ago} 前",
+  "child active: {names}": "子进程活跃：{names}",
+  "checking stall (no active child)": "无活跃子进程，正在检测卡死",
+  "Task was stopped": "任务已被主动终止",
+  "Remote or child process exited with error": "远端或后台子进程异常退出",
+  "Network connection disconnected": "网络连接断开",
+  "Execution stalled (no active child process)": "执行卡死超时（无活跃子进程）",
+  "Execution timed out": "执行等待超时",
+  "This task was stopped before it finished.": "任务已被主动终止。",
+  "The remote or background process exited with an error.": "远端或后台子进程异常退出（连接未断开）。",
+  "The network connection was lost while running this task.": "网络连接断开，进程通信中断。",
+  "Execution stalled: no output and no active child process were detected.": "执行超时：连续多分钟无可见输出且无活跃子进程，已判定卡死。",
+  "Execution timed out while waiting for progress.": "执行超时：等待进展超过允许时长上限。",
   "Unread activity": "有未读",
   "Not read yet": "未读",
   Search: "搜索",
@@ -17175,6 +17190,11 @@ var FAILURES = {
   INVALID_REQUEST: "The model service refused the request",
   SERVER: "The model service failed",
   TIMEOUT: "The model took too long to answer",
+  TURN_ABORTED_BY_USER: "Task was stopped",
+  REMOTE_PROCESS_EXIT_NONZERO: "Remote or child process exited with error",
+  LOCAL_AGENT_NETWORK_DISCONNECTED: "Network connection disconnected",
+  EXECUTION_STALLED_TIMEOUT: "Execution stalled (no active child process)",
+  ACP_PROGRESS_TIMEOUT: "Execution timed out",
   DIRECT_RECOVERY_REVIEW_REQUIRED: "Earlier work requires recovery review. Check its recorded result before continuing.",
   TRANSPORT: "Could not reach the model service",
   MODEL_SWITCH_COMPACTION_FAILED: "The conversation could not be compacted for the model switch",
@@ -24428,7 +24448,7 @@ var COMPUTER_CSS = `
 .bt-cstep-shot-open img{max-height:280px;max-width:480px}
 `;
 
-// node_modules/deep-view/src/react/ui.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/ui.js
 var import_react14 = require("react");
 var FallbackMarkdown = ({ text }) => (0, import_react14.createElement)("span", null, String(text ?? ""));
 var ViewUi = (0, import_react14.createContext)({ t: (key) => key, Markdown: FallbackMarkdown });
@@ -24495,7 +24515,7 @@ function useOptionKeys2(count, onPick, ownRef) {
   return count > 0 && listening <= 1;
 }
 
-// node_modules/deep-view/src/core/formula.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/core/formula.js
 var FUNCTIONS = {
   min: { args: [1, Infinity], run: (...values) => Math.min(...values.map(num)) },
   max: { args: [1, Infinity], run: (...values) => Math.max(...values.map(num)) },
@@ -24776,7 +24796,7 @@ function evaluate(tree, lookup) {
   }
 }
 
-// node_modules/deep-view/src/core/views.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/core/views.js
 var LAYOUT = ["stack", "row"];
 var DISPLAY = ["text", "metric", "table", "chart", "progress", "callout", "sources", "html"];
 var INPUT_TYPES = ["slider", "choice", "toggle", "number"];
@@ -25408,7 +25428,7 @@ function validateForm(node, values) {
   return { fields };
 }
 
-// node_modules/deep-view/src/react/chart.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/chart.js
 var import_react15 = require("react");
 var PALETTE = ["var(--dv-accent)", "var(--dv-ink-tangerine)", "var(--dv-ink-green)", "var(--dv-ink-violet)", "var(--dv-ink-sky)", "var(--dv-ink-rose)", "var(--dv-ink-yellow)", "var(--dv-ink-cyan)", "var(--dv-ink-magenta)"];
 var colorAt = (index) => PALETTE[index % PALETTE.length];
@@ -25847,7 +25867,7 @@ var CHART_CSS = `
 @media (prefers-reduced-motion:reduce){.dv-chart-mark,.dv-chart-dot{transition:none}.dv-chart-tip{animation:none}}
 `;
 
-// node_modules/deep-view/src/react/frame.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/frame.js
 var import_react16 = require("react");
 var THEME_VARS = [
   ["--view-ink", "--bt-ink", "--dv-ink"],
@@ -25929,7 +25949,7 @@ var HTML_CSS = `
 .dv-view-frame-stopped{margin:0;font-size:13px;line-height:18px;color:var(--dv-ink-2)}
 `;
 
-// node_modules/deep-view/src/react/card.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/card.js
 var import_react17 = require("react");
 var mdLabels2 = (ui) => ({ code: { copyLabel: ui.t("Copy"), copiedLabel: ui.t("Copied") }, footnotes: ui.t("Footnotes") });
 var TONES2 = ["good", "warn", "bad"];
@@ -26671,7 +26691,7 @@ ${CHART_CSS}
 ${HTML_CSS}
 `;
 
-// node_modules/deep-view/src/react/styles.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/styles.js
 var THEME_CSS = `
 body{
 --dv-ink:var(--dsw-alias-label-primary);
@@ -26769,10 +26789,10 @@ button.dv-q-opt:active{background:var(--dv-active)}
 @media (prefers-reduced-motion:reduce){.dv-q,.dv-view-bare,.dv-q-submit,.dv-menu,.dv-q-check{animation:none}}
 `;
 
-// node_modules/deep-view/src/react/index.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/react/index.js
 var DEEP_VIEW_CSS = THEME_CSS + QUESTION_CSS + WIDGET_CSS;
 
-// node_modules/deep-view/src/core/reply.js
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/deep-view/src/core/reply.js
 var REPLY_KIND = "user-question-reply";
 var REPLY_SOURCE_KIND = "deep-view-reply";
 function viewCardText(args) {
@@ -35959,7 +35979,29 @@ function toolActivity(name, arg, findBot, self) {
       return { label: phrase ? t(phrase) : null, state: toolState(name) };
   }
 }
+function bgWaitLabel(doing, now = Date.now(), { includeElapsed = false } = {}) {
+  const parts = [t("Waiting for background command")];
+  if (includeElapsed && Number.isFinite(doing?.bgStartedAt)) {
+    parts.push(elapsedLabel(Math.max(1e3, now - doing.bgStartedAt)));
+  }
+  const note = String(doing?.lastProgressNote ?? doing?.note ?? "").replace(/[\s.。…]+$/u, "").trim();
+  if (Number.isFinite(doing?.lastProgressAt)) {
+    const ago2 = elapsedLabel(Math.max(1e3, now - doing.lastProgressAt));
+    parts.push(note ? t("Last progress {ago}: {note}", { ago: ago2, note }) : t("Last progress {ago}", { ago: ago2 }));
+  } else if (note) {
+    parts.push(note);
+  }
+  if (Array.isArray(doing?.activeChildren) && doing.activeChildren.length > 0) {
+    parts.push(t("child active: {names}", { names: doing.activeChildren.slice(0, 3).join(", ") }));
+  } else if (doing?.livenessVerdict === "stalled_suspect") {
+    parts.push(t("checking stall (no active child)"));
+  }
+  return parts.join(" · ");
+}
 function workPhrase(doing) {
+  if (doing && typeof doing === "object" && doing.waitingBg === true) {
+    return bgWaitLabel(doing, Date.now(), { includeElapsed: true });
+  }
   const { tool, said, note, target, switching, folder } = typeof doing === "string" ? { tool: doing } : doing ?? {};
   if (switching) return folder === true ? t("Switching working folder") : t("Moving to a fresh conversation");
   const own = (said || note)?.replace(/[\s.。…]+$/u, "");
@@ -37410,7 +37452,7 @@ var import_react37 = require("react");
 var import_react_dom5 = require("react-dom");
 var PHRASE_HOLD_MS = 800;
 var drawPhrase = (pool) => t(pool[Math.min(pool.length - 1, Math.floor(Math.random() * pool.length))]);
-var rowVisible = ({ running, streaming, tools, relaying, bot, room: room2 }) => running && (!streaming || tools.length > 0) && !relaying && (bot !== void 0 || room2 !== void 0);
+var rowVisible = ({ running, streaming, tools, relaying, bot, room: room2, waitingBg = false }) => running && (!streaming || tools.length > 0 || waitingBg) && !relaying && (bot !== void 0 || room2 !== void 0);
 var freshInputAt = (submissions, steeredAt) => Math.max(
   0,
   steeredAt ?? 0,
@@ -37530,11 +37572,21 @@ function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useLive, us
     const entry = bot !== void 0 ? work.bots?.[bot.id] : void 0;
     return entry?.unified === true && entry.roomId ? roster.roomsById?.[entry.roomId]?.name ?? "" : "";
   }) ?? "";
+  const botWorkRaw = useWork?.((work) => JSON.stringify(bot !== void 0 ? work.bots?.[bot.id] ?? null : null)) ?? "null";
+  const botWork = (0, import_react37.useMemo)(() => JSON.parse(botWorkRaw), [botWorkRaw]);
+  const isBgWaiting = botWork?.waitingBg === true;
+  const [bgNow, setBgNow] = (0, import_react37.useState)(Date.now);
+  (0, import_react37.useEffect)(() => {
+    if (!isBgWaiting) return void 0;
+    setBgNow(Date.now());
+    const id = setInterval(() => setBgNow(Date.now()), 15e3);
+    return () => clearInterval(id);
+  }, [isBgWaiting]);
   const entries2 = (0, import_react37.useMemo)(() => Object.values(JSON.parse(liveKey)), [liveKey]);
   const streaming = entries2.some((entry) => entry.text);
   const tools = entries2.filter((entry) => !entry.text).sort((a, b) => a.at - b.at);
   const relaying = tools.some((entry) => entry.relay);
-  const visible = moveAt !== 0 || rowVisible({ running, streaming, tools, relaying, bot, room: room2 });
+  const visible = moveAt !== 0 || rowVisible({ running, streaming, tools, relaying, bot, room: room2, waitingBg: isBgWaiting });
   const tool = tools.at(-1);
   const inputRef = (0, import_react37.useRef)(0);
   const inputTurnRef = (0, import_react37.useRef)(0);
@@ -37545,7 +37597,8 @@ function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useLive, us
   else if (!running) inputTurnRef.current = 0;
   const inputAt = running || turnAt !== void 0 ? Math.max(inputRef.current, pendingInput) : 0;
   inputRef.current = inputAt;
-  const want = !visible ? null : moveAt !== 0 ? { key: "move", label: t("Switching working folder"), state: "thinking" } : inputAt > (tool?.at ?? 0) ? { key: `input:${inputAt}`, pool: PHRASES2.thinking, state: "thinking" } : tool ? { key: tool.label ? `tool:${tool.label}` : "working", label: tool.label, pool: PHRASES2.working, state: tool.state ?? "working" } : { key: "thinking", pool: PHRASES2.thinking, state: "thinking" };
+  const bgLabel = isBgWaiting ? bgWaitLabel(botWork, bgNow, { includeElapsed: false }) : "";
+  const want = !visible ? null : moveAt !== 0 ? { key: "move", label: t("Switching working folder"), state: "thinking" } : inputAt > Math.max(tool?.at ?? 0, isBgWaiting ? botWork.bgStartedAt ?? 0 : 0) ? { key: `input:${inputAt}`, pool: PHRASES2.thinking, state: "thinking" } : tool ? { key: tool.label ? `tool:${tool.label}` : "working", label: tool.label, pool: PHRASES2.working, state: tool.state ?? "working" } : isBgWaiting ? { key: `bg:${bgLabel}`, label: bgLabel, state: "working" } : { key: "thinking", pool: PHRASES2.thinking, state: "thinking" };
   const [shown, setShown] = (0, import_react37.useState)(null);
   const wantKey = want?.key ?? null;
   const markState = (0, import_react37.useRef)("thinking");
@@ -37603,7 +37656,7 @@ function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useLive, us
       "span",
       { className: "bt-typing-text" },
       (0, import_react37.createElement)("span", { key: `${shown.key}:${shown.at}`, className: "bt-typing-label" }, (0, import_react37.createElement)(Shimmer, null, unifiedRoomName ? `${t("in {name}", { name: unifiedRoomName })} · ${shown.text}…` : `${shown.text}…`)),
-      (0, import_react37.createElement)(Elapsed, { at: moveAt !== 0 ? moveAt : Math.max(turnAt ?? runAt.current, inputAt), className: "bt-typing-time" })
+      (0, import_react37.createElement)(Elapsed, { at: moveAt !== 0 ? moveAt : isBgWaiting && Number.isFinite(botWork.bgStartedAt) ? botWork.bgStartedAt : Math.max(turnAt ?? runAt.current, inputAt), className: "bt-typing-time" })
     )
   ), host);
 }
@@ -37792,7 +37845,19 @@ var useGroupWork = (useWork, pick2) => {
   const raw = useReadWork((work) => JSON.stringify(pick2(work.rooms ?? {})));
   return (0, import_react38.useMemo)(() => JSON.parse(raw), [raw]);
 };
-var doingOf = ({ tool, said, note, target, switching }) => ({ tool, said, note, target, switching });
+var doingOf = ({ tool, said, note, target, switching, waitingBg, bgStartedAt, lastProgressAt, lastProgressNote, livenessVerdict, activeChildren }) => ({
+  tool,
+  said,
+  note,
+  target,
+  switching,
+  waitingBg,
+  bgStartedAt,
+  lastProgressAt,
+  lastProgressNote,
+  livenessVerdict,
+  activeChildren
+});
 var workLine = (lead, doing, more) => (0, import_react38.createElement)(Shimmer, null, `${lead} · ${workPhrase(doing)}…${more > 0 ? ` +${more}` : ""}`);
 var doingLine = (doing) => (0, import_react38.createElement)(Shimmer, null, `${workPhrase(doing)}…`);
 var waitingFor = (roster, waits) => {
@@ -37831,7 +37896,10 @@ var BotRow = (0, import_react38.memo)(function BotRow2({ bot, roster, actions, u
   const state = botState(running || away, dmDoing, alert);
   const waitLine = blockingApproval ? t("Waiting for your approval") : pending.question ? t("Waiting for your answer") : null;
   const deferredWaitLine = nonBlockingApproval ? t("Waiting for your approval") : null;
-  const runningLine = running && doing && doing !== "alert" ? doingLine(doing) : null;
+  const useReadBotWork = useWork ?? useNullJson;
+  const botWorkRaw = useReadBotWork((work) => JSON.stringify(work.bots?.[id] ?? null));
+  const botWork = (0, import_react38.useMemo)(() => JSON.parse(botWorkRaw), [botWorkRaw]);
+  const runningLine = running && (botWork?.waitingBg === true || doing && doing !== "alert") ? doingLine(botWork?.waitingBg === true ? botWork : doing) : null;
   const awayLine = away ? workLine(roster.roomsById[groups[0].id]?.name ?? t("a group chat"), groups[0], groups.length - 1) : null;
   const useReadWaits = useWork ?? useNullJson;
   const waitsRaw = useReadWaits((work) => JSON.stringify(work.waiting?.[id] ?? null));
@@ -39129,29 +39197,36 @@ function useLandOnMainBot(roster, useSessions, actions) {
     return row ? `${row.id}|${row.blank ? 1 : 0}` : "";
   });
   const lastBot = (0, import_react38.useRef)(null);
+  const latestRef = (0, import_react38.useRef)({ roster, actions });
+  latestRef.current = { roster, actions };
+  const rosterReady = roster.ready === true;
+  const mainBotId = roster.mainBotId ?? "";
+  const mainBotTarget = mainBotId && roster.byId?.[mainBotId] ? currentPart(roster.byId[mainBotId]) : "";
   (0, import_react38.useEffect)(() => {
-    if (!roster.ready || !roster.mainBotId) return void 0;
+    const { roster: curRoster, actions: curActions } = latestRef.current;
+    if (!curRoster.ready || !curRoster.mainBotId) return void 0;
     const [id, blank3] = mainView.split("|");
-    const bot = id === "" ? void 0 : roster.byId[id];
+    const bot = id === "" ? void 0 : curRoster.byId[id] ?? Object.values(curRoster.byId ?? {}).find((b) => currentPart(b) === id);
     if (bot !== void 0) {
       lastBot.current = { botId: bot.id, sessionId: id };
-      if (currentPart(bot) !== id) actions.landOn(bot.id);
+      if (currentPart(bot) !== id) curActions.landOn(bot.id);
       return void 0;
     }
-    const room2 = id === "" ? void 0 : roster.roomsById[id];
+    const room2 = id === "" ? void 0 : curRoster.roomsById[id] ?? Object.values(curRoster.roomsById ?? {}).find((r) => (r.sessionId ?? r.id) === id);
     if (room2 !== void 0) {
       lastBot.current = null;
-      if ((room2.sessionId ?? room2.id) !== id) actions.openSession(room2.id);
+      if ((room2.sessionId ?? room2.id) !== id) curActions.openSession(room2.id);
       return void 0;
     }
-    if (id !== "" && ((actions.isAgentSession?.(id) ?? roster.agentOf[id] !== void 0) || blank3 !== "1")) {
+    if (id !== "" && ((curActions.isAgentSession?.(id) ?? curRoster.agentOf[id] !== void 0) || blank3 !== "1")) {
       lastBot.current = null;
       return void 0;
     }
     const last = lastBot.current;
-    const timer = setTimeout(() => actions.landOn(roster.mainBotId, last), last ? 0 : 400);
+    const delayMs = last || id === "" ? 0 : 400;
+    const timer = setTimeout(() => latestRef.current.actions.landOn(curRoster.mainBotId, last), delayMs);
     return () => clearTimeout(timer);
-  }, [mainView, roster]);
+  }, [mainView, rosterReady, mainBotId, mainBotTarget]);
 }
 function PluginsButton({ actions }) {
   if (!actions.hasPlugins?.()) return null;
@@ -41300,7 +41375,7 @@ var CONNECTORS_PAGE_CSS = `
 @media (prefers-reduced-motion:reduce){.bt-app[data-fresh]::after,.bt-app[data-fresh] .bt-app-icon,.bt-app[data-fresh] .bt-app-btn-done{animation:none}}
 `;
 
-// node_modules/qrcode-generator/dist/qrcode.mjs
+// G:/cursor programs/2026-12-12/ds-x20/work/boot27/forksync/checkout/ds-bot/node_modules/qrcode-generator/dist/qrcode.mjs
 var qrcode = function(typeNumber, errorCorrectionLevel) {
   const PAD0 = 236;
   const PAD1 = 17;
@@ -51374,6 +51449,16 @@ function failureText2(code, { name, provider, status }) {
       return t("The DeepSeek account sign-in has expired.");
     case "TRANSPORT":
       return t("Could not reach the model service.");
+    case "LOCAL_AGENT_NETWORK_DISCONNECTED":
+      return t("The network connection was lost while running this task.");
+    case "TURN_ABORTED_BY_USER":
+      return t("This task was stopped before it finished.");
+    case "REMOTE_PROCESS_EXIT_NONZERO":
+      return t("The remote or background process exited with an error.");
+    case "EXECUTION_STALLED_TIMEOUT":
+      return t("Execution stalled: no output and no active child process were detected.");
+    case "ACP_PROGRESS_TIMEOUT":
+      return t("Execution timed out while waiting for progress.");
     case "TIMEOUT":
       return t("The model took too long to answer.");
     case "RATE_LIMIT":
@@ -58687,11 +58772,18 @@ function listedOpener({ list, open, refresh, current: current2, begin, done }) {
     done?.(request.target);
   };
   const show2 = (target) => {
+    const listed = () => list.getSnapshot().byId?.[target] !== void 0;
+    if (waiting !== null && waiting.target === target && latest?.target === target) {
+      if (listed()) {
+        finish(waiting);
+        open(target);
+      }
+      return;
+    }
     const request = { target, unsubscribe: null };
     latest = request;
     if (waiting) finish(waiting);
     if (latest !== request) return;
-    const listed = () => list.getSnapshot().byId?.[target] !== void 0;
     if (listed()) {
       open(target);
       return;
@@ -59785,6 +59877,15 @@ function apply(ctx) {
     ramDeck.ensureImmediate(target);
     ctx.uiWorkspace.openSession(target);
   }, current: mainView, begin: beginOpening, done: endOpening });
+  const seedKnownTeamSession = (target) => {
+    if (!target) return;
+    const snap = ctx.sessions.list.getSnapshot();
+    if (snap.byId?.[target] !== void 0) return;
+    const seeded = ctx.sessions.seedKnownSession?.(target, { cwd: roster.getSnapshot().teamFolder });
+    if (seeded && snap.phase === "pending") {
+      void Promise.resolve(ctx.sessions.refresh?.()).catch(quietly("refresh sessions"));
+    }
+  };
   ctx.effect(() => show2.cancel, "ds-bot: Session opening");
   const panelFolded = (view) => {
     const state = ui.getSnapshot();
@@ -59797,7 +59898,7 @@ function apply(ctx) {
     const snapshot = roster.getSnapshot();
     if (!snapshot.ready || !snapshot.mainBotId) return;
     const main = mainView();
-    if (main !== void 0 && snapshot.byId[main] === void 0 && snapshot.roomsById[main] === void 0) {
+    if (main !== void 0 && ownerOfSession(main) === void 0) {
       actions.openSession(snapshot.mainBotId);
     }
   };
@@ -59847,6 +59948,7 @@ function apply(ctx) {
       setPlain(false);
       const target = partFor(id);
       ensureProjectionsRefreshed(target);
+      seedKnownTeamSession(target);
       show2(target);
     },
     // The conversation replacements withdraw for a plain Session; set the surface
@@ -59920,6 +60022,7 @@ function apply(ctx) {
       setPlain(false);
       const target = bot && currentPart(bot) !== last.sessionId ? currentPart(bot) : partFor(id);
       ensureProjectionsRefreshed(target);
+      seedKnownTeamSession(target);
       show2(target);
     },
     selectPanel: (id) => {

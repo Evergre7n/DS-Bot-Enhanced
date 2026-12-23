@@ -34,6 +34,7 @@ import { bindOpenCodeProject } from './opencode-project.js'
 import { loadOpenCodeSession } from './opencode-resume.js'
 
 import { contentReviewCode } from '../../shared/content-review.js'
+import { probeWorkerLiveness } from './process-liveness.js'
 
 const CLIENT = { name: 'ds-bot', version: '1' }
 const MCP_SERVER = 'dsbot'
@@ -43,17 +44,22 @@ const CANCEL_ACK_TIMEOUT_MS = 3_000
 const ACP_STREAM_IDLE_STALL_MS = 360_000
 // 原生工具处于 pending/in_progress 但长时间既无流事件也无工具状态更新时的绝对静默上限（防止漏发终态导致永久僵死）
 const ACP_ACTIVE_TOOL_STALL_MS = 1_200_000
+const ACP_LONG_WAIT_PROBE_AFTER_MS = 180_000
+const ACP_LONG_WAIT_PROBE_INTERVAL_MS = 60_000
+const ACP_BG_STATUS_HEARTBEAT_MS = 15_000
+const ACP_BG_TOOL_SHOW_AFTER_MS = 10_000
+const ACP_VERIFIED_BG_HARD_CAP_MS = 7_200_000
 const MINIMAX_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
 const MINIMAX_BUSY_RETRY_DELAYS_MS = [1_500, 3_500, 7_000, 12_000, 18_000, 25_000]
 const EXPLICIT_ACTIVE_TURN_REFUSAL_RE = /(?:Session\s+already\s+has\s+an\s+active\s+Turn|A\s+prompt\s+is\s+already\s+active\s+for\s+this\s+session|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it)/i
 const ZCODE_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
-const ZCODE_BUSY_RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 20_000, 30_000]
+const ZCODE_BUSY_RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 20_000, 30_000, 30_000]
 const ZCODE_BUSY_RE = /(?:ACP_SESSION_BUSY|zcode\s+send\s+failed:\s*backend\s+(?:still\s+busy|auto-compaction\s+in\s+progress|swallowed\s+send)|A\s+prompt\s+is\s+already\s+(?:running|active)\s+for\s+this\s+session|\bprompt\s+is\s+running\b)/i
 const MINIMAX_NON_RETRIABLE_RE = /(?:2056|\(1004\)|\(1008\)|\(1026\)|\(1027\)|用量上限|quota|insufficient\s+balance|content\s+review\s+blocked|invalid_request_error|authentication_error|permission_error|invalid\s+access\s+token|unauthorized|forbidden|\b401\b|\b403\b|invalid\s+api\s+key|billing|rate\s+limit\s+exceeded)/i
 const MINIMAX_TRANSIENT_RE = /(?:MiniMax\s+Code\s+Runtime\s+failed:\s*(?:terminated|fetch\s+failed|network\s+error|socket\s+hang\s+up|open\s+platform\s+service\s+unavailable(?:,\s*please\s+retry)?|Internal\s+server\s+error\b[\s\S]*?\(50[0234]\))|open\s+platform\s+service\s+unavailable(?:,\s*please\s+retry)?|managed\s+OAuth\s+bearer\s+is\s+not\s+synced|"type"\s*:\s*"(?:api_error|overloaded_error)"|unknown\s+error,\s*\d+\s*\(1000\)|\((?:1000|1001|50[0234])\)|overloaded_error|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|socket\s+hang\s+up|\bterminated\b)/i
 const MINIMAX_BUSY_RE = /(?:ACP_SESSION_BUSY|Session\s+already\s+has\s+an\s+active\s+Turn|A\s+prompt\s+is\s+already\s+active\s+for\s+this\s+session|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it)/i
 const ZCODE_NON_RETRIABLE_RE = /(?:MODEL_TLS_VALIDATION_FAILED|self[- ]signed|unable\s+to\s+verify\s+the\s+first\s+certificate|certificate\s+has\s+expired|quota|insufficient\s+balance|usage\s+limit|rate\s+limit\s+exceeded|invalid\s+api\s+key|invalid\s+access\s+token|unauthorized|forbidden|permission\s+denied|\b401\b|\b403\b|context\s+length|prompt\s+is\s+too\s+long)/i
-const ZCODE_TRANSIENT_RE = /(?:body_read_timeout|headers_timeout|请求体与\s*Content-Length\s*不符|ACP_UPSTREAM_TIMEOUT|ACP_UPSTREAM_TRANSPORT|model_request_failed|Model\s+request\s+failed|\[code=upstream_error\]\s*The\s+request\s+could\s+not\s+be\s+completed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ERR_INVALID_STATE|reader\s+dead|Cannot\s+connect\s+to\s+API|socket\s+hang\s+up|fetch\s+failed|network\s+error|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|\bterminated\b|\b50[0234]\b|Internal\s+server\s+error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
+const ZCODE_TRANSIENT_RE = /(?:body_read_timeout|headers_timeout|请求体与\s*Content-Length\s*不符|ACP_UPSTREAM_TIMEOUT|ACP_UPSTREAM_TRANSPORT|model_request_failed|Model\s+request\s+failed|\[code=upstream_error\]\s*The\s+request\s+could\s+not\s+be\s+completed|"type"\s*:\s*"upstream_error"|请求参数未通过上游校验，请检查参数格式与取值：\s*(?:degraded|timeout[_\s-]*isolated|timeoutcool)\b|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ERR_INVALID_STATE|reader\s+dead|Cannot\s+connect\s+to\s+API|socket\s+hang\s+up|fetch\s+failed|network\s+error|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|\bterminated\b|\b50[0234]\b|Internal\s+server\s+error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
 const CURSOR_NON_RETRIABLE_RE = /(?:MODEL_TLS_VALIDATION_FAILED|unauthorized|forbidden|\b401\b|\b403\b|not\s+logged\s+in|login\s+required|quota|billing|permission\s+denied|LOCAL_AGENT_PERMISSION|LOCAL_AGENT_MODEL)/i
 const CURSOR_TRANSIENT_RE = /(?:RetriableError|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|socket\s+hang\s+up|fetch\s+failed|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|\bterminated\b|\b50[234]\b|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)/i
 const MINIMAX_TRANSPORT_RECOVERY_PROMPT = '[DS Bot transport recovery] The previous upstream stream was cut off mid-turn by a transient network/server error. Continue from the current session state without repeating already-completed tool calls or side-effecting edits, verify any partial state if needed, and output your complete final response.'
@@ -63,8 +69,10 @@ function extractAcpErrorDetail(error) {
   const parts = [
     error?.code !== undefined ? String(error.code) : undefined,
     error?.message,
+    error?.data?.code,
     error?.data?.message,
     error?.data?.details,
+    error?.data?.detail,
     typeof error?.data === 'string' ? error.data : undefined,
   ].filter(v => typeof v === 'string' && v.trim() !== '')
   return parts.join('\n')
@@ -849,7 +857,9 @@ export class AcpEngine {
           const status = update.status ?? (update.sessionUpdate === 'tool_call' && prior === undefined ? 'pending' : undefined)
           if (status && prior !== status && !['completed', 'failed', 'cancelled'].includes(prior)) {
             watch.toolStates.set(id, status)
-            watch.progress()
+            const desc = describeCall(call)
+            if (desc) watch.toolNotes?.set(id, desc)
+            watch.progress(desc)
           }
         }
         if (this.route === 'local-opencode' && ['completed', 'failed'].includes(call.status)) {
@@ -1846,23 +1856,81 @@ export class AcpEngine {
     const params = { sessionId: session.acpSessionId }
     if (timeoutMs <= 0) return peer.request('session/prompt', { ...params, prompt }, { signal, timeout: 0, onReply })
     if (session.acpPromptWatch) {
-      throw Object.assign(new Error('The previous native ACP request is still active.'), { code: 'ACP_SESSION_BUSY' })
+      const prevWatch = session.acpPromptWatch
+      const recentlyCancelled = prevWatch.cancelledOrPreempted === true
+        || (Number.isFinite(session.lastCancelAt) && performance.now() - session.lastCancelAt <= 60_000)
+      if (recentlyCancelled && prevWatch.settledPromise) {
+        const graceMs = Math.min(5_000, Number.isFinite(this.cancelAckTimeoutMs) ? this.cancelAckTimeoutMs : CANCEL_ACK_TIMEOUT_MS)
+        await Promise.race([prevWatch.settledPromise, waitRetryDelay(graceMs, signal)])
+        signal?.throwIfAborted()
+      }
+      if (session.acpPromptWatch) {
+        throw Object.assign(new Error('The previous native ACP request is still active.'), { code: 'ACP_SESSION_BUSY' })
+      }
     }
     const controller = new AbortController()
     const attemptSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
     const startedAt = performance.now()
     let lastProgress = startedAt
     let lastRealActivity = startedAt
+    let lastMeaningfulWallAt = Date.now()
+    let lastMeaningfulNote = ''
+    let bgStartedAt
+    let lastStatusPushAt = 0
+    let lastLivenessProbeAt = 0
+    let lastLivenessSample
+    let livenessVerdict = 'waiting'
+    let activeChildren = []
+    let consecutiveStalledProbes = 0
+    let probeInFlight = false
     const authoritativeCapMs = activeToolTimeoutMs > 0 ? activeToolTimeoutMs : ACP_ACTIVE_TOOL_STALL_MS
+    const probeAfterMs = Number.isFinite(this.acpLongWaitProbeAfterMs) ? this.acpLongWaitProbeAfterMs : ACP_LONG_WAIT_PROBE_AFTER_MS
+    const probeIntervalMs = Number.isFinite(this.acpLongWaitProbeIntervalMs) ? this.acpLongWaitProbeIntervalMs : ACP_LONG_WAIT_PROBE_INTERVAL_MS
+    const statusHeartbeatMs = Number.isFinite(this.acpBgStatusHeartbeatMs) ? this.acpBgStatusHeartbeatMs : ACP_BG_STATUS_HEARTBEAT_MS
+    const bgShowAfterMs = Number.isFinite(this.acpBgToolShowAfterMs) ? this.acpBgToolShowAfterMs : ACP_BG_TOOL_SHOW_AFTER_MS
+    const verifiedHardCapMs = Number.isFinite(this.acpVerifiedBgHardCapMs) ? this.acpVerifiedBgHardCapMs : ACP_VERIFIED_BG_HARD_CAP_MS
+    const probeFn = typeof this.probeLivenessFn === 'function' ? this.probeLivenessFn : probeWorkerLiveness
     const markers = new Map()
+    const pushBgStatus = (force = false) => {
+      const nowWall = Date.now()
+      if (!force && nowWall - lastStatusPushAt < statusHeartbeatMs) return
+      lastStatusPushAt = nowWall
+      if (bgStartedAt === undefined) bgStartedAt = nowWall
+      session.push?.({
+        type: 'status',
+        waitingBg: true,
+        bgStartedAt,
+        lastProgressAt: lastMeaningfulWallAt,
+        lastProgressNote: lastMeaningfulNote,
+        livenessVerdict,
+        activeChildren,
+      })
+    }
+    let resolveSettled
+    const settledPromise = new Promise((resolve) => { resolveSettled = resolve })
     const watch = {
       peer,
       approvals: new Set(),
       toolStates: new Map(),
-      progress() {
+      toolNotes: new Map(),
+      cancelledOrPreempted: false,
+      settledPromise,
+      abortForPreempt() {
+        watch.cancelledOrPreempted = true
+        session.lastCancelAt = performance.now()
+        try { peer.notify('session/cancel', params) } catch {}
+        if (!controller.signal.aborted) {
+          controller.abort(Object.assign(new Error('The native ACP request was preempted.'), { code: 'ACP_TURN_PREEMPTED' }))
+        }
+        return settledPromise
+      },
+      progress(note) {
         const now = performance.now()
         lastProgress = now
         lastRealActivity = now
+        lastMeaningfulWallAt = Date.now()
+        if (typeof note === 'string' && note.trim() !== '') lastMeaningfulNote = note.trim().slice(0, 120)
+        consecutiveStalledProbes = 0
       },
       keepAlive() {
         const now = performance.now()
@@ -1876,8 +1944,40 @@ export class AcpEngine {
       },
     }
     session.acpPromptWatch = watch
+    const runLivenessCheck = () => {
+      if (probeInFlight || attemptSignal.aborted) return
+      probeInFlight = true
+      lastLivenessProbeAt = performance.now()
+      void Promise.resolve(probeFn({
+        rootPid: this.child?.pid,
+        prevSample: lastLivenessSample,
+      })).then((sample) => {
+        if (attemptSignal.aborted || !sample) return
+        lastLivenessSample = sample
+        if (sample.verdict === 'normal_wait') {
+          consecutiveStalledProbes = 0
+          livenessVerdict = 'normal_wait'
+          activeChildren = Array.isArray(sample.activeChildNames) ? sample.activeChildNames.slice(0, 4) : []
+          lastProgress = performance.now()
+          if (sample.cpuDeltaSec > 0.02 || sample.childCount > 0) {
+            lastMeaningfulWallAt = Date.now()
+            if (activeChildren.length > 0 && !lastMeaningfulNote) {
+              lastMeaningfulNote = activeChildren.join(', ')
+            }
+          }
+          pushBgStatus(true)
+        } else if (sample.verdict === 'stalled_suspect') {
+          consecutiveStalledProbes += 1
+          livenessVerdict = 'stalled_suspect'
+          activeChildren = []
+          if (bgStartedAt !== undefined) pushBgStatus(true)
+        }
+      }).catch(() => {}).finally(() => {
+        probeInFlight = false
+      })
+    }
     const tickCandidates = [timeoutMs, ...(activeToolTimeoutMs > 0 ? [activeToolTimeoutMs] : [])]
-    const tickMs = Math.min(30_000, Math.max(250, Math.floor(Math.min(...tickCandidates) / 4)))
+    const tickMs = Math.min(15_000, Math.max(25, Math.floor(Math.min(...tickCandidates) / 4)))
     const timer = setInterval(() => {
       if (attemptSignal.aborted) return
       const now = performance.now()
@@ -1885,23 +1985,49 @@ export class AcpEngine {
         watch.progress()
         return
       }
-      const hasActiveTool = [...watch.toolStates.values()].some(status => status === 'pending' || status === 'in_progress')
+      const activeToolEntries = [...watch.toolStates.entries()].filter(([, status]) => status === 'pending' || status === 'in_progress')
+      const hasActiveTool = activeToolEntries.length > 0
       if (hasActiveTool) {
         lastProgress = now
-        if (activeToolTimeoutMs <= 0 || now - lastRealActivity < activeToolTimeoutMs) return
+        const silentMs = now - lastRealActivity
+        if (silentMs >= bgShowAfterMs) {
+          if (!lastMeaningfulNote) {
+            const firstId = activeToolEntries.at(-1)?.[0]
+            lastMeaningfulNote = firstId ? (watch.toolNotes.get(firstId) ?? '') : ''
+          }
+          pushBgStatus(false)
+        }
+        if (probeAfterMs > 0 && silentMs >= probeAfterMs && (lastLivenessProbeAt === 0 || now - lastLivenessProbeAt >= probeIntervalMs)) {
+          runLivenessCheck()
+        }
+        const verifiedNormalWait = livenessVerdict === 'normal_wait' && (now - startedAt) < verifiedHardCapMs
+        if (activeToolTimeoutMs <= 0 || silentMs < activeToolTimeoutMs || verifiedNormalWait || probeInFlight) return
         const error = Object.assign(
-          new Error('Native ACP tool stayed active with no progress past the absolute idle limit. Inspect the original turn before submitting it again.'),
-          { code: 'ACP_PROGRESS_TIMEOUT' },
+          new Error(consecutiveStalledProbes >= 2
+            ? `Native ACP tool stalled past limit (${Math.round(silentMs / 1000)}s) with 0 active child processes.`
+            : 'Native ACP tool stayed active with no progress past the absolute idle limit. Inspect the original turn before submitting it again.'),
+          { code: consecutiveStalledProbes >= 2 ? 'EXECUTION_STALLED_TIMEOUT' : 'ACP_PROGRESS_TIMEOUT' },
         )
         try { peer.notify('session/cancel', params) } catch {}
         controller.abort(error)
         return
       }
-      if (now - lastProgress < timeoutMs) return
+      const idleSilentMs = now - lastProgress
+      if (probeAfterMs > 0 && idleSilentMs >= probeAfterMs && (lastLivenessProbeAt === 0 || now - lastLivenessProbeAt >= probeIntervalMs)) {
+        runLivenessCheck()
+      }
+      if (idleSilentMs < timeoutMs || probeInFlight) return
+      if (livenessVerdict === 'normal_wait' && activeChildren.length > 0 && (now - startedAt) < verifiedHardCapMs) {
+        pushBgStatus(false)
+        return
+      }
       // 只确认宿主等待超时，原生终态未知，所以不触发输入重放。
+      const isConfirmedStall = consecutiveStalledProbes >= 1
       const error = Object.assign(
-        new Error('No native ACP progress was observed within the idle deadline. Inspect the original turn before submitting it again.'),
-        { code: 'ACP_PROGRESS_TIMEOUT' },
+        new Error(isConfirmedStall
+          ? `No native ACP progress was observed for ${Math.round(idleSilentMs / 1000)}s and liveness probe confirmed 0 active child processes.`
+          : 'No native ACP progress was observed within the idle deadline. Inspect the original turn before submitting it again.'),
+        { code: isConfirmedStall ? 'EXECUTION_STALLED_TIMEOUT' : 'ACP_PROGRESS_TIMEOUT' },
       )
       try { peer.notify('session/cancel', params) } catch {}
       controller.abort(error)
@@ -1911,7 +2037,9 @@ export class AcpEngine {
       return await peer.request('session/prompt', { ...params, prompt }, { signal: attemptSignal, timeout: 0, onReply })
     } finally {
       clearInterval(timer)
+      if (bgStartedAt !== undefined) session.push?.({ type: 'status', waitingBg: false })
       if (session.acpPromptWatch === watch) session.acpPromptWatch = undefined
+      resolveSettled?.()
     }
   }
 
@@ -2251,7 +2379,7 @@ export class AcpEngine {
             onReply: (_id, ok) => { rejectedByNative = !ok },
           })
         } catch (error) {
-          if (error?.code === 'ACP_PROGRESS_TIMEOUT') throw error
+          if (error?.code === 'ACP_PROGRESS_TIMEOUT' || error?.code === 'ACP_TURN_PREEMPTED') throw error
           const unsettledTools = [...(session.toolCalls?.values() ?? [])].some(
             call => !['completed', 'failed', 'cancelled'].includes(call.status),
           )
@@ -2262,15 +2390,19 @@ export class AcpEngine {
           const busy = miniMaxBusy || zcodeBusy
           const detail = extractAcpErrorDetail(error)
           if (!busy && (error?.code === 'ACP_SESSION_BUSY' || MINIMAX_BUSY_RE.test(detail) || (isZcode && ZCODE_BUSY_RE.test(detail)))) throw error
-          // 上一轮刚被 steer/cancel 中断后的短暂窗口内，服务端明确同步拒绝新 prompt（active Turn 尚未退场），
+          // 上一轮刚被 steer/cancel 中断后的短暂窗口内，服务端明确同步拒绝新 prompt（或本地忙锁尚未退场），
           // 期间到达的 session/update 通知属于旧 Turn 残影，只要宿主侧未为本轮派发工具，就应允许退避重试。
-          const recentCancelRefusal = busy && rejectedByNative
-            && (EXPLICIT_ACTIVE_TURN_REFUSAL_RE.test(detail) || (zcodeBusy && ZCODE_BUSY_RE.test(detail)))
+          const isExplicitBusyCode = error?.code === 'ACP_SESSION_BUSY'
+          const recentCancelRefusal = busy && (rejectedByNative || isExplicitBusyCode)
+            && (isExplicitBusyCode || EXPLICIT_ACTIVE_TURN_REFUSAL_RE.test(detail) || (zcodeBusy && ZCODE_BUSY_RE.test(detail)))
             && Number.isFinite(session.lastCancelAt) && performance.now() - session.lastCancelAt <= 60_000
             && acpProgress.hostToolCalls === 0 && !acpHostBusy?.()
+          const zeroProgressLocalBusy = busy && isExplicitBusyCode
+            && !hadProgress && !acpProgress.acceptanceUncertain
+            && acpProgress.hostToolCalls === 0 && !acpHostBusy?.()
           if (busy) {
-            // 同一 RPC 明确拒绝接纳且未观察到本轮行为时，历史工具状态不阻挡退避。
-            if (!recentCancelRefusal && (!rejectedByNative || hadProgress || acpProgress.acceptanceUncertain || acpHostBusy?.())) throw error
+            // 同一 RPC 明确拒绝接纳或发前命中本地会话忙锁且未观察到本轮行为时，历史工具状态不阻挡退避。
+            if (!recentCancelRefusal && !zeroProgressLocalBusy && (!rejectedByNative || hadProgress || acpProgress.acceptanceUncertain || acpHostBusy?.())) throw error
             if (zcodeBusy) {
               retryDelays = Array.isArray(this.zcodeBusyRetryDelaysMs)
                 ? this.zcodeBusyRetryDelaysMs
@@ -2456,6 +2588,7 @@ export class AcpEngine {
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) { worker.cancel(session); return }
     if (session.promptTurn !== undefined) session.promptTurn.cancelled = true
+    if (session.acpPromptWatch !== undefined) session.acpPromptWatch.cancelledOrPreempted = true
     session.lastCancelAt = performance.now()
     this.peer?.notify('session/cancel', { sessionId: session.acpSessionId })
   }

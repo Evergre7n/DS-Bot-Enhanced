@@ -1,0 +1,247 @@
+// 无头本地子进程与活跃度探针：在连续多分钟无可见输出时，区分“正常等待后台子进程”与“无子进程且零推进的真正卡死”。
+import { execFile } from 'node:child_process'
+import { stat } from 'node:fs/promises'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
+
+// 忽略操作系统纯宿主辅助壳进程，避免把空闲 conhost/OpenConsole 误判为活跃业务子进程。
+const NOISE_CHILD_NAMES = new Set([
+  'conhost.exe',
+  'openconsole.exe',
+  'wslhost.exe',
+  'dllhost.exe',
+])
+
+const parsePosixCpuSeconds = (raw) => {
+  const s = String(raw ?? '').trim()
+  if (!s) return 0
+  let days = 0
+  let rest = s
+  const dash = rest.indexOf('-')
+  if (dash > 0) {
+    days = Number(rest.slice(0, dash)) || 0
+    rest = rest.slice(dash + 1)
+  }
+  const parts = rest.split(':').map(Number)
+  if (parts.some(v => !Number.isFinite(v))) return 0
+  if (parts.length === 3) return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+  if (parts.length === 2) return days * 86400 + parts[0] * 60 + parts[1]
+  return parts[0] ?? 0
+}
+
+/**
+ * 纯函数：从扁平进程快照中展开 rootPid 的全部后代进程树并统计业务子进程与总 CPU 时间。
+ * @param {Array<{ pid: number, ppid: number, name: string, cpuSec?: number }>} processes
+ * @param {number} rootPid
+ * @param {{ ignoreNames?: Set<string>, excludePids?: Set<number> }} [options]
+ */
+export function classifyChildTree(processes, rootPid, { ignoreNames = NOISE_CHILD_NAMES, excludePids } = {}) {
+  const numericRoot = Number(rootPid)
+  if (!Number.isSafeInteger(numericRoot) || numericRoot <= 0 || !Array.isArray(processes)) {
+    return { rootAlive: false, descendantCount: 0, childCount: 0, children: [], activeChildNames: [], totalCpuSec: 0 }
+  }
+  const byPid = new Map()
+  const byParent = new Map()
+  for (const proc of processes) {
+    const pid = Number(proc?.pid)
+    const ppid = Number(proc?.ppid)
+    if (!Number.isSafeInteger(pid) || pid <= 0) continue
+    if (excludePids?.has(pid)) continue
+    const entry = {
+      pid,
+      ppid: Number.isSafeInteger(ppid) ? ppid : 0,
+      name: String(proc?.name ?? '').trim(),
+      cpuSec: Number.isFinite(Number(proc?.cpuSec)) ? Math.max(0, Number(proc.cpuSec)) : 0,
+    }
+    byPid.set(pid, entry)
+    let kids = byParent.get(entry.ppid)
+    if (!kids) {
+      kids = []
+      byParent.set(entry.ppid, kids)
+    }
+    kids.push(entry)
+  }
+
+  const root = byPid.get(numericRoot)
+  let totalCpuSec = root ? root.cpuSec : 0
+  const visited = new Set([numericRoot])
+  const queue = [...(byParent.get(numericRoot) ?? [])]
+  const descendants = []
+  while (queue.length > 0) {
+    const node = queue.shift()
+    if (visited.has(node.pid)) continue
+    visited.add(node.pid)
+    descendants.push(node)
+    totalCpuSec += node.cpuSec
+    for (const next of byParent.get(node.pid) ?? []) {
+      if (!visited.has(next.pid)) queue.push(next)
+    }
+  }
+
+  const meaningful = descendants.filter((proc) => {
+    const lower = proc.name.toLowerCase()
+    return lower !== '' && !ignoreNames.has(lower)
+  })
+  // 优先展示叶子或靠后的业务执行命令名（例如 python.exe、ssh.exe）
+  const activeChildNames = [...new Set(meaningful.map(p => p.name))].slice(0, 6)
+  return {
+    rootAlive: root !== undefined,
+    descendantCount: descendants.length,
+    childCount: meaningful.length,
+    children: meaningful,
+    activeChildNames,
+    totalCpuSec: Number(totalCpuSec.toFixed(4)),
+  }
+}
+
+/**
+ * 纯函数：结合前后两次采样，判断属于“正常等待”还是“疑似真正卡死”。
+ */
+export function evaluateLivenessVerdict(curr, prev, { minCpuDeltaSec = 0.02 } = {}) {
+  const sampledAt = Number.isFinite(curr?.sampledAt) ? curr.sampledAt : Date.now()
+  const childCount = Number.isSafeInteger(curr?.childCount) ? curr.childCount : 0
+  const activeChildNames = Array.isArray(curr?.activeChildNames) ? curr.activeChildNames : []
+  const totalCpuSec = Number.isFinite(curr?.totalCpuSec) ? curr.totalCpuSec : 0
+  const prevCpuSec = Number.isFinite(prev?.totalCpuSec) ? prev.totalCpuSec : undefined
+  const cpuDeltaSec = prevCpuSec !== undefined ? Number(Math.max(0, totalCpuSec - prevCpuSec).toFixed(4)) : 0
+
+  const currBytes = Number.isFinite(curr?.transcriptBytes) ? curr.transcriptBytes : undefined
+  const prevBytes = Number.isFinite(prev?.transcriptBytes) ? prev.transcriptBytes : undefined
+  const currMtime = Number.isFinite(curr?.transcriptMtimeMs) ? curr.transcriptMtimeMs : undefined
+  const prevMtime = Number.isFinite(prev?.transcriptMtimeMs) ? prev.transcriptMtimeMs : undefined
+
+  const transcriptBytesDelta = (currBytes !== undefined && prevBytes !== undefined) ? Math.max(0, currBytes - prevBytes) : 0
+  const transcriptMtimeDelta = (currMtime !== undefined && prevMtime !== undefined) ? Math.max(0, currMtime - prevMtime) : 0
+  const transcriptAdvanced = transcriptBytesDelta > 0 || transcriptMtimeDelta > 0
+
+  const verdict = (childCount > 0 || cpuDeltaSec >= minCpuDeltaSec || transcriptAdvanced)
+    ? 'normal_wait'
+    : 'stalled_suspect'
+
+  return {
+    sampledAt,
+    rootAlive: curr?.rootAlive !== false,
+    childCount,
+    activeChildNames,
+    totalCpuSec,
+    cpuDeltaSec,
+    transcriptBytes: currBytes,
+    transcriptMtimeMs: currMtime,
+    transcriptBytesDelta,
+    transcriptMtimeDelta,
+    transcriptAdvanced,
+    verdict,
+  }
+}
+
+async function snapshotProcessesWindows(timeoutMs) {
+  // 通过无头 powershell 读取 Win32_Process 快照（windowsHide: true 保证零黑窗）
+  const script = '$p=Get-CimInstance Win32_Process | ForEach-Object {[pscustomobject]@{pid=[int]$_.ProcessId;ppid=[int]$_.ParentProcessId;name=[string]$_.Name;cpuSec=[math]::Round(([double]$_.KernelModeTime+[double]$_.UserModeTime)/1e7,4)}}; $p | ConvertTo-Json -Compress'
+  const { stdout } = await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', script],
+    { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, windowsHide: true },
+  )
+  const raw = String(stdout ?? '').trim()
+  if (!raw) return []
+  const parsed = JSON.parse(raw)
+  return Array.isArray(parsed) ? parsed : [parsed]
+}
+
+async function snapshotProcessesPosix(timeoutMs) {
+  const { stdout } = await execFileAsync(
+    'ps',
+    ['-eo', 'pid=,ppid=,cputime=,comm='],
+    { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+  )
+  const out = []
+  for (const line of String(stdout ?? '').split(/\r?\n/u)) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/u.exec(line)
+    if (!m) continue
+    out.push({
+      pid: Number(m[1]),
+      ppid: Number(m[2]),
+      cpuSec: parsePosixCpuSeconds(m[3]),
+      name: m[4].trim(),
+    })
+  }
+  return out
+}
+
+/**
+ * 对本地代理 CLI worker 执行一次非阻塞、无头存活与进度探测。
+ * 探测命令失败时返回 verdict='unknown'，绝不因 WMI/ps 瞬态抖动误杀正常任务。
+ */
+export async function probeWorkerLiveness({
+  rootPid,
+  transcriptPath,
+  prevSample,
+  timeoutMs = 3_000,
+  platform = process.platform,
+  snapshotProcesses,
+} = {}) {
+  const sampledAt = Date.now()
+  let transcriptBytes
+  let transcriptMtimeMs
+  if (typeof transcriptPath === 'string' && transcriptPath) {
+    try {
+      const st = await stat(transcriptPath)
+      transcriptBytes = st.size
+      transcriptMtimeMs = st.mtimeMs
+    } catch {}
+  }
+
+  let processes = null
+  try {
+    if (typeof snapshotProcesses === 'function') {
+      processes = await snapshotProcesses()
+    } else if (Number.isSafeInteger(Number(rootPid)) && Number(rootPid) > 0) {
+      processes = platform === 'win32'
+        ? await snapshotProcessesWindows(timeoutMs)
+        : await snapshotProcessesPosix(timeoutMs)
+    }
+  } catch {
+    return {
+      sampledAt,
+      rootAlive: true,
+      childCount: 0,
+      activeChildNames: [],
+      totalCpuSec: prevSample?.totalCpuSec ?? 0,
+      cpuDeltaSec: 0,
+      transcriptBytes,
+      transcriptMtimeMs,
+      transcriptBytesDelta: 0,
+      transcriptMtimeDelta: 0,
+      transcriptAdvanced: false,
+      probeError: true,
+      verdict: 'unknown',
+    }
+  }
+
+  if (processes === null) {
+    // 无 rootPid 时仅按 transcript 推进判定，若无 transcript 则标 unknown 不误杀
+    if (transcriptBytes === undefined && transcriptMtimeMs === undefined) {
+      return {
+        sampledAt,
+        rootAlive: true,
+        childCount: 0,
+        activeChildNames: [],
+        totalCpuSec: 0,
+        cpuDeltaSec: 0,
+        transcriptAdvanced: false,
+        verdict: 'unknown',
+      }
+    }
+    return evaluateLivenessVerdict(
+      { sampledAt, rootAlive: true, childCount: 0, activeChildNames: [], totalCpuSec: 0, transcriptBytes, transcriptMtimeMs },
+      prevSample,
+    )
+  }
+
+  const tree = classifyChildTree(processes, rootPid, { excludePids: new Set([process.pid]) })
+  return evaluateLivenessVerdict(
+    { ...tree, sampledAt, transcriptBytes, transcriptMtimeMs },
+    prevSample,
+  )
+}
