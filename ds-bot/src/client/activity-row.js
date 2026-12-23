@@ -161,6 +161,7 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
   const entries = useMemo(() => Object.values(JSON.parse(liveKey)), [liveKey])
   const streaming = entries.some(entry => entry.text)
   const tools = entries.filter(entry => !entry.text).sort((a, b) => a.at - b.at)
+  const tool = tools.at(-1)
   // M-1：跟踪同一运行回合内的工具/进度脉搏计数与最近活跃时间戳
   const pulseRef = useRef({ turnKey: '', stepCount: 0, lastStepAt: 0, lastSig: '' })
   const activeTurnKey = `${sessionId}:${turnAt ?? runAt.current}`
@@ -189,7 +190,6 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
   // Group chats show who is typing on their own while members speak.
   const relaying = tools.some(entry => entry.relay)
   const visible = moveAt !== 0 || rowVisible({ running, streaming, tools, relaying, bot, room, waitingBg: isBgWaiting })
-  const tool = tools.at(-1)
   const inputRef = useRef(0)
   const inputTurnRef = useRef(0)
   if ((!running && turnAt === undefined) || (turnAt !== undefined && inputTurnRef.current !== 0 && inputTurnRef.current !== turnAt)) {

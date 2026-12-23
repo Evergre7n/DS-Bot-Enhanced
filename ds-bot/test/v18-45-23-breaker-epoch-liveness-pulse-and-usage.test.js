@@ -9,6 +9,9 @@
 //    and usageView() exposes asOf + watermark completeness metadata.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createToolCircuitBreaker, install as installBreaker } from '../src/host/tool-circuit-breaker.js'
 import { classifyChildTree, evaluateLivenessVerdict, isPersistentIdleWrapper } from '../src/host/local-agents/process-liveness.js'
 import { formatLongTurnPulse } from '../src/shared/turn-pulse.js'
@@ -281,4 +284,20 @@ test('Problem A: browser_handoff / ask_user user-question-reply turn keeps foreg
   })
   assert.deepEqual(promoted.visibleTexts, replies)
   assert.deepEqual(promoted.bgTexts, [])
+})
+
+test('v18.45.24 TDZ guard: ActivityIndicator declares `const tool = tools.at(-1)` strictly before any `tool` reference (source & built bundle)', () => {
+  const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  for (const rel of ['src/client/activity-row.js', 'client.js']) {
+    const content = fs.readFileSync(path.join(pkgRoot, rel), 'utf8')
+    const startIdx = content.indexOf('function ActivityIndicator(')
+    assert.ok(startIdx >= 0, `ActivityIndicator missing in ${rel}`)
+    const slice = content.slice(startIdx, startIdx + 5000)
+    const declIdx = slice.indexOf('const tool = tools.at(-1)')
+    assert.ok(declIdx > 0, `const tool = tools.at(-1) missing in ActivityIndicator (${rel})`)
+    const firstOptRef = slice.indexOf('tool?.')
+    const firstTernaryRef = slice.indexOf('tool ?')
+    assert.ok(firstOptRef > declIdx, `TDZ hazard in ${rel}: tool?. appears at ${firstOptRef} before const tool at ${declIdx}`)
+    assert.ok(firstTernaryRef > declIdx, `TDZ hazard in ${rel}: tool ? appears at ${firstTernaryRef} before const tool at ${declIdx}`)
+  }
 })

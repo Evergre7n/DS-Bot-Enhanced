@@ -37625,6 +37625,7 @@ function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useLive, us
   const entries2 = (0, import_react37.useMemo)(() => Object.values(JSON.parse(liveKey)), [liveKey]);
   const streaming = entries2.some((entry) => entry.text);
   const tools = entries2.filter((entry) => !entry.text).sort((a, b) => a.at - b.at);
+  const tool = tools.at(-1);
   const pulseRef = (0, import_react37.useRef)({ turnKey: "", stepCount: 0, lastStepAt: 0, lastSig: "" });
   const activeTurnKey = `${sessionId}:${turnAt ?? runAt.current}`;
   if (!running) {
@@ -37651,7 +37652,6 @@ function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useLive, us
   }
   const relaying = tools.some((entry) => entry.relay);
   const visible = moveAt !== 0 || rowVisible({ running, streaming, tools, relaying, bot, room: room2, waitingBg: isBgWaiting });
-  const tool = tools.at(-1);
   const inputRef = (0, import_react37.useRef)(0);
   const inputTurnRef = (0, import_react37.useRef)(0);
   if (!running && turnAt === void 0 || turnAt !== void 0 && inputTurnRef.current !== 0 && inputTurnRef.current !== turnAt) {
