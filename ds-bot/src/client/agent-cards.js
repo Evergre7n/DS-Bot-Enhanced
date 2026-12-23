@@ -2,7 +2,7 @@
 // form and the Runs on card of a Bot's settings. Changing it starts a new part of every
 // conversation of the Bot, so it asks first.
 import { createElement as h, useEffect, useState } from 'react'
-import { agentAvatar, isLocalRoute, routeOf } from './agent-routes.js'
+import { agentAvatar, cleanAgentDisplayName, hasCustomMiniMaxAgent, isLocalRoute, rememberCustomAgentClis, routeOf } from './agent-routes.js'
 import { AgentBadge } from './agent-badge.js'
 import { call } from './api.js'
 import { avatarAfter, runModeNotes, startModel } from './bot-draft.js'
@@ -20,7 +20,21 @@ export function useLocalAgents(wanted) {
     return call(endpoint).then(setView).catch(() => setView({ detected: [], custom: [] })).finally(() => setScanning(false))
   }
   useEffect(() => { if (wanted && view === null) void load('local-agents') }, [wanted])
-  const agents = view === null ? [] : [...view.detected, ...view.custom.filter(agent => agent.available !== false).map(agent => ({ route: agent.route, name: agent.name, command: agent.command, args: agent.args, signedIn: null }))]
+  if (view !== null) rememberCustomAgentClis(view.custom)
+  const customList = view === null ? [] : view.custom.filter(agent => agent.available !== false)
+  const hideBuiltinMiniMax = hasCustomMiniMaxAgent(customList)
+  const agents = view === null ? [] : [
+    ...view.detected
+      .filter(agent => !(hideBuiltinMiniMax && agent.route === 'local-minimax-code'))
+      .map(agent => ({ ...agent, name: cleanAgentDisplayName(agent.name) })),
+    ...customList.map(agent => ({
+      route: agent.route,
+      name: cleanAgentDisplayName(agent.name),
+      command: agent.command,
+      args: agent.args,
+      signedIn: null,
+    })),
+  ]
   return { agents, known: view !== null, scanning, refresh: () => load('local-agent-refresh') }
 }
 
@@ -34,8 +48,8 @@ export const shortVersion = (version) => {
     .trim()
 }
 
-export function AgentLogo({ route, name = '', size = 28, className = 'bt-cli-logo' }) {
-  const logo = agentAvatar(route)?.image
+export function AgentLogo({ route, name = '', command, args, size = 28, className = 'bt-cli-logo' }) {
+  const logo = agentAvatar(route, { name, command, args })?.image
   if (logo) return h('img', { className, src: logo, width: size, height: size, alt: '' })
   return h('span', { className: `${className} bt-cli-mono`, style: { width: size, height: size }, 'aria-hidden': true },
     (name.trim() || '?').slice(0, 2).toUpperCase())
@@ -48,7 +62,7 @@ function cliMeta(agent) {
     return h('span', { className: 'bt-cli-meta', 'data-state': String(agent.signedIn) },
       h('i', { className: 'bt-cli-dot', 'aria-hidden': true }), t(SIGNED_IN[agent.signedIn]))
   }
-  const detail = shortVersion(agent.version) || [agent.command, ...(agent.args ?? [])].filter(Boolean).join(' ')
+  const detail = shortVersion(agent.version)
   return detail ? h('span', { className: 'bt-cli-meta' }, detail) : null
 }
 
@@ -59,11 +73,12 @@ function CliCard({ agent, selected, onPick }) {
     setCopied(true)
     setTimeout(() => setCopied(false), 1600)
   }
+  const displayName = cleanAgentDisplayName(agent.name)
   return h('div', { className: 'bt-cli', 'data-selected': selected ? '' : undefined },
     h('button', { type: 'button', className: 'bt-cli-pick', 'aria-pressed': selected, onClick: onPick },
-      h(AgentLogo, { route: agent.route, name: agent.name, size: 28 }),
+      h(AgentLogo, { route: agent.route, name: displayName, command: agent.command, args: agent.args, size: 28 }),
       h('span', { className: 'bt-cli-copy' },
-        h('span', { className: 'bt-cli-name' }, agent.name),
+        h('span', { className: 'bt-cli-name' }, displayName),
         cliMeta(agent)),
       selected ? h('span', { className: 'bt-cli-check', 'aria-hidden': true }, h(CheckIcon)) : null),
     agent.signedIn === false && agent.signIn
@@ -101,7 +116,7 @@ export function RunModeCard({ bot, roster, actions, run, Card }) {
   const [saving, setSaving] = useState(false)
   const { agents, known, scanning, refresh } = useLocalAgents(open && mode === 'local')
   const others = agents.filter(agent => agent.route !== bot.engine)
-  const engineName = (roster.models ?? []).find(model => model.provider === bot.engine)?.providerName ?? bot.engine
+  const engineName = cleanAgentDisplayName((roster.models ?? []).find(model => model.provider === bot.engine)?.providerName ?? bot.engine)
   const currentRef = bot.model ?? bot.appliedModel ?? ''
   const start = () => {
     const toLocal = bot.engine === undefined
@@ -140,7 +155,7 @@ export function RunModeCard({ bot, roster, actions, run, Card }) {
   return h(Card, { title: t('Runs on') },
     h('div', { className: 'bt-set-row bt-bs-row' },
       h('span', { className: 'bt-set-copy' },
-        h('span', { className: 'bt-bs-label' }, bot.engine === undefined ? t('DS Bot model') : engineName, bot.engine === undefined ? null : h(AgentBadge, { engine: bot.engine })),
+        h('span', { className: 'bt-bs-label' }, bot.engine === undefined ? t('DS Bot model') : engineName, bot.engine === undefined ? null : h(AgentBadge, { engine: bot.engine, name: engineName })),
         h('span', { className: 'bt-set-hint' }, bot.engine === undefined ? t('Answers with a model served by DS Bot, with DS Bot\'s tools.') : t('Answers through this CLI on your computer, with its own tools and sign-in.'))),
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: saving, 'aria-expanded': open, onClick: () => (open ? setOpen(false) : start()) }, open ? t('Cancel') : t('Change'))),
     open ? h('div', { className: 'bt-runmode' },

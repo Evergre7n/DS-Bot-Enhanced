@@ -4,6 +4,7 @@
 // on the Create Bot form, or later under Runs on in the Bot's settings.
 import { createElement as h, useEffect, useState } from 'react'
 import { AgentLogo, shortVersion } from './agent-cards.js'
+import { cleanAgentDisplayName, hasCustomMiniMaxAgent, rememberCustomAgentClis } from './agent-routes.js'
 import { PlusIcon, TrashIcon } from './icons.js'
 import { call } from './api.js'
 import { t } from './i18n.js'
@@ -209,12 +210,13 @@ export function AgentSignInRow({ agent, onAction }) {
   }, note.copied
     ? t('Sign-in command copied. Run it in a terminal: {command}', { command: note.command })
     : t('Could not copy the sign-in command. Run this in a terminal: {command}', { command: note.command }))
+  const displayName = cleanAgentDisplayName(agent.name)
   const hasAgySlots = agent.agyAccounts?.supported && Array.isArray(agent.agyAccounts.slots)
   return h('div', { className: hasAgySlots ? 'bt-set-row bt-la-row bt-la-agy-row' : 'bt-set-row bt-la-row' },
-    h(AgentLogo, { route: agent.route, name: agent.name, size: 32, className: 'bt-cli-logo bt-la-logo' }),
+    h(AgentLogo, { route: agent.route, name: displayName, size: 32, className: 'bt-cli-logo bt-la-logo' }),
     h('div', { className: 'bt-set-copy bt-la-copy' },
       h('span', { className: 'bt-la-head' },
-        h('span', { className: 'bt-la-name' }, agent.name),
+        h('span', { className: 'bt-la-name' }, displayName),
         version ? h('span', { className: 'bt-la-ver' }, version) : null),
       agent.path ? h('span', { className: 'bt-la-path' }, agent.path) : null,
       h(LocalAgentContextWindow, { agent, onAction }),
@@ -237,14 +239,19 @@ export function LocalAgentsPage({ run, Row }) {
   useEffect(() => { void load('local-agents') }, [])
   if (view === null) return null
   if (view.available === false) return h('p', { className: 'bt-set-hint' }, t('This DSH cannot register local agent routes.'))
+  rememberCustomAgentClis(view.custom)
+  const hideBuiltinMiniMax = hasCustomMiniMaxAgent(view.custom)
+  const detectedAgents = hideBuiltinMiniMax
+    ? view.detected.filter(agent => agent.route !== 'local-minimax-code')
+    : view.detected
   return [
     h('section', { key: 'found', className: 'bt-set-section', 'data-tour': 'la-detected' },
       h('div', { className: 'bt-la-sec-head' },
         h('h3', null, t('Detected agents')),
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: refresh }, t('Refresh'))),
       h('div', { className: 'bt-set-card' },
-        view.detected.length === 0 ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No agent CLIs found'))) : null,
-        view.detected.map(agent => h(AgentSignInRow, { key: agent.route, agent, Row, onAction: (ep, body) => load(ep, body) })))),
+        detectedAgents.length === 0 ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No agent CLIs found'))) : null,
+        detectedAgents.map(agent => h(AgentSignInRow, { key: agent.route, agent, Row, onAction: (ep, body) => load(ep, body) })))),
     h('section', { key: 'custom', className: 'bt-set-section' },
       h('div', { className: 'bt-la-sec-head' },
         h('h3', null, t('Custom agents')),
@@ -256,12 +263,11 @@ export function LocalAgentsPage({ run, Row }) {
         view.custom.map(agent => (editing === agent.id
           ? h(AgentForm, { key: agent.id, initial: agent, close: () => setEditing(null), submit: payload => call('local-agent-update', { id: agent.id, ...payload }).then(() => load('local-agents')) })
           : h('div', { key: agent.id, className: 'bt-set-row bt-la-row' },
-            h(AgentLogo, { route: agent.route, name: agent.name, size: 32, className: 'bt-cli-logo bt-la-logo' }),
+            h(AgentLogo, { route: agent.route, name: cleanAgentDisplayName(agent.name), command: agent.command, args: agent.args, size: 32, className: 'bt-cli-logo bt-la-logo' }),
             h('div', { className: 'bt-set-copy bt-la-copy' },
               h('span', { className: 'bt-la-head' },
-                h('span', { className: 'bt-la-name' }, agent.name),
+                h('span', { className: 'bt-la-name' }, cleanAgentDisplayName(agent.name)),
                 agent.contextWindow ? h('span', { className: 'bt-la-ver' }, formatContextWindow(agent.contextWindow)) : null),
-              h('span', { className: 'bt-la-path' }, [agent.command, ...(agent.args ?? [])].join(' ')),
               h(LocalAgentContextWindow, { agent, onAction: (ep, body) => load(ep, body) })),
             h('div', { className: 'bt-set-control bt-la-actions' },
               h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { setArmedRemove(null); setEditing(agent.id) } }, t('Edit')),

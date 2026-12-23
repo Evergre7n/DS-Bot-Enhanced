@@ -2,9 +2,11 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
-## [18.45.24] - 2026-12-23
+## [18.45.25] - 2026-12-23
 
-### Added (DS Bot Enhanced `v18.45.1–v18.45.24`)
+### Added (DS Bot Enhanced `v18.45.1–v18.45.25`)
+
+- Local-agent picker polish, HMR locale self-healing & runaway role-boundary guard (`v18.45.25`): deduplicate custom MiniMax Code ACP routes against built-in `local-minimax-code` with the official MiniMax icon; add official 64x64 icons for custom `DSH` and `ZCode` ACP routes across cards, settings, sidebar badges, and `HeaderPill`; strip raw local command/file paths from custom agent cards and remove the parenthetical suffix from `Gemini CLI`; add `ds-bot/src/shared/runaway-turn-guard.js` streaming/display truncation to block long-context models from persisting hallucinated `\nuser\n<USER_REQUEST>` turns after `[PASS]`; add browser locale fallback plus `ds-bot:locale-ready` step-fold resync so collapsed work-step labels stay localized across client HMR reloads; and whitelist `node_modules/@deepseek-ai/dsh/lib/` in `scripts/windows/assemble.py` for clean `shutdown-drain.js` Windows overlay packaging.
 
 - Header TDZ hotfix & full Windows overlay packaging (`v18.45.24`): hoist `const tool = tools.at(-1)` above `M-1` pulse tracking in `src/client/activity-row.js` to prevent `ReferenceError` unmounting `HeaderPill` during running turns, add source+bundle TDZ regression guards, and map all 17 `optional-dsh-runtime-patches` modules (including `dsh-sandbox`, `dsh-tool-fs-search`, and `shutdown-drain`) in `scripts/windows/assemble.py`.
 

@@ -3,6 +3,7 @@
 // Text helpers
 import { dateLocale, t } from './i18n.js'
 import { isNativeHumanRestartSource, isStandalonePassText } from '../shared/native-human-restart.js'
+import { stripRunawayRoleBoundary } from '../shared/runaway-turn-guard.js'
 import { mentionSpans } from '../shared/mentions.js'
 
 export const MENTION_ORIGIN = 'https://bots.local/'
@@ -317,7 +318,7 @@ const DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/
 const DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi
 const WIRE_TAIL_LEAK = /(?:[ \t]*<\|START_OF_JSON_ARGUMENTS\|>[\s\S]*$|[ \t]*<<｜place▁holder▁no▁\d+｜>[\s\S]*$)/
 export const stripToolCallTags = (text) => {
-  let value = String(text ?? '')
+  let value = stripRunawayRoleBoundary(String(text ?? ''))
   if (WIRE_TAIL_LEAK.test(value)) value = value.replace(WIRE_TAIL_LEAK, '').trimEnd()
   if (!DSML_CLOSING_TAG.test(value)) return value
   return value
@@ -633,7 +634,7 @@ export function quietPeerPass(inputs, data, roster, sessionId) {
     }
   }
   if (!quiet) return false
-  const text = (data.blocks ?? []).filter(block => block.kind === 'text').map(block => block.text ?? '').join('').trim()
+  const text = stripRunawayRoleBoundary((data.blocks ?? []).filter(block => block.kind === 'text').map(block => block.text ?? '').join('')).trim()
   return passMarker(text, data.status)
 }
 

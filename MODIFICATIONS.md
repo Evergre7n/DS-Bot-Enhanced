@@ -4,6 +4,14 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.25 · Local-agent icon & card polish, HMR locale self-healing, runaway role-boundary guard & Windows `shutdown-drain` overlay
+
+- **Local-agent picker polish & custom ACP official icons** (`ds-bot/src/client/{agent-logos,agent-routes,agent-badge,agent-cards,local-agents-page,sources}.js`, `ds-bot/src/host/local-agents/engines.js`): embed official 64x64 `DSH` and `ZCode` icons, map custom ACP routes (`MiniMax Code`, `DSH`, `ZCode`) via `inferCustomCli` / `rememberCustomAgentClis` (fed from `indexRoster` and `local-agents`) across picker cards, Settings, Sidebar badges, and `HeaderPill` while preserving the generic `['AC', 'rose']` monogram for unknown custom routes; merge built-in `local-minimax-code` into the user's custom MiniMax Code route when configured; strip raw command/file paths from custom agent cards; and normalize `Gemini CLI` display name.
+- **Runaway `<USER_REQUEST>` role-boundary truncation guard** (`ds-bot/src/shared/runaway-turn-guard.js`, `ds-bot/src/host/local-agents/adapter.js`, `ds-bot/src/client/text.js`): zero-buffering streaming suffix detector that truncates long-context post-`[PASS]` runaway `\nuser\n<USER_REQUEST>` hallucinations before persistence or UI rendering.
+- **HMR locale fallback & step-fold resync** (`ds-bot/src/client/{i18n,cells}.js`): fall back to `document.documentElement.lang` / `navigator.language` during brief HMR rebind gaps and dispatch `ds-bot:locale-ready` to immediately re-localize mounted `details[data-steps-fold]` headers.
+- **Windows overlay packager whitelist** (`scripts/windows/assemble.py`): permit `node_modules/@deepseek-ai/dsh/lib/` additions so `shutdown-drain.js` packages cleanly into `DS-Bot-Enhanced-18.45.25-win-x64-Setup.exe`.
+- [Local-agent UI polish, runaway-turn guard & HMR locale resync tests](ds-bot/test/v18-45-25-local-agent-ui-polish.test.js)
+
 ## v18.45.23–v18.45.24 · Breaker epoch isolation, user-question-reply audience restore, long-turn pulse, HeaderPill TDZ fix & liveness/usage hardening
 
 - **HeaderPill `ActivityIndicator` TDZ fix & full runtime-patch installer mapping (`v18.45.24`)** (`ds-bot/src/client/activity-row.js`, `ds-bot/client.js`, `scripts/windows/{assemble,test_release_inputs}.py`): hoist `const tool = tools.at(-1)` strictly before `M-1` pulse tracking so running turns never throw a JavaScript TDZ `ReferenceError` into the conversation header ErrorBoundary; map nested `patched-dsh-sandbox/lib/index.js`, `patched-dsh-tool-fs-search/lib/index.js`, and `patched-dsh-shutdown-drain/shutdown-drain.js` inside the Windows x64 overlay installer.

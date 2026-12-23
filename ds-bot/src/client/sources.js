@@ -1,5 +1,6 @@
 // -------------------------------------------------------------------------
 // Small observable sources for the inject `hooks` compartment.
+import { rememberCustomAgentClis } from './agent-routes.js'
 
 export function createSource(initial) {
   let value = initial
@@ -44,6 +45,9 @@ export function indexRoster(value) {
     agentsById[agent.id] = agent
     for (const sessionId of agent.sessions ?? []) agentOf[sessionId] = agent.id
   }
+  rememberCustomAgentClis((value.models ?? [])
+    .filter(model => typeof model?.provider === 'string' && model.provider.startsWith('local-acp-'))
+    .map(model => ({ route: model.provider, name: model.providerName })))
   return { ...value, agents: value.agents ?? [], sections: value.sections ?? [], byId, roomsById, agentsById, agentOf, ready: true }
 }
 

@@ -1401,6 +1401,27 @@ const deferStepPass = typeof requestAnimationFrame === 'function'
   ? requestAnimationFrame
   : (typeof queueMicrotask === 'function' ? queueMicrotask : fn => Promise.resolve().then(fn))
 
+export function resyncAllStepFolds(rootDoc = typeof document !== 'undefined' ? document : null) {
+  if (!rootDoc || typeof rootDoc.querySelectorAll !== 'function') return
+  const seen = new Set()
+  for (const fold of rootDoc.querySelectorAll('details[data-steps-fold]')) {
+    const flow = resolveRootChatFlow(fold.parentElement) ?? fold.parentElement
+    if (!flow || seen.has(flow)) continue
+    seen.add(flow)
+    scheduleOwnChatStepFolds(flow)
+  }
+}
+
+let localeStepSyncInstalled = false
+function ensureLocaleStepSync() {
+  if (localeStepSyncInstalled || typeof globalThis.window?.addEventListener !== 'function') return
+  localeStepSyncInstalled = true
+  globalThis.window.addEventListener('ds-bot:locale-ready', () => {
+    resyncAllStepFolds()
+  })
+}
+ensureLocaleStepSync()
+
 function scheduleOwnChatStepFolds(rawFlow) {
   const flow = resolveRootChatFlow(rawFlow) ?? rawFlow
   if (!flow) return

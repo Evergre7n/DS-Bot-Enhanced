@@ -24,6 +24,7 @@ import { compactDeliveryFragments } from './native-delivery-fragments.js'
 import { independentPublicRecovery, publicRecoveryContext } from './opencode-public-recovery.js'
 import { publicApiFailure, failedPublicContext, openCodePublicFailurePreset } from './opencode-failed-public.js'
 import { contentReviewCode } from '../../shared/content-review.js'
+import { createRunawayRoleGuard } from '../../shared/runaway-turn-guard.js'
 import { bindConversationScope } from './native-conversation-scope.js'
 import { agyQuestionFailure, armAgyQuestion, bindAgyCard, claimAgyAnswer, commitAgyCard, ownsAgyAnswer, rejectAgyCard, rejectsPostCardCall } from './agy-question-handoff.js'
 import { bindCodexProject, isolatedCodexHomeFor } from './codex-project-binding.js'
@@ -3928,11 +3929,29 @@ export class LocalAgentAdapter extends LlmAdapter {
     let thinkBuf = ''
     let thinkIndex = -1
     let usage
+    let runawayGuard = createRunawayRoleGuard()
     const addUsage = (more) => {
       usage = usage === undefined ? { ...more } : Object.fromEntries([...new Set([...Object.keys(usage), ...Object.keys(more)])].map(key => [key, (usage[key] ?? 0) + (more[key] ?? 0)]))
       return { type: 'usage', usage }
     }
+    const flushRunawayText = function* () {
+      const tail = runawayGuard.flush()
+      if (!tail) return
+      const tailEvent = { type: 'text', text: tail, ...(inputTurnId !== undefined ? { turnId: inputTurnId } : {}) }
+      report(tailEvent)
+      receiptEvents.push(tailEvent)
+      noteNativePermissionText(live, tail)
+      if (tail.trim()) { live.nativeProgress = true; visibleText = true; if (cursor) live.cursorVisibleTurn = inputTurnId }
+      if (textIndex === -1) {
+        if (thinkIndex !== -1) { yield { type: 'block-end', index: thinkIndex, block: { type: 'reasoning', text: thinkBuf } }; thinkIndex = -1; thinkBuf = '' }
+        yield { type: 'block-start', index: index++, blockType: 'text' }
+        textIndex = index - 1
+      }
+      textBuf += tail
+      yield { type: 'text-delta', index: textIndex, text: tail }
+    }
     const closeBlocks = function* () {
+      yield* flushRunawayText()
       if (textIndex !== -1) { yield { type: 'block-end', index: textIndex, block: { type: 'text', text: textBuf } }; textIndex = -1; textBuf = '' }
       if (thinkIndex !== -1) { yield { type: 'block-end', index: thinkIndex, block: { type: 'reasoning', text: thinkBuf } }; thinkIndex = -1; thinkBuf = '' }
     }
@@ -4052,6 +4071,15 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (event.type === 'activity' && event.nativeStatus !== undefined && !await this.recordNativeStatus(live, event)) {
           event.type = 'text'; delete event.nativeStatus
         }
+        if (event.type === 'text') {
+          if (event.miniMaxCompletionTrace === true && textIndex !== -1 && textMessageId !== event.miniMaxMessageId) {
+            yield* flushRunawayText()
+            runawayGuard = createRunawayRoleGuard()
+          }
+          const filteredText = runawayGuard.push(event.text)
+          if (filteredText.length === 0) continue
+          event = { ...event, text: filteredText }
+        }
         if (['text', 'thought', 'activity', 'usage', 'done'].includes(event.type)) receiptEvents.push(structuredClone(event))
         if (['text', 'thought', 'activity', 'call', 'permission', 'done'].includes(event.type)) {
           try {
@@ -4081,6 +4109,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           }
           case 'thought':
           case 'activity': {
+            yield* flushRunawayText()
             report(event)
             if (typeof event.text === 'string') attemptThoughtChars += event.text.trim().length
             const text = event.type === 'activity' ? `${thinkBuf === '' || thinkBuf.endsWith('\n') ? '' : '\n'}${event.text}\n` : event.text

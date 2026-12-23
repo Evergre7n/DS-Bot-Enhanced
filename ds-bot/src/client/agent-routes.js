@@ -36,10 +36,66 @@ export const AGENT_BADGES = {
   'mistral-vibe': ['MV', 'orange'],
   'junie': ['JN', 'green'],
   'iflow': ['IF', 'cyan'],
+  'dsh': ['DS', 'blue'],
+  'zcode': ['ZC', 'charcoal'],
 }
 const CUSTOM = ['AC', 'rose']
 
-export const logoOf = engine => (cliOf(engine) === undefined ? undefined : AGENT_LOGOS[cliOf(engine)])
+export const cleanAgentDisplayName = (name) => String(name ?? '')
+  .replace(/\s*(?:（个人登录不可用）|\(个人登录不可用\))\s*$/u, '')
+  .trim()
+
+const commandBase = (command) => String(command ?? '').trim().split(/[\\/]/).pop() ?? ''
+
+export function inferCustomCli({ route, name, command, args } = {}) {
+  const routeText = String(route ?? '').trim()
+  const nameText = cleanAgentDisplayName(name)
+  const base = commandBase(command)
+  const argList = Array.isArray(args) ? args.map(arg => String(arg ?? '').trim()).filter(Boolean) : []
+  const joined = [routeText, nameText, base, ...argList].filter(Boolean).join(' ')
+  if (/minimax|\bmcode\b/iu.test(joined)) return 'minimax-code'
+  if (/\bzcode\b|zcode-launch/iu.test(joined)) return 'zcode'
+  if (/^(?:dsh|deepseek\s+harness)$/iu.test(nameText)) return 'dsh'
+  if (/^local-acp-(?:agent-)?dsh(?:[-_\d]|$)/iu.test(routeText)) return 'dsh'
+  if (/^(?:dsh|deepseek\s+harness)(?:\.(?:exe|cmd|bat))?$/iu.test(base)) return 'dsh'
+  if (argList.some(arg => /^dsh$/iu.test(arg))) return 'dsh'
+  return undefined
+}
+
+const customCliByRoute = new Map()
+
+export function rememberCustomAgentClis(entries) {
+  if (!Array.isArray(entries)) return
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue
+    const route = entry.route ?? entry.provider
+    if (typeof route !== 'string' || !route.startsWith(CUSTOM_PREFIX)) continue
+    const cliKey = inferCustomCli({
+      route,
+      name: entry.name ?? entry.providerName,
+      command: entry.command,
+      args: entry.args,
+    })
+    if (cliKey !== undefined) customCliByRoute.set(route, cliKey)
+  }
+}
+
+export function hasCustomMiniMaxAgent(customList) {
+  return Array.isArray(customList) && customList.some(agent =>
+    agent && agent.available !== false && inferCustomCli(agent) === 'minimax-code')
+}
+
+export const logoOf = (engine, hint) => {
+  const cli = cliOf(engine)
+  if (cli === undefined) return undefined
+  if (AGENT_LOGOS[cli] !== undefined) return AGENT_LOGOS[cli]
+  if (typeof engine === 'string' && engine.startsWith(CUSTOM_PREFIX)) {
+    const meta = hint && typeof hint === 'object' ? { route: engine, ...hint } : { route: engine, name: hint }
+    const cliKey = inferCustomCli(meta) ?? customCliByRoute.get(engine)
+    if (cliKey !== undefined) return AGENT_LOGOS[cliKey]
+  }
+  return undefined
+}
 
 export const badgeOf = (engine) => {
   if (typeof engine !== 'string') return undefined
@@ -62,8 +118,8 @@ export function modelsFor(models, ref) {
 }
 
 // A badge-style avatar image for a new abot: the monogram large on its ink.
-export function agentAvatar(engine) {
-  const logo = logoOf(engine)
+export function agentAvatar(engine, hint) {
+  const logo = logoOf(engine, hint)
   if (logo?.kind === 'image') return { image: logo.src }
   const badge = badgeOf(engine)
   if (badge === undefined) return undefined

@@ -75,7 +75,7 @@ def replace_files(file, changes, *, shell_additions=()):
     known = dict(entries(header))
     external = set()
     for key in sorted(changes.keys() - known.keys()):
-        if key not in shell_additions and not key.startswith((PLUGIN+'src/host/', PLUGIN+'src/shared/', MODULES+'agent-loop/lib/', MODULES+'api-session-controller/lib/')):
+        if key not in shell_additions and not key.startswith((PLUGIN+'src/host/', PLUGIN+'src/shared/', MODULES+'agent-loop/lib/', MODULES+'api-session-controller/lib/', 'node_modules/@deepseek-ai/dsh/lib/')):
             raise ValueError('Unexpected addition: ' + key)
         parent = header
         *dirs, leaf = key.split('/')

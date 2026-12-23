@@ -2450,10 +2450,22 @@ export function installLocale(locale) {
     }
   }
 
+  const notifyLocaleReady = () => {
+    try {
+      if (typeof globalThis.window?.dispatchEvent === 'function' && typeof globalThis.Event === 'function') {
+        globalThis.window.dispatchEvent(new globalThis.Event('ds-bot:locale-ready'))
+      }
+    } catch {}
+  }
+
   syncDshNamespaces()
   if (typeof locale.subscribe === 'function') {
-    pushOff(locale.subscribe(syncDshNamespaces))
+    pushOff(locale.subscribe(() => {
+      syncDshNamespaces()
+      notifyLocaleReady()
+    }))
   }
+  notifyLocaleReady()
   offs.push(() => {
     for (const key of supplements.keys()) dropSupplement(key)
   })
@@ -2477,8 +2489,18 @@ export function installLocale(locale) {
   }
 }
 
+function browserFallbackDict() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return undefined
+  const tag = document.documentElement?.lang || globalThis.navigator?.language || ''
+  if (!tag) return undefined
+  const lang = resolveLangKey(tag)
+  return lang === 'en' ? undefined : DICTIONARY[lang]
+}
+
 export function t(key, params) {
-  return bound ? bound(key, params) : fill(key, params)
+  if (bound) return bound(key, params)
+  const fallback = browserFallbackDict()?.[key]
+  return fill(fallback ?? key, params)
 }
 
 // A message from the host, in the interface language.
