@@ -199,7 +199,7 @@ function RecordedToolResults({ receipts }) {
     ])))
 }
 
-export function FailureCell({ node, sessionId, useRoster, useTurnClock, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, actions }) {
+export function FailureCell({ node, sessionId, useRoster, useTurnClock, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
   const roster = useRoster(value => value)
   const failRow = node?.data ?? {}
   const bot = roster.byId?.[sessionId]
@@ -210,7 +210,7 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, useTurnT
   const data = host !== undefined && host.turn === failRow.turn ? { ...failRow, ...host } : failRow
   const turn = data.turn
   const tools = useTurnTools?.(String(turn))
-  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering)
+  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering, useTurnQuestionReply)
   const hasAudienceSources = typeof useTurnTrigger === 'function'
   const own = !isHiddenTurn(roster, sessionId, turn) && (!hasAudienceSources || contentSourceAudience(sessionId, inputs, turn, Infinity, actions) === 'public')
   const showReceipts = isBotOwnChat(roster, sessionId) || own

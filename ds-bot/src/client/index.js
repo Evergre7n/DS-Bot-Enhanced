@@ -1213,6 +1213,7 @@ export function apply(ctx) {
       turnTrigger: turn => sourceOf(turn, 'turn-trigger'),
       turnUser: turn => sourceOf(turn, 'user'),
       turnSteering: turn => sourceOf(turn, 'steering'),
+      turnQuestionReply: turn => sourceOf(turn, 'user-question-reply'),
       turnTools: turn => sourceOf(turn, 'tool-call'),
     } }
   }

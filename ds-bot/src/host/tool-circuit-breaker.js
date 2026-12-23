@@ -80,6 +80,7 @@ const ALLOWED_TELEMETRY_KEYS = new Set([
   'gen_ai.operation.name',
   'span_id',
   'parent_span_id',
+  'tool_call_id',
   'span_layer',
   'tool_name',
   'outcome',
@@ -178,6 +179,10 @@ export function sanitizeTelemetryRecord(raw) {
     const p = safeSpanRef(raw.parent_span_id)
     if (p) out.parent_span_id = p
   }
+  if (raw.tool_call_id !== undefined && raw.tool_call_id !== null && raw.tool_call_id !== '') {
+    const c = safeSpanRef(raw.tool_call_id)
+    if (c) out.tool_call_id = c
+  }
   // Final fail-closed verification across serialized JSON
   for (const k of Object.keys(out)) {
     if (!ALLOWED_TELEMETRY_KEYS.has(k)) delete out[k]
@@ -207,7 +212,7 @@ export function createToolCircuitBreaker({
   now = () => Date.now(),
   onTelemetry,
 } = {}) {
-  /** @type {Map<string, { state: 'closed'|'open'|'half_open', failures: number[], openedAt: number, halfOpenInFlight: boolean, lastFailureClass: string }>} */
+  /** @type {Map<string, { state: 'closed'|'open'|'half_open', epoch: number, failures: number[], openedAt: number, halfOpenInFlight: boolean, lastFailureClass: string }>} */
   const buckets = new Map()
   const recentTelemetry = []
   const deadLetters = []
@@ -223,16 +228,16 @@ export function createToolCircuitBreaker({
     return clean
   }
 
-  function beforeCall({ conversationId, toolName, parentSpanId, manualWakeup = false, isUrgentAlert = false }) {
+  function beforeCall({ conversationId, toolName, parentSpanId, toolCallId, manualWakeup = false, isUrgentAlert = false }) {
     const t0 = now()
     const spanId = randomBytes(8).toString('hex')
     if (isToolExemptFromBreaker(toolName, { isUrgentAlert })) {
-      return { allowed: true, exempt: true, breakerState: 'exempt', spanId, parentSpanId, startedAt: t0 }
+      return { allowed: true, exempt: true, breakerState: 'exempt', breakerEpoch: 0, probe: false, spanId, parentSpanId, toolCallId, startedAt: t0 }
     }
     const key = keyOf(conversationId, toolName)
     let entry = buckets.get(key)
     if (!entry) {
-      return { allowed: true, exempt: false, breakerState: 'closed', spanId, parentSpanId, startedAt: t0 }
+      return { allowed: true, exempt: false, breakerState: 'closed', breakerEpoch: 0, probe: false, spanId, parentSpanId, toolCallId, startedAt: t0 }
     }
     entry.failures = entry.failures.filter(ts => t0 - ts <= windowMs)
     if (entry.state === 'open') {
@@ -241,7 +246,7 @@ export function createToolCircuitBreaker({
       if (manualWakeup === true || elapsed >= cooldownMs) {
         entry.state = 'half_open'
         entry.halfOpenInFlight = true
-        return { allowed: true, exempt: false, breakerState: 'half_open', spanId, parentSpanId, startedAt: t0 }
+        return { allowed: true, exempt: false, breakerState: 'half_open', breakerEpoch: entry.epoch, probe: true, spanId, parentSpanId, toolCallId, startedAt: t0 }
       }
       const remainSec = Math.max(1, Math.ceil((cooldownMs - elapsed) / 1000))
       const record = emitTelemetry({
@@ -249,6 +254,7 @@ export function createToolCircuitBreaker({
         'gen_ai.conversation.id': conversationId,
         span_id: spanId,
         parent_span_id: parentSpanId,
+        tool_call_id: toolCallId,
         tool_name: toolName,
         outcome: 'short_circuit',
         failure_class: 'CIRCUIT_OPEN',
@@ -270,43 +276,64 @@ export function createToolCircuitBreaker({
         ),
         { code: 'HOST_TOOL_CIRCUIT_OPEN' },
       )
-      return { allowed: false, exempt: false, breakerState: 'open', spanId, parentSpanId, startedAt: t0, error: err }
+      return { allowed: false, exempt: false, breakerState: 'open', breakerEpoch: entry.epoch, probe: false, spanId, parentSpanId, toolCallId, startedAt: t0, error: err }
     }
-    if (entry.state === 'half_open' && entry.halfOpenInFlight && !manualWakeup) {
-      const err = Object.assign(
-        new Error(`[Circuit Breaker Half-Open] A recovery probe for "${safeToolIdentifier(toolName)}" is already in flight.`),
-        { code: 'HOST_TOOL_CIRCUIT_OPEN' },
-      )
-      emitTelemetry({
-        ts: t0,
-        'gen_ai.conversation.id': conversationId,
-        span_id: spanId,
-        parent_span_id: parentSpanId,
-        tool_name: toolName,
-        outcome: 'short_circuit',
-        failure_class: 'CIRCUIT_OPEN',
-        breaker_state: 'half_open',
-        duration_ms: 0,
-      })
-      return { allowed: false, exempt: false, breakerState: 'half_open', spanId, parentSpanId, startedAt: t0, error: err }
+    if (entry.state === 'half_open') {
+      // Half-open strictly allows at most ONE in-flight recovery probe unless an authorized manual wakeup overrides.
+      if (entry.halfOpenInFlight && !manualWakeup) {
+        const err = Object.assign(
+          new Error(`[Circuit Breaker Half-Open] A recovery probe for "${safeToolIdentifier(toolName)}" is already in flight.`),
+          { code: 'HOST_TOOL_CIRCUIT_OPEN' },
+        )
+        emitTelemetry({
+          ts: t0,
+          'gen_ai.conversation.id': conversationId,
+          span_id: spanId,
+          parent_span_id: parentSpanId,
+          tool_call_id: toolCallId,
+          tool_name: toolName,
+          outcome: 'short_circuit',
+          failure_class: 'CIRCUIT_OPEN',
+          breaker_state: 'half_open',
+          duration_ms: 0,
+        })
+        return { allowed: false, exempt: false, breakerState: 'half_open', breakerEpoch: entry.epoch, probe: false, spanId, parentSpanId, toolCallId, startedAt: t0, error: err }
+      }
+      entry.halfOpenInFlight = true
+      return { allowed: true, exempt: false, breakerState: 'half_open', breakerEpoch: entry.epoch, probe: true, spanId, parentSpanId, toolCallId, startedAt: t0 }
     }
-    return { allowed: true, exempt: false, breakerState: entry.state, spanId, parentSpanId, startedAt: t0 }
+    return { allowed: true, exempt: false, breakerState: entry.state, breakerEpoch: entry.epoch, probe: false, spanId, parentSpanId, toolCallId, startedAt: t0 }
   }
 
   function afterSuccess({ conversationId, toolName, ticket }) {
     const t1 = now()
+    let stateAfter = ticket.exempt ? 'exempt' : 'closed'
     if (!ticket.exempt) {
-      buckets.delete(keyOf(conversationId, toolName))
+      const key = keyOf(conversationId, toolName)
+      const entry = buckets.get(key)
+      if (entry) {
+        const ticketEpoch = Number.isInteger(ticket.breakerEpoch) ? ticket.breakerEpoch : 0
+        // C6 修复：熔断开启前发出的旧代慢请求晚到成功绝不可清掉后续打开的 open / half_open 熔断桶！
+        const validHalfOpenProbe = entry.state === 'half_open' && ticket.probe === true && ticket.breakerState === 'half_open' && ticketEpoch === entry.epoch
+        const validClosedSettle = entry.state === 'closed' && ticketEpoch === entry.epoch
+        if (validHalfOpenProbe || validClosedSettle) {
+          buckets.delete(key)
+          stateAfter = 'closed'
+        } else {
+          stateAfter = entry.state
+        }
+      }
     }
     emitTelemetry({
       ts: t1,
       'gen_ai.conversation.id': conversationId,
       span_id: ticket.spanId,
       parent_span_id: ticket.parentSpanId,
+      tool_call_id: ticket.toolCallId,
       tool_name: toolName,
       outcome: 'ok',
       failure_class: 'NONE',
-      breaker_state: ticket.exempt ? 'exempt' : 'closed',
+      breaker_state: stateAfter,
       duration_ms: Math.max(0, t1 - ticket.startedAt),
     })
   }
@@ -318,27 +345,57 @@ export function createToolCircuitBreaker({
     if (!ticket.exempt) {
       const key = keyOf(conversationId, toolName)
       let entry = buckets.get(key)
+      const ticketEpoch = Number.isInteger(ticket.breakerEpoch) ? ticket.breakerEpoch : 0
       if (!entry) {
-        entry = { state: 'closed', failures: [], openedAt: 0, halfOpenInFlight: false, lastFailureClass: failureClass }
+        entry = { state: 'closed', epoch: 0, failures: [], openedAt: 0, halfOpenInFlight: false, lastFailureClass: failureClass }
         buckets.set(key, entry)
       }
-      entry.halfOpenInFlight = false
-      if (isCircuitCountableFailure(failureClass)) {
-        entry.lastFailureClass = failureClass
-        entry.failures = entry.failures.filter(ts => t1 - ts <= windowMs)
-        entry.failures.push(t1)
-        if (ticket.breakerState === 'half_open' || entry.failures.length >= failureThreshold) {
-          entry.state = 'open'
-          entry.openedAt = t1
+      if (ticketEpoch < entry.epoch) {
+        // 旧代慢失败不干扰当前代的 open / half_open 状态与在途探针锁
+        stateAfter = entry.state
+      } else if (entry.state === 'half_open') {
+        if (ticket.probe === true && ticket.breakerState === 'half_open' && ticketEpoch === entry.epoch) {
+          entry.halfOpenInFlight = false
+          if (isCircuitCountableFailure(failureClass)) {
+            entry.lastFailureClass = failureClass
+            entry.failures = [t1]
+            entry.state = 'open'
+            entry.openedAt = t1
+            entry.epoch += 1
+            stateAfter = 'open'
+          } else {
+            // C5 修复：半开单探针收到 403/4xx 等非计数应用层响应说明传输通路已通，明确收敛至 closed（清空旧故障计数），
+            // 严禁遗留 state==='half_open' && halfOpenInFlight===false 的并发放闸悬空态！
+            buckets.delete(key)
+            stateAfter = 'closed'
+          }
+        } else {
+          stateAfter = entry.state
         }
+      } else if (entry.state === 'open') {
+        stateAfter = 'open'
+      } else {
+        // closed 态同代失败计数
+        if (isCircuitCountableFailure(failureClass)) {
+          entry.lastFailureClass = failureClass
+          entry.failures = entry.failures.filter(ts => t1 - ts <= windowMs)
+          entry.failures.push(t1)
+          if (entry.failures.length >= failureThreshold) {
+            entry.state = 'open'
+            entry.openedAt = t1
+            entry.epoch += 1
+            entry.halfOpenInFlight = false
+          }
+        }
+        stateAfter = entry.state
       }
-      stateAfter = entry.state
     }
     emitTelemetry({
       ts: t1,
       'gen_ai.conversation.id': conversationId,
       span_id: ticket.spanId,
       parent_span_id: ticket.parentSpanId,
+      tool_call_id: ticket.toolCallId,
       tool_name: toolName,
       outcome: 'error',
       failure_class: failureClass,
@@ -400,12 +457,22 @@ export function install(rt) {
   ctx.on('tools/execute', async (exec, next) => {
     const toolName = String(exec?.name ?? '')
     const sessionId = String(exec?.agent?.session?.id ?? exec?.agent?.id ?? 'unknown')
-    // Parent span correlation prevents double-counting when LoopbackMcp forwards a native CLI MCP call into DSH tools/execute.
-    const parentSpanId = typeof exec?.callId === 'string' ? exec.callId : undefined
+    // H4 修复：parent_span_id 取真实回合/步骤级标识，工具自身 callId 独立入 tool_call_id，杜绝父子自指
+    const turnRef = exec?.turn ?? exec?.agent?.turn ?? exec?.agent?.currentTurn
+    const stepRef = exec?.step ?? exec?.agent?.step
+    const parentSpanId = typeof exec?.parentSpanId === 'string' && exec.parentSpanId
+      ? exec.parentSpanId
+      : (typeof exec?.turnSpanId === 'string' && exec.turnSpanId
+          ? exec.turnSpanId
+          : (turnRef !== undefined
+              ? `${sessionId}:turn:${turnRef}${stepRef !== undefined ? `:step:${stepRef}` : ''}`
+              : `session:${sessionId}`))
+    const toolCallId = typeof exec?.callId === 'string' && exec.callId ? exec.callId : undefined
     const ticket = breaker.beforeCall({
       conversationId: sessionId,
       toolName,
       parentSpanId,
+      toolCallId,
     })
     if (!ticket.allowed) {
       throw ticket.error

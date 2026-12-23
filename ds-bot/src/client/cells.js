@@ -849,13 +849,13 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
   return byKey
 }
 
-export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnTools, useTurnContext, useTurnTrigger, useTurnUser, useTurnSteering, actions }) {
+export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnTools, useTurnContext, useTurnTrigger, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
   const data = node.data
   const roster = useChatRoster(useRoster, sessionId, { turn: data?.turn })
   const steps = useTurnSteps(String(data.turn))
   const rawTurnTools = useTurnTools?.(String(data.turn))
   const contexts = useTurnContext(String(data.turn))
-  const inputs = patrolInputs(data.turn, useTurnTrigger, contexts, useTurnUser, useTurnSteering)
+  const inputs = patrolInputs(data.turn, useTurnTrigger, contexts, useTurnUser, useTurnSteering, useTurnQuestionReply)
   const hasAudienceSources = typeof useTurnTrigger === 'function'
   const ownBotChat = isBotOwnChat(roster, sessionId)
   const patrolQuiet = hasAudienceSources && privatePatrol(roster, sessionId, inputs, patrolSeq(data)) && contentSourceAudience(sessionId, inputs, data.turn, patrolSeq(data), actions) === 'quiet'
@@ -2258,7 +2258,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDel
   }
 }
 
-export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, useUi, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, actions }) {
+export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, useUi, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
   const data = node.data
   const turn = node.location?.turn?.turn ?? data.turn
   const roster = useChatRoster(useRoster, sessionId, { turn, includeEarlier: true })
@@ -2273,7 +2273,7 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
   const steps = useTurnSteps?.(String(turn)) ?? []
   const tools = useTurnTools?.(String(turn)) ?? []
   const hasAudienceSources = typeof useTurnTrigger === 'function'
-  const rawInputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering)
+  const rawInputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering, useTurnQuestionReply)
   const inputs = rawInputs.length > 0 ? rawInputs : (data?.source ? [data] : [])
   // Noted before paint so a folded line never flashes in before its run's first line.
   useLayoutEffect(() => {
@@ -2521,12 +2521,12 @@ export function privateUserStopAtEnd(roster, sessionId, location, inputs, action
 // An entry in DSH's own turn tail, after what other plugins put there (the cards of
 // the files a turn delivered). The tail sits right before the next turn's first row,
 // so the separator for a pause between turns renders here.
-export function TurnTailCell({ turn: location, sessionId, useTurnClock, useTurnTools, useUi, actions, useRoster, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering }) {
+export function TurnTailCell({ turn: location, sessionId, useTurnClock, useTurnTools, useUi, actions, useRoster, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, useTurnQuestionReply }) {
   const turn = location.turn
   // DSH builds the tail from the turn's end, so it is there.
   const time = location.end.time
   const endSeq = location.end.seq
-  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)), useTurnUser, useTurnSteering)
+  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)), useTurnUser, useTurnSteering, useTurnQuestionReply)
   const humanStop = useRoster?.(
     roster => privateUserStopAtEnd(roster, sessionId, location, inputs, actions),
     (a, b) => a === b || (a !== null && b !== null && a.name === b.name && a.inputSeq === b.inputSeq),
@@ -3179,7 +3179,7 @@ function toolStepActivityLine(call) {
   return detail ? `Run ${tool}: ${detail}` : `Run ${tool}`
 }
 
-export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, actions }) {
+export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
   const root = node.data.root
   const turn = node.location?.turn?.turn ?? root.turn
   const allCalls = callTree(root)
@@ -3189,7 +3189,7 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
   // Keep both subscriptions stable while the roster loads.
   const rawTurnSteps = useTurnSteps?.(String(turn)) ?? []
   const rawTurnTools = useTurnTools?.(String(turn))
-  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering)
+  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering, useTurnQuestionReply)
   const hasAudienceSources = typeof useTurnTrigger === 'function'
   const ownBotChat = isBotOwnChat(roster, sessionId)
   const patrolQuiet = hasAudienceSources && privatePatrol(roster, sessionId, inputs, patrolSeq(root)) && contentSourceAudience(sessionId, inputs, turn, patrolSeq(root), actions) === 'quiet'

@@ -496,10 +496,29 @@ export function patrolSeq(value) {
   return Number.isSafeInteger(seq) ? seq : Infinity
 }
 
-export function patrolInputs(turn, trigger, context, user, steering) {
-  return [...(trigger?.(String(turn)) ?? []), ...(context ?? []), ...(user?.(String(turn)) ?? []), ...(steering?.(String(turn)) ?? [])]
-    .map(value => value?.data ?? value)
-    .filter(value => value?.source)
+// DSH 将 user-question-reply（含 browser_handoff/computer_handoff/ask_user 卡片应答）
+// 独占投影到独立节点桶且节点 data 不保留 .source；此处显式补齐其真实来源，防止误判为后台非用户回合。
+function normalizePatrolInputNode(raw, defaultKind = undefined) {
+  const value = raw?.data ?? raw
+  if (!value || typeof value !== 'object') return null
+  if (value.source) return value
+  if (defaultKind === 'user-question-reply' || (typeof value.callId === 'string' && typeof value.outcome === 'string')) {
+    return {
+      ...value,
+      source: { kind: 'user-question-reply', callId: value.callId, outcome: value.outcome },
+    }
+  }
+  return null
+}
+
+export function patrolInputs(turn, trigger, context, user, steering, questionReply) {
+  const key = String(turn)
+  const generic = [...(trigger?.(key) ?? []), ...(context ?? []), ...(user?.(key) ?? []), ...(steering?.(key) ?? [])]
+    .map(value => normalizePatrolInputNode(value))
+  const replies = (questionReply?.(key) ?? [])
+    .map(value => normalizePatrolInputNode(value, 'user-question-reply'))
+  return [...generic, ...replies]
+    .filter(Boolean)
     .sort((a, b) => patrolSeq(a) - patrolSeq(b))
 }
 
@@ -563,20 +582,29 @@ export function cachedChatPatrolInputs(chat, turn, cache = getChatAudienceCache(
   const s1 = chatTurnData(chat, turn, 'context')
   const s2 = chatTurnData(chat, turn, 'user')
   const s3 = chatTurnData(chat, turn, 'steering')
+  const s4 = chatTurnData(chat, turn, 'user-question-reply')
   const hit = cache.inputsByTurn.get(turn)
   if (hit !== undefined
       && hit.s0 === s0 && hit.l0 === s0.length
       && hit.s1 === s1 && hit.l1 === s1.length
       && hit.s2 === s2 && hit.l2 === s2.length
-      && hit.s3 === s3 && hit.l3 === s3.length) return hit.inputs
-  const inputs = patrolInputs(turn, () => s0, s1, () => s2, () => s3)
-  cache.inputsByTurn.set(turn, { s0, l0: s0.length, s1, l1: s1.length, s2, l2: s2.length, s3, l3: s3.length, inputs })
+      && hit.s3 === s3 && hit.l3 === s3.length
+      && hit.s4 === s4 && hit.l4 === s4.length) return hit.inputs
+  const inputs = patrolInputs(turn, () => s0, s1, () => s2, () => s3, () => s4)
+  cache.inputsByTurn.set(turn, { s0, l0: s0.length, s1, l1: s1.length, s2, l2: s2.length, s3, l3: s3.length, s4, l4: s4.length, inputs })
   cache.audienceMemo.clear()
   return inputs
 }
 
 export function chatPatrolInputs(chat, turn) {
-  return patrolInputs(turn, () => chatTurnData(chat, turn, 'turn-trigger'), chatTurnData(chat, turn, 'context'), () => chatTurnData(chat, turn, 'user'), () => chatTurnData(chat, turn, 'steering'))
+  return patrolInputs(
+    turn,
+    () => chatTurnData(chat, turn, 'turn-trigger'),
+    chatTurnData(chat, turn, 'context'),
+    () => chatTurnData(chat, turn, 'user'),
+    () => chatTurnData(chat, turn, 'steering'),
+    () => chatTurnData(chat, turn, 'user-question-reply'),
+  )
 }
 
 export function contentSourceAudience(sessionId, inputs, turn, through, actions) {

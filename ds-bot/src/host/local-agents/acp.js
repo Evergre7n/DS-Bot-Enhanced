@@ -53,7 +53,7 @@ const MINIMAX_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
 const MINIMAX_BUSY_RETRY_DELAYS_MS = [1_500, 3_500, 7_000, 12_000, 18_000, 25_000]
 const EXPLICIT_ACTIVE_TURN_REFUSAL_RE = /(?:Session\s+already\s+has\s+an\s+active\s+Turn|A\s+prompt\s+is\s+already\s+active\s+for\s+this\s+session|Use\s+queue\s+send\s+to\s+deliver\s+the\s+message\s+after\s+it)/i
 const ZCODE_TRANSIENT_RETRY_DELAYS_MS = [2_500, 6_000]
-const ZCODE_BUSY_RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 20_000, 30_000, 30_000]
+const ZCODE_BUSY_RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 20_000, 30_000, 30_000, 40_000, 45_000]
 const ZCODE_BUSY_RE = /(?:ACP_SESSION_BUSY|zcode\s+send\s+failed:\s*backend\s+(?:still\s+busy|auto-compaction\s+in\s+progress|swallowed\s+send)|A\s+prompt\s+is\s+already\s+(?:running|active)\s+for\s+this\s+session|\bprompt\s+is\s+running\b)/i
 const MINIMAX_NON_RETRIABLE_RE = /(?:2056|\(1004\)|\(1008\)|\(1026\)|\(1027\)|用量上限|quota|insufficient\s+balance|content\s+review\s+blocked|invalid_request_error|authentication_error|permission_error|invalid\s+access\s+token|unauthorized|forbidden|\b401\b|\b403\b|invalid\s+api\s+key|billing|rate\s+limit\s+exceeded)/i
 const MINIMAX_TRANSIENT_RE = /(?:MiniMax\s+Code\s+Runtime\s+failed:\s*(?:terminated|fetch\s+failed|network\s+error|socket\s+hang\s+up|open\s+platform\s+service\s+unavailable(?:,\s*please\s+retry)?|Internal\s+server\s+error\b[\s\S]*?\(50[0234]\))|open\s+platform\s+service\s+unavailable(?:,\s*please\s+retry)?|managed\s+OAuth\s+bearer\s+is\s+not\s+synced|"type"\s*:\s*"(?:api_error|overloaded_error)"|unknown\s+error,\s*\d+\s*\(1000\)|\((?:1000|1001|50[0234])\)|overloaded_error|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|socket\s+hang\s+up|\bterminated\b)/i
@@ -904,14 +904,19 @@ export class AcpEngine {
         break
       case 'usage_update': {
         if (update._meta?.['cognition.ai/subagent_context'] !== undefined) break
-        const usageChange = typeof update.used === 'number' ? update.used : usageOf(update.used ?? update)
+        const structuredUsage = usageOf(update.usage ?? update.tokenUsage ?? (typeof update.used === 'number' ? update : (update.used ?? update)))
+        const usageChange = typeof update.used === 'number' ? update.used : structuredUsage
         if (usageChange !== undefined && session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
         watch?.change('usage', usageChange === undefined ? undefined : JSON.stringify(usageChange))
         if (session.running) watch?.keepAlive?.()
-        if (typeof update.used === 'number') session.push({ type: 'context', used: update.used, ...(typeof update.size === 'number' ? { size: update.size } : {}) })
-        else {
-          const usage = usageOf(update.used ?? update)
-          if (usage !== undefined) session.push({ type: 'usage', usage })
+        if (structuredUsage !== undefined && session.acpAttemptUsage) {
+          session.acpAttemptUsage.latestUsage = structuredUsage
+        }
+        if (typeof update.used === 'number') {
+          session.push({ type: 'context', used: update.used, ...(typeof update.size === 'number' ? { size: update.size } : {}) })
+        } else if (structuredUsage !== undefined) {
+          if (session.acpAttemptUsage) session.acpAttemptUsage.emitted = true
+          session.push({ type: 'usage', usage: structuredUsage })
         }
         break
       }
@@ -2367,6 +2372,7 @@ export class AcpEngine {
     const isMiniMax = this.engine.nativeMiniMax === true || this.caps?.agentName === 'minimax-code' || /minimax/i.test(String(this.route ?? ''))
     const isZcode = this.engine.nativeZcode === true || this.caps?.agentName === 'zcode-acp-server' || /zcode/i.test(String(this.route ?? ''))
     const acpProgress = session.acpAttemptProgress = { textChars: 0, toolEvents: 0, hostToolCalls: 0, acceptanceUncertain: false }
+    const acpUsage = session.acpAttemptUsage = { emitted: false, latestUsage: undefined }
     const runPrompt = async () => {
       let currentPayload = promptPayload
       for (let attempt = 0; ; attempt += 1) {
@@ -2525,9 +2531,12 @@ export class AcpEngine {
         }
         const failure = finishMiniMaxQuestion()
         review?.finish(failure ? 'protocol-error' : 'confirmed')
+        // M-3：若终态 result.usage 缺失但本轮曾收到结构化 usage_update，则幂等补发一次兜底 usage，防止 MiniMax/ZCode 漏记账
+        const resolvedUsage = usageOf(result?.usage) ?? (!acpUsage.emitted ? acpUsage.latestUsage : undefined)
+        if (resolvedUsage) acpUsage.emitted = true
         session.push(failure
           ? { type: 'error', error: failure }
-          : { type: 'done', reason: result?.stopReason ?? 'end_turn', ...(usageOf(result?.usage) ? { usage: usageOf(result.usage) } : {}) })
+          : { type: 'done', reason: result?.stopReason ?? 'end_turn', ...(resolvedUsage ? { usage: resolvedUsage } : {}) })
         if (!failure && !cancelled) session.lastCancelAt = undefined
       },
       (error) => {
@@ -2549,6 +2558,7 @@ export class AcpEngine {
       if (admittedPlan && miniMaxMode.status === 'submitted') miniMaxMode.status = 'unknown'
       if (miniMaxPrompt && session.miniMaxPrompt === miniMaxPrompt) session.miniMaxPrompt = undefined
       if (session.acpAttemptProgress === acpProgress) session.acpAttemptProgress = undefined
+      if (session.acpAttemptUsage === acpUsage) session.acpAttemptUsage = undefined
     })
 
     return handled

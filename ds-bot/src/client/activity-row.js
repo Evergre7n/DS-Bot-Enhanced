@@ -7,6 +7,7 @@ import { noteClientError } from './diagnostics.js'
 import { reducedEffects, reducedMotion } from './motion.js'
 import { t } from './i18n.js'
 import { queryActiveDeck } from './ram-deck.js'
+import { formatLongTurnPulse } from '../shared/turn-pulse.js'
 
 // -------------------------------------------------------------------------
 // The activity row: the Bot's mark and a shimmering phrase at the transcript
@@ -15,7 +16,7 @@ import { queryActiveDeck } from './ram-deck.js'
 
 const PHRASE_HOLD_MS = 800
 const drawPhrase = pool => t(pool[Math.min(pool.length - 1, Math.floor(Math.random() * pool.length))])
-export { reducedMotion }
+export { reducedMotion, formatLongTurnPulse }
 
 // A turn that streams text first and runs a tool after keeps its row once the
 // tool starts: streaming alone hides it, but running work must not.
@@ -152,14 +153,39 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
   const isBgWaiting = botWork?.waitingBg === true
   const [bgNow, setBgNow] = useState(Date.now)
   useEffect(() => {
-    if (!isBgWaiting) return undefined
+    if (!isBgWaiting && !running) return undefined
     setBgNow(Date.now())
-    const id = setInterval(() => setBgNow(Date.now()), 15_000)
+    const id = setInterval(() => setBgNow(Date.now()), isBgWaiting ? 15_000 : 5_000)
     return () => clearInterval(id)
-  }, [isBgWaiting])
+  }, [isBgWaiting, running])
   const entries = useMemo(() => Object.values(JSON.parse(liveKey)), [liveKey])
   const streaming = entries.some(entry => entry.text)
   const tools = entries.filter(entry => !entry.text).sort((a, b) => a.at - b.at)
+  // M-1：跟踪同一运行回合内的工具/进度脉搏计数与最近活跃时间戳
+  const pulseRef = useRef({ turnKey: '', stepCount: 0, lastStepAt: 0, lastSig: '' })
+  const activeTurnKey = `${sessionId}:${turnAt ?? runAt.current}`
+  if (!running) {
+    pulseRef.current = { turnKey: '', stepCount: 0, lastStepAt: 0, lastSig: '' }
+  } else {
+    if (pulseRef.current.turnKey !== activeTurnKey) {
+      pulseRef.current = { turnKey: activeTurnKey, stepCount: 0, lastStepAt: Math.max(turnAt ?? runAt.current, Date.now()), lastSig: '' }
+    }
+    const sig = `${liveKey}|${botWork?.lastProgressAt ?? 0}|${botWork?.lastProgressNote ?? ''}`
+    if (sig !== pulseRef.current.lastSig) {
+      const prevSig = pulseRef.current.lastSig
+      pulseRef.current.lastSig = sig
+      const newestAt = Math.max(
+        pulseRef.current.lastStepAt,
+        tool?.at ?? 0,
+        Number.isFinite(botWork?.lastProgressAt) ? botWork.lastProgressAt : 0,
+        Date.now(),
+      )
+      pulseRef.current.lastStepAt = newestAt
+      if (prevSig !== '' && (tools.length > 0 || Number.isFinite(botWork?.lastProgressAt))) {
+        pulseRef.current.stepCount += 1
+      }
+    }
+  }
   // Group chats show who is typing on their own while members speak.
   const relaying = tools.some(entry => entry.relay)
   const visible = moveAt !== 0 || rowVisible({ running, streaming, tools, relaying, bot, room, waitingBg: isBgWaiting })
@@ -228,9 +254,18 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
   useRowEntrances(() => leaving.current || Date.now() - endedAt.current < 300)
   const host = useRunningHost(running || moveAt !== 0)
   if (!host || phase === null || !shown) return null
+  const baseTurnAt = moveAt !== 0 ? moveAt : (isBgWaiting && Number.isFinite(botWork.bgStartedAt) ? botWork.bgStartedAt : Math.max(turnAt ?? runAt.current, inputAt))
+  const pulseSuffix = moveAt !== 0 ? '' : formatLongTurnPulse({
+    turnStartedAt: turnAt ?? runAt.current,
+    lastStepAt: Math.max(pulseRef.current.lastStepAt, Number.isFinite(botWork?.lastProgressAt) ? botWork.lastProgressAt : 0),
+    stepCount: pulseRef.current.stepCount,
+    nowMs: bgNow,
+    waitingBg: isBgWaiting,
+  })
   return createPortal(h('div', { className: 'bt-typing', 'data-exiting': phase === 'out' ? '' : undefined, 'aria-hidden': true },
     bot ? h(BotMark, { bot, size: 28, state: markState.current, live: true, pokeable: true }) : h(RoomAvatar, { room, roster, size: 28 }),
     h('span', { className: 'bt-typing-text' },
       h('span', { key: `${shown.key}:${shown.at}`, className: 'bt-typing-label' }, h(Shimmer, null, unifiedRoomName ? `${t('in {name}', { name: unifiedRoomName })} · ${shown.text}…` : `${shown.text}…`)),
-      h(Elapsed, { at: moveAt !== 0 ? moveAt : (isBgWaiting && Number.isFinite(botWork.bgStartedAt) ? botWork.bgStartedAt : Math.max(turnAt ?? runAt.current, inputAt)), className: 'bt-typing-time' }))), host)
+      h(Elapsed, { at: baseTurnAt, className: 'bt-typing-time' }),
+      pulseSuffix ? h('span', { className: 'bt-typing-time bt-typing-pulse' }, `· ${pulseSuffix}`) : null)), host)
 }

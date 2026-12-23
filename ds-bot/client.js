@@ -18783,8 +18783,23 @@ function patrolSeq(value) {
   const seq = value?.finalNode?.seq ?? value?.seq;
   return Number.isSafeInteger(seq) ? seq : Infinity;
 }
-function patrolInputs(turn, trigger, context, user, steering) {
-  return [...trigger?.(String(turn)) ?? [], ...context ?? [], ...user?.(String(turn)) ?? [], ...steering?.(String(turn)) ?? []].map((value) => value?.data ?? value).filter((value) => value?.source).sort((a, b) => patrolSeq(a) - patrolSeq(b));
+function normalizePatrolInputNode(raw, defaultKind = void 0) {
+  const value = raw?.data ?? raw;
+  if (!value || typeof value !== "object") return null;
+  if (value.source) return value;
+  if (defaultKind === "user-question-reply" || typeof value.callId === "string" && typeof value.outcome === "string") {
+    return {
+      ...value,
+      source: { kind: "user-question-reply", callId: value.callId, outcome: value.outcome }
+    };
+  }
+  return null;
+}
+function patrolInputs(turn, trigger, context, user, steering, questionReply) {
+  const key = String(turn);
+  const generic = [...trigger?.(key) ?? [], ...context ?? [], ...user?.(key) ?? [], ...steering?.(key) ?? []].map((value) => normalizePatrolInputNode(value));
+  const replies = (questionReply?.(key) ?? []).map((value) => normalizePatrolInputNode(value, "user-question-reply"));
+  return [...generic, ...replies].filter(Boolean).sort((a, b) => patrolSeq(a) - patrolSeq(b));
 }
 function patrolQuietAt(inputs, through = Infinity) {
   let quiet = false;
@@ -18838,15 +18853,23 @@ function cachedChatPatrolInputs(chat, turn, cache = getChatAudienceCache(chat)) 
   const s1 = chatTurnData(chat, turn, "context");
   const s2 = chatTurnData(chat, turn, "user");
   const s3 = chatTurnData(chat, turn, "steering");
+  const s4 = chatTurnData(chat, turn, "user-question-reply");
   const hit = cache.inputsByTurn.get(turn);
-  if (hit !== void 0 && hit.s0 === s0 && hit.l0 === s0.length && hit.s1 === s1 && hit.l1 === s1.length && hit.s2 === s2 && hit.l2 === s2.length && hit.s3 === s3 && hit.l3 === s3.length) return hit.inputs;
-  const inputs = patrolInputs(turn, () => s0, s1, () => s2, () => s3);
-  cache.inputsByTurn.set(turn, { s0, l0: s0.length, s1, l1: s1.length, s2, l2: s2.length, s3, l3: s3.length, inputs });
+  if (hit !== void 0 && hit.s0 === s0 && hit.l0 === s0.length && hit.s1 === s1 && hit.l1 === s1.length && hit.s2 === s2 && hit.l2 === s2.length && hit.s3 === s3 && hit.l3 === s3.length && hit.s4 === s4 && hit.l4 === s4.length) return hit.inputs;
+  const inputs = patrolInputs(turn, () => s0, s1, () => s2, () => s3, () => s4);
+  cache.inputsByTurn.set(turn, { s0, l0: s0.length, s1, l1: s1.length, s2, l2: s2.length, s3, l3: s3.length, s4, l4: s4.length, inputs });
   cache.audienceMemo.clear();
   return inputs;
 }
 function chatPatrolInputs(chat, turn) {
-  return patrolInputs(turn, () => chatTurnData(chat, turn, "turn-trigger"), chatTurnData(chat, turn, "context"), () => chatTurnData(chat, turn, "user"), () => chatTurnData(chat, turn, "steering"));
+  return patrolInputs(
+    turn,
+    () => chatTurnData(chat, turn, "turn-trigger"),
+    chatTurnData(chat, turn, "context"),
+    () => chatTurnData(chat, turn, "user"),
+    () => chatTurnData(chat, turn, "steering"),
+    () => chatTurnData(chat, turn, "user-question-reply")
+  );
 }
 function contentSourceAudience(sessionId, inputs, turn, through, actions) {
   return actions?.historyAudience?.(sessionId, turn, inputs, through) ?? sourceAudienceForTurn(turn, (n) => n === turn ? inputs : [], sessionId, through);
@@ -34179,13 +34202,13 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
   flush();
   return byKey;
 }
-function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnTools, useTurnContext, useTurnTrigger, useTurnUser, useTurnSteering, actions }) {
+function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnTools, useTurnContext, useTurnTrigger, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
   const data = node.data;
   const roster = useChatRoster(useRoster, sessionId, { turn: data?.turn });
   const steps = useTurnSteps(String(data.turn));
   const rawTurnTools = useTurnTools?.(String(data.turn));
   const contexts = useTurnContext(String(data.turn));
-  const inputs = patrolInputs(data.turn, useTurnTrigger, contexts, useTurnUser, useTurnSteering);
+  const inputs = patrolInputs(data.turn, useTurnTrigger, contexts, useTurnUser, useTurnSteering, useTurnQuestionReply);
   const hasAudienceSources = typeof useTurnTrigger === "function";
   const ownBotChat = isBotOwnChat(roster, sessionId);
   const patrolQuiet = hasAudienceSources && privatePatrol(roster, sessionId, inputs, patrolSeq(data)) && contentSourceAudience(sessionId, inputs, data.turn, patrolSeq(data), actions) === "quiet";
@@ -35612,7 +35635,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDel
       return null;
   }
 }
-function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, useUi, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, actions }) {
+function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, useUi, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
   const data = node.data;
   const turn = node.location?.turn?.turn ?? data.turn;
   const roster = useChatRoster(useRoster, sessionId, { turn, includeEarlier: true });
@@ -35623,7 +35646,7 @@ function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, us
   const steps = useTurnSteps?.(String(turn)) ?? [];
   const tools = useTurnTools?.(String(turn)) ?? [];
   const hasAudienceSources = typeof useTurnTrigger === "function";
-  const rawInputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering);
+  const rawInputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering, useTurnQuestionReply);
   const inputs = rawInputs.length > 0 ? rawInputs : data?.source ? [data] : [];
   (0, import_react35.useLayoutEffect)(() => {
     if (relayed) actions.noteTurnPeer(sessionId, turn, source.senderSessionId);
@@ -35833,11 +35856,11 @@ function privateUserStopAtEnd(roster, sessionId, location2, inputs, actions) {
   if (!human || contentSourceAudience(sessionId, inputs, turn, end.seq, actions) !== "public") return null;
   return { name: owner.name, inputSeq: human.seq };
 }
-function TurnTailCell({ turn: location2, sessionId, useTurnClock, useTurnTools, useUi, actions, useRoster, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering }) {
+function TurnTailCell({ turn: location2, sessionId, useTurnClock, useTurnTools, useUi, actions, useRoster, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, useTurnQuestionReply }) {
   const turn = location2.turn;
   const time = location2.end.time;
   const endSeq = location2.end.seq;
-  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)), useTurnUser, useTurnSteering);
+  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)), useTurnUser, useTurnSteering, useTurnQuestionReply);
   const humanStop = useRoster?.(
     (roster) => privateUserStopAtEnd(roster, sessionId, location2, inputs, actions),
     (a, b) => a === b || a !== null && b !== null && a.name === b.name && a.inputSeq === b.inputSeq
@@ -36561,7 +36584,7 @@ function toolStepActivityLine(call2) {
   if (raw === "" || raw === "{}") return null;
   return detail ? `Run ${tool}: ${detail}` : `Run ${tool}`;
 }
-function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, actions }) {
+function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
   const root = node.data.root;
   const turn = node.location?.turn?.turn ?? root.turn;
   const allCalls = callTree(root);
@@ -36570,7 +36593,7 @@ function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, us
   const heldCards = useHeldCards?.((state) => state[sessionId]);
   const rawTurnSteps = useTurnSteps?.(String(turn)) ?? [];
   const rawTurnTools = useTurnTools?.(String(turn));
-  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering);
+  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering, useTurnQuestionReply);
   const hasAudienceSources = typeof useTurnTrigger === "function";
   const ownBotChat = isBotOwnChat(roster, sessionId);
   const patrolQuiet = hasAudienceSources && privatePatrol(roster, sessionId, inputs, patrolSeq(root)) && contentSourceAudience(sessionId, inputs, turn, patrolSeq(root), actions) === "quiet";
@@ -37447,6 +37470,23 @@ body[data-ds-dark-theme] .bt-btask-btn.is-danger:hover:not(:disabled){background
 @media (prefers-reduced-motion:reduce){.bt-task-bar,.bt-task-panel{animation:none!important}}
 `;
 
+// src/shared/turn-pulse.js
+var LONG_TURN_PULSE_THRESHOLD_MS = 15e3;
+function formatLongTurnPulse({ turnStartedAt, lastStepAt, stepCount = 0, nowMs = Date.now(), waitingBg = false } = {}) {
+  if (waitingBg) return "";
+  if (!Number.isFinite(turnStartedAt) || turnStartedAt <= 0) return "";
+  const totalElapsedMs = Math.max(0, nowMs - turnStartedAt);
+  if (totalElapsedMs < LONG_TURN_PULSE_THRESHOLD_MS) return "";
+  const parts = [];
+  if (Number.isSafeInteger(stepCount) && stepCount > 0) parts.push(`已推进 ${stepCount} 步`);
+  if (Number.isFinite(lastStepAt) && lastStepAt > 0) {
+    const agoSec = Math.max(0, Math.floor((nowMs - lastStepAt) / 1e3));
+    const agoLabel = agoSec < 60 ? `${agoSec}s 前` : agoSec < 3600 ? `${Math.floor(agoSec / 60)}m ${agoSec % 60}s 前` : `${Math.floor(agoSec / 3600)}h ${Math.floor(agoSec % 3600 / 60)}m 前`;
+    parts.push(`最近活跃 ${agoLabel}`);
+  }
+  return parts.join(" · ");
+}
+
 // src/client/activity-row.js
 var import_react37 = require("react");
 var import_react_dom5 = require("react-dom");
@@ -37577,14 +37617,38 @@ function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useLive, us
   const isBgWaiting = botWork?.waitingBg === true;
   const [bgNow, setBgNow] = (0, import_react37.useState)(Date.now);
   (0, import_react37.useEffect)(() => {
-    if (!isBgWaiting) return void 0;
+    if (!isBgWaiting && !running) return void 0;
     setBgNow(Date.now());
-    const id = setInterval(() => setBgNow(Date.now()), 15e3);
+    const id = setInterval(() => setBgNow(Date.now()), isBgWaiting ? 15e3 : 5e3);
     return () => clearInterval(id);
-  }, [isBgWaiting]);
+  }, [isBgWaiting, running]);
   const entries2 = (0, import_react37.useMemo)(() => Object.values(JSON.parse(liveKey)), [liveKey]);
   const streaming = entries2.some((entry) => entry.text);
   const tools = entries2.filter((entry) => !entry.text).sort((a, b) => a.at - b.at);
+  const pulseRef = (0, import_react37.useRef)({ turnKey: "", stepCount: 0, lastStepAt: 0, lastSig: "" });
+  const activeTurnKey = `${sessionId}:${turnAt ?? runAt.current}`;
+  if (!running) {
+    pulseRef.current = { turnKey: "", stepCount: 0, lastStepAt: 0, lastSig: "" };
+  } else {
+    if (pulseRef.current.turnKey !== activeTurnKey) {
+      pulseRef.current = { turnKey: activeTurnKey, stepCount: 0, lastStepAt: Math.max(turnAt ?? runAt.current, Date.now()), lastSig: "" };
+    }
+    const sig = `${liveKey}|${botWork?.lastProgressAt ?? 0}|${botWork?.lastProgressNote ?? ""}`;
+    if (sig !== pulseRef.current.lastSig) {
+      const prevSig = pulseRef.current.lastSig;
+      pulseRef.current.lastSig = sig;
+      const newestAt = Math.max(
+        pulseRef.current.lastStepAt,
+        tool?.at ?? 0,
+        Number.isFinite(botWork?.lastProgressAt) ? botWork.lastProgressAt : 0,
+        Date.now()
+      );
+      pulseRef.current.lastStepAt = newestAt;
+      if (prevSig !== "" && (tools.length > 0 || Number.isFinite(botWork?.lastProgressAt))) {
+        pulseRef.current.stepCount += 1;
+      }
+    }
+  }
   const relaying = tools.some((entry) => entry.relay);
   const visible = moveAt !== 0 || rowVisible({ running, streaming, tools, relaying, bot, room: room2, waitingBg: isBgWaiting });
   const tool = tools.at(-1);
@@ -37648,6 +37712,14 @@ function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useLive, us
   useRowEntrances(() => leaving.current || Date.now() - endedAt.current < 300);
   const host = useRunningHost(running || moveAt !== 0);
   if (!host || phase === null || !shown) return null;
+  const baseTurnAt = moveAt !== 0 ? moveAt : isBgWaiting && Number.isFinite(botWork.bgStartedAt) ? botWork.bgStartedAt : Math.max(turnAt ?? runAt.current, inputAt);
+  const pulseSuffix = moveAt !== 0 ? "" : formatLongTurnPulse({
+    turnStartedAt: turnAt ?? runAt.current,
+    lastStepAt: Math.max(pulseRef.current.lastStepAt, Number.isFinite(botWork?.lastProgressAt) ? botWork.lastProgressAt : 0),
+    stepCount: pulseRef.current.stepCount,
+    nowMs: bgNow,
+    waitingBg: isBgWaiting
+  });
   return (0, import_react_dom5.createPortal)((0, import_react37.createElement)(
     "div",
     { className: "bt-typing", "data-exiting": phase === "out" ? "" : void 0, "aria-hidden": true },
@@ -37656,7 +37728,8 @@ function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useLive, us
       "span",
       { className: "bt-typing-text" },
       (0, import_react37.createElement)("span", { key: `${shown.key}:${shown.at}`, className: "bt-typing-label" }, (0, import_react37.createElement)(Shimmer, null, unifiedRoomName ? `${t("in {name}", { name: unifiedRoomName })} · ${shown.text}…` : `${shown.text}…`)),
-      (0, import_react37.createElement)(Elapsed, { at: moveAt !== 0 ? moveAt : isBgWaiting && Number.isFinite(botWork.bgStartedAt) ? botWork.bgStartedAt : Math.max(turnAt ?? runAt.current, inputAt), className: "bt-typing-time" })
+      (0, import_react37.createElement)(Elapsed, { at: baseTurnAt, className: "bt-typing-time" }),
+      pulseSuffix ? (0, import_react37.createElement)("span", { className: "bt-typing-time bt-typing-pulse" }, `· ${pulseSuffix}`) : null
     )
   ), host);
 }
@@ -51597,7 +51670,7 @@ function RecordedToolResults({ receipts }) {
     ]))
   );
 }
-function FailureCell({ node, sessionId, useRoster, useTurnClock, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, actions }) {
+function FailureCell({ node, sessionId, useRoster, useTurnClock, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
   const roster = useRoster((value) => value);
   const failRow = node?.data ?? {};
   const bot = roster.byId?.[sessionId];
@@ -51605,7 +51678,7 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, useTurnTools, u
   const data = host !== void 0 && host.turn === failRow.turn ? { ...failRow, ...host } : failRow;
   const turn = data.turn;
   const tools = useTurnTools?.(String(turn));
-  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering);
+  const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering, useTurnQuestionReply);
   const hasAudienceSources = typeof useTurnTrigger === "function";
   const own = !isHiddenTurn(roster, sessionId, turn) && (!hasAudienceSources || contentSourceAudience(sessionId, inputs, turn, Infinity, actions) === "public");
   const showReceipts = isBotOwnChat(roster, sessionId) || own;
@@ -60435,6 +60508,7 @@ function apply(ctx) {
       turnTrigger: (turn) => sourceOf(turn, "turn-trigger"),
       turnUser: (turn) => sourceOf(turn, "user"),
       turnSteering: (turn) => sourceOf(turn, "steering"),
+      turnQuestionReply: (turn) => sourceOf(turn, "user-question-reply"),
       turnTools: (turn) => sourceOf(turn, "tool-call")
     } };
   };

@@ -430,6 +430,7 @@ export function install(rt) {
   let listed = []
   let scanning
   let scannedAt = 0
+  let lastScanMeta = null
 
   // Sessions that speak inside a group chat, from the rooms as they are now.
   const inGroup = () => new Set(Object.values(state.rooms).flatMap(room => [
@@ -587,6 +588,7 @@ export function install(rt) {
       for (const sessionId of owners.keys()) if (!targets.has(sessionId)) targets.set(sessionId, undefined)
       const addresses = new Map(listed.map(item => [item.sessionId, addressOf(item)]))
       let cut = 0
+      let scannedTargets = 0
       const failed = []
       await eachLimited([...targets], SCAN_PARALLEL, async ([sessionId, asOfSeq]) => {
         if (signal.aborted) {
@@ -597,6 +599,7 @@ export function install(rt) {
         if (address === undefined) return
         try {
           await scanSession(ledger, address, asOfSeq, sealOf(sessionId), signal)
+          scannedTargets += 1
           unreadable.delete(sessionId)
         } catch (error) {
           // The scan timeout cancels the reads still open. Those Sessions are not broken,
@@ -610,6 +613,16 @@ export function install(rt) {
           failed.push([sessionId, error])
         }
       })
+      // M-3：保存每次扫描水位摘要，供 usageView 显式区分“真零用量”与“未扫描/扫描截尾”
+      lastScanMeta = {
+        asOf: Date.now(),
+        totalTargets: targets.size,
+        scannedTargets,
+        pendingTargets: cut,
+        failedTargets: failed.length,
+        unreadableTargets: unreadable.size,
+        sealedTargets: ended.size + coldWatermarks.size,
+      }
       // One line for the whole scan, not one per Session it could not read.
       const missed = failed.length + cut
       if (missed > 0) {
@@ -705,7 +718,18 @@ export function install(rt) {
       // [hour, owner, model, kind, input, cacheRead, cacheWrite, output, calls]
       rows: [...buckets.values()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
       now: hourOf(Date.now()),
+      asOf: lastScanMeta?.asOf || Date.now(),
       scanning: scanning !== undefined,
+      watermark: {
+        asOf: lastScanMeta?.asOf || 0,
+        totalTargets: lastScanMeta?.totalTargets ?? 0,
+        scannedTargets: lastScanMeta?.scannedTargets ?? 0,
+        pendingTargets: lastScanMeta?.pendingTargets ?? 0,
+        failedTargets: lastScanMeta?.failedTargets ?? 0,
+        unreadableTargets: unreadable.size,
+        sealedTargets: lastScanMeta?.sealedTargets ?? 0,
+        complete: scanning === undefined && (lastScanMeta?.pendingTargets ?? 0) === 0 && unreadable.size === 0,
+      },
     }
   }
 

@@ -13,6 +13,17 @@ const NOISE_CHILD_NAMES = new Set([
   'dllhost.exe',
 ])
 
+// M-2：忽略常驻空闲 MCP/桥接包装进程（除非其自身下挂真实活跃业务子进程），避免把常驻桥误判为 normal_wait 掩盖真卡死。
+export const PERSISTENT_WRAPPER_CMD_RE = /(?:ds-bot-mcp(?:\.m?js)?|mcp-stdio(?:\.m?js)?|acp-effort\.mjs|harness-launch\.mjs|zcode-launch\.mjs|zcode-acp-server|__zcode-plugin-host|minimax-entry\.mjs|cursor-entry\.mjs|codex-headless(?:\.exe)?)/i
+
+export function isPersistentIdleWrapper(proc) {
+  const cmd = String(proc?.cmd ?? '').trim()
+  if (cmd && PERSISTENT_WRAPPER_CMD_RE.test(cmd)) return true
+  const name = String(proc?.name ?? '').trim()
+  if (name && /^(?:zcode-acp-server|codex-headless)(?:\.exe)?$/i.test(name)) return true
+  return false
+}
+
 const parsePosixCpuSeconds = (raw) => {
   const s = String(raw ?? '').trim()
   if (!s) return 0
@@ -52,6 +63,7 @@ export function classifyChildTree(processes, rootPid, { ignoreNames = NOISE_CHIL
       pid,
       ppid: Number.isSafeInteger(ppid) ? ppid : 0,
       name: String(proc?.name ?? '').trim(),
+      cmd: String(proc?.cmd ?? proc?.commandLine ?? '').trim(),
       cpuSec: Number.isFinite(Number(proc?.cpuSec)) ? Math.max(0, Number(proc.cpuSec)) : 0,
     }
     byPid.set(pid, entry)
@@ -81,7 +93,9 @@ export function classifyChildTree(processes, rootPid, { ignoreNames = NOISE_CHIL
 
   const meaningful = descendants.filter((proc) => {
     const lower = proc.name.toLowerCase()
-    return lower !== '' && !ignoreNames.has(lower)
+    if (lower === '' || ignoreNames.has(lower)) return false
+    if (isPersistentIdleWrapper(proc)) return false
+    return true
   })
   // 优先展示叶子或靠后的业务执行命令名（例如 python.exe、ssh.exe）
   const activeChildNames = [...new Set(meaningful.map(p => p.name))].slice(0, 6)
@@ -136,8 +150,8 @@ export function evaluateLivenessVerdict(curr, prev, { minCpuDeltaSec = 0.02 } = 
 }
 
 async function snapshotProcessesWindows(timeoutMs) {
-  // 通过无头 powershell 读取 Win32_Process 快照（windowsHide: true 保证零黑窗）
-  const script = '$p=Get-CimInstance Win32_Process | ForEach-Object {[pscustomobject]@{pid=[int]$_.ProcessId;ppid=[int]$_.ParentProcessId;name=[string]$_.Name;cpuSec=[math]::Round(([double]$_.KernelModeTime+[double]$_.UserModeTime)/1e7,4)}}; $p | ConvertTo-Json -Compress'
+  // 通过无头 powershell 读取 Win32_Process 快照（windowsHide: true 保证零黑窗；附带 CommandLine 供 M-2 过滤常驻 MCP/桥接包装进程）
+  const script = '$p=Get-CimInstance Win32_Process | ForEach-Object {[pscustomobject]@{pid=[int]$_.ProcessId;ppid=[int]$_.ParentProcessId;name=[string]$_.Name;cmd=[string]$_.CommandLine;cpuSec=[math]::Round(([double]$_.KernelModeTime+[double]$_.UserModeTime)/1e7,4)}}; $p | ConvertTo-Json -Compress'
   const { stdout } = await execFileAsync(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-Command', script],
@@ -152,18 +166,19 @@ async function snapshotProcessesWindows(timeoutMs) {
 async function snapshotProcessesPosix(timeoutMs) {
   const { stdout } = await execFileAsync(
     'ps',
-    ['-eo', 'pid=,ppid=,cputime=,comm='],
+    ['-eo', 'pid=,ppid=,cputime=,comm=,args='],
     { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
   )
   const out = []
   for (const line of String(stdout ?? '').split(/\r?\n/u)) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/u.exec(line)
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s*(.*)$/u.exec(line)
     if (!m) continue
     out.push({
       pid: Number(m[1]),
       ppid: Number(m[2]),
       cpuSec: parsePosixCpuSeconds(m[3]),
       name: m[4].trim(),
+      cmd: (m[5] ?? '').trim(),
     })
   }
   return out
