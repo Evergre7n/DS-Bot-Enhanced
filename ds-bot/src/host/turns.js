@@ -16,6 +16,7 @@ import { splitRef, stripLegacyUserReportFooter, textOf } from './text.js'
 import { sameConversation, threadCurrentOfPart } from './threads.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { contentReviewCode } from '../shared/content-review.js'
+import { isImplicitUserFacingReport } from '../shared/user-report-promotion.js'
 import { reminderText } from './schedules.js'
 import { cancelRoomAgent } from './room-stop.js'
 import { usageChunk } from './usage.js'
@@ -136,6 +137,12 @@ function dropSuppressedWork(rt, exchangeId, name, text) {
 
 const isolatedSeatIds = () => new Set((process.env.DSBOT_ISOLATED_SEAT_IDS || '').split(',').map(s => s.trim()).filter(Boolean))
 const isolatedSeatNames = () => new Set((process.env.DSBOT_ISOLATED_SEAT_NAMES || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean))
+
+const EXPLICIT_USER_REPORT_PREFIX_RE = /^\s*(?:#{1,3}\s*)?(?:\*{1,2}|_{1,2})?(?:\[TO_USER\]|【(?:向用户汇报|给用户|致用户|回复用户|向老板汇报|给老板)】|(?:给用户|向用户汇报|致用户|回复用户|向老板汇报|给老板|To\s+user|For\s+the\s+user))(?:\*{1,2}|_{1,2})?(?:\s*[:：—–-]\s*(?:\*{1,2}|_{1,2})?|\s*\r?\n|\s+)/iu
+
+function hasExplicitUserReportPrefix(text) {
+  return EXPLICIT_USER_REPORT_PREFIX_RE.test(String(text ?? ''))
+}
 
 export function canonicalTeamToolName(rawName) {
   const s = String(rawName ?? '').trim()
@@ -1623,7 +1630,7 @@ export function install(rt) {
     const id = payload.agent?.session?.id
     const entry = id === undefined ? undefined : live.get(id)
     const fields = ['since', 'info', 'joined', 'later', 'texts', 'shown', 'answers', 'opened', 'toolCount',
-      'patrolQuiet', 'peerReceiptQuiet', 'peerReceiptPublic', 'peerReceiptEscalated', 'peerReceiptRouted', 'peerReceiptQuestionAtStart', 'peerReceiptViewAtStart']
+      'patrolQuiet', 'userReported', 'peerReceiptQuiet', 'peerReceiptPublic', 'peerReceiptEscalated', 'peerReceiptRouted', 'peerReceiptQuestionAtStart', 'peerReceiptViewAtStart']
     if (payload.nativeReceiptOrigin !== undefined) {
       // 原生 CLI 已完成生成并准备将回执落盘：即便本轮中途收到 steer/cut、模型切换或插件热重载导致 live 缺项，也必须提供持久化路由，防止抛 native delivery routing is unavailable 丢弃已生成回复。
       if (id === undefined || !Number.isSafeInteger(payload.nativeReceiptOrigin) || entry?.suppressedSubagent === true) return next()
@@ -1765,6 +1772,9 @@ export function install(rt) {
         if (card?.waits === true && message?.isError !== true && event.data?.isError !== true) {
           entry.peerReceiptEscalated = true
         }
+        if (event.data?.meta?.dsbotUserReport?.audience === 'user' && message?.isError !== true && event.data?.isError !== true) {
+          entry.userReported = true
+        }
         endCall(id, entry, callId)
         break
       }
@@ -1780,6 +1790,8 @@ export function install(rt) {
         entry.step = undefined
         entry.info = undefined
         entry.patrolQuiet = false
+        entry.userReported = false
+        entry.scheduleInputs = undefined
         entry.peerReceiptQuiet = false
         entry.peerReceiptPublic = entry.peerReceiptPendingPublic === true
         entry.peerReceiptPendingPublic = false
@@ -1836,6 +1848,8 @@ export function install(rt) {
           entry.toolCount = carry.toolCount ?? 0
           entry.peerReceiptPublic = carry.peerReceiptPublic === true
           entry.patrolQuiet = carry.patrolQuiet === true
+          entry.userReported = carry.userReported === true
+          if (Array.isArray(carry.scheduleInputs) && carry.scheduleInputs.length > 0) entry.scheduleInputs = [...carry.scheduleInputs]
           if (entry.patrolQuiet) markExchangeTurn(id, entry.turn)
           // 空的 steer cut 尚未认领输入，下一条真实消息仍须决定路由。
           // pre-start 消息已认领的发送者债务继续保留。
@@ -1880,7 +1894,7 @@ export function install(rt) {
           entry.peerReceiptPublic = routing.peerReceiptPublic === true
           if (routing.info !== undefined) claimTrigger(id, entry, routing.info)
           for (const key of ['originTurn', 'joined', 'later', 'texts', 'shown', 'answers', 'opened', 'toolCount',
-            'patrolQuiet', 'peerReceiptQuiet', 'peerReceiptPublic', 'peerReceiptEscalated', 'peerReceiptRouted', 'peerReceiptQuestionAtStart', 'peerReceiptViewAtStart']) {
+            'patrolQuiet', 'userReported', 'peerReceiptQuiet', 'peerReceiptPublic', 'peerReceiptEscalated', 'peerReceiptRouted', 'peerReceiptQuestionAtStart', 'peerReceiptViewAtStart']) {
             if (routing[key] !== undefined) entry[key] = routing[key]
           }
           const restoredSince = typeof routing.since === 'number' && Number.isFinite(routing.since)
@@ -1905,6 +1919,9 @@ export function install(rt) {
         if (source?.kind === 'schedule' && rt.chatOwners.has(id) && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id) && entry.opened !== true) {
           entry.patrolQuiet = true
           markExchangeTurn(id, entry.turn)
+        }
+        if (source?.kind === 'schedule') {
+          ;(entry.scheduleInputs ??= []).push({ source, content: event.data?.content })
         }
         if (entry.patrolQuiet === true && (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.audience === 'user')) {
           entry.patrolQuiet = false
@@ -2158,7 +2175,7 @@ export function install(rt) {
           && event.data.reason.reason?.kind === 'hook' && event.data.reason.reason.reason === STEER_CUT
         if (steerCut) {
           const carryInfo = entry.info?.role === 'room' && entry.info.unifiedBrain === true ? undefined : entry.info
-          entry.carry = { since: entry.since, patrolQuiet: entry.patrolQuiet === true, opened: entry.opened === true, info: carryInfo, joined: entry.joined ?? [], later: entry.later ?? [], texts: entry.texts.slice(0, cut.texts), shown: entry.shown, answers: entry.answers, toolCount: entry.toolCount ?? 0, peerReceiptPublic: entry.peerReceiptPublic === true }
+          entry.carry = { since: entry.since, patrolQuiet: entry.patrolQuiet === true, userReported: entry.userReported === true, ...(Array.isArray(entry.scheduleInputs) ? { scheduleInputs: [...entry.scheduleInputs] } : {}), opened: entry.opened === true, info: carryInfo, joined: entry.joined ?? [], later: entry.later ?? [], texts: entry.texts.slice(0, cut.texts), shown: entry.shown, answers: entry.answers, toolCount: entry.toolCount ?? 0, peerReceiptPublic: entry.peerReceiptPublic === true }
         }
         // 失败不解封自由正文。无正文的结构化诊断与原生 repair/approval 卡保留。
         if (entry.peerReceiptQuiet === true && !steerCut && event.data?.reason?.kind !== 'completed') {
@@ -2177,6 +2194,8 @@ export function install(rt) {
         const shown = entry.shown > 0 || (info?.retried === true && promisedOpenings.delete(info.exchangeId))
         const lastText = nativePeerReply?.text ?? entry.lastText, lastCalled = entry.lastCalled
         const patrolQuiet = entry.patrolQuiet === true
+        const userReported = entry.userReported === true
+        const scheduleInputs = entry.scheduleInputs
         const peerReceiptQuiet = entry.peerReceiptQuiet === true
         const peerReceiptEscalated = entry.peerReceiptEscalated === true
           || (state.questions?.[id] !== undefined && state.questions[id] !== entry.peerReceiptQuestionAtStart)
@@ -2219,6 +2238,8 @@ export function install(rt) {
         entry.lastCalled = undefined
         entry.nativePeerReply = undefined
         entry.usage = undefined
+        entry.userReported = false
+        entry.scheduleInputs = undefined
         const later = entry.later ?? []
         entry.later = []
         if (steerCut || suppressedSubagent) {
@@ -2345,6 +2366,19 @@ export function install(rt) {
               exchangeId: randomUUID(),
               text: stranded.text,
             }).catch(err => rt.warn?.('ds-bot: auto-routing stranded colleague reply from %s to %s failed: %s', selfBot?.name, stranded.targetBot.name, err))
+          }
+        }
+
+        // v18.45.28：定时面向用户汇报（日报/周报/总汇报等）或后台轮直呼「您」汇报/请拍板却漏调 report_to_user 时，自动解封到前台并更新未读状态。
+        if (watched && !retry && !wroteCall && failure === undefined && reason?.kind === 'completed'
+          && !naturallyAnswersPeer && !autoRoutedColleague && !userReported
+          && owner !== undefined && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)
+          && info?.role !== 'room' && (patrolQuiet || peerReceiptQuiet)) {
+          const candidateFinalText = String(lastText ?? '').trim() || rawReceiptReply
+          if (!isPassReply && (hasExplicitUserReportPrefix(candidateFinalText)
+            || isImplicitUserFacingReport({ text: candidateFinalText, inputs: scheduleInputs ?? (info ? [{ source: info }] : []) }))) {
+            unmarkExchangeTurn(id, turn)
+            rt.userAnswered(owner)
           }
         }
 

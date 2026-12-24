@@ -31,6 +31,7 @@ import { assembleLlmStream } from './models.js'
 import { compressedRelayPreview, parseReplies, relayRange, stackReplies } from '../shared/group-replies.js'
 import { contentReviewCode } from '../shared/content-review.js'
 import { isNativeHumanRestartSource, isStandalonePassText } from '../shared/native-human-restart.js'
+import { isImplicitUserFacingReport } from '../shared/user-report-promotion.js'
 import { CHECKPOINT_PROMPT, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, linesFor, parseDecision, stewardRequest } from './steward.js'
 import { RESUME_DELAY_MS } from './resume.js'
 import { clip, createClock, escapeRegExp, estimateTokens, reminderPrompts, splitRef, textOf } from './text.js'
@@ -3778,8 +3779,13 @@ export function install(rt) {
       if (isPeerRequestInputsHost(tInputs)) return { promote: false, text: rawText }
       const explicit = extractExplicitUserReport(rawText)
       if (explicit !== null) return { promote: true, text: explicit }
-      if (!hidden.has(evTurn) && isOwnGroupReportInputsHost(tInputs, partId) && !turnHasUserReport(evTurn)) {
-        return { promote: true, text: rawText }
+      if (!turnHasUserReport(evTurn)) {
+        if (!hidden.has(evTurn) && isOwnGroupReportInputsHost(tInputs, partId)) {
+          return { promote: true, text: rawText }
+        }
+        if (isImplicitUserFacingReport({ text: rawText, inputs: tInputs })) {
+          return { promote: true, text: rawText }
+        }
       }
       return { promote: false, text: rawText }
     }

@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.28 · Auto-promote stranded user-facing scheduled reports out of background notes
+
+- **Shared user-report classifier** (`ds-bot/src/shared/user-report-promotion.js`): identifies substantive user-facing scheduled digests/summaries and direct user-addressed reports while explicitly excluding silent patrol closeouts, 0-Token alert outbox wakes, initial drafts, internal audit verdicts, and colleague-addressed messages.
+- **End-to-end client, history, and host parity** (`ds-bot/src/client/text.js`, `ds-bot/src/host/parts.js`, `ds-bot/src/host/turns.js`): promotes matching settled replies out of `后台小结` into foreground chat bubbles, surfaces them in sidebar previews (`previewOf`), unmarks `exchangeTurns` and updates `userAnswered` on turn completion, and avoids duplication when `report_to_user` was called.
+
 ## v18.45.27 · Fix `drain()` `const event` hotfix & full-host `esbuild` static verification gate
 
 - **Streaming `drain()` hotfix** (`ds-bot/src/host/local-agents/adapter.js`): change `const event` to `let event` in `LocalAgentAdapter.drain()` so runaway-guard text filtering never throws `TypeError: Assignment to constant variable.` on local-agent text chunks.

@@ -4,6 +4,7 @@
 import { dateLocale, t } from './i18n.js'
 import { isNativeHumanRestartSource, isStandalonePassText } from '../shared/native-human-restart.js'
 import { stripRunawayRoleBoundary } from '../shared/runaway-turn-guard.js'
+import { hasScheduleInputs, isImplicitUserFacingReport } from '../shared/user-report-promotion.js'
 import { mentionSpans } from '../shared/mentions.js'
 
 export const MENTION_ORIGIN = 'https://bots.local/'
@@ -790,6 +791,7 @@ export function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, in
   if (isPeerRequestReply) return { visibleTexts: [], bgTexts: nonPass }
   const peerReq = isPeerRequestInputs(inputs)
   const isGroupReport = !onlyExplicit && !peerReq && isOwnGroupReportInputs(inputs, sessionId)
+  const allowImplicit = !peerReq && !turnHasUserReport && !running && (!onlyExplicit || hasScheduleInputs(inputs))
   const visibleTexts = []
   const bgTexts = []
   for (const text of nonPass) {
@@ -798,6 +800,8 @@ export function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, in
       visibleTexts.push(split.userPart)
       if (split.remainder !== '') bgTexts.push(split.remainder)
     } else if (isGroupReport && !turnHasUserReport && !running) {
+      visibleTexts.push(text)
+    } else if (allowImplicit && isImplicitUserFacingReport({ text, inputs })) {
       visibleTexts.push(text)
     } else {
       bgTexts.push(text)
@@ -991,8 +995,9 @@ export function previewOf(list, id, hiddenTurns = [], reports = [], publicTurn) 
   let computed = report?.message.replace(/\s+/g, ' ').trim() ?? ''
   for (let index = outline.length - 1; index >= 0; index -= 1) {
     const entry = outline[index]
-    if (hiddenTurns.includes(entry.turn)) continue
-    const visible = visibleOutline(entry, publicTurn?.(id, entry.turn))
+    const resolved = publicTurn?.(id, entry.turn)
+    if (hiddenTurns.includes(entry.turn) && !(resolved && resolved.response)) continue
+    const visible = visibleOutline(entry, resolved)
     if (!visible) continue
     const text = visible.response || visible.prompt || ''
     if (text !== '') {

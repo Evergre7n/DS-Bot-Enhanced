@@ -2,6 +2,12 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.28] - 2026-12-24
+
+### Fixed (DS Bot Enhanced `v18.45.1–v18.45.28`)
+
+- Automatically promote substantive user-facing scheduled reports (daily/weekly/formal summaries) and direct user-addressed summaries out of background notes into foreground chat bubbles and sidebar previews when a Bot omits `report_to_user`, via shared classifier `ds-bot/src/shared/user-report-promotion.js` wired consistently into `src/client/text.js`, `src/host/parts.js`, and `src/host/turns.js`, while preserving strict folding for silent patrol closeouts, 0-Token watchdog alerts, colleague messages, and in-progress streaming steps.
+
 ## [18.45.27] - 2026-12-23
 
 ### Fixed (DS Bot Enhanced `v18.45.1–v18.45.27`)
