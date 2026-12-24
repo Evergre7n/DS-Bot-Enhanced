@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.31 · Eliminate native ACP `-32602` unloaded-session lockout & multi-step report promotion
+
+- **Isolated bridge child-exit propagation** (`optional-bridges/zcode-native-bridge/acp-effort.mjs`): when an isolated `zcode` or `minimaxCode` native child exits and drops all owned sessions (`bySession.size === 0`), fail any in-flight prompt immediately with `ACP_UPSTREAM_TRANSPORT` and exit the bridge process instead of lingering 5 minutes as an empty shell returning JSON-RPC `-32602`; align default `BRIDGE_IDLE_EXIT_MS` to 8 minutes (after Host's 6-minute `HEAVY_ACP_IDLE_CLOSE_MS`).
+- **Host zero-progress transparent `session/load` self-healing** (`ds-bot/src/host/local-agents/adapter.js`): classify unloaded native ACP session errors via `isUnloadedNativeAcpSessionError()`, evict the stale bridge via `closeLive(live, { idle: true })` (preserving persisted `cliSessionId`), roll back `handed` on zero progress, and trigger one bounded transparent `RESUME_RETRIED` `session/load` reload.
+- **Multi-step user-report promotion (`v18.45.29–v18.45.30`)** (`ds-bot/src/shared/user-report-promotion.js`, `ds-bot/src/client/{text,cells}.js`, `ds-bot/src/host/turns.js`): promote substantive user-facing reports even when later colleague receipt steps overwrite `lastText` in the same turn.
+- [ACP unloaded-session & bridge exit regression tests](ds-bot/test/v18-45-31-acp-unloaded-session-recovery.test.js)
+
 ## v18.45.28 · Auto-promote stranded user-facing scheduled reports out of background notes
 
 - **Shared user-report classifier** (`ds-bot/src/shared/user-report-promotion.js`): identifies substantive user-facing scheduled digests/summaries and direct user-addressed reports while explicitly excluding silent patrol closeouts, 0-Token alert outbox wakes, initial drafts, internal audit verdicts, and colleague-addressed messages.

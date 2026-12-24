@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.31] - 2026-12-25
+
+### Fixed (DS Bot Enhanced `v18.45.1–v18.45.31`)
+
+- Dual-layer fix for isolated native ACP `Load the existing native session before using its id. (JSON-RPC -32602)` session-desync failures (`v18.45.31`): exit the isolated `optional-bridges/zcode-native-bridge/acp-effort.mjs` wrapper immediately when its owned `zcode`/`minimaxCode` child dies (and fail any in-flight prompt fast with `ACP_UPSTREAM_TRANSPORT`), align bridge idle timeout to 8 min (after Host's 6-min graceful close), and add `isUnloadedNativeAcpSessionError` in `ds-bot/src/host/local-agents/adapter.js` to evict stale bridges, roll back `handed` on zero progress, and transparently reload via `session/load` once (`RESUME_RETRIED`).
+- Multi-step user-facing report foreground promotion (`v18.45.29–v18.45.30`): scan all settled turn text segments (`allTurnTexts`) in `src/host/turns.js` and `src/client/text.js` so substantive reports addressed to the user are promoted out of background notes even when a colleague receipt lands later in the same turn.
+
 ## [18.45.28] - 2026-12-24
 
 ### Fixed (DS Bot Enhanced `v18.45.1–v18.45.28`)

@@ -89,6 +89,20 @@ const MAX_IDLE_AGY_WORKERS = Number.isFinite(configuredMaxIdleAgyWorkers) && con
 // （经 24 条 / 48KB 清洗后历史无缝桥接，不拆段归档），防止 300K+ 上下文下出现 `[PASS]` 后漏停续写伪 `<USER_REQUEST>`。
 const configuredAgyRotateTokens = Number(process.env.DSBOT_AGY_ROTATE_TOKENS)
 export const AGY_ROTATE_TOKENS = Number.isFinite(configuredAgyRotateTokens) && configuredAgyRotateTokens >= 60_000 ? Math.floor(configuredAgyRotateTokens) : 260_000
+
+// v18.45.31：识别原生 ACP 桥接报出的“原生会话未加载（JSON-RPC -32602）”瞬态脱节，供零进展时无感重载 session/load。
+export function isUnloadedNativeAcpSessionError(error) {
+  if (!error) return false
+  const detail = [
+    error?.message,
+    error?.cause?.message,
+    error?.data?.detail,
+    error?.data?.details,
+    error?.data?.message,
+    typeof error?.data === 'string' ? error.data : '',
+  ].filter(v => typeof v === 'string' && v.trim() !== '').join('\n')
+  return /Load the existing native session before using its id\.|native session is not loaded/i.test(detail)
+}
 const IDLE_RECHECK_MS = 30_000
 const APPROVE_TOOL = 'approve_agent_action'
 const COMPACT_START_MS = 15_000
@@ -233,6 +247,12 @@ export class LocalAgentAdapter extends LlmAdapter {
           const base = cursorSelection(id).model
           canonical = native.find(option => option.id === base || base === 'default' && option.id === 'default[]')
         } catch { /* An old, invalid reference can still be displayed on its owning Bot. */ }
+      } else if ((spec.nativeMiniMax === true || route === 'local-minimax-code') && /^m:minimax:([^:]+):v:(.*)$/i.test(id)) {
+        const [, model, variant] = /^m:minimax:([^:]+):v:(.*)$/i.exec(id)
+        const mapped = model === 'MiniMax-M3'
+          ? (variant.trim().toLowerCase() === 'thinking' ? 'minimax/MiniMax-M3#thinking' : 'minimax/MiniMax-M3#none-thinking')
+          : `minimax/${model}`
+        canonical = native.find(option => option.id === mapped)
       }
       if (spec.kind === 'acp' && native.length && !canonical) continue
       listed.push({
@@ -2490,6 +2510,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (queuedHydrogen !== true) live.promptHash = promptHash
     }
 
+    live.hasHandedBefore = false
     if (last !== undefined && queuedHydrogen !== true) {
       if (unseenScheduleReportMsgs.length > 0) {
         live.seenScheduleReportIds ??= new Set()
@@ -2498,6 +2519,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
       }
       live.handedBefore = live.handed
+      live.hasHandedBefore = true
       live.handed = last.id
       if (last.role === 'user') live.admittedInputId = last.id
       if (last.role === 'user' && ['user', 'user-question-reply'].includes(last.source?.kind)) live.humanInputId = last.id
@@ -4444,6 +4466,23 @@ export class LocalAgentAdapter extends LlmAdapter {
               await this.deps.flushRecords?.()
             }
             await this.retainManagedDshFailure(live, options, event, failure)
+            // v18.45.31：原生 ACP 桥接报“会话未加载 (-32602)”时立即清理僵尸连接并保留磁盘 cliSessionId；
+            // 若本轮尚未产生任何可见输出或工具调用，则回滚 handed 并标记 resumeLost 触发一次无感 session/load 重试。
+            const unloadedAcpSession = live.spec?.kind === 'acp'
+              && (isUnloadedNativeAcpSessionError(event.error) || isUnloadedNativeAcpSessionError(failure))
+            if (unloadedAcpSession) {
+              const zeroProgressUnloaded = live.nativeProgress !== true && live.pending.size === 0 && !visibleText
+              if (zeroProgressUnloaded && typeof live.cliSessionId === 'string' && live.cliSessionId !== '') {
+                if (live.hasHandedBefore === true) live.handed = live.handedBefore
+                this.deps.saveRecord(live.contextKey ?? live.sessionId, this.recordOf(live))
+                live.resumeLost = true
+              }
+              for (const pending of live.pending.values()) {
+                pending.resolve?.({ text: 'The native ACP session needed reloading before dispatch.', isError: true })
+              }
+              live.pending.clear()
+              if (!live.dead) await this.closeLive(live, { idle: true }).catch(() => {})
+            }
             // 无进展超时或探针确认卡死后清理悬挂调用并回收已僵死的原生子进程连接（保留磁盘 cliSessionId 供下一轮重建干净连接接续，防止底层会话锁死污染后续回合）
             if ((failure.code === 'ACP_PROGRESS_TIMEOUT' || failure.code === 'EXECUTION_STALLED_TIMEOUT') && !live.dead) {
               for (const pending of live.pending.values()) {

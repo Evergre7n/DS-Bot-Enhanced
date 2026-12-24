@@ -998,7 +998,8 @@ export class AcpEngine {
         state.status = 'pending'
         state.current = undefined
         if (value === 'plan' && previous === 'default' && !request.conflicted
-            && this.caps.agentName === 'minimax-code' && ['0.7.4', '0.7.8'].includes(this.caps.agentVersion)) {
+            && this.caps.agentName === 'minimax-code'
+            && /^(?:0\.(?:7|8|9)\.|[1-9]\d*\.)/.test(String(this.caps.agentVersion ?? ''))) {
           state.pendingPlan = request
         }
         return
@@ -1666,6 +1667,9 @@ export class AcpEngine {
     const peer = await this.ensure()
     if (this.engine.nativeMiniMax && category === 'mode') return this.setMiniMaxMode(session, peer, value)
     const config = configOptionsOf(session.configOptions ?? [], category)
+    if (this.engine.nativeMiniMax && category === 'model' && typeof value === 'string') {
+      value = normalizeMiniMaxLegacyModel(value, config?.options)
+    }
     if (category === 'model' && config === undefined && !this.hasModelConfig && (session.models?.length ?? 0) > 0 && this.route !== 'local-cursor-cli') {
       await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
       return
@@ -2198,20 +2202,22 @@ export class AcpEngine {
           this.openCodeOwnerOf(session)
           this.openCodeProject.check()
         }
-        const terminal = beginOpenCodeTerminal({
-          database: openCodeDatabase(this.nativeEnvironment),
-          sessionId: session.acpSessionId,
-          cwd: this.openCodeWorkspace,
-          caps: this.caps,
-          verify,
-        })
+        const terminal = this.caps?.agentVersion === '1.18.30'
+          ? beginOpenCodeTerminal({
+            database: openCodeDatabase(this.nativeEnvironment),
+            sessionId: session.acpSessionId,
+            cwd: this.openCodeWorkspace,
+            caps: this.caps,
+            verify,
+          })
+          : undefined
         const prompt = blocks.map(block => acpInputOf(block, this.caps.image))
         const reply = this.requestPrompt(peer, session, prompt, { signal, isHostBusy: acpHostBusy })
           .then(result => ({ result }))
         const watcher = new AbortController()
         let settled
         try {
-          if (terminalOwner?.textReadback === true && terminalOwner.contextKey === session.dshSessionId
+          if (terminal && terminalOwner?.textReadback === true && terminalOwner.contextKey === session.dshSessionId
               && [terminalOwner.originalInputId, terminalOwner.inputTurnId].every(value => typeof value === 'string' && value)
               && this.openCodeParent?.openCodeDrivers.get(session.dshSessionId) === this
               && prompt.length === 1 && prompt[0].type === 'text' && prompt[0].text.trim()) {
@@ -2247,8 +2253,13 @@ export class AcpEngine {
           const { result } = settled
           review?.finish('confirmed')
           if (result?.stopReason !== 'cancelled' && !signal?.aborted) {
-            const final = terminal.finish()
-            if (final.text) session.push({ type: 'text', text: final.text, nativeCanonicalText: final.proof })
+            if (terminal) {
+              const final = terminal.finish()
+              if (final.text) session.push({ type: 'text', text: final.text, nativeCanonicalText: final.proof })
+            } else {
+              const streamed = session.openCodeAnswerChunks.join('')
+              if (streamed) session.push({ type: 'text', text: streamed })
+            }
           }
           session.push({ type: 'done', reason: result?.stopReason ?? 'end_turn', ...(usageOf(result?.usage) ? { usage: usageOf(result.usage) } : {}) })
         }
@@ -2975,6 +2986,21 @@ const modelChoices = entries => entries.flatMap((entry) => {
   if (typeof id !== 'string' || !id.length) return []
   return [{ id, name: String(entry.name ?? id) }]
 })
+
+function normalizeMiniMaxLegacyModel(value, entries) {
+  if (typeof value !== 'string') return value
+  const choices = Array.isArray(entries) ? modelChoices(entries) : []
+  if (choices.some(choice => choice.id === value)) return value
+  const match = /^m:minimax:([^:]+):v:(.*)$/i.exec(value.trim())
+  if (!match) return value
+  const model = match[1].trim()
+  const variant = match[2].trim().toLowerCase()
+  const candidate = model === 'MiniMax-M3'
+    ? (variant === 'thinking' ? 'minimax/MiniMax-M3#thinking' : 'minimax/MiniMax-M3#none-thinking')
+    : `minimax/${model}`
+  if (!choices.length || choices.some(choice => choice.id === candidate)) return candidate
+  return value
+}
 
 function resolveLegacyGroup(entries, value) {
   if (modelChoices(entries).some(choice => choice.id === value)) return value

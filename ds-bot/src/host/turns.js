@@ -2189,6 +2189,7 @@ export function install(rt) {
         const joined = entry.joined ?? []
         // What the group already saw of the turn is not posted again.
         const texts = nativePeerReply ? [nativePeerReply.text] : entry.texts.slice(entry.shown)
+        const allTurnTexts = [...entry.texts]
         // Whether the turn wrote any text, also text the group already saw.
         const wroteText = entry.texts.length > 0
         const shown = entry.shown > 0 || (info?.retried === true && promisedOpenings.delete(info.exchangeId))
@@ -2369,14 +2370,18 @@ export function install(rt) {
           }
         }
 
-        // v18.45.28：定时面向用户汇报（日报/周报/总汇报等）或后台轮直呼「您」汇报/请拍板却漏调 report_to_user 时，自动解封到前台并更新未读状态。
+        // v18.45.28/30：定时面向用户汇报（日报/周报/总汇报等）或后台轮直呼「你/您」汇报/请拍板却漏调 report_to_user 时，
+        // 即使同回合后续插入了同事回执覆写 lastText，也扫描全回合已落盘步骤文本并自动解封到前台及更新未读状态。
         if (watched && !retry && !wroteCall && failure === undefined && reason?.kind === 'completed'
           && !naturallyAnswersPeer && !autoRoutedColleague && !userReported
           && owner !== undefined && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)
           && info?.role !== 'room' && (patrolQuiet || peerReceiptQuiet)) {
-          const candidateFinalText = String(lastText ?? '').trim() || rawReceiptReply
-          if (!isPassReply && (hasExplicitUserReportPrefix(candidateFinalText)
-            || isImplicitUserFacingReport({ text: candidateFinalText, inputs: scheduleInputs ?? (info ? [{ source: info }] : []) }))) {
+          const turnInputs = scheduleInputs ?? (info ? [{ source: info }] : [])
+          const candidateTexts = [...allTurnTexts, lastText, rawReceiptReply]
+            .map(s => String(s ?? '').trim())
+            .filter(s => s !== '' && !isPassToken(s))
+          if (candidateTexts.some(txt => hasExplicitUserReportPrefix(txt)
+            || isImplicitUserFacingReport({ text: txt, inputs: turnInputs }))) {
             unmarkExchangeTurn(id, turn)
             rt.userAnswered(owner)
           }

@@ -725,9 +725,12 @@ export function splitPreToolStepTexts(
     suppressNonUserPass = false,
     hasLaterStepWork = false,
     preserveLastIfOnlyVisible = false,
+    allowImplicitReport = false,
+    inputs = undefined,
   } = {},
 ) {
   const list = Array.isArray(blocks) ? blocks : []
+  const canImplicitPromote = allowImplicitReport && !isPeerRequestInputs(inputs)
   const preToolBgTexts = []
   const tailTexts = []
   for (let i = 0; i < list.length; i += 1) {
@@ -758,7 +761,9 @@ export function splitPreToolStepTexts(
         }
       }
     }
-    if ((followedByTool || followedBySeparatedText) && splitExplicitUserReport(cleaned) === null) {
+    const keepForUserPromotion = splitExplicitUserReport(cleaned) !== null
+      || (canImplicitPromote && isImplicitUserFacingReport({ text: cleaned, inputs }))
+    if ((followedByTool || followedBySeparatedText) && !keepForUserPromotion) {
       preToolBgTexts.push(cleaned)
     } else {
       tailTexts.push(cleaned)
@@ -791,7 +796,7 @@ export function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, in
   if (isPeerRequestReply) return { visibleTexts: [], bgTexts: nonPass }
   const peerReq = isPeerRequestInputs(inputs)
   const isGroupReport = !onlyExplicit && !peerReq && isOwnGroupReportInputs(inputs, sessionId)
-  const allowImplicit = !peerReq && !turnHasUserReport && !running && (!onlyExplicit || hasScheduleInputs(inputs))
+  const allowImplicit = !peerReq && !turnHasUserReport && !running
   const visibleTexts = []
   const bgTexts = []
   for (const text of nonPass) {
@@ -850,6 +855,8 @@ export function publicTurnContent(chat, turn, roster, sessionId) {
           stripTags: stripToolCallTags,
           hasLaterStepWork,
           preserveLastIfOnlyVisible: false,
+          allowImplicitReport: !turnHasUserReport && step.status !== 'running',
+          inputs,
         }).tailTexts
       : (step.blocks ?? []).filter(block => block.kind === 'text').map(block => stripToolCallTags(block.text))
     ).filter(piece => piece.trim() !== '' && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()))

@@ -16,6 +16,18 @@ import { appendFileSync, existsSync } from 'node:fs';
 
 const HARNESS = process.argv[2];
 if (!HARNESS) throw new Error('acp-effort.mjs needs a harness id');
+// MiniMax Code 0.9.2 模型标识统一改用 "minimax/<Model>[#variant]"，对旧版 "m:minimax:<Model>:v:[thinking]" 做兼容映射。
+function normalizeMiniMaxModelId(value) {
+  if (typeof value !== 'string') return value;
+  const match = /^m:minimax:([^:]+):v:(.*)$/i.exec(value.trim());
+  if (!match) return value;
+  const model = match[1].trim();
+  const variant = match[2].trim().toLowerCase();
+  if (model === 'MiniMax-M3') {
+    return variant === 'thinking' ? 'minimax/MiniMax-M3#thinking' : 'minimax/MiniMax-M3#none-thinking';
+  }
+  return `minimax/${model}`;
+}
 const EFFORT = process.env.ACP_EFFORT || 'max';
 // v18.13：DS Bot 宿主已在 acp.js 原生按 UI 选定档位下发 ZCode 与 MiniMax 的 thought_level，
 // 桥接层默认让渡控制权，不再强行覆写为硬编码 max（仅显式 ACP_EFFORT_FORCE=1 或 *_HOST_EFFORT=0 时回退注入）。
@@ -24,7 +36,7 @@ const hostAppliesEffort = process.env.ACP_EFFORT_FORCE !== '1' && (
   || (HARNESS === 'minimaxCode' && process.env.DSBOT_MINIMAX_HOST_EFFORT !== '0')
 );
 const hostSetEffort = new Set();
-const LAUNCHER = process.env.DSBOT_HARNESS_LAUNCHER || process.env.DSBOT_BRIDGES_DIR ? `${process.env.DSBOT_BRIDGES_DIR}/harness-launch.mjs` : './harness-launch.mjs';
+const LAUNCHER = process.env.DSBOT_HARNESS_LAUNCHER || (process.env.DSBOT_BRIDGES_DIR ? `${process.env.DSBOT_BRIDGES_DIR}/harness-launch.mjs` : './harness-launch.mjs');
 // 会话刚建立时模型还没选，此时下发的强度会被拒：等一小会儿看客户端是否选模型。
 const MODEL_WAIT_MS = 1500;
 const DEBUG = process.env.ACP_EFFORT_DEBUG ? (...parts) => process.stderr.write(`${parts.join(' ')}\n`) : () => {};
@@ -108,11 +120,11 @@ let serial = 0;
 // v11：默认 MAX_SPARES = 0，消除每个 cwd wrapper 常驻多养一套空闲进程栈的内存放大；主进程空闲时直接复用 primary。
 const configuredSpares = Number(process.env.DSBOT_ACP_MAX_SPARES);
 const MAX_SPARES = Number.isFinite(configuredSpares) && configuredSpares >= 0 ? Math.floor(configuredSpares) : 0;
-// v18.45.6：桥接层兜底空闲自动休眠（默认 15 分钟无在途 prompt/opening/childRequests 自动释放整棵进程树；设 0 可禁用）。
+// v18.45.31：默认空闲兜底改为 8 分钟（晚于宿主 6 分钟 HEAVY_ACP_IDLE_CLOSE_MS + 30s 复查），避免桥接先于宿主退出造成竞态。
 const configuredBridgeIdleMs = Number(process.env.DSBOT_ACP_BRIDGE_IDLE_MS);
 const BRIDGE_IDLE_EXIT_MS = Number.isFinite(configuredBridgeIdleMs) && configuredBridgeIdleMs >= 0
   ? Math.floor(configuredBridgeIdleMs)
-  : 5 * 60_000;
+  : 8 * 60_000;
 const spares = [];
 const spareReady = new Set();
 let replenishTimer;
@@ -242,12 +254,35 @@ const startChild = (prime = true) => {
   child.on('exit', (code) => {
     children.delete(child);
     abandonOpening(child);
-    for (const [id, ownerChild] of activePrompts) if (ownerChild === child) activePrompts.delete(id);
+    const exitErr = {
+      code: 'ACP_UPSTREAM_TRANSPORT',
+      message: `${HARNESS} native ACP child exited (${code ?? 1}).`,
+      data: { code: 'ACP_UPSTREAM_TRANSPORT', rpc_code: -32603 },
+    };
+    for (const [id, ownerChild] of [...activePrompts.entries()]) {
+      if (ownerChild !== child) continue;
+      activePrompts.delete(id);
+      replyError(id, exitErr);
+    }
     for (const [id, pending] of childRequests) if (pending.child === child) childRequests.delete(id);
-    for (const [sessionId, owner] of bySession) if (owner === child) bySession.delete(sessionId);
+    let droppedOwnedSessions = 0;
+    for (const [sessionId, owner] of [...bySession.entries()]) {
+      if (owner === child) {
+        bySession.delete(sessionId);
+        droppedOwnedSessions += 1;
+      }
+    }
     if (primary === child) primary = undefined;
-    touchBridgeActivity();
     process.stderr.write(`${HARNESS} ACP child exited (${code ?? 1}).\n`);
+    // v18.45.31：隔离桥接持有的原生子进程退出后若已无任何活跃会话/在途请求，立即退出桥接进程让宿主感知断连并在下一轮走 session/load，
+    // 根治子进程退出后桥接空壳滞留 5 分钟反复返回 JSON-RPC -32602 (Load the existing native session before using its id.)。
+    if (!closing && (HARNESS === 'zcode' || HARNESS === 'minimaxCode') && droppedOwnedSessions > 0
+        && bySession.size === 0 && opening.size === 0 && activePrompts.size === 0 && childRequests.size === 0) {
+      closeChildren();
+      setTimeout(() => process.exit(code ?? 0), 30).unref?.();
+      return;
+    }
+    touchBridgeActivity();
   });
 
   createInterface({ input: child.stdout }).on('line', (line) => {
@@ -378,6 +413,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (typeof sessionId === 'string' && rewrite.has(sessionId)) {
     sessionId = rewrite.get(sessionId);
     message.params.sessionId = sessionId;
+  }
+  if (HARNESS === 'minimaxCode' && message?.params) {
+    if (method === 'session/set_config_option' && message.params.configId === 'model' && typeof message.params.value === 'string') {
+      message.params.value = normalizeMiniMaxModelId(message.params.value);
+    } else if (method === 'session/set_model' && typeof message.params.modelId === 'string') {
+      message.params.modelId = normalizeMiniMaxModelId(message.params.modelId);
+    }
   }
   const payload = JSON.stringify(message);
 

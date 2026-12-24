@@ -664,7 +664,11 @@ function getCoalescedTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn,
     }
     lastVisibleSig = `${txtLen}:${toolCnt}`
   }
-  const subKey = `${safeSteps.length}:${lastStep?.step ?? lastStep?.seq ?? ''}:${lastStep?.status ?? ''}:${lastVisibleSig}:${tools.length}:${isNonUserOwnTurn ? 1 : 0}:${turnClosed ? 1 : 0}:${turnFailed ? 1 : 0}:${sessionId ?? ''}:${getCoalesceObjId(roster?.byId)}:${Array.isArray(inputs) ? inputs.length : 0}:${lastInput?.seq ?? ''}`
+  let settledCnt = 0
+  for (const s of safeSteps) {
+    if (s?.status !== 'running') settledCnt += 1
+  }
+  const subKey = `${safeSteps.length}:${settledCnt}:${lastStep?.step ?? lastStep?.seq ?? ''}:${lastStep?.status ?? ''}:${lastVisibleSig}:${tools.length}:${isNonUserOwnTurn ? 1 : 0}:${turnClosed ? 1 : 0}:${turnFailed ? 1 : 0}:${sessionId ?? ''}:${getCoalesceObjId(roster?.byId)}:${Array.isArray(inputs) ? inputs.length : 0}:${lastInput?.seq ?? ''}`
   let bucket = turnStepCoalesceCache.get(tools)
   if (bucket !== undefined && bucket.has(subKey)) {
     return bucket.get(subKey)
@@ -734,6 +738,8 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
               suppressNonUserPass: true,
               hasLaterStepWork,
               preserveLastIfOnlyVisible: false,
+              allowImplicitReport: !turnHasUserReport && !stepRunning,
+              inputs,
             }))
     const isDeliveredFinalReply = turnClosed && !turnFailed && idx === finalTextStepIdx && !stepHasToolCall
     let peerSrc
@@ -975,6 +981,8 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
             suppressNonUserPass: true,
             hasLaterStepWork: hasLaterMemberWork,
             preserveLastIfOnlyVisible: false,
+            allowImplicitReport: !turnHasUserReport && !running,
+            inputs,
           })
         : { preToolBgTexts: [], tailTexts: allUnfilteredTexts })
   const peerInputSource = isNonUserOwnTurn && (rawTexts.length > 0 || preToolBgTexts.length > 0) ? (() => {

@@ -45,9 +45,11 @@ function normalizeModelLookup(rawModel) {
   if (mm) return mm[1].trim()
   // ZCode 编码形如 "builtin:bigmodel-coding-plan\GLM-5.4" 或 "provider/model"
   const afterSlash = s.includes('\\') ? s.slice(s.lastIndexOf('\\') + 1) : s.includes('/') ? s.slice(s.lastIndexOf('/') + 1) : s
-  // Cursor 参数后缀形如 "grok-4.7[context=256k,effort=high]"
+  // Cursor 参数后缀形如 "grok-4.7[context=256k,effort=high]"，MiniMax 0.9.2 变体后缀形如 "minimax/MiniMax-M3#thinking"
   const bracket = afterSlash.indexOf('[')
-  return (bracket >= 0 ? afterSlash.slice(0, bracket) : afterSlash).trim()
+  const noBracket = bracket >= 0 ? afterSlash.slice(0, bracket) : afterSlash
+  const hash = noBracket.indexOf('#')
+  return (hash >= 0 ? noBracket.slice(0, hash) : noBracket).trim()
 }
 
 // 1. Codex 桌面端 / CLI (~/.codex/config.toml + models_cache.json)

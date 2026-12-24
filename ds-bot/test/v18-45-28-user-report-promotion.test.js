@@ -5,7 +5,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { isImplicitUserFacingReport } from '../src/shared/user-report-promotion.js'
-import { previewOf, promoteOwnTurnTexts } from '../src/client/text.js'
+import { previewOf, promoteOwnTurnTexts, splitPreToolStepTexts } from '../src/client/text.js'
 
 const DAILY_SCHED_INPUT = [{
   source: { kind: 'schedule' },
@@ -228,4 +228,76 @@ test('v18.45.28: silent patrol closeouts, watchdogs, drafts, audits, colleague r
   })
   assert.deepEqual(streamingRes.visibleTexts, [])
   assert.equal(isImplicitUserFacingReport({ text: '太短了', inputs: DAILY_SCHED_INPUT }), false)
+})
+
+test('v18.45.30: plain second-person 你 user decision report promotes even when a later colleague reply steers into the same turn', () => {
+  const peerReplyInputs = [{ source: { kind: 'bot', role: 'reply', senderSessionId: 'agent7' } }]
+  const decisionReportText = [
+    '刚说到的 Mattermost（Jira 插件）漏洞报告，独立终审结果刚回来了——已通过终审，没有严重或中等缺陷，全程尚未对外发送。',
+    '',
+    '### 你提交前需要知道的事实边界',
+    '- 目前验证方式为源码审查加本地离线单元测试。',
+    '',
+    '### 材料直达（你审阅后由本人决定是否提交）',
+    '- 中文审阅与核对清单（仅供你本人看，千万不要上传）',
+    '',
+    '### 请你拍板怎么走',
+    '- A（推荐）：先补完润色，你通读没问题后再提交。',
+    '- B：维持现版，审阅后直接提交。',
+  ].join('\n')
+
+  // Same-turn steered colleague reply sets hasLaterStepWork=true on the earlier settled step
+  const splitSettled = splitPreToolStepTexts(
+    [
+      { kind: 'text', text: '我先读取一下终审摘要和哈希清单。' },
+      { kind: 'tool-call', text: '' },
+      { kind: 'text', text: decisionReportText },
+    ],
+    {
+      hasLaterStepWork: true,
+      suppressNonUserPass: true,
+      allowImplicitReport: true,
+      inputs: peerReplyInputs,
+    },
+  )
+  assert.deepEqual(splitSettled.preToolBgTexts, ['我先读取一下终审摘要和哈希清单。'])
+  assert.deepEqual(splitSettled.tailTexts, [decisionReportText])
+
+  // Works both in active flow (onlyExplicit=false) and historical exchangeTurns sidebar preview (onlyExplicit=true)
+  for (const onlyExplicit of [false, true]) {
+    const promoted = promoteOwnTurnTexts({
+      rawTexts: splitSettled.tailTexts,
+      isNonUserOwnTurn: true,
+      ownBotChat: true,
+      inputs: peerReplyInputs,
+      sessionId: 'agent1',
+      turnHasUserReport: false,
+      running: false,
+      onlyExplicit,
+    })
+    assert.deepEqual(promoted.visibleTexts, [decisionReportText], `onlyExplicit=${onlyExplicit} should promote plain-你 decision report`)
+    assert.deepEqual(promoted.bgTexts, [])
+  }
+
+  // While still streaming (allowImplicitReport=false), must NOT promote early
+  const splitStreaming = splitPreToolStepTexts(
+    [{ kind: 'text', text: decisionReportText }],
+    { hasLaterStepWork: true, suppressNonUserPass: true, allowImplicitReport: false, inputs: peerReplyInputs },
+  )
+  assert.deepEqual(splitStreaming.tailTexts, [])
+  assert.deepEqual(splitStreaming.preToolBgTexts, [decisionReportText])
+
+  // Comma-addressed colleague directive using 你 must stay folded
+  const colleagueComma = 'Agent4，请你确认一下刚才那份测试脚本的哈希，同时复核一下线上的 nginx 日志有没有 502，确认后回我一声，感谢。'
+  const colRes = promoteOwnTurnTexts({
+    rawTexts: [colleagueComma],
+    isNonUserOwnTurn: true,
+    ownBotChat: true,
+    inputs: peerReplyInputs,
+    sessionId: 'agent1',
+    turnHasUserReport: false,
+    running: false,
+  })
+  assert.deepEqual(colRes.visibleTexts, [])
+  assert.deepEqual(colRes.bgTexts, [colleagueComma])
 })

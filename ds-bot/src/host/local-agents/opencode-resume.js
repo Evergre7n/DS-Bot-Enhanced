@@ -28,7 +28,7 @@ export async function loadOpenCodeSession(peer, params, { agentName, agentVersio
         if (attempts > 1) await record({ kind: 'recovered', attempt: attempts, nativeSessionId: sessionId, phase: 'directory-metadata', nativeObservations: observations })
         return { reply, attempts }
       } catch (error) {
-        const eligible = attempts === 1 && agentName === 'OpenCode' && agentVersion === '1.18.30'
+        const eligible = attempts === 1 && agentName === 'OpenCode' && /^(?:1\.18\.|[2-9]\.)/.test(String(agentVersion ?? ''))
           && typeof record === 'function' && error?.code === -32603 && error?.data?.service === 'directory'
           && observations === 0 && timeout - (now() - started) >= 1_000
         if (typeof record === 'function') await record(failure(error, eligible))
