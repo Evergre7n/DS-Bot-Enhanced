@@ -798,6 +798,8 @@ export function install(rt) {
     clearSettledSchedules(id, retired)
   }
 
+  // Deduplicate SCHEDULE_RECOVERY_UNKNOWN diagnostics per boot while preserving all retained review records.
+  const notifiedUnverifiedSchedules = new Set()
   function retainUnverifiedSchedule(id, inputId, recovery, lineage) {
     const claim = lineage.claims.get(inputId)
     if (claim?.root && ['prior-output-or-tool-effects', 'multiple-originals'].includes(recovery.reason)) {
@@ -807,7 +809,9 @@ export function install(rt) {
       return
     }
     // 不相关回合结束不能证明本任务已完结，缺证时保留原始恢复索引。
-    if (recovery.reason !== 'pending-or-ambiguous-continuation') {
+    const notifyKey = `${id}:${inputId}:${recovery.reason}`
+    if (recovery.reason !== 'pending-or-ambiguous-continuation' && !notifiedUnverifiedSchedules.has(notifyKey)) {
+      notifiedUnverifiedSchedules.add(notifyKey)
       rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'SCHEDULE_RECOVERY_UNKNOWN', sessionId: id,
         text: 'Interrupted schedule retained for review: ' + inputId + ' ' + recovery.reason })
     }
@@ -1590,7 +1594,7 @@ export function install(rt) {
     if (record.trigger?.peerRequest === true && record.trigger.role === 'request' && record.trigger.work === undefined) {
       const evs = await logOf(sessionId, { exchangeId: record.trigger.exchangeId })
       const turn = evs === undefined ? undefined : turnOf(evs, record.trigger.exchangeId)
-      if (turn?.reason !== undefined && turn.reason.kind !== 'interrupted') {
+      if (turn?.reason !== undefined && turn.reason.kind !== 'interrupted' && !(turn.reason.kind === 'aborted' && turn.reason.reason?.kind === 'disposed')) {
         return await reconcilePeerEnded(sessionId, record, { reason: turn.reason })
       }
     }
@@ -1846,50 +1850,58 @@ export function install(rt) {
       return Array.isArray(seen?.events) ? seen.events : undefined
     }
     const signal = AbortSignal.timeout(RESUME_LOG_TIMEOUT_MS)
-    const newest = []
-    let throughSeq, beforeSeq, foundExchange = false
-    const finish = outcome => {
-      const chronological = newest.toReversed()
-      Object.defineProperty(chronological, 'historyOutcome', { value: outcome })
-      return chronological
-    }
+    const maxCutAttempts = visit ? 1 : 2
     try {
-      for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
-        signal.throwIfAborted()
-        const page = await read.call(controller, {
-          address: { kind: 'session', sessionId }, maxMessages: latestStop ? 4 : HISTORY_PAGE,
-          ...(throughSeq === undefined ? {} : { throughSeq }),
-          ...(beforeSeq === undefined ? {} : { beforeSeq }),
-        }, signal)
-        if (!Number.isSafeInteger(page?.cursor) || page.cursor < -1 || !Array.isArray(page.records)
-          || typeof page.hasMore !== 'boolean') throw new Error('invalid Session history page')
-        if (throughSeq === undefined) throughSeq = page.cursor
-        else if (page.cursor !== throughSeq) throw new Error('Session history cut changed')
-        const events = page.records.map(record => record?.event)
-        let previous = -1
-        for (const event of events) {
-          if (!Number.isSafeInteger(event?.seq) || event.seq < 0 || event.seq > throughSeq
-            || event.seq <= previous || (beforeSeq !== undefined && event.seq >= beforeSeq)
-            || typeof event.type !== 'string') throw new Error('invalid Session history event order')
-          previous = event.seq
+      for (let cutAttempt = 0; cutAttempt < maxCutAttempts; cutAttempt += 1) {
+        const newest = []
+        let throughSeq, beforeSeq, foundExchange = false, cutChanged = false
+        const finish = outcome => {
+          const chronological = newest.toReversed()
+          Object.defineProperty(chronological, 'historyOutcome', { value: outcome })
+          return chronological
         }
-        for (const event of events.toReversed()) {
-          if (visit) {
-            if (visit(event)) return finish('found')
-            continue
+        for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
+          signal.throwIfAborted()
+          const page = await read.call(controller, {
+            address: { kind: 'session', sessionId }, maxMessages: latestStop ? 4 : HISTORY_PAGE,
+            ...(throughSeq === undefined ? {} : { throughSeq }),
+            ...(beforeSeq === undefined ? {} : { beforeSeq }),
+          }, signal)
+          if (!Number.isSafeInteger(page?.cursor) || page.cursor < -1 || !Array.isArray(page.records)
+            || typeof page.hasMore !== 'boolean') throw new Error('invalid Session history page')
+          if (throughSeq === undefined) throughSeq = page.cursor
+          else if (page.cursor !== throughSeq) {
+            if (cutAttempt + 1 < maxCutAttempts) { cutChanged = true; break }
+            throw new Error('Session history cut changed')
           }
-          newest.push(event)
-          if (newest.length > 200_000) return finish('budget_exhausted')
-          if (latestStop && event.type === 'turn/end') return finish('found')
-          if (replyTo !== undefined && event.type === 'user/message' && event.data?.source?.replyTo === replyTo) return finish('found')
-          if (exchangeId !== undefined && event.type === 'user/message' && event.data?.source?.exchangeId === exchangeId) foundExchange = true
-          if (foundExchange && event.type === 'turn/start') return finish('found')
+          const events = page.records.map(record => record?.event)
+          let previous = -1
+          for (const event of events) {
+            if (!Number.isSafeInteger(event?.seq) || event.seq < 0 || event.seq > throughSeq
+              || event.seq <= previous || (beforeSeq !== undefined && event.seq >= beforeSeq)
+              || typeof event.type !== 'string') throw new Error('invalid Session history event order')
+            previous = event.seq
+          }
+          for (const event of events.toReversed()) {
+            if (visit) {
+              if (visit(event)) return finish('found')
+              continue
+            }
+            newest.push(event)
+            if (newest.length > 200_000) return finish('budget_exhausted')
+            if (latestStop && event.type === 'turn/end') return finish('found')
+            if (replyTo !== undefined && event.type === 'user/message' && event.data?.source?.replyTo === replyTo) return finish('found')
+            if (exchangeId !== undefined && event.type === 'user/message' && event.data?.source?.exchangeId === exchangeId) foundExchange = true
+            if (foundExchange && event.type === 'turn/start') return finish('found')
+          }
+          if (!page.hasMore) return finish('exhausted')
+          if (events.length === 0) throw new Error('empty unfinished Session history page')
+          beforeSeq = events[0].seq
         }
-        if (!page.hasMore) return finish('exhausted')
-        if (events.length === 0) throw new Error('empty unfinished Session history page')
-        beforeSeq = events[0].seq
+        if (cutChanged) continue
+        return finish('budget_exhausted')
       }
-      return finish('budget_exhausted')
+      throw new Error('Session history cut changed')
     } catch (error) {
       if (quietMissing && (error?.name === 'SessionPersistenceNotFoundError' || /not found|ENOENT/i.test(String(error?.message ?? error)))) {
         return undefined
@@ -2084,7 +2096,7 @@ export function install(rt) {
     if (reason?.kind === 'blocked') return true
     // The turn was cut off before it finished: the work is picked up again, as after
     // a restart that cut it off.
-    if (reason === undefined || reason.kind === 'interrupted') {
+    if (reason === undefined || reason.kind === 'interrupted' || (reason.kind === 'aborted' && reason.reason?.kind === 'disposed')) {
       if (!primarySettled) return await resumeTurn(sessionId, record)
       return true
     }

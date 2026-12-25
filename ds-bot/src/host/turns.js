@@ -1666,7 +1666,12 @@ export function install(rt) {
     routing.peerReceiptSendFailures = [...(entry.peerReceiptSendFailures ?? [])]
     routing.messagedTargets = [...(entry.messagedTargets ?? [])]
     const nativeContext = rt.nativeQueueContext?.(id, payload.agent?.model?.current?.()?.provider, payload.lane)
-    if (nativeContext !== undefined) routing.nativeContext = nativeContext
+    if (nativeContext !== undefined) {
+      routing.nativeContext = nativeContext
+      if (payload.shutdown === true) {
+        rt.markShutdownYieldCheckpoint?.(id, nativeContext, routing.originTurn, payload.lane)
+      }
+    }
     return { protocol: 1, routing: JSON.parse(JSON.stringify(routing)) }
   })
 

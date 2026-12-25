@@ -1169,19 +1169,28 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.drainingCancelled = false
       }
       if ((live.spec.kind === 'codex' || live.route === 'local-cursor-cli' || live.spec.nativeAntigravity === true) && live.state === 'stopping') {
+        // Avoid hanging forever in stopping when the engine is already idle, and prune stale events from the stopped turnId.
+        const stoppingTurnId = live.inputTurnId
         for (;;) {
+          if (live.events.length === 0 && !this.isNativeEngineActive(live)) {
+            live.state = 'idle'
+            break
+          }
           const event = await live.next(options.signal)
-          if ((live.route === 'local-cursor-cli' || live.spec.nativeAntigravity === true) && event.turnId !== undefined && event.turnId !== live.inputTurnId) continue
+          if ((live.route === 'local-cursor-cli' || live.spec.nativeAntigravity === true) && event.turnId !== undefined && event.turnId !== stoppingTurnId) continue
           if (event.type === 'error') {
             if (live.spec.kind === 'codex' && event.turnId && event.turnId !== live.engineSession?.turnId) continue
             if (live.spec.kind === 'codex' && live.engineSession?.turnStatus === 'inProgress') throw toLlmError(event.error, live)
             live.state = 'idle'
             break
           }
-          if (event.type === 'done' && (live.route === 'local-cursor-cli' || live.spec.nativeAntigravity === true ? event.turnId === undefined || event.turnId === live.inputTurnId : !event.turnId || event.turnId === live.engineSession?.turnId)) {
+          if (event.type === 'done' && (live.route === 'local-cursor-cli' || live.spec.nativeAntigravity === true ? event.turnId === undefined || event.turnId === stoppingTurnId : !event.turnId || event.turnId === live.engineSession?.turnId)) {
             live.state = 'idle'
             break
           }
+        }
+        if (live.spec.nativeAntigravity === true && stoppingTurnId !== undefined && live.events.length > 0) {
+          live.events = live.events.filter(ev => ev?.turnId === undefined || ev.turnId !== stoppingTurnId || ev.type === 'permission' || ev.type === 'call')
         }
       }
       if (live.spec.kind === 'codex' && live.engineSession && !live.engineSession.starting &&
@@ -3374,6 +3383,61 @@ export class LocalAgentAdapter extends LlmAdapter {
     return 'drain'
   }
 
+  // Persist a preempted-idle checkpoint when shutdown-drain yields a continuation at a tool boundary,
+  // allowing clean post-restart resumption by cliSessionId and originTurn without NATIVE_CONTINUATION_UNVERIFIED.
+  markShutdownYieldCheckpoint(sessionId, contextKey, originTurn, lane) {
+    const key = contextKey || this.activeContext.get(String(sessionId))
+    if (!key) return false
+    const live = this.live.get(key)
+    if (!live || live.dead || live.sessionId !== String(sessionId)) return false
+    if (typeof live.cliSessionId !== 'string' || live.cliSessionId === '') return false
+    const cpLane = typeof lane === 'string' && lane !== '' ? lane : (live.schedulerLane ?? 'public')
+    const checkpoint = {
+      version: 2,
+      state: 'preempted-idle',
+      cliSessionId: live.cliSessionId,
+      handedId: live.handed,
+      inputTurnId: live.inputTurnId,
+      cursorVisibleTurn: live.cursorVisibleTurn,
+      nativeProgress: live.nativeProgress === true,
+      nativePermissionResult: snapshotNativePermissionResult(live),
+      ...(Number.isSafeInteger(originTurn) ? { originTurn } : {}),
+      lane: cpLane,
+      events: [],
+      pendingCalls: [],
+      queuedInputs: 0,
+      shutdownYield: true,
+      at: Date.now(),
+    }
+    live.preemptedContinuations ??= {}
+    if (Number.isSafeInteger(originTurn)) {
+      live.preemptedContinuations[String(originTurn)] = checkpoint
+    }
+    live.preemptedContinuations[`lane:${cpLane}`] = checkpoint
+    const preemptKeys = Object.keys(live.preemptedContinuations)
+    if (preemptKeys.length > 32) {
+      const oldest = preemptKeys
+        .sort((a, b) => (live.preemptedContinuations[a]?.at ?? 0) - (live.preemptedContinuations[b]?.at ?? 0))
+        .slice(0, preemptKeys.length - 32)
+      for (const oldKey of oldest) delete live.preemptedContinuations[oldKey]
+    }
+    const existing = this.deps.record(key) ?? {}
+    const keepExistingCp = existing.nativeCheckpoint?.state === 'completed' || existing.nativeCheckpoint?.state === 'delivered'
+    const mergedPreempt = { ...(existing.preemptedContinuations ?? {}), ...live.preemptedContinuations }
+    this.deps.saveRecord(key, {
+      ...existing,
+      hostSessionId: live.sessionId,
+      route: live.route,
+      cliSessionId: live.cliSessionId,
+      handedId: live.handed,
+      schedulerAudience: live.schedulerAudience,
+      schedulerLane: live.schedulerLane,
+      ...(keepExistingCp ? {} : { nativeCheckpoint: checkpoint }),
+      preemptedContinuations: mergedPreempt,
+    })
+    return true
+  }
+
   persistNativeCheckpoint(live) {
     const events = compactDeliveryFragments(live.events ?? [])
     const safe = events.every(event => ['text', 'thought', 'activity', 'usage', 'done'].includes(event.type))
@@ -4420,6 +4484,29 @@ export class LocalAgentAdapter extends LlmAdapter {
             if (nativePermissionUnresolved(live)) throw new LlmError(nativePermissionFailureText(live), 'LOCAL_AGENT_PERMISSION_DENIED')
             live.state = codex && (live.engineSession?.starting || live.engineSession?.turnStatus === 'inProgress') ? 'running' : 'idle'
             const failure = toLlmError(event.error, live)
+            // Native engines cancelled by a steer preemption may emit TURN_ABORTED_BY_USER / ABORTED error instead of done(cancelled);
+            // dispatch the waiting queued steer input instead of surfacing the preempted turn's cancellation error.
+            if ((cancellable || live.spec.nativeMiniMax === true)
+                && live.steeredPreempt === true
+                && live.queue.length > 0
+                && !options.signal?.aborted
+                && (failure.code === 'TURN_ABORTED_BY_USER' || failure.code === 'ABORTED')) {
+              live.steeredPreempt = false
+              const next = live.queue.shift()
+              await this.sendInput(
+                live,
+                next?.nativeQueuedInput === true ? next.text : next,
+                options.signal,
+                options.reasoningEffort,
+                next?.nativeQueuedInput === true ? next.originalInputId : undefined,
+                undefined,
+                undefined,
+                next?.miniMaxHumanInputId,
+              )
+              inputTurnId = live.inputTurnId
+              visibleText = false
+              break
+            }
             if (live.spec.nativeMiniMax === true && failure.code === 'MINIMAX_QUESTION_CONTINUATION_UNCONFIRMED') {
               yield* closeBlocks()
               const retain = Symbol.for('dsbot.retain-minimax-question-output')
@@ -4483,10 +4570,13 @@ export class LocalAgentAdapter extends LlmAdapter {
               live.pending.clear()
               if (!live.dead) await this.closeLive(live, { idle: true }).catch(() => {})
             }
-            // 无进展超时或探针确认卡死后清理悬挂调用并回收已僵死的原生子进程连接（保留磁盘 cliSessionId 供下一轮重建干净连接接续，防止底层会话锁死污染后续回合）
-            if ((failure.code === 'ACP_PROGRESS_TIMEOUT' || failure.code === 'EXECUTION_STALLED_TIMEOUT') && !live.dead) {
+            // Recycle deadlocked native processes on stall timeout or exhausted terminal ACP_SESSION_BUSY
+            // (preserving persisted cliSessionId for a clean session/load on the next turn).
+            if ((failure.code === 'ACP_PROGRESS_TIMEOUT'
+                || failure.code === 'EXECUTION_STALLED_TIMEOUT'
+                || (failure.code === 'ACP_SESSION_BUSY' && live.spec?.kind === 'acp')) && !live.dead) {
               for (const pending of live.pending.values()) {
-                pending.resolve?.({ text: 'The native session timed out with no progress.', isError: true })
+                pending.resolve?.({ text: 'The native session timed out or stayed locked in busy state.', isError: true })
               }
               live.pending.clear()
               await this.closeLive(live, { idle: true }).catch(() => {})
@@ -4497,6 +4587,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
       }
     } finally {
+      // Fallback stopTurn when the consumer exits via generator.return() upon signal abort before event.type === 'abort' runs.
+      if (options.signal?.aborted && live.state === 'running' && !live.dead) {
+        this.stopTurn(live, 'the turn was stopped')
+      }
       report({ type: 'idle' })
       this.onLiveTurnSettled(live)
     }
@@ -4857,8 +4951,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.cancelExactZcodeProbes(undefined, new LlmError('the local agents adapter is disposed', 'NO_ADAPTER'))
     this.zcodeExactModels.clear()
     try {
-      for (const live of Array.from(this.live.values())) await this.closeLive(live)
-      for (const engine of Array.from(this.engines.values())) await engine.close?.().catch(() => {})
+      // Close all active lives and engines in parallel so graceful shutdown does not exceed disposeMs.
+      await Promise.allSettled(Array.from(this.live.values()).map(live => this.closeLive(live)))
+      await Promise.allSettled(Array.from(this.engines.values()).map(engine => Promise.resolve(engine.close?.()).catch(() => {})))
       this.engines.clear()
     } finally {
       await Promise.all(this.zcodeExactClosures)

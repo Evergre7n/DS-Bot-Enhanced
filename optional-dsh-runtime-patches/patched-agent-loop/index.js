@@ -2457,7 +2457,9 @@ var ReactLoopAgent = class {
 
 			begin: state => this.beginShutdownDrain(state), drain: state => this.waitShutdownDrain(state),
 
-			cancel: () => this.cancel({ kind: "disposed" }, { keepInbox: true })
+			cancel: () => this.cancel({ kind: "disposed" }, { keepInbox: true }),
+
+			settle: () => this.settleShutdownCancel()
 
 		}), "agent.shutdownDrain");
 
@@ -2580,6 +2582,14 @@ var ReactLoopAgent = class {
 		appendPluginRecord(this.session, "plugin:ds-bot/shutdown-drain", { phase: "boundary", mode: state.mode, reason: state.reason, direct: this.directRequests.size });
 
 		if (await this.ctx.sessions.flush(this.session) !== true) throw new LlmError("Shutdown journal persistence was not acknowledged.", "SHUTDOWN_NOT_DURABLE");
+
+	}
+
+	async settleShutdownCancel() {
+
+		try { await this.whenIdle(); } catch {}
+
+		try { await this.ctx.sessions.flush(this.session); } catch {}
 
 	}
 

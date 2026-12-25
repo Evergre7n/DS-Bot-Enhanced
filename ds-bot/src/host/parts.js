@@ -945,7 +945,9 @@ export function install(rt) {
         if (!Number.isInteger(window) || !Number.isInteger(reserve) || reserve < 0 || window <= reserve || !Number.isFinite(ratio)) {
           return original.compactPressure.call(this, target, header, signal, requireBelowThreshold)
         }
-        const headroomCap = Math.floor((window - reserve) * (1 - ratio))
+        // Keep summary headroom intact even when the trigger ratio reaches 1.0.
+        const headroomCap = ratio === 1 ? (window - reserve > headroom ? headroom : Math.floor((window - reserve) * 0.2))
+          : Math.floor((window - reserve) * (1 - ratio))
         const scopedHeadroom = Math.min(headroom, headroomCap)
         const threshold = Math.floor(Math.min(window * ratio, window - reserve - scopedHeadroom))
         const measurement = ctx.get('tokenMeter').measure(target.session, header)

@@ -2,6 +2,14 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.35] - 2026-12-25
+
+### Fixed (DS Bot Enhanced `v18.45.32–v18.45.35`)
+
+- **Graceful-shutdown mid-step durability & parallel adapter teardown (`v18.45.35`)**: add a bounded post-`cancel` `settle` phase (`3.5s` normal / `1.2s` freeze, `disposeMs` raised `5s -> 9s`) in `optional-dsh-runtime-patches/patched-dsh-shutdown-drain/shutdown-drain.js` paired with `Agent.settleShutdownCancel()` in `patched-agent-loop/index.js` so interrupted steps always persist streamed `interruptedBlocks()` (`assistant/message`, `interrupted: true`) and flush session journals before disposal; parallelize `LocalAgentAdapter.dispose()` with `Promise.allSettled` so closing many local engines never starves shutdown flush; and align `resume.js` `peerRequest` and `work` recovery branches to resume cleanly flushed `aborted(disposed)` turns identically to `interrupted`.
+- **Steer preemption race, Antigravity 5h quota banner, terminal `ACP_SESSION_BUSY` recycle & host recovery fixes (`v18.45.34`)**: add a `drain()` `finally` fallback `stopTurn`, `case 'error'` `steeredPreempt` queue dispatch on `TURN_ABORTED_BY_USER`/`ABORTED`, `liveFor()` `stopping` anti-hang & stale-turnId cleanup, `ACP_SESSION_BUSY` terminal live recycling (preserving persisted `cliSessionId` for clean `session/load`), and `markShutdownYieldCheckpoint()` (`turns.js` + `adapter.js` + `local-agents/index.js`) so shutdown-yielded native turns resume without `NATIVE_CONTINUATION_UNVERIFIED`; detect Antigravity `Individual quota reached` 5h banners on both clean turns and post-tool turns in `antigravity-status.js` (with strict transcript witness anti-false-positive checks); remap room-scoped `botShot()` calls in `memory.js` to the keeper Bot's chat session ID; deduplicate per-boot `SCHEDULE_RECOVERY_UNKNOWN` warnings and retry `logOf()` once on concurrent history cut changes in `resume.js`; and classify `500/502/503/504` / `no healthy upstream` as retriable `ACP_UPSTREAM_TRANSPORT` in `optional-bridges/zcode-native-bridge/acp-effort.mjs`.
+- **Native ACP maximum context-window negotiation & per-worker ZCode model isolation (`v18.45.32–v18.45.33`)**: add `maximumAcpContext()` / `selectMaximumAcpContext()` and isolated per-worker `DSBOT_ZCODE_SESSION_MODEL` env scoping in `ds-bot/src/host/local-agents/acp.js`, and preserve compaction summary headroom when trigger ratio reaches `1.0` in `ds-bot/src/host/parts.js`.
+
 ## [18.45.31] - 2026-12-25
 
 ### Fixed (DS Bot Enhanced `v18.45.1–v18.45.31`)

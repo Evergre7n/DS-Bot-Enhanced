@@ -57,7 +57,7 @@ const ERROR_CODES = [
   [/content review blocked/i, 'ACP_CONTENT_REVIEW_BLOCKED'],
   [/(?:already has an active turn|A prompt is already (?:running|active) for this session|zcode send failed:\s*backend (?:still busy|auto-compaction in progress|swallowed send)|backend (?:still busy|auto-compaction in progress|swallowed send))/i, 'ACP_SESSION_BUSY'],
   [/timed? ?out|timeout/i, 'ACP_UPSTREAM_TIMEOUT'],
-  [/UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|body_read_timeout|headers_timeout|model_request_failed|ECONNRESET|socket hang up|\[code=upstream_error\]|"type"\s*:\s*"upstream_error"|请求参数未通过上游校验，请检查参数格式与取值：\s*(?:degraded|timeout[_\s-]*isolated|timeoutcool)/i, 'ACP_UPSTREAM_TRANSPORT'],
+  [/(?:UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|body_read_timeout|headers_timeout|model_request_failed|ECONNRESET|socket hang up|no healthy upstream|\b50[0234]\b|Service Unavailable|Bad Gateway|Gateway Timeout|\[code=upstream_error\]|"type"\s*:\s*"upstream_error"|请求参数未通过上游校验，请检查参数格式与取值：\s*(?:degraded|timeout[_\s-]*isolated|timeoutcool))/i, 'ACP_UPSTREAM_TRANSPORT'],
   [/failed to start|spawn|ENOENT/i, 'ACP_LAUNCH_FAILED'],
 ];
 const normalizeError = (message) => {

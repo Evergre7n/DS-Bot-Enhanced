@@ -1409,7 +1409,10 @@ export function install(rt) {
     if (rt.isLocalAgentRoute?.(own.provider) === true) {
       const askKind = tag?.kind ?? 'memory'
       const timeoutMs = askKind === 'memory' ? LOCAL_MEMORY_TIDY_TIMEOUT_MS : MODEL_TIMEOUT_MS
-      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: own.provider, model: own.model, system, prompt: text, kind: askKind, signal: AbortSignal.timeout(timeoutMs) }) ?? '').trim()
+      // Remap room-scoped tidy jobs to the keeper Bot's own chat session ID so localAgentAsk owner resolution succeeds.
+      const rawSid = tag?.sessionId
+      const askSessionId = rawSid !== undefined && rt.roomOf?.(rawSid) === undefined ? rawSid : (rt.chatOf?.(bot.id) ?? bot.id)
+      const reply = String(await rt.localAgentAsk(askSessionId, { route: own.provider, model: own.model, system, prompt: text, kind: askKind, signal: AbortSignal.timeout(timeoutMs) }) ?? '').trim()
       // As on a model: an empty answer is no answer, so nothing saved is replaced by it.
       if (reply === '') throw new Error(`${own.provider}/${own.model} wrote nothing; no answer was written`)
       return reply

@@ -7,7 +7,7 @@ const environmentValue = (environment, name) => typeof environment?.get === 'fun
 export function shutdownBudgets(environment = process.env) {
   const supplied = Number(environmentValue(environment, 'DSH_NORMAL_DRAIN_MS'));
   const drainMs = Number.isFinite(supplied) && supplied >= 0 && supplied <= 20000 ? supplied : 8000;
-  return { drainMs, disposeMs: 5000, totalMs: drainMs + 5000 };
+  return { drainMs, disposeMs: 9000, totalMs: drainMs + 9000 };
 }
 function freezePaths(environment) {
   if (environmentValue(environment, 'DSH_EMERGENCY_FREEZE_FILE')) return [environmentValue(environment, 'DSH_EMERGENCY_FREEZE_FILE')];
@@ -72,6 +72,18 @@ export function createShutdownDrain({ environment = process.env, now = Date.now,
           // Close the budget before factory disposal; no new model/tool can start afterwards.
           state.deadline = Math.min(state.deadline, now());
           for (const hook of hooks) invoke(hook, 'cancel');
+          // Wait up to a bounded grace for cancelled turns to persist interruptedBlocks() and flush journals before dispose().
+          const settleMs = state.mode === 'freeze' ? 1200 : Math.min(3500, Math.max(1500, Math.floor(budget.disposeMs * 0.4)));
+          let settleTimer;
+          const settleDeadline = new Promise(resolve => { settleTimer = setTimeout(resolve, settleMs); });
+          try {
+            await Promise.race([
+              Promise.allSettled([...hooks].map(hook => invoke(hook, 'settle'))).then(results => {
+                for (const result of results) if (result.status === 'rejected') state.errors.push(String(result.reason?.code ?? result.reason?.name ?? 'settle-failed'));
+              }),
+              settleDeadline,
+            ]);
+          } finally { clearTimeout(settleTimer); }
         } finally { clearInterval(timer); for (const monitor of monitors) monitor.close(); report({ mode: state.mode, reason: state.reason, elapsedMs: now() - state.startedAt, errors: state.errors }); }
       })();
       return pending;

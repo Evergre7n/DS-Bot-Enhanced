@@ -8,6 +8,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { JsonRpcPeer, wireProcess, EventQueue, writeJsonRpcMessage } from './jsonrpc.js'
+import { parseContextWindow } from '../../shared/context-window.js'
 import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
 import { acpMode } from './engines.js'
 import { ensureCursorOpening } from './cursor-opening.js'
@@ -321,6 +322,38 @@ export async function cursorPreferenceDirectory(env = process.env) {
   }
 }
 
+// Select only numeric context-window tiers advertised by the native ACP catalog.
+const contextOptionIds = new Set(['context', 'contextWindow', 'context_window', 'context-window'])
+export function maximumAcpContext(options) {
+  for (const option of Array.isArray(options) ? options : []) {
+    if (!contextOptionIds.has(option?.id) || !Array.isArray(option.options)) continue
+    let best
+    const candidates = option.options.flatMap(item => Array.isArray(item?.options) ? item.options : [item])
+    for (const item of candidates) {
+      if (typeof item?.value !== 'string' && typeof item?.value !== 'number') continue
+      const value = String(item.value)
+      let tokens
+      try { tokens = parseContextWindow(value) } catch { continue }
+      if (tokens !== undefined && (!best || tokens > best.tokens)) best = { id: option.id, tokens, value }
+    }
+    if (best) return best
+  }
+  return undefined
+}
+
+export async function selectMaximumAcpContext(engine, session) {
+  const best = maximumAcpContext(session.configOptions)
+  if (!best) return
+  const current = () => session.configOptions?.find(opt => opt.id === best.id)?.currentValue
+  if (String(current()) !== best.value) {
+    await engine.setOption(session, best.id, best.value)
+    if (String(current()) !== best.value) {
+      throw Object.assign(new Error('The native ACP session did not confirm its maximum context window. No model prompt was sent.'), { code: 'LOCAL_AGENT_MODEL' })
+    }
+  }
+  return best.tokens
+}
+
 export async function applyCursorSelection(engine, session, effort) {
   const selected = session.cursorSelection
   if (session.cursorDefault && selected === undefined) return
@@ -331,6 +364,7 @@ export async function applyCursorSelection(engine, session, effort) {
   const availableEffort = cursorEffortOption(session.configOptions)
   const explicitEffort = !session.cursorDefault && availableEffort?.options?.some(entry => String(entry.value) === effort)
   for (const parameter of selected.parameters) {
+    if (parameter.id === maximumAcpContext(session.configOptions)?.id) continue
     if (explicitEffort && parameter.id === availableEffort.id) continue
     const option = session.configOptions.find(entry => entry.id === parameter.id)
     if (!option) {
@@ -351,6 +385,7 @@ export async function applyCursorSelection(engine, session, effort) {
     const fallback = saved ?? baseline
     if (fallback !== undefined) await engine.setOption(session, option.id, String(fallback))
   }
+  await selectMaximumAcpContext(engine, session)
   session.appliedModel = session.configOptions.find(entry => entry.category === 'model')?.currentValue
   session.appliedEffort = cursorEffortOption(session.configOptions)?.currentValue
 }
@@ -1208,7 +1243,11 @@ export class AcpEngine {
       const code = same && existing.openCodeMcp === openArgs.mcp ? 'LOCAL_AGENT_BUSY' : 'LOCAL_AGENT_CONTEXT_MISMATCH'
       throw Object.assign(new Error('This OpenCode context already owns a native process. Release it normally before opening another binding; no input was replayed.'), { code })
     }
-    const owner = new AcpEngine(this.route, this.engine, {
+    // Resolve each isolated ZCode worker's session model independently without mutating shared parent engine env.
+    const spec = this.engine.nativeZcode && typeof openArgs.model === 'string'
+      ? { ...this.engine, env: { ...this.engine.env, DSBOT_ZCODE_SESSION_MODEL: openArgs.model } }
+      : this.engine
+    const owner = new AcpEngine(this.route, spec, {
       findExecutable: this.findExecutable,
       harnessRoot: this.harnessRoot,
       miniMaxReadback: this.miniMaxReadback,
@@ -1572,6 +1611,7 @@ export class AcpEngine {
           session.cursorSelection = undefined
           session.cursorDefault = true
           session.cursorDefaults = []
+          await selectMaximumAcpContext(this, session)
           return session
         }
         const selection = useDefault && configured ? structuredClone(configured) : cursorSelection(useDefault ? current : model)
@@ -1615,6 +1655,7 @@ export class AcpEngine {
         }
       }
 
+      if (this.route !== 'local-cursor-cli') await selectMaximumAcpContext(this, session)
       if (needsZcodeCatalogue) session.zcodeCatalogueVerified = catalogue ? await catalogue() : false
       return session
     } catch (error) {

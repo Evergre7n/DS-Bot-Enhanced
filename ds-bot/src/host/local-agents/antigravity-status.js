@@ -261,18 +261,29 @@ export function beginNativeStatusWitness({ nativeSessionId, turnId, blocks, fres
         return code === warning.code || afterPublicationWindow ? code : undefined
       } catch { return undefined }
     },
-    terminalAfterSteps(warning) {
+    terminalAfterSteps(warning, { afterPublicationWindow = false } = {}) {
       try {
-        if (warning?.executorError !== true) return false
+        const isQuotaOrAuth = warning?.providerError === true && (warning?.code === 'LOCAL_AGENT_QUOTA' || warning?.code === 'LOCAL_AGENT_SIGNIN')
+        if (warning?.executorError !== true && !isQuotaOrAuth) return false
         const turn = turnRows()
         if (!turn || turn.input.content.includes(warning.message)) return false
+        if (turn.active.some(row => [row.content, row.thinking].some(v => typeof v === 'string' && v.includes(warning.message)))) return false
         const meaningful = turn.active.filter(row => !nativeMetadata(row))
-        if (meaningful.length === 0) return false
+        if (meaningful.length === 0) {
+          if (!isQuotaOrAuth || !warning?.allowEmptyNativeTurn || !afterPublicationWindow) return false
+          const inputAt = Date.parse(turn.input.created_at)
+          return Number.isFinite(inputAt) && inputAt >= startedAt && inputAt <= Date.now() + 1000
+        }
         const tailRow = meaningful.at(-1)
         if (tailRow.source === 'MODEL' && tailRow.type === 'PLANNER_RESPONSE' && tailRow.status === 'ERROR') return true
         if ((tailRow.source === 'SYSTEM' || tailRow.source === 'SYSTEM_SDK')
             && tailRow.type === 'ERROR_MESSAGE' && tailRow.status === 'DONE'
             && typeof tailRow.error === 'string' && tailRow.error.length > 0) return true
+        if (isQuotaOrAuth && warning?.allowEmptyNativeTurn && afterPublicationWindow) {
+          const tailIsToolOrNoReply = tailRow.type === 'GENERIC'
+            || (tailRow.source === 'MODEL' && tailRow.type === 'PLANNER_RESPONSE' && !String(tailRow.content ?? '').trim())
+          if (tailIsToolOrNoReply) return true
+        }
         return false
       } catch { return false }
     },
@@ -528,7 +539,7 @@ const SESSION_EFFORT_WARNINGS = Object.freeze({
 })
 const PROVIDER_WARNING = /^INVALID_ARGUMENT \(code 400\): Thinking level is unsupported: THINKING_LEVEL_(MINIMAL|LOW|MEDIUM|HIGH|XHIGH|MAX)$/u
 const AUTH_WARNING = /^UNAUTHENTICATED \(code 401\): .+$/su
-const QUOTA_WARNING = /^RESOURCE_EXHAUSTED \(code 429\): .+$/su
+const QUOTA_WARNING = /^(?:RESOURCE_EXHAUSTED \(code 429\): .+|Individual quota reached\b.+)$/su
 const STATUS_WARNING = /^(?:DEADLINE_EXCEEDED|UNAVAILABLE|INTERNAL|PERMISSION_DENIED|NOT_FOUND|FAILED_PRECONDITION|ABORTED|CANCELLED|UNKNOWN|INVALID_ARGUMENT) \(code \d{3}\): .+$/su
 const NETWORK_WARNING = 'There was a network issue connecting to the server, please try again.'
 const EXECUTOR_WARNING = /^agent executor error:\s+[\s\S]+$/iu
@@ -563,7 +574,8 @@ export function createAntigravityPromptOutput({ witness, push, turnId, effort })
     write(frame) {
       if (typeof frame !== 'string' || !frame) return
       const warning = terminalWarning(frame, effort)
-      if (warning?.executorError === true) {
+      const isQuotaOrAuth = warning?.providerError === true && (warning.code === 'LOCAL_AGENT_QUOTA' || warning.code === 'LOCAL_AGENT_SIGNIN')
+      if (warning?.executorError === true || (isQuotaOrAuth && witness)) {
         ordinary()
         held = { frame, warning, hadActivity: !first || sawAnswer }
         sawAnswer = true
@@ -589,10 +601,11 @@ export function createAntigravityPromptOutput({ witness, push, turnId, effort })
     },
     async finish({ stopReason, signal, noTools, completedReads = [] } = {}) {
       const isExec = held?.warning.executorError === true
+      const isQuotaOrAuth = held?.warning.providerError === true && (held?.warning.code === 'LOCAL_AGENT_QUOTA' || held?.warning.code === 'LOCAL_AGENT_SIGNIN')
       const cleanTurn = held && (!held.hadActivity || held.warning.providerError === true) && noTools === true
       const afterReads = !isExec && (held?.warning.code === 'AGY_PROVIDER_THINKING_UNSUPPORTED' || held?.warning.providerError === true) && completedReads.length > 0
-      const afterExecSteps = isExec && noTools !== true
-      if (held && stopReason === 'end_turn' && !signal?.aborted && (cleanTurn || afterReads || afterExecSteps)) {
+      const afterSteps = (isExec || isQuotaOrAuth) && noTools !== true && !afterReads
+      if (held && stopReason === 'end_turn' && !signal?.aborted && (cleanTurn || afterReads || afterSteps)) {
         if (!witness && isExec && HARD_EXHAUSTED_EXECUTOR_RE.test(held.warning.message)) {
           const errMsg = held.warning.message
           const errCode = held.warning.code
@@ -604,8 +617,8 @@ export function createAntigravityPromptOutput({ witness, push, turnId, effort })
           for (let attempt = 0; attempt < 6; attempt++) {
             if (!held || signal?.aborted) break
             const afterPublicationWindow = attempt === 5
-            const code = afterExecSteps
-              ? (witness.terminalAfterSteps?.(held.warning) === true ? held.warning.code : undefined)
+            const code = afterSteps
+              ? (witness.terminalAfterSteps?.(held.warning, { afterPublicationWindow }) === true ? held.warning.code : undefined)
               : afterReads
                 ? witness.terminalAfterReads?.(held.warning, completedReads, afterPublicationWindow)
                 : witness.terminalFailure?.(held.warning, { afterPublicationWindow }) === true ? held.warning.code : undefined

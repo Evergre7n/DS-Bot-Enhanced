@@ -887,6 +887,7 @@ export function install(rt) {
     zcodeModelReasoning: (route, model) => adapter.probeZcodeReasoning(route, model),
     engineNameOf: ref => (isLocalAgentRef(ref) ? adapter.providerInfo(splitRef(ref).provider).name : `the model ${ref}`),
     closeLocalAgentSession: (sessionId, reason) => adapter.closeSession(sessionId, reason),
+    markShutdownYieldCheckpoint: (sessionId, contextKey, originTurn, lane) => adapter.markShutdownYieldCheckpoint(sessionId, contextKey, originTurn, lane),
     hasUnparkableNativeTurn: (sessionId, provider, lane) => adapter.hasUnparkableNativeTurn(sessionId, provider, lane),
     localAgentContext: sessionId => adapter.contextOf(String(sessionId)),
     localAgentCompact: (sessionId, signal) => adapter.compact(String(sessionId), signal),
