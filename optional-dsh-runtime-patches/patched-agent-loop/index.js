@@ -6236,7 +6236,13 @@ var ReactLoopAgent = class {
 
 			let compacted = false;
 
+			const seenWalk = new Set([event.seq]);
+
 			for (let next; (next = replacements.get(event.seq));) {
+
+				if (seenWalk.has(next.seq)) { if (compacted) break; return; }
+
+				seenWalk.add(next.seq);
 
 				if (isCompact(next)) { compacted = true; event = next; continue; }
 
@@ -6297,7 +6303,11 @@ var ReactLoopAgent = class {
 		}
 
 		const reportRows = new Map();
-		const overlapsRecovery = event => (event.sourceEventSeqs ?? []).some(seq => recoveredSeqs.has(seq) || bySeq.get(seq) && isCompact(bySeq.get(seq)) && overlapsRecovery(bySeq.get(seq)));
+		const overlapsRecovery = (event, seen = new Set()) => {
+			if (!event || seen.has(event.seq)) return false;
+			seen.add(event.seq);
+			return (event.sourceEventSeqs ?? []).some(seq => recoveredSeqs.has(seq) || bySeq.get(seq) && isCompact(bySeq.get(seq)) && overlapsRecovery(bySeq.get(seq), seen));
+		};
 
 		for (const event of events) {
 

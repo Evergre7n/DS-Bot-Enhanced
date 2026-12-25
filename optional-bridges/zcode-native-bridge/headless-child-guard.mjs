@@ -3,6 +3,7 @@ import api from 'node:child_process'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
+import { fileURLToPath } from 'node:url'
 
 function isZcodeCliConfigPath(p) {
   if (typeof p !== 'string') return false
@@ -47,10 +48,18 @@ if (process.platform === 'win32') {
 }
 
 if (process.env.DSBOT_ZCODE_HEADLESS_NO_DESKTOP_PLUGINS === '1') {
+  const resolveGuardPath = (file) => {
+    if (typeof file === 'string') return file
+    if (Buffer.isBuffer(file)) return file.toString('utf8')
+    if (file instanceof URL || (file && typeof file === 'object' && file.protocol === 'file:')) {
+      try { return fileURLToPath(file) } catch { return file?.pathname }
+    }
+    return typeof file?.pathname === 'string' ? file.pathname : undefined
+  }
   const origSync = fs.readFileSync
   fs.readFileSync = function (file, options) {
     const res = Reflect.apply(origSync, this, [file, options])
-    const fp = typeof file === 'string' ? file : file?.pathname
+    const fp = resolveGuardPath(file)
     const enc = typeof options === 'string' ? options : options?.encoding
     if (isZcodeInstalledPluginsPath(fp)) return emptyInstalledPluginsPayload(Buffer.isBuffer(res), enc)
     if (isZcodeCliConfigPath(fp)) return maskDesktopPluginsJson(res, enc)
@@ -59,7 +68,7 @@ if (process.env.DSBOT_ZCODE_HEADLESS_NO_DESKTOP_PLUGINS === '1') {
   const origAsync = fsp.readFile
   fsp.readFile = async function (file, options) {
     const res = await Reflect.apply(origAsync, this, [file, options])
-    const fp = typeof file === 'string' ? file : file?.pathname
+    const fp = resolveGuardPath(file)
     const enc = typeof options === 'string' ? options : options?.encoding
     if (isZcodeInstalledPluginsPath(fp)) return emptyInstalledPluginsPayload(Buffer.isBuffer(res), enc)
     if (isZcodeCliConfigPath(fp)) return maskDesktopPluginsJson(res, enc)

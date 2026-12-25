@@ -47,7 +47,6 @@ function installEventLoopWatchdog() {
           }
         }
       }, 5_000);
-      timer.unref?.();
     `
     const worker = new Worker(workerCode, { eval: true, workerData: { sab, diagPath, pid: process.pid } })
     worker.unref?.()

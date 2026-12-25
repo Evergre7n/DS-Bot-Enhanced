@@ -6,7 +6,8 @@
 // credential-like strings and the home folder before it is kept and again before it is
 // shown, because the report is meant for a public issue.
 import { readFileSync } from 'node:fs'
-import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { replaceFile } from './files.js'
 import { arch, homedir, platform, release } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,21 +34,23 @@ const CREDENTIALS = [
   // JSON web tokens: three base64url parts, the first always starting eyJ.
   [/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, '[hidden]'],
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=*-]{8,}/gi, '$1 [hidden]'],
-  [/([?&#](?:token|access_token|api_key|apikey|key|secret|password)=)[^&\s"']+/gi, '$1[hidden]'],
-  [/(["']?(?:api[_-]?key|authorization|x-api-key|password|secret)["']?\s*[:=]\s*["']?)[^\s"',}]{6,}/gi, '$1[hidden]'],
+  [/([?&#](?:token|access_token|refresh_token|id_token|api_key|apikey|key|secret|password)=)[^&\s"']+/gi, '$1[hidden]'],
+  [/(["']?(?:api[_-]?key|authorization|x-api-key|access[_-]?token|refresh[_-]?token|id[_-]?token|cookie|set-cookie|password|passwd|secret)["']?\s*[:=]\s*["']?)[^\s"',}]{6,}/gi, '$1[hidden]'],
+  [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[email-hidden]'],
 ]
 
 export function cleanText(text, { redact = value => value, home = homedir(), max = TEXT_MAX } = {}) {
   let out = redact(String(text ?? ''))
-  for (const [pattern, replacement] of CREDENTIALS) out = out.replace(pattern, replacement)
   if (home && home.length > 1) {
-    out = out.replace(new RegExp(quote(home), 'g'), '~')
+    const flags = home.length > 3 ? 'gi' : 'g'
+    out = out.replace(new RegExp(quote(home), flags), '~')
     // JSON and Windows paths spell the same folder with doubled or forward slashes.
     const slashes = home.replace(/\\/g, '/')
-    if (slashes !== home) out = out.replace(new RegExp(quote(slashes), 'g'), '~')
+    if (slashes !== home) out = out.replace(new RegExp(quote(slashes), flags), '~')
     const doubled = home.replace(/\\/g, '\\\\')
-    if (doubled !== home) out = out.replace(new RegExp(quote(doubled), 'g'), '~')
+    if (doubled !== home) out = out.replace(new RegExp(quote(doubled), flags), '~')
   }
+  for (const [pattern, replacement] of CREDENTIALS) out = out.replace(pattern, replacement)
   return out.length > max ? `${out.slice(0, max)}…` : out
 }
 
@@ -148,11 +151,13 @@ export function install(rt) {
     writing = writing.then(async () => {
       await mkdir(dirname(logPath), { recursive: true })
       const size = await stat(logPath).then(info => info.size, () => 0)
-      if (size > LOG_MAX_BYTES) await rename(logPath, `${logPath}.1`)
+      if (size > LOG_MAX_BYTES) await replaceFile(logPath, `${logPath}.1`).catch(() => {})
       await appendFile(logPath, `${JSON.stringify(entry)}\n`, 'utf8')
+      fileFailed = false
     }).catch((error) => {
+      const transient = error?.code === 'EPERM' || error?.code === 'EBUSY' || error?.code === 'EACCES'
       if (fileFailed) return
-      fileFailed = true
+      if (!transient) fileFailed = true
       console.error('[ds-bot] diagnostics log not written:', error?.code ?? clean(error?.message ?? String(error)))
     })
   }

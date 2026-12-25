@@ -292,7 +292,7 @@ test('quietNativeBusy ignores read-only probes, parked seats, and persisted hist
 
 test('isLocalAccountSettings accepts loopback desktop requests without requiring sec-fetch-site', () => {
   const code = readFileSync(new URL('../src/host/channel.js', import.meta.url), 'utf8')
-  const start = code.indexOf('function isLocalAccountSettings(request)')
+  const start = code.indexOf('const isLoopbackHost')
   const end = code.indexOf('\n  // An exact Fetch route', start)
   assert.ok(start > 0 && end > start)
   const check = new Function(code.slice(start, end) + '\nreturn isLocalAccountSettings')()

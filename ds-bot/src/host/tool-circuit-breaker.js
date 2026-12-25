@@ -1,7 +1,8 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): host-level session tool circuit breaker,
 // retry token-waste fuse, and minimal fail-closed OpenTelemetry GenAI semantic telemetry.
 import { createHash, randomBytes } from 'node:crypto'
-import { appendFile, mkdir, rename, stat } from 'node:fs/promises'
+import { appendFile, mkdir, stat } from 'node:fs/promises'
+import { replaceFile } from './files.js'
 import { dirname, join } from 'node:path'
 
 export const DEFAULT_FAILURE_THRESHOLD = 3
@@ -91,7 +92,7 @@ const ALLOWED_TELEMETRY_KEYS = new Set([
 
 const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9_.:/-]{1,96}$/
 const SAFE_HEX_SPAN_RE = /^[0-9a-f]{16,32}$/
-const SECRET_LIKE_RE = /(?:sk-[A-Za-z0-9_*.-]{6,}|Bearer\s+\S+|gh[pousr]_[A-Za-z0-9]{12,}|eyJ[A-Za-z0-9_-]{4,}\.|AIza[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{12,}|SYNTHETIC_CANARY)/i
+const SECRET_LIKE_RE = /(?:sk-[A-Za-z0-9_*.-]{6,}|Bearer\s+\S+|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|1\/\/[0-9A-Za-z_-]{12,}|eyJ[A-Za-z0-9_-]{4,}\.|AIza[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{12,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|SYNTHETIC_CANARY)/i
 
 export function classifyToolFailure(error) {
   if (!error) return 'CLIENT_OR_TOOL_ERROR'
@@ -436,7 +437,7 @@ export function install(rt) {
     writing = writing.then(async () => {
       await mkdir(dirname(logPath), { recursive: true })
       const size = await stat(logPath).then(info => info.size, () => 0)
-      if (size > TELEMETRY_LOG_MAX_BYTES) await rename(logPath, `${logPath}.1`)
+      if (size > TELEMETRY_LOG_MAX_BYTES) await replaceFile(logPath, `${logPath}.1`).catch(() => {})
       await appendFile(logPath, `${JSON.stringify(cleanRow)}\n`, 'utf8')
     }).catch(() => {})
   }

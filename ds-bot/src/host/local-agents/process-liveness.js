@@ -47,7 +47,7 @@ const parsePosixCpuSeconds = (raw) => {
  * @param {number} rootPid
  * @param {{ ignoreNames?: Set<string>, excludePids?: Set<number> }} [options]
  */
-export function classifyChildTree(processes, rootPid, { ignoreNames = NOISE_CHILD_NAMES, excludePids } = {}) {
+export function classifyChildTree(processes, rootPid, { ignoreNames = NOISE_CHILD_NAMES, excludePids, expectedParentPid, rootSpawnedAtMs } = {}) {
   const numericRoot = Number(rootPid)
   if (!Number.isSafeInteger(numericRoot) || numericRoot <= 0 || !Array.isArray(processes)) {
     return { rootAlive: false, descendantCount: 0, childCount: 0, children: [], activeChildNames: [], totalCpuSec: 0 }
@@ -59,12 +59,14 @@ export function classifyChildTree(processes, rootPid, { ignoreNames = NOISE_CHIL
     const ppid = Number(proc?.ppid)
     if (!Number.isSafeInteger(pid) || pid <= 0) continue
     if (excludePids?.has(pid)) continue
+    const rawCreated = Number(proc?.createdAtMs)
     const entry = {
       pid,
       ppid: Number.isSafeInteger(ppid) ? ppid : 0,
       name: String(proc?.name ?? '').trim(),
       cmd: String(proc?.cmd ?? proc?.commandLine ?? '').trim(),
       cpuSec: Number.isFinite(Number(proc?.cpuSec)) ? Math.max(0, Number(proc.cpuSec)) : 0,
+      ...(Number.isFinite(rawCreated) && rawCreated > 0 ? { createdAtMs: rawCreated } : {}),
     }
     byPid.set(pid, entry)
     let kids = byParent.get(entry.ppid)
@@ -75,8 +77,31 @@ export function classifyChildTree(processes, rootPid, { ignoreNames = NOISE_CHIL
     kids.push(entry)
   }
 
-  const root = byPid.get(numericRoot)
-  let totalCpuSec = root ? root.cpuSec : 0
+  const candidateRoot = byPid.get(numericRoot)
+  const parentMismatch = candidateRoot !== undefined
+    && Number.isSafeInteger(expectedParentPid)
+    && expectedParentPid > 0
+    && candidateRoot.ppid > 0
+    && candidateRoot.ppid !== expectedParentPid
+  const spawnTimeMismatch = candidateRoot !== undefined
+    && Number.isFinite(rootSpawnedAtMs)
+    && rootSpawnedAtMs > 0
+    && Number.isFinite(candidateRoot.createdAtMs)
+    && candidateRoot.createdAtMs > rootSpawnedAtMs + 10_000
+  const pidReused = parentMismatch || spawnTimeMismatch
+  if (pidReused || candidateRoot === undefined) {
+    return {
+      rootAlive: false,
+      ...(pidReused ? { pidReused: true } : {}),
+      descendantCount: 0,
+      childCount: 0,
+      children: [],
+      activeChildNames: [],
+      totalCpuSec: 0,
+    }
+  }
+  const root = candidateRoot
+  let totalCpuSec = root.cpuSec
   const visited = new Set([numericRoot])
   const queue = [...(byParent.get(numericRoot) ?? [])]
   const descendants = []
@@ -100,7 +125,10 @@ export function classifyChildTree(processes, rootPid, { ignoreNames = NOISE_CHIL
   // 优先展示叶子或靠后的业务执行命令名（例如 python.exe、ssh.exe）
   const activeChildNames = [...new Set(meaningful.map(p => p.name))].slice(0, 6)
   return {
-    rootAlive: root !== undefined,
+    rootAlive: true,
+    rootPpid: root.ppid,
+    rootName: root.name,
+    ...(Number.isFinite(root.createdAtMs) ? { rootCreatedAtMs: root.createdAtMs } : {}),
     descendantCount: descendants.length,
     childCount: meaningful.length,
     children: meaningful,
@@ -114,11 +142,19 @@ export function classifyChildTree(processes, rootPid, { ignoreNames = NOISE_CHIL
  */
 export function evaluateLivenessVerdict(curr, prev, { minCpuDeltaSec = 0.02 } = {}) {
   const sampledAt = Number.isFinite(curr?.sampledAt) ? curr.sampledAt : Date.now()
-  const childCount = Number.isSafeInteger(curr?.childCount) ? curr.childCount : 0
-  const activeChildNames = Array.isArray(curr?.activeChildNames) ? curr.activeChildNames : []
-  const totalCpuSec = Number.isFinite(curr?.totalCpuSec) ? curr.totalCpuSec : 0
+  const crossSamplePidReuse = Boolean(
+    curr?.pidReused === true
+    || (Number.isSafeInteger(prev?.rootPpid) && prev.rootPpid > 0 && Number.isSafeInteger(curr?.rootPpid) && curr.rootPpid > 0 && prev.rootPpid !== curr.rootPpid)
+    || (typeof prev?.rootName === 'string' && prev.rootName !== '' && typeof curr?.rootName === 'string' && curr.rootName !== '' && prev.rootName.toLowerCase() !== curr.rootName.toLowerCase())
+    || (Number.isFinite(prev?.rootCreatedAtMs) && Number.isFinite(curr?.rootCreatedAtMs) && Math.abs(curr.rootCreatedAtMs - prev.rootCreatedAtMs) > 5_000)
+    || (Number.isFinite(prev?.sampledAt) && prev?.rootAlive === true && Number.isFinite(curr?.rootCreatedAtMs) && curr.rootCreatedAtMs > prev.sampledAt + 2_000)
+  )
+  const rootAlive = !crossSamplePidReuse && curr?.rootAlive !== false
+  const childCount = rootAlive && Number.isSafeInteger(curr?.childCount) ? curr.childCount : 0
+  const activeChildNames = rootAlive && Array.isArray(curr?.activeChildNames) ? curr.activeChildNames : []
+  const totalCpuSec = rootAlive && Number.isFinite(curr?.totalCpuSec) ? curr.totalCpuSec : 0
   const prevCpuSec = Number.isFinite(prev?.totalCpuSec) ? prev.totalCpuSec : undefined
-  const cpuDeltaSec = prevCpuSec !== undefined ? Number(Math.max(0, totalCpuSec - prevCpuSec).toFixed(4)) : 0
+  const cpuDeltaSec = rootAlive && prevCpuSec !== undefined ? Number(Math.max(0, totalCpuSec - prevCpuSec).toFixed(4)) : 0
 
   const currBytes = Number.isFinite(curr?.transcriptBytes) ? curr.transcriptBytes : undefined
   const prevBytes = Number.isFinite(prev?.transcriptBytes) ? prev.transcriptBytes : undefined
@@ -129,13 +165,17 @@ export function evaluateLivenessVerdict(curr, prev, { minCpuDeltaSec = 0.02 } = 
   const transcriptMtimeDelta = (currMtime !== undefined && prevMtime !== undefined) ? Math.max(0, currMtime - prevMtime) : 0
   const transcriptAdvanced = transcriptBytesDelta > 0 || transcriptMtimeDelta > 0
 
-  const verdict = (childCount > 0 || cpuDeltaSec >= minCpuDeltaSec || transcriptAdvanced)
+  const verdict = (rootAlive && (childCount > 0 || cpuDeltaSec >= minCpuDeltaSec)) || transcriptAdvanced
     ? 'normal_wait'
     : 'stalled_suspect'
 
   return {
     sampledAt,
-    rootAlive: curr?.rootAlive !== false,
+    rootAlive,
+    ...(crossSamplePidReuse ? { pidReused: true } : {}),
+    ...(rootAlive && Number.isSafeInteger(curr?.rootPpid) ? { rootPpid: curr.rootPpid } : {}),
+    ...(rootAlive && typeof curr?.rootName === 'string' && curr.rootName !== '' ? { rootName: curr.rootName } : {}),
+    ...(rootAlive && Number.isFinite(curr?.rootCreatedAtMs) ? { rootCreatedAtMs: curr.rootCreatedAtMs } : {}),
     childCount,
     activeChildNames,
     totalCpuSec,
@@ -151,7 +191,7 @@ export function evaluateLivenessVerdict(curr, prev, { minCpuDeltaSec = 0.02 } = 
 
 async function snapshotProcessesWindows(timeoutMs) {
   // 通过无头 powershell 读取 Win32_Process 快照（windowsHide: true 保证零黑窗；附带 CommandLine 供 M-2 过滤常驻 MCP/桥接包装进程）
-  const script = '$p=Get-CimInstance Win32_Process | ForEach-Object {[pscustomobject]@{pid=[int]$_.ProcessId;ppid=[int]$_.ParentProcessId;name=[string]$_.Name;cmd=[string]$_.CommandLine;cpuSec=[math]::Round(([double]$_.KernelModeTime+[double]$_.UserModeTime)/1e7,4)}}; $p | ConvertTo-Json -Compress'
+  const script = '$p=Get-CimInstance Win32_Process | ForEach-Object {[pscustomobject]@{pid=[int]$_.ProcessId;ppid=[int]$_.ParentProcessId;name=[string]$_.Name;cmd=[string]$_.CommandLine;cpuSec=[math]::Round(([double]$_.KernelModeTime+[double]$_.UserModeTime)/1e7,4);createdAtMs=$(if($_.CreationDate){[long]([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()}else{$null})}}; $p | ConvertTo-Json -Compress'
   const { stdout } = await execFileAsync(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-Command', script],
@@ -164,21 +204,24 @@ async function snapshotProcessesWindows(timeoutMs) {
 }
 
 async function snapshotProcessesPosix(timeoutMs) {
+  const nowMs = Date.now()
   const { stdout } = await execFileAsync(
     'ps',
-    ['-eo', 'pid=,ppid=,cputime=,comm=,args='],
+    ['-eo', 'pid=,ppid=,etimes=,cputime=,comm=,args='],
     { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
   )
   const out = []
   for (const line of String(stdout ?? '').split(/\r?\n/u)) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s*(.*)$/u.exec(line)
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s*(.*)$/u.exec(line)
     if (!m) continue
+    const etimes = Number(m[3])
     out.push({
       pid: Number(m[1]),
       ppid: Number(m[2]),
-      cpuSec: parsePosixCpuSeconds(m[3]),
-      name: m[4].trim(),
-      cmd: (m[5] ?? '').trim(),
+      ...(Number.isFinite(etimes) && etimes >= 0 ? { createdAtMs: nowMs - etimes * 1000 } : {}),
+      cpuSec: parsePosixCpuSeconds(m[4]),
+      name: m[5].trim(),
+      cmd: (m[6] ?? '').trim(),
     })
   }
   return out
@@ -190,6 +233,8 @@ async function snapshotProcessesPosix(timeoutMs) {
  */
 export async function probeWorkerLiveness({
   rootPid,
+  expectedParentPid,
+  rootSpawnedAtMs,
   transcriptPath,
   prevSample,
   timeoutMs = 3_000,
@@ -254,7 +299,7 @@ export async function probeWorkerLiveness({
     )
   }
 
-  const tree = classifyChildTree(processes, rootPid, { excludePids: new Set([process.pid]) })
+  const tree = classifyChildTree(processes, rootPid, { excludePids: new Set([process.pid]), expectedParentPid, rootSpawnedAtMs })
   return evaluateLivenessVerdict(
     { ...tree, sampledAt, transcriptBytes, transcriptMtimeMs },
     prevSample,

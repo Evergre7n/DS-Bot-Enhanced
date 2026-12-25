@@ -128,6 +128,15 @@ class StageTest(unittest.TestCase):
             mapped = (rel in RUNTIME_FILES) or (q.parent.name in RUNTIME)
             self.assertTrue(mapped, f'Unmapped runtime patch: {rel}')
 
+    def test_unpacked_sidecar_version_guard_and_uninstaller_cleanup(self):
+        root = Path(__file__).resolve().parents[2]
+        nsi = (root / 'scripts/windows/setup.nsi').read_text(encoding='utf-8')
+        self.assertIn('RMDir /r "$INSTDIR\\resources\\host-unpacked"', nsi)
+        self.assertIn('Delete "$INSTDIR\\runtime\\node.exe"', nsi)
+        hp = (root / 'optional-electron-shell-patches/host-process.mjs').read_text(encoding='utf-8')
+        self.assertIn('const unpackedFresh =', hp)
+        self.assertIn('const useNativeNode = Boolean(nativeNode && unpackedFresh)', hp)
+
 
 if __name__ == '__main__':
     unittest.main()

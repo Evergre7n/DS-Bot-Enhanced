@@ -1,4 +1,5 @@
 import { replaceFileSync } from './files.js'
+import { isProtectedBot } from './privacy.js'
 // MCP access: other agents on this computer (Claude Desktop, Cursor, Codex, a script)
 // reach the Bot team through a small MCP server on 127.0.0.1. They come in as a channel
 // the user authorized, like IM or the phone app, not as team members: each client has
@@ -110,7 +111,7 @@ export function clientTools(rt, client, { pollMs = POLL_MS, current = () => clie
     if (now === undefined) throw refused('This client was removed')
     return now
   }
-  const allowedBot = bot => bot !== undefined && bot.private !== true && scope().bots.includes(bot.id)
+  const allowedBot = bot => bot !== undefined && !isProtectedBot(bot) && scope().bots.includes(bot.id)
   const allowedRoom = room => room !== undefined && scope().rooms.includes(room.id)
   const named = (entry, key) => String(entry.name ?? '').toLowerCase() === key.toLowerCase()
   // Scope first, so a Bot or group out of scope never hides one in scope with the same name.
@@ -128,7 +129,7 @@ export function clientTools(rt, client, { pollMs = POLL_MS, current = () => clie
     if (room === undefined) throw refused(`No group "${key}" for this client. Call list_groups.`)
     return room
   }
-  const isPrivate = id => id !== undefined && id !== null && (rt.botOf(id) ?? rt.botOf(rt.selfOf?.(id)))?.private === true
+  const isPrivate = id => id !== undefined && id !== null && isProtectedBot(rt.botOf(id) ?? rt.botOf(rt.selfOf?.(id)))
   // A group can have a private Bot as a member: its posts are left out.
   const visible = items => chatItems((items ?? []).filter(item => !isPrivate(item?.botId)))
   const target = (args) => {
@@ -188,7 +189,7 @@ export function clientTools(rt, client, { pollMs = POLL_MS, current = () => clie
       groups: Object.values(state.rooms ?? {}).filter(allowedRoom).map(room => ({
         id: room.id,
         name: room.name,
-        members: (room.members ?? []).map(id => rt.botOf(id)).filter(bot => bot !== undefined && bot.private !== true).map(bot => bot.name),
+        members: (room.members ?? []).map(id => rt.botOf(id)).filter(bot => bot !== undefined && !isProtectedBot(bot)).map(bot => bot.name),
       })),
     }),
     send_to_bot: args => send(findBot(args.bot).id, args.text),
@@ -437,7 +438,7 @@ export function install(rt) {
   }
 
   const scope = (body, fallback) => ({
-    bots: body.bots === undefined ? fallback.bots : ids(body.bots).filter(id => rt.botOf(id) !== undefined && rt.botOf(id).private !== true),
+    bots: body.bots === undefined ? fallback.bots : ids(body.bots).filter(id => rt.botOf(id) !== undefined && !isProtectedBot(rt.botOf(id))),
     rooms: body.rooms === undefined ? fallback.rooms : ids(body.rooms).filter(id => rt.roomOf(id) !== undefined),
   })
   const clientOf = (id) => {
@@ -464,7 +465,7 @@ export function install(rt) {
         const name = String(body.name ?? '').trim().slice(0, 60)
         if (name === '') throw invalid('Give the client a name')
         // The Main Bots unless the user picks others: they answer and hand work on.
-        const mains = Object.values(rt.state.bots).filter(bot => bot.private !== true && rt.isMain(bot.id)).map(bot => bot.id)
+        const mains = Object.values(rt.state.bots).filter(bot => !isProtectedBot(bot) && rt.isMain(bot.id)).map(bot => bot.id)
         token = `dsb_${randomBytes(32).toString('base64url')}`
         data.clients.push({ id: randomUUID(), name, hash: hashOf(token).toString('hex'), ...scope(body, { bots: mains, rooms: [] }), createdAt: Date.now() })
         write()

@@ -249,6 +249,7 @@ const startChild = (prime = true) => {
     windowsHide: true,
   });
   children.add(child);
+  child.stdin.on('error', () => {});
   child.stderr.pipe(process.stderr);
   child.on('error', () => { abandonOpening(child); children.delete(child); if (primary === child) primary = undefined; process.stderr.write(`${HARNESS} ACP failed to start.\n`); });
   child.on('exit', (code) => {
@@ -317,7 +318,6 @@ const startChild = (prime = true) => {
     }
     if (opening.has(message.id)) {
       const pending = opening.get(message.id);
-      if (message.error !== undefined) opening.delete(message.id);
       if (HARNESS === 'minimaxCode' && pending.method === 'session/load') {
         const different = message.result?.sessionId !== undefined && message.result.sessionId !== pending.sessionId;
         const error = message.error ?? (different ? { code: -32603, message: 'MiniMax returned a different native session id.' } : undefined);
@@ -328,7 +328,12 @@ const startChild = (prime = true) => {
           return;
         }
       }
-      if (HARNESS === 'minimaxCode' && message.error !== undefined) opening.delete(message.id);
+      if (message.error !== undefined) {
+        opening.delete(message.id);
+        if (pending.sessionId && ![...opening.values()].some(other => other.sessionId === pending.sessionId)) {
+          rejectHeld(pending.sessionId, message.error);
+        }
+      }
       if (message.result !== undefined) {
         const sessionId = message.result?.sessionId ??
           (pending.method === 'session/load' ? pending.sessionId : undefined);
@@ -350,6 +355,9 @@ const startChild = (prime = true) => {
                 if (typeof heldId === 'string' && rewrite.has(heldId)) {
                   held.params.sessionId = rewrite.get(heldId);
                   item = JSON.stringify(held);
+                }
+                if (held?.method === 'session/prompt' && held.id !== undefined && held.id !== null) {
+                  activePrompts.set(held.id, child);
                 }
               } catch {}
               child.stdin.write(`${item}\n`);
@@ -509,7 +517,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         if (!queued) return;
         stashed.delete(sessionId);
         const target = primary ?? (primary = startChild());
-        for (const item of queued) target.stdin.write(`${item}\n`);
+        for (const item of queued) {
+          try {
+            const held = JSON.parse(item);
+            if (held?.method === 'session/prompt' && held.id !== undefined && held.id !== null) {
+              activePrompts.set(held.id, target);
+            }
+          } catch {}
+          target.stdin.write(`${item}\n`);
+        }
       }, 20000);
       timer.unref?.();
       lazyFor.set(sessionId, timer);

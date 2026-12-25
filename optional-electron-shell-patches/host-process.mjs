@@ -11,7 +11,7 @@ const emergencyFreeze = shutdownDrainMod?.emergencyFreeze ?? (() => false)
 // Runs the Host in plain Node on Linux, Electron's Node mode elsewhere, and owns its lifetime.
 // Follows DeepSeek Harness apps/desktop/src/host-process.ts (MIT); see NOTICE.
 import childProcess, { spawn } from 'node:child_process'
-import { statSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -243,7 +243,26 @@ export class HostProcess {
       const nativeNode = this.#platform === 'win32'
         ? nativeNodeCandidates.find(p => typeof p === 'string' && p.length > 0 && statSync(p, { throwIfNoEntry: false })?.isFile())
         : undefined
-      const useNativeNode = Boolean(nativeNode && statSync(unpackedEntry, { throwIfNoEntry: false })?.isFile())
+      const readManifestVersion = (pkgFile) => {
+        try {
+          const parsed = JSON.parse(readFileSync(pkgFile, 'utf8'))
+          return typeof parsed?.version === 'string' && parsed.version !== '' ? parsed.version : undefined
+        } catch {
+          return undefined
+        }
+      }
+      const unpackedFresh = (() => {
+        if (!statSync(unpackedEntry, { throwIfNoEntry: false })?.isFile()) return false
+        const asarRoot = dirname(dirname(entry))
+        const unpackedRoot = join(resourcesDir, 'host-unpacked')
+        const expectedVer = readManifestVersion(join(asarRoot, 'package.json'))
+        const unpackedVer = readManifestVersion(join(unpackedRoot, 'package.json'))
+        if (!expectedVer || unpackedVer !== expectedVer) return false
+        const asarPluginVer = readManifestVersion(join(asarRoot, 'node_modules', 'ds-bot', 'package.json'))
+        const unpackedPluginVer = readManifestVersion(join(unpackedRoot, 'node_modules', 'ds-bot', 'package.json'))
+        return !unpackedPluginVer || unpackedPluginVer === (asarPluginVer ?? expectedVer)
+      })()
+      const useNativeNode = Boolean(nativeNode && unpackedFresh)
       const configuredMb = Number(env.DS_BOT_HOST_MAX_OLD_SPACE_MB)
       const maxOldSpaceMb = Number.isFinite(configuredMb) && configuredMb >= 4096 ? Math.floor(configuredMb) : 12288
       const spawnExe = useNativeNode ? nativeNode : hostExecutable(env.DS_BOT_RUNTIME_DIR, this.#platform)
@@ -313,14 +332,20 @@ export class HostProcess {
    */
   #killProcessTree(child, force = false) {
     if (!child || child.exitCode !== null) return
+    const fallbackKill = () => {
+      if (child.exitCode !== null) return
+      try { child.kill(force ? 'SIGKILL' : undefined) } catch {}
+    }
     if (process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
       try {
         const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
-        killer.on('error', () => {})
+        killer.once('error', fallbackKill)
+        killer.once('exit', (code) => { if (code !== 0) fallbackKill() })
         killer.unref?.()
+        return
       } catch {}
     }
-    try { child.kill(force ? 'SIGKILL' : undefined) } catch {}
+    fallbackKill()
   }
 
   async stop({ now = false, mode } = {}) {

@@ -4708,14 +4708,21 @@ window.__ModuleLoader__.load({
 		}
 		function nativeSendDB() {
 			if (nativeSendDatabase) return nativeSendDatabase;
-			nativeSendDatabase = new Promise((resolve, reject) => {
+			const opening = new Promise((resolve, reject) => {
 				const request = indexedDB.open("dsh-native-send-v1", 1);
+				let blocked = false;
 				request.onupgradeneeded = () => { const store = request.result.createObjectStore("intents", { keyPath: "id" }); store.createIndex("sessionId", "sessionId"); };
-				request.onerror = () => { nativeSendDatabase = void 0; reject(request.error); };
-				request.onblocked = () => { nativeSendDatabase = void 0; reject(new Error("草稿存储升级被其他窗口占用，消息尚未提交。")); };
-				request.onsuccess = () => { const db = request.result; db.onversionchange = () => { db.close(); nativeSendDatabase = void 0; }; resolve(db); };
+				request.onerror = () => { if (!blocked && nativeSendDatabase === opening) nativeSendDatabase = void 0; reject(request.error); };
+				request.onblocked = () => { blocked = true; if (nativeSendDatabase === opening) nativeSendDatabase = void 0; reject(new Error("草稿存储升级被其他窗口占用，消息尚未提交。")); };
+				request.onsuccess = () => {
+					const db = request.result;
+					if (blocked) { db.close(); return; }
+					db.onversionchange = () => { db.close(); if (nativeSendDatabase === opening) nativeSendDatabase = void 0; };
+					resolve(db);
+				};
 			});
-			return nativeSendDatabase;
+			nativeSendDatabase = opening;
+			return opening;
 		}
 		// Version 1 of the send ledger remains readable by the preceding client.
 		let composerDraftDatabase;
@@ -5194,6 +5201,32 @@ window.__ModuleLoader__.load({
 				const damaged = this.nativeBadSends.get(sid);
 				if (damaged !== void 0 && (typeof damaged === "string" ? damaged !== text : damaged.signature !== signature)) this.nativeBadSends.delete(sid);
 			}
+			async runPromptWithTimeout(session, payload, mode, signal, requestId, options) {
+				const timeoutMs = 30_000;
+				const timerCtrl = new AbortController();
+				let timedOut = false;
+				const onParentAbort = () => timerCtrl.abort(signal?.reason);
+				if (signal?.aborted) timerCtrl.abort(signal.reason);
+				else signal?.addEventListener("abort", onParentAbort, { once: true });
+				const timer = setTimeout(() => {
+					timedOut = true;
+					timerCtrl.abort(new Error("Send timed out after 30s without host acknowledgement; your draft and request ID are preserved for retry."));
+				}, timeoutMs);
+				try {
+					return await Promise.race([
+						session.prompt(payload, mode, timerCtrl.signal, requestId, options),
+						new Promise((_, reject) => {
+							timerCtrl.signal.addEventListener("abort", () => {
+								reject(timedOut ? timerCtrl.signal.reason : (signal?.reason ?? new Error("Send aborted; original request ID retained.")));
+							}, { once: true });
+						}),
+					]);
+				} finally {
+					clearTimeout(timer);
+					signal?.removeEventListener("abort", onParentAbort);
+				}
+			}
+
 			async sendNativeIntent(session, text, ids, mode, signal, accept) {
 				const sid = session.sessionId;
 				const sourceShell = this.activeComposerShells.get(sid);
@@ -5274,29 +5307,7 @@ window.__ModuleLoader__.load({
 					// Bound sendNativeIntent RPC to 30s so a stalled host never freezes the composer permanently in `sending`
 					// while keeping the original requestId and draft in IndexedDB for idempotent retry.
 					const promptWithTimeout = async (payload) => {
-						const timeoutMs = 30_000;
-						const timerCtrl = new AbortController();
-						let timedOut = false;
-						const onParentAbort = () => timerCtrl.abort(signal?.reason);
-						if (signal?.aborted) timerCtrl.abort(signal.reason);
-						else signal?.addEventListener("abort", onParentAbort, { once: true });
-						const timer = setTimeout(() => {
-							timedOut = true;
-							timerCtrl.abort(new Error("Send timed out after 30s without host acknowledgement; your draft and request ID are preserved for retry."));
-						}, timeoutMs);
-						try {
-							return await Promise.race([
-								session.prompt(payload, entry.mode, timerCtrl.signal, entry.requestId, { peerReplyIntent: entry.peerReplyIntent }),
-								new Promise((_, reject) => {
-									timerCtrl.signal.addEventListener("abort", () => {
-										reject(timedOut ? timerCtrl.signal.reason : (signal?.reason ?? new Error("Send aborted; original request ID retained.")));
-									}, { once: true });
-								}),
-							]);
-						} finally {
-							clearTimeout(timer);
-							signal?.removeEventListener("abort", onParentAbort);
-						}
+						return await this.runPromptWithTimeout(session, payload, entry.mode, signal, entry.requestId, { peerReplyIntent: entry.peerReplyIntent });
 					};
 					result = await promptWithTimeout(content);
 					if (result?.ok === false && !accepted && result.error?.code === "session/attachment-invalid" && result.error.details?.reason === "FILE_NOT_STAGED" && attachments.length) {
@@ -5304,7 +5315,7 @@ window.__ModuleLoader__.load({
 						if (await nativeSendObserved(session, entry.requestId)) {
                             // 回读落盘不启动任务；同 ID 的正式重提负责解除精确的写盘失败保留状态。
                             submission = begin();
-                            result = await session.prompt(content, entry.mode, signal, entry.requestId, { peerReplyIntent: entry.peerReplyIntent });
+                            result = await promptWithTimeout(content);
                         } else {
 						for (const a of attachments) { this.beginFileUpload(sid, a); await this.fileUploadOperations.get(a.id)?.done; }
 						const uploads = this.fileUploads.getSnapshot();
@@ -5315,7 +5326,7 @@ window.__ModuleLoader__.load({
 						});
 						await nativeSendPut(entry); submission = begin();
 						const retryContent = await Promise.all(entry.content.map(p => p.type === "native-image" ? this.encodeImage(attachments[p.index].file).then(data => ({ type: "image", ...data })) : p));
-						result = await session.prompt(retryContent, entry.mode, signal, entry.requestId, { peerReplyIntent: entry.peerReplyIntent });
+						result = await promptWithTimeout(retryContent);
                         }
 					}
 				} catch (error) { submission.abandon(); throw error; }
@@ -5389,7 +5400,13 @@ window.__ModuleLoader__.load({
 					submission.abandon();
 					throw error;
 				}
-				const result = await session.prompt(content, mode, signal, submission.requestId);
+				let result;
+				try {
+					result = await this.runPromptWithTimeout(session, content, mode, signal, submission.requestId);
+				} catch (error) {
+					submission.abandon();
+					throw error;
+				}
 				if (result !== void 0 && !result.ok) return { kind: "error" };
                 ownership.accepted = true;
                 accept?.();

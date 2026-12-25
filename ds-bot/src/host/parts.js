@@ -1061,13 +1061,19 @@ export function install(rt) {
     const set = (key, value) => owners.set(key, value)
     let block = [], newest = true, oldest
     const parents = new Map()
+    const seenUnresolved = new Set()
     let currentRoot, unresolvedRoot
     function rootOf(turn) {
       const seen = new Set()
       while (parents.has(turn) && !seen.has(turn)) {
         seen.add(turn)
         const next = parents.get(turn)
-        if (next === turn) break
+        if (next === turn) return turn
+        if (seen.has(next)) {
+          let canonical = next
+          for (const item of seen) if (item < canonical) canonical = item
+          return canonical
+        }
         turn = next
       }
       return turn
@@ -1093,15 +1099,23 @@ export function install(rt) {
         rows.push({ policy, turn: typeof rule.policy === 'object' && !rule.input ? rule.policy.turn : turn, line: { text: prefix + entry.text, time: event.time, seq: event.seq, turn, who } })
       }
       if (omitCurrent && (newest || turn === unresolvedRoot)) {
-        currentRoot = parents.get(turn) ?? turn
-        unresolvedRoot = parents.has(turn) ? currentRoot : undefined
+        const nextParent = parents.get(turn)
+        if (parents.has(turn) && nextParent !== turn && !seenUnresolved.has(nextParent)) {
+          seenUnresolved.add(turn)
+          seenUnresolved.add(nextParent)
+          currentRoot = nextParent
+          unresolvedRoot = nextParent
+        } else {
+          currentRoot = rootOf(turn)
+          unresolvedRoot = undefined
+        }
       }
       for (let i = rows.length - 1; i >= 0; i--) pending.push(rows[i])
       block = []
       newest = false
     }
     function* flush(final) {
-      if (unresolvedRoot !== undefined) return
+      if (unresolvedRoot !== undefined && !final) return
       let count = 0
       for (const row of pending) {
         if (omitCurrent && rootOf(row.turn) === currentRoot) { count++; continue }
@@ -4326,7 +4340,7 @@ export function install(rt) {
       starts.push(start)
       ends.push(offset)
     }
-    return { starts: Int32Array.from(starts), ends: Int32Array.from(ends) }
+    return { starts: Float64Array.from(starts), ends: Float64Array.from(ends) }
   }
 
   function getColdV4Index(sessionId, filePath) {

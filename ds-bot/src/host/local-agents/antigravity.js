@@ -393,6 +393,7 @@ export class AntigravityEngine {
     })
     child.once('close', cleanupTmp)
     this.child = child
+    this.childSpawnedAtMs = Date.now()
     this.peerTmpCleanup = cleanupTmp
     const peer = this.peer = new JsonRpcPeer((line, completed) => writeJsonRpcMessage(child.stdin, line, completed))
     wireProcess(child, peer)
@@ -619,8 +620,9 @@ export class AntigravityEngine {
   async openInWorker(dshSessionId, openArgs) {
     const existing = openArgs.ephemeral === true ? this.activeWorker() : undefined
     const baseCwd = openArgs.cwd ? resolve(openArgs.cwd) : ''
+    const keyCwd = process.platform === 'win32' ? baseCwd.toLowerCase() : baseCwd
     const ownerSeat = openArgs.ephemeral === true ? '' : String(openArgs.ownerBotId ?? '').trim()
-    const key = ownerSeat ? `${baseCwd}\0${ownerSeat}` : baseCwd
+    const key = ownerSeat ? `${keyCwd}\0${ownerSeat}` : keyCwd
     const reused = existing !== undefined
     let worker = existing ?? this.workers.get(key)
     const created = worker === undefined
@@ -1114,6 +1116,8 @@ export class AntigravityEngine {
         const transcriptPath = session.nativeStatusWitness?.transcriptFile?.()
         void Promise.resolve(probeFn({
           rootPid: this.child?.pid,
+          expectedParentPid: process.pid,
+          rootSpawnedAtMs: this.childSpawnedAtMs,
           transcriptPath,
           prevSample: lastLivenessSample,
         })).then((sample) => {

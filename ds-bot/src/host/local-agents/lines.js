@@ -3,7 +3,7 @@
 // scanned and the pieces are joined once, so the cost stays linear.
 export function lineSplitter(onLine) {
   let pieces = []
-  return (chunk) => {
+  const split = (chunk) => {
     let start = 0
     let at
     while ((at = chunk.indexOf('\n', start)) !== -1) {
@@ -15,4 +15,11 @@ export function lineSplitter(onLine) {
     }
     if (start < chunk.length) pieces.push(chunk.slice(start))
   }
+  split.flush = () => {
+    if (pieces.length === 0) return
+    const line = pieces.join('').trim()
+    pieces = []
+    if (line !== '') onLine(line)
+  }
+  return split
 }

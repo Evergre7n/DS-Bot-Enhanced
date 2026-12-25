@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { isProtectedBot } from './privacy.js'
 import { own } from './store.js'
 
 // The text answer every team tool gives (tools.js exports the same shape).
@@ -561,7 +562,7 @@ export function install(rt) {
     // a private Bot while recognition is in flight cannot downgrade spill isolation.
     const callerBotId = rt.selfOf(exec.agent?.id)
     const callerBot = callerBotId !== undefined && typeof rt.botOf === 'function' ? rt.botOf(callerBotId) : undefined
-    const isPrivateBot = callerBot?.private === true
+    const isPrivateBot = (callerBotId !== undefined && rt.isPrivate?.(callerBotId) === true) || isProtectedBot(callerBot)
     const input = await inputBytes(exec, args)
     const form = new FormData()
     form.append('purpose', purpose)

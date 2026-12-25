@@ -65,11 +65,26 @@ test('v18.45.37: parts.js rootOf() and patched-agent-loop replacements guard aga
   assert.ok(loopSrc.includes('!seenSeq.has(event.seq)'))
 })
 
-test('v18.45.37: host.mjs installs an unref Worker event-loop freeze watchdog', () => {
+test('v18.45.37: host.mjs installs an unref Worker event-loop freeze watchdog that stays alive inside the Worker', async () => {
   const hostSrc = fs.readFileSync(path.join(REPO_ROOT, 'optional-electron-shell-patches/host.mjs'), 'utf8')
   assert.ok(hostSrc.includes("import { Worker } from 'node:worker_threads'"))
   assert.ok(hostSrc.includes('function installEventLoopWatchdog()'))
   assert.ok(hostSrc.includes('HOST_EVENT_LOOP_FROZEN'))
   assert.ok(hostSrc.includes('installEventLoopWatchdog()'))
   assert.ok(hostSrc.includes('worker.unref?.()'))
+
+  const match = /const workerCode = `([\s\S]*?)`\s*const worker = new Worker/.exec(hostSrc)
+  assert.ok(match, 'must extract workerCode from host.mjs')
+  const { Worker } = await import('node:worker_threads')
+  const sab = new SharedArrayBuffer(8)
+  Atomics.store(new BigInt64Array(sab), 0, BigInt(Date.now()))
+  const worker = new Worker(match[1], { eval: true, workerData: { sab, diagPath: '', pid: process.pid } })
+  try {
+    let prematureExit = false
+    worker.once('exit', () => { prematureExit = true })
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(prematureExit, false, 'Watchdog Worker must remain alive monitoring SharedArrayBuffer')
+  } finally {
+    await worker.terminate()
+  }
 })

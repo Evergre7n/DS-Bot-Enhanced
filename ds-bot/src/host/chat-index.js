@@ -200,13 +200,17 @@ export function install(rt) {
         rt.warn('ds-bot: no chat index, read_own_chat scans the logs: %s', error)
         return null
       }
-      // A damaged file is rebuilt from the logs once.
+      // A damaged file is rebuilt from the logs once; transient lock contention must never unlink a valid index.
       for (const fresh of [false, true]) {
         try {
           if (fresh) await unlink(indexPath).catch(() => {})
           return createIndex(new DatabaseSync(indexPath))
         } catch (error) {
-          if (fresh) rt.warn('ds-bot: no chat index, read_own_chat scans the logs: %s', error)
+          const locked = error?.errcode === 5 || /database is locked|SQLITE_BUSY/i.test(String(error?.message ?? error ?? ''))
+          if (locked || fresh) {
+            rt.warn('ds-bot: no chat index, read_own_chat scans the logs: %s', error)
+            if (locked) break
+          }
         }
       }
       return null
@@ -223,6 +227,7 @@ export function install(rt) {
 
   function createIndex(db) {
     try {
+      db.exec('PRAGMA busy_timeout = 5000')
       db.exec('PRAGMA journal_mode = WAL')
       if (db.prepare('PRAGMA user_version').get().user_version !== INDEX_VERSION) {
         db.exec(`

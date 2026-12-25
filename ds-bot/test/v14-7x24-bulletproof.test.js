@@ -791,7 +791,8 @@ test('v17.6 Gate #16 (Desktop Heap 0xC0000142 prevention): mcp-stdio auto-reaps 
 
   const fsMod = await import('node:fs')
   const fspMod = await import('node:fs/promises')
-  const guardPath = new URL('../../staged-bridges/zcode-native-bridge/headless-child-guard.mjs', import.meta.url)
+  const guardPath = new URL('../../optional-bridges/zcode-native-bridge/headless-child-guard.mjs', import.meta.url)
+  assert.equal(fsMod.existsSync(guardPath), true, 'optional-bridges headless-child-guard.mjs must exist and never silently skip Gate #16')
   if (fsMod.existsSync(guardPath)) {
     const guardSrc = readFileSync(guardPath, 'utf8')
     assert.ok(

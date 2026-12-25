@@ -31,15 +31,33 @@ const MAX_PARSED_QUOTA_COOLDOWN_MS = 6 * 60 * 60_000
 
 // Parse real quota reset duration (e.g. "Resets in 1h9m47s" / "Resets in 55m17s") so two
 // concurrently exhausted slots do not ping-pong every 60s and disrupt active sibling seats.
+const DURATION_CLAUSE_RE = /\b(?:resets|try again)\s+in\s+((?:\d+\s*(?:weeks?|wks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])[\s,]*(?:and\s+)?)+)/i
+const DURATION_PART_RE = /(\d+)\s*(weeks?|wks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)/gi
+
+function parseRelativeDurationMs(text) {
+  const clause = DURATION_CLAUSE_RE.exec(text)
+  if (!clause) return 0
+  let totalMs = 0
+  let matched = false
+  DURATION_PART_RE.lastIndex = 0
+  for (const part of clause[1].matchAll(DURATION_PART_RE)) {
+    const qty = Number(part[1])
+    if (!Number.isFinite(qty) || qty < 0) continue
+    matched = true
+    const u = part[2].toLowerCase()
+    if (u.startsWith('w')) totalMs += qty * 7 * 86_400_000
+    else if (u.startsWith('d')) totalMs += qty * 86_400_000
+    else if (u.startsWith('h')) totalMs += qty * 3_600_000
+    else if (u.startsWith('m')) totalMs += qty * 60_000
+    else totalMs += qty * 1_000
+  }
+  return matched && Number.isFinite(totalMs) && totalMs > 0 ? totalMs : 0
+}
+
 export function parseQuotaCooldownMs(detail, fallbackMs = DEFAULT_QUOTA_COOLDOWN_MS) {
   if (typeof detail !== 'string' || !detail) return fallbackMs
-  const match = /\bResets in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i.exec(detail)
-  if (!match) return fallbackMs
-  const hours = Number(match[1] ?? 0)
-  const mins = Number(match[2] ?? 0)
-  const secs = Number(match[3] ?? 0)
-  const totalMs = ((hours * 3600) + (mins * 60) + secs) * 1000
-  if (!Number.isFinite(totalMs) || totalMs <= 0) return fallbackMs
+  const totalMs = parseRelativeDurationMs(detail)
+  if (totalMs <= 0) return fallbackMs
   return Math.max(fallbackMs, Math.min(totalMs, MAX_PARSED_QUOTA_COOLDOWN_MS))
 }
 const WATCH_INTERVAL_MS = 3_000

@@ -1955,12 +1955,8 @@ export function install(rt) {
     if (turn === undefined) return false
     const reason = turn.reason
     if (reason?.kind === 'blocked') return true
-    if (reason === undefined || reason.kind === 'interrupted') {
+    if (reason === undefined || reason.kind === 'interrupted' || (reason.kind === 'aborted' && reason.reason?.kind === 'disposed')) {
       return await resumeTurn(sessionId, record)
-    }
-    if (reason.kind === 'aborted' && reason.reason?.kind === 'disposed') {
-      update(sessionId, () => record)
-      return false
     }
     let answer = turn.texts.join('\n\n')
     if (reason.kind === 'error') answer = `${name} could not answer your message: its model call failed (${failureLine(turnFailure(reason.error))}). Do not retry right away.`

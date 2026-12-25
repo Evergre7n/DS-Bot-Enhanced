@@ -156,6 +156,7 @@ test('LocalAgentAdapter.tryAgyFailover switches proactively on mid-turn quota ex
     pending: new Map(),
     handed: 'msg-2',
     handedBefore: 'msg-1',
+    hasHandedBefore: true,
     dead: false,
   }
   const replayZero = await adapter.tryAgyFailover(zeroProgressLive, {}, quotaErr, { allowReplay: true })

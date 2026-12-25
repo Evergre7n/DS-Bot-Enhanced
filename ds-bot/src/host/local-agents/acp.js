@@ -649,6 +649,7 @@ export class AcpEngine {
       windowsHide: true,
     })
     this.child = child
+    this.childSpawnedAtMs = Date.now()
     const peer = this.peer = new JsonRpcPeer((line, completed) => (this.engine.nativeMiniMax
       ? this.writeMiniMaxFrame(child, line)
       : writeJsonRpcMessage(child.stdin, line, completed)))
@@ -1413,7 +1414,7 @@ export class AcpEngine {
           this.cursorDrivers.set(dshSessionId, owner)
         }
         try {
-          owner.cursorPolicy ??= bindCursorPermission(owner.harnessRoot, hostSessionId, cwd, currentPreset, () => { owner.child?.kill() }, mcp?.url, currentOwner)
+          owner.cursorPolicy ??= bindCursorPermission(owner.harnessRoot, hostSessionId, cwd, currentPreset, () => { terminateChild(owner.child) }, mcp?.url, currentOwner)
           await owner.cursorPolicy.refresh()
           const session = await owner.open(dshSessionId, { cwd, mcp, resumeId, preset, model, hostSessionId, currentPreset })
           session.cursorOwner = owner
@@ -2000,6 +2001,8 @@ export class AcpEngine {
       lastLivenessProbeAt = performance.now()
       void Promise.resolve(probeFn({
         rootPid: this.child?.pid,
+        expectedParentPid: process.pid,
+        rootSpawnedAtMs: this.childSpawnedAtMs,
         prevSample: lastLivenessSample,
       })).then((sample) => {
         if (attemptSignal.aborted || !sample) return
@@ -2604,7 +2607,10 @@ export class AcpEngine {
         })
       },
     ).finally(() => {
-      if (!turn || session.promptTurn === turn) session.running = false
+      if (!turn || session.promptTurn === turn) {
+        session.running = false
+        if (turn && session.promptTurn === turn) session.promptTurn = undefined
+      }
       if (onAbort) signal?.removeEventListener('abort', onAbort)
       if (session.nativeTerminalReview === review) session.nativeTerminalReview = undefined
       if (admittedPlan && miniMaxMode.status === 'submitted') miniMaxMode.status = 'unknown'

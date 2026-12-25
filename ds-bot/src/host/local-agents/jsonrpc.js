@@ -126,7 +126,10 @@ export function wireProcess(child, peer) {
   // ends what waits on it; an unheard stream error would take DS Bot down.
   child.stdin.on('error', () => {})
   child.stdout.setEncoding('utf8')
-  child.stdout.on('data', lineSplitter(line => peer.handleLine(line)))
+  const onStdout = lineSplitter(line => peer.handleLine(line))
+  child.stdout.on('data', onStdout)
+  child.stdout.once('end', () => onStdout.flush())
+  child.stdout.once('close', () => onStdout.flush())
 }
 
 // A waitable event stream attached to one CLI session/thread: the engine pushes

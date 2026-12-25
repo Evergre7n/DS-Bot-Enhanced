@@ -19,6 +19,7 @@
 // where the member that asked for it answers.
 import { randomUUID } from 'node:crypto'
 import { claimsFor } from './claims.js'
+import { isProtectedBot } from './privacy.js'
 import { ownChatHistoryData, ownChatMessagePage } from './history-data.js'
 import { readFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
@@ -2143,7 +2144,7 @@ export function install(rt) {
         const match = typeof args.cursor === 'string' && /^([a-f0-9-]{36}):(\d+)$/.exec(args.cursor)
         const snapshot = match && botChatSnapshots.get(match[1])
         if (!snapshot || snapshot.owner !== sessionId || snapshot.self !== self) return 'Invalid, expired, or unavailable chat cursor. Start a new authorized read.'
-        if (snapshot.bots.some(id => { const bot = rt.botOf(id); return bot === undefined || (bot.private === true && id !== self) })) return 'Chat visibility changed. Start a new authorized read.'
+        if (snapshot.bots.some(id => { const bot = rt.botOf(id); return bot === undefined || ((rt.isPrivate?.(id) === true || isProtectedBot(bot)) && id !== self) })) return 'Chat visibility changed. Start a new authorized read.'
         const offset = Number(match[2])
         if (!Number.isSafeInteger(offset) || offset < 0 || offset >= snapshot.text.length || (offset > 0 && /[\uD800-\uDBFF]/.test(snapshot.text[offset - 1]) && /[\uDC00-\uDFFF]/.test(snapshot.text[offset]))) return 'Invalid chat cursor offset.'
         return botChatPage(snapshot, offset, maxChars)
@@ -2161,7 +2162,7 @@ export function install(rt) {
       if (bots.length === 0) return 'No matching team Bot.'
       const chats = []
       for (const bot of bots) {
-        if (bot.private === true && bot.id !== self) continue
+        if ((rt.isPrivate?.(bot.id) === true || isProtectedBot(bot)) && bot.id !== self) continue
         try {
           chats.push({ bot: bot.name, botId: bot.id, ...await rt.readBotChat(bot.id, { askingId: sessionId, last, chars, query: String(args.query ?? ''), ...(fullTerms.length ? { fullTerms } : {}), ...(args.part === undefined ? {} : { part: args.part }), ...(args.seq === undefined ? {} : { seq: args.seq }) }) })
         } catch (error) {

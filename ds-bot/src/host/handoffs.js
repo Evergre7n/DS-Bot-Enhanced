@@ -400,9 +400,12 @@ export function install(rt) {
     if (work === undefined || parent === undefined || !parent.open.includes(id)) return false
     const target = labelOfWork(work)
     const name = rt.botOf(work.to)?.name ?? work.name ?? (work.room !== undefined ? rt.roomOf(work.room)?.name : undefined) ?? 'the other Bot'
+    const timedOut = reason === 'ttl-expired' || reason === 'stale-timeout'
     const text = reason === 'gone'
       ? cap(target) + ' is no longer on the team, so no reply can come back for the work handed to it. The user gave up waiting for that answer: this counts as its result. Go on with the work you were given, and say plainly that this answer is missing.'
-      : 'No reply came back from ' + target + ', and the user gave up waiting for it. This counts as its result: go on with the work you were given, and say plainly that this answer is missing.'
+      : timedOut
+        ? 'No reply came back from ' + target + ' before its hand-off queue TTL expired, so the wait timed out automatically. This counts as its result: go on with the work you were given, and say plainly that this answer timed out.'
+        : 'No reply came back from ' + target + ', and the user gave up waiting for it. This counts as its result: go on with the work you were given, and say plainly that this answer is missing.'
     rememberAbandoned(id, { at: Date.now(), from: work.from, to: work.to, room: work.room, parent: work.parent, name, reason, ...(work.privateReplyAttachments ? { stagedPrivateReply: true } : {}), ...(parent.to !== undefined ? { waiting: parent.to } : {}) })
     closeWork(id, name, text, { abandoned: true, abandonedAt: Date.now(), abandonedReason: reason })
     // The wait is over now, not when the Bot next reads the result.
@@ -413,7 +416,9 @@ export function install(rt) {
     if (waitingBot !== undefined && rt.botOf(waitingBot) !== undefined) {
       const said = reason === 'gone'
         ? target + ' is no longer on the team, so the work you handed it has no answer. The user gave up waiting for it; this is its result. Go on with the work you were given.'
-        : 'No reply came back from ' + target + ', and the user gave up waiting for it. This is its result: go on with the work you were given.'
+        : timedOut
+          ? 'No reply came back from ' + target + ' before its hand-off queue TTL expired, so the wait timed out automatically. This is its result: go on with the work you were given.'
+          : 'No reply came back from ' + target + ', and the user gave up waiting for it. This is its result: go on with the work you were given.'
       const targetSession = work.fromPart === undefined ? undefined : threadCurrentOfPart(rt.botOf(waitingBot), work.fromPart)
       void rt.deliver({
         fromId: work.to !== undefined && rt.botOf(work.to) !== undefined ? work.to : undefined,
@@ -422,6 +427,17 @@ export function install(rt) {
       }).catch(error => rt.warn('ds-bot: giving up the wait for %s was not delivered: %s', waitingBot, error))
     }
     return true
+  }
+
+  function expireWork(id) {
+    const work = works()[id]
+    if (work === undefined) return false
+    const parent = work.parent === undefined ? undefined : works()[work.parent]
+    if (parent !== undefined && Array.isArray(parent.open) && parent.open.includes(id)) {
+      return abandonWork(id, 'ttl-expired')
+    }
+    dropWork(id)
+    return false
   }
 
   // A restart settles the waits whose target no longer exists, with the same path as a
@@ -772,5 +788,5 @@ export function install(rt) {
     return lines.join('; ')
   }
 
-  Object.assign(rt, { workOf, openWork, closeWork, dropWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, pendingPeersOf, alertWork, recordProgress, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned, reconcileLostWorks })
+  Object.assign(rt, { workOf, openWork, closeWork, dropWork, expireWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, pendingPeersOf, alertWork, recordProgress, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned, reconcileLostWorks })
 }

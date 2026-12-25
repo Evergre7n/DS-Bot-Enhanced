@@ -6,7 +6,7 @@ import { BotMarkdown, IMAGE_FILE_EXT, buildLocalMediaUrl } from './bot-markdown.
 import { isInsideInactiveDeck } from './ram-deck.js'
 import { inkText } from './inks.js'
 import { isStandalonePassText } from '../shared/native-human-restart.js'
-import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, currentPart, isBotOwnChat, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock, patrolSeq, patrolInputs, privatePatrol, userReports, contentSourceAudience, privateSourceContent, quietPeerPass, promoteOwnTurnTexts, splitPreToolStepTexts, HANDOFF_ACK_TEXT } from './text.js'
+import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, currentPart, isBotOwnChat, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock, patrolSeq, patrolInputs, privatePatrol, userReports, contentSourceAudience, privateSourceContent, quietPeerPass, extractPeerReplyRecipient, promoteOwnTurnTexts, splitPreToolStepTexts, HANDOFF_ACK_TEXT } from './text.js'
 import { SmileIcon, ReplyIcon, DotsIcon, CheckIcon, DownloadIcon, CopyIcon, GoalIcon, MemoryIcon } from './icons.js'
 import { ChangesCard } from './changes-card.js'
 import { goalEventText } from './goal.js'
@@ -753,8 +753,14 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
           && src.routing.info.roomId === undefined) { peerSrc = src.routing.info; break }
       }
     }
-    const replyBot = isDeliveredFinalReply && peerSrc?.role === 'request'
-      ? (roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t('a Bot'), color: 'gray' })
+    const hasNonPassStepText = rawStepTexts.some(s => String(s ?? '').trim() !== '' && String(s ?? '').trim() !== '[PASS]')
+    const resolvedStepRecipient = isDeliveredFinalReply
+      ? (peerSrc?.role === 'request'
+          ? (roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t('a Bot'), color: 'gray' })
+          : (hasNonPassStepText ? extractPeerReplyRecipient(inputs, roster.byId) : undefined))
+      : undefined
+    const replyBot = resolvedStepRecipient
+      ? { ...resolvedStepRecipient, name: resolvedStepRecipient.name ?? t('a Bot') }
       : undefined
     const { visibleTexts, bgTexts: promotedBgTexts } = promoteOwnTurnTexts({
       rawTexts: rawStepTexts,
@@ -996,8 +1002,14 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
     }
     return undefined
   })() : undefined
-  const peerReplyBot = turnClosed && !turnFailed && isFinalTextCell && groupPart !== 'reasoning' && peerInputSource?.role === 'request'
-    ? (roster.byId[peerInputSource.senderSessionId] ?? { id: peerInputSource.senderSessionId, name: peerInputSource.senderName ?? t('a Bot'), color: 'gray' })
+  const hasNonPassRawText = rawTexts.some(s => String(s ?? '').trim() !== '' && String(s ?? '').trim() !== '[PASS]')
+  const resolvedPeerRecipient = turnClosed && !turnFailed && isFinalTextCell && groupPart !== 'reasoning'
+    ? (peerInputSource?.role === 'request'
+        ? (roster.byId[peerInputSource.senderSessionId] ?? { id: peerInputSource.senderSessionId, name: peerInputSource.senderName ?? t('a Bot'), color: 'gray' })
+        : (hasNonPassRawText ? extractPeerReplyRecipient(inputs, roster.byId) : undefined))
+    : undefined
+  const peerReplyBot = resolvedPeerRecipient
+    ? { ...resolvedPeerRecipient, name: resolvedPeerRecipient.name ?? t('a Bot') }
     : undefined
   const { visibleTexts: texts, bgTexts: promotedBgTexts } = promoteOwnTurnTexts({
     rawTexts,

@@ -37,6 +37,35 @@ function extractCommandString(input) {
   return ''
 }
 
+function extractPowerShellSubexpressions(body) {
+  const exprs = []
+  let idx = 0
+  while (idx < body.length) {
+    if (body[idx] === '`' && idx + 1 < body.length) {
+      idx += 2
+      continue
+    }
+    if (body.startsWith('$(', idx)) {
+      let depth = 1
+      let cursor = idx + 2
+      while (cursor < body.length && depth > 0) {
+        if (body[cursor] === '`' && cursor + 1 < body.length) {
+          cursor += 2
+          continue
+        }
+        if (body[cursor] === '(') depth += 1
+        else if (body[cursor] === ')') depth -= 1
+        cursor += 1
+      }
+      exprs.push(body.slice(idx + 2, depth === 0 ? cursor - 1 : cursor))
+      idx = cursor
+      continue
+    }
+    idx += 1
+  }
+  return exprs
+}
+
 function stripPowerShellHeredocs(text) {
   let out = ''
   let i = 0
@@ -48,6 +77,11 @@ function stripPowerShellHeredocs(text) {
       re.lastIndex = i + 2
       const match = re.exec(text)
       if (match !== null) {
+        if (open === '@"') {
+          const body = text.slice(i + 2, match.index)
+          const subexprs = extractPowerShellSubexpressions(body)
+          if (subexprs.length > 0) out += `\n${subexprs.join('\n')}\n`
+        }
         i = match.index + match[0].length
         out += ' '
         continue

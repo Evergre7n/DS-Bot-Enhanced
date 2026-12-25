@@ -1,7 +1,7 @@
 // The Claude Code engine: one process per session, stream-json both ways.
 // stdin takes user/control JSON messages; stdout streams the assistant's
 // events until a `result` ends the turn.
-import { cleanEnv, findEngineExecutable, spawnAgent } from './discover.js'
+import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
 import { lineSplitter } from './lines.js'
 
 // Claude Code tools that only read; the rest may change files or run something.
@@ -127,7 +127,10 @@ class ClaudeSession {
       { code: 'LOCAL_AGENT_EXIT' },
     )
     child.stdout.setEncoding('utf8')
-    child.stdout.on('data', lineSplitter(line => this.onLine(line)))
+    const onStdout = lineSplitter(line => this.onLine(line))
+    child.stdout.on('data', onStdout)
+    child.stdout.once('end', () => onStdout.flush())
+    child.stdout.once('close', () => onStdout.flush())
     // Writing to a CLI that has already exited fails asynchronously on stdin,
     // not on the child: without this listener the host dies with an unhandled
     // stream error. The failure goes into the session queue instead.
@@ -284,6 +287,10 @@ class ClaudeSession {
     const proc = this.child
     this.child = undefined
     if (!proc) return
+    if (process.platform === 'win32') {
+      terminateChild(proc)
+      return
+    }
     try { proc.kill('SIGTERM') } catch {}
     setTimeout(() => {
       try {

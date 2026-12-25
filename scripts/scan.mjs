@@ -18,7 +18,13 @@ const MUST = 'must fix'
 const KEEP = 'can stay'
 
 const SELF = 'scripts/scan.mjs'
-const PLACEHOLDER = /mock|test|fake|dummy|example|placeholder|should-not|xxx|your|<|\$\{|redact|sample/i
+const PLACEHOLDER_TOKEN = /(?:^|[-_="'\s:])(?:mock|test|fake|dummy|example|placeholder|should-not|your|redact|sample)(?:$|[-_="'\s0-9])/i
+function isPlaceholderSecret(raw) {
+  if (raw.includes('<') || raw.includes('${')) return true
+  if (PLACEHOLDER_TOKEN.test(raw)) return true
+  const val = raw.replace(/^.*[:=]\s*["']?|["']$/g, '').replace(/^(?:Bearer\s+|sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|xox[abposr]-)/i, '')
+  return /^[xX*._-]{8,}$/.test(val)
+}
 const VENDORS = /\b(qwen|minimax|stepfun|kimi|moonshot|zhipu|glm|mimo|anthropic|claude|openai|gemini|mistral|xai|zai)\b/i
 // Files that define the look (characters, inks, logos, themes). Vendor names there are
 // brand references; elsewhere they name model routes and can stay.
@@ -71,7 +77,7 @@ const FORBIDDEN_FILES = [
   { re: /^(spec|research|backup|shots|attachments|workspace|deepseek-harness)\//, why: 'local-only folder' },
   { re: /(^|\/)\.dsh-(home|test)/, why: 'DSH data' },
   { re: /(^|\/)node_modules\//, why: 'installed packages' },
-  { re: /\.(env|pem|key|p12|sqlite|db)$/, why: 'secret or data file' },
+  { re: /\.(env|pem|key|p12|pfx|kdbx|sqlite|sqlite3|db)(?:-(?:wal|shm|journal))?$/i, why: 'secret or data file' },
   { re: /^\.scan-extra$/, why: 'local scan patterns' },
 ]
 
@@ -94,8 +100,17 @@ for (const file of files) {
   // The scanner names the patterns it looks for.
   if (file === SELF) continue
   const data = readFileSync(join(root, file))
-  if (data.includes(0)) continue
-  const lines = data.toString('utf8').split('\n')
+  let decoded
+  if (data.length >= 2 && data[0] === 0xff && data[1] === 0xfe) {
+    decoded = new TextDecoder('utf-16le').decode(data.subarray(2))
+  } else if (data.length >= 2 && data[0] === 0xfe && data[1] === 0xff) {
+    decoded = new TextDecoder('utf-16be').decode(data.subarray(2))
+  } else if (data.includes(0)) {
+    continue
+  } else {
+    decoded = data.toString('utf8')
+  }
+  const lines = decoded.replace(/\r\n/g, '\n').split('\n')
   lines.forEach((line, index) => {
     for (const rule of TEXT_RULES) {
       if (rule.files && !rule.files.test(file)) continue
@@ -106,7 +121,7 @@ for (const file of files) {
       if (rule.onlyLegacy && !legacy) continue
       rule.re.lastIndex = 0
       for (const match of line.matchAll(rule.re)) {
-        if (rule.secret && PLACEHOLDER.test(match[0])) continue
+        if (rule.secret && isPlaceholderSecret(match[0])) continue
         const shown = rule.secret ? `${match[0].slice(0, 6)}… (${match[0].length} chars)` : snippet(line, match.index, match[0].length)
         const level = isProductText(rule.id, file, line, match) ? KEEP : rule.level
         add(level, rule.id, file, index + 1, shown, rule.summary)

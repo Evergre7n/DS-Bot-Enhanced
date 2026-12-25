@@ -677,15 +677,41 @@ export function extractExplicitUserReport(text) {
   return splitExplicitUserReport(text)?.userPart ?? null
 }
 
+// Match multi-hop parent-handoff headers where a child reply/report causes this turn's substantive
+// answer to be automatically delivered by the host to the upstream asking Bot (`asker`).
+const UPSTREAM_PEER_REPLY_TARGET_RE = /(?:;\s*your answer goes to\s+([^\];(\r\n]+?)\s+once\b|;\s*substantive text you write now is sent to\s+([^\];(\r\n]+?)\s+as\s+an\s+interim\b)/u
+
+export function extractPeerReplyRecipient(inputs, rosterById = {}) {
+  const list = Array.isArray(inputs) ? inputs : []
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const inp = list[i]
+    let src = inp?.source
+    if (!src) continue
+    if (src.kind === 'dsbot-continuation' && src.routing?.info?.kind === 'bot') src = src.routing.info
+    if (src.kind !== 'bot' || src.audience === 'user' || src.roomId !== undefined) continue
+    if (src.role === 'request' && typeof src.senderSessionId === 'string') {
+      return rosterById[src.senderSessionId] ?? { id: src.senderSessionId, name: src.senderName, color: 'gray' }
+    }
+    if (typeof src.askerSessionId === 'string' && src.askerSessionId !== '') {
+      return rosterById[src.askerSessionId] ?? { id: src.askerSessionId, name: src.askerName, color: 'gray' }
+    }
+    const rawText = typeof inp?.text === 'string'
+      ? inp.text
+      : Array.isArray(inp?.content)
+        ? inp.content.map(c => (c?.type === 'text' ? c.text : '')).join('\n')
+        : ''
+    const match = UPSTREAM_PEER_REPLY_TARGET_RE.exec(rawText)
+    const targetName = (match?.[1] ?? match?.[2] ?? '').trim()
+    if (targetName !== '') {
+      const matchedBot = Object.values(rosterById).find(b => b && typeof b.name === 'string' && b.name.trim() === targetName)
+      return matchedBot ?? { id: undefined, name: targetName, color: 'gray' }
+    }
+  }
+  return undefined
+}
+
 export function isPeerRequestInputs(inputs) {
-  return (inputs ?? []).some((input) => {
-    const src = input?.source
-    if (!src) return false
-    if (src.kind === 'bot' && src.role === 'request' && src.audience !== 'user' && src.roomId === undefined) return true
-    if (src.kind === 'dsbot-continuation' && src.routing?.info?.kind === 'bot'
-      && src.routing.info.role === 'request' && src.routing.info.audience !== 'user' && src.routing.info.roomId === undefined) return true
-    return false
-  })
+  return extractPeerReplyRecipient(inputs) !== undefined
 }
 
 // 群回执回合（Bot 在私聊向群发帖后收回的群汇总，且未绑定其他同事委托 work、未混入同事请求/巡检）

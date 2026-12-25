@@ -1,6 +1,7 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 // Roster: creating, changing, and deleting Bots and group chats, the Main Bot role, and
 // the first Main Bot of a new team.
+import { isProtectedBot } from './privacy.js'
 import { openSessions } from './threads.js'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
@@ -413,7 +414,7 @@ export function install(rt) {
   async function duplicateBotInTopology(id) {
     const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
-    if (bot.private === true) throw new Error(`${bot.name} is private, so it cannot be copied`)
+    if (rt.isPrivate?.(bot.id) === true || isProtectedBot(bot)) throw new Error(`${bot.name} is private, so it cannot be copied`)
     const served = (await rt.catalog()).some(entry => entry.ref === bot.model)
     const workDir = bot.workDir !== undefined && await rt.isFolder(bot.workDir) ? bot.workDir : undefined
     return createBotInTopology({
@@ -1018,7 +1019,7 @@ export function install(rt) {
   async function setMainInTopology(id, main, { primary = false, replace } = {}) {
     const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
-    if (main && bot.private === true) throw new Error(`${bot.name} is private, so it cannot be a Main Bot`)
+    if (main && (rt.isPrivate?.(bot.id) === true || isProtectedBot(bot))) throw new Error(`${bot.name} is private, so it cannot be a Main Bot`)
     const others = state.mainBotIds.filter(other => other !== id)
     let next
     if (!main) {
@@ -1060,7 +1061,7 @@ export function install(rt) {
       const parts = new Set([id, current, ...(bot.segments ?? []).map(segment => segment.sessionId), ...openSessions(bot)])
       // `archiving` stands until the archive's path is known: the memory may already be
       // there, and no region of its own closes it yet.
-      const closedArchive = bot.private === true ? {
+      const closedArchive = (rt.isPrivate?.(bot.id) === true || isProtectedBot(bot)) ? {
         id: bot.id,
         name: bot.name,
         ...(bot.workDir === undefined ? {} : { workDir: bot.workDir }),

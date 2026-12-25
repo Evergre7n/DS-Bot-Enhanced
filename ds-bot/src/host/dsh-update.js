@@ -175,14 +175,20 @@ export function install(rt) {
   ctx.effect(() => () => {
     const proc = running
     if (!proc) return
+    const fallbackKill = () => {
+      if (proc.exitCode !== null && proc.exitCode !== undefined) return
+      try { proc.kill?.() } catch {}
+    }
     if (process.platform === 'win32' && Number.isInteger(proc.pid) && proc.pid > 0) {
       try {
         const killer = spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
-        killer.on('error', () => {})
+        killer.once('error', fallbackKill)
+        killer.once('exit', (code) => { if (code !== 0) fallbackKill() })
         killer.unref?.()
+        return
       } catch {}
     }
-    try { proc.kill?.() } catch {}
+    fallbackKill()
   }, 'ds-bot: dsh update install')
 
   Object.assign(rt, { dshUpdateCheck: check, dshUpdateStart: start, dshUpdateView: view })

@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.40 · Full-stack 24-item adversarial audit hardening & multi-hop peer reply UI fix
+
+- **Multi-hop peer reply display (`Replied to <Bot>`)** (`ds-bot/src/client/text.js`, `ds-bot/src/client/cells.js`, `ds-bot/client.js`): recognize upstream parent-handoff recipients (`extractPeerReplyRecipient()`) on `role === 'reply'` turns so delivered multi-hop answers render as `Replied to: <Bot>` rather than `Background note`.
+- **24-item full-stack audit remediation** (`ds-bot/src/host/**`, `optional-dsh-runtime-patches/**`, `optional-electron-shell-patches/**`, `optional-bridges/**`, `scripts/**`): keep watchdog Worker alive, close remaining cycle/timeout/IndexedDB races, settle parent works on child TTL expiry (`expireWork`), enforce `DSBOT_ISOLATED_SEAT_IDS/NAMES` across `privacy.js`/MCP/groups/tasks, stream `.zstd` usage recovery asynchronously, fix turn-1 `tryAgyFailover` rollback & `steeredPreempt` block closure, harden ZCode ACP bridge, eliminate Windows `taskkill /T` & PID-reuse races, validate `host-unpacked` shell/plugin manifest freshness independently, protect `chat-index.sqlite` on `SQLITE_BUSY`, flush non-newline EOF JSON-RPC frames, and harden `diagnostics.js` + `scripts/scan.mjs`.
+- [Stage 2 adversarial audit regression suite](ds-bot/test/v18-45-38-stage2-adversarial-audit-fixes.test.js) · [Multi-hop peer reply & unpacked guard tests](ds-bot/test/v18-45-40-multihop-peer-reply-and-unpacked-guard.test.js)
+
 ## v18.45.39 · Wake idle agents on in-place patrol coalesce & prioritize active bot startup recovery
 
 - **Wake idle agents after in-place patrol alert merge** (`ds-bot/src/host/channel.js`): when a live incoming patrol reminder merges via `agent.inbox.replace()` into an already-queued `next-turn` item while the agent is idle, call `agent.wakeDriver()` immediately so the bottom queue bar never stays stalled; preserve non-waking behavior for fold-only (`incoming === null`) open sweeps.

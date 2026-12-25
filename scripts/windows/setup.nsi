@@ -102,6 +102,12 @@ running:
   Abort
 cleanup:
   !include "${UNINSTALL_LIST}"
+  IfFileExists "$INSTDIR\resources\host-unpacked\src\host.mjs" 0 +2
+    RMDir /r "$INSTDIR\resources\host-unpacked"
+  RMDir "$INSTDIR\resources"
+  IfFileExists "$INSTDIR\runtime\node.exe" 0 +3
+    Delete "$INSTDIR\runtime\node.exe"
+    RMDir "$INSTDIR\runtime"
   Delete "$DESKTOP\${PRODUCT}.lnk"
   Delete "$SMPROGRAMS\${PRODUCT}.lnk"
   DeleteRegKey HKCU "${UNKEY}"

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { encodeUrlComponent } from './secrets.js'
+import { isProtectedBot } from './privacy.js'
 import { own } from './store.js'
 
 const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client'
@@ -185,7 +186,7 @@ export function install(rt) {
     if (!caller) throw new Error('Only Bots on the team can change capabilities.')
     const target = targetRef ? rt.findBot(targetRef) : caller
     if (!target) throw new Error(`No Bot named ${targetRef}.`)
-    if (target.id !== caller.id && target.private === true) throw new Error('Other Bots cannot change a private Bot’s capabilities.')
+    if (target.id !== caller.id && (rt.isPrivate?.(target.id) === true || isProtectedBot(target))) throw new Error('Other Bots cannot change a private Bot’s capabilities.')
     if (target.id !== caller.id && !rt.isMain(callerId)) throw new Error('Only a Main Bot can change another Bot’s capabilities.')
     const item = own(ensureLibrary(), String(name ?? ''))
     if (!item) throw new Error(`No capability named ${name}.`)

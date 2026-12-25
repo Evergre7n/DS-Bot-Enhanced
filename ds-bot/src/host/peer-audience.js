@@ -5,6 +5,7 @@ import { canceledSources } from './canceled-direct-work.js'
 // Outbound authority belongs to the original call's durable input, never to text
 // quoted by a colleague, the current live turn, or a tool's recipient argument.
 import { isAttachedToolFeedback, resolveJobNotice } from './dsh-compat/job-audience.js'
+import { isProtectedBot } from './privacy.js'
 import { stripLegacyUserReportFooter } from './text.js'
 
 const PRIVATE = Object.freeze({ kind: 'private' })
@@ -112,12 +113,13 @@ function colleagueGroupPostAuthorized(rt, exec, roomId) {
   if (!session?.snapshotEvents || session.id !== id || !string(exec.callId) || !string(roomId)) return false
   if (rt.groupOwners.has(id) || rt.taskOwners?.has(id)) return false
   const self = rt.chatOwners.get(id)
-  if (!string(self) || rt.botOf?.(self)?.private === true) return false
+  if (!string(self) || rt.isPrivate?.(self) === true || isProtectedBot(rt.botOf?.(self))) return false
   const room = rt.roomOf?.(roomId)
   if (!room) return false
   const authorizedInRoom = botId => string(botId)
     && rt.botOf?.(botId) !== undefined
-    && rt.botOf?.(botId)?.private !== true
+    && rt.isPrivate?.(botId) !== true
+    && !isProtectedBot(rt.botOf?.(botId))
     && ((room.members ?? []).includes(botId) || rt.isMain?.(botId) === true)
   if (!authorizedInRoom(self)) return false
   const all = session.snapshotEvents()

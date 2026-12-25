@@ -47,12 +47,22 @@ export function parseQuotaResetAtMs(message, nowMs = Date.now()) {
     if (ts <= nowMs - 2 * 60_000) ts += 24 * 60 * 60_000
     return Math.max(nowMs + 60_000, ts + 45_000)
   }
-  const relMatch = /\btry again in\s+(\d+)\s*(second|sec|minute|min|hour|hr)s?\b/i.exec(text)
-  if (relMatch !== null) {
-    const qty = Number(relMatch[1])
-    const unit = relMatch[2].toLowerCase()
-    const mult = unit.startsWith('h') ? 3_600_000 : unit.startsWith('m') ? 60_000 : 1_000
-    return nowMs + Math.max(60_000, qty * mult + 15_000)
+  const relClause = /\b(?:try again|resets)\s+in\s+((?:\d+\s*(?:weeks?|wks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])[\s,]*(?:and\s+)?)+)/i.exec(text)
+  if (relClause !== null) {
+    let relMs = 0
+    let matched = false
+    for (const part of relClause[1].matchAll(/(\d+)\s*(weeks?|wks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)/gi)) {
+      const qty = Number(part[1])
+      if (!Number.isFinite(qty) || qty < 0) continue
+      matched = true
+      const u = part[2].toLowerCase()
+      if (u.startsWith('w')) relMs += qty * 7 * 86_400_000
+      else if (u.startsWith('d')) relMs += qty * 86_400_000
+      else if (u.startsWith('h')) relMs += qty * 3_600_000
+      else if (u.startsWith('m')) relMs += qty * 60_000
+      else relMs += qty * 1_000
+    }
+    if (matched && relMs > 0) return nowMs + Math.max(60_000, relMs + 15_000)
   }
   return nowMs + 15 * 60_000
 }
@@ -2644,7 +2654,7 @@ export function install(rt) {
           if (!Number.isFinite(src.expiresAt) || now < src.expiresAt) continue
           if (agent.inbox?.remove?.(msg.id) === true && typeof src.exchangeId === 'string' && src.exchangeId !== '') {
             rt.forgetDelivery?.(src.exchangeId)
-            rt.dropWork?.(src.exchangeId)
+            ;(rt.expireWork ?? rt.dropWork)?.(src.exchangeId)
           }
         }
       }

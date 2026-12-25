@@ -11,10 +11,11 @@
 // any Session forked or spawned under them), to a group chat's own Session, or to the
 // rest of DSH ("other").
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { createReadStream, existsSync, readFileSync } from 'node:fs'
 import { mkdir, unlink } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
-import { zstdDecompressSync } from 'node:zlib'
+import { createInterface } from 'node:readline'
+import { createZstdDecompress, zstdDecompressSync } from 'node:zlib'
 import { openSessions } from './threads.js'
 
 const LEDGER_VERSION = 4
@@ -97,26 +98,73 @@ const RAW_ZSTD_LOG_RE = /\(raw log:\s*([^\r\n)]+\.v4\.jsonl\.zstd)\)/i
 
 // 当历史冷会话日志因某条中断的空 id tool/call 导致 DSH sessionController.page() 抛 SessionFormatError 时，
 // 直接用内置 zstd 解压提取与 tool/call 无关的 slimUsageEvent 完成 token 记账与水位封印，消除周期告警且不丢账。
+function ingestUsageJsonLine(line, fromSeq, slimEvents, state) {
+  if (!line || line[0] !== '{') return
+  let raw
+  try { raw = JSON.parse(line) } catch { return }
+  if (!Number.isSafeInteger(raw?.seq)) return
+  if (raw.seq > state.maxSeq) state.maxSeq = raw.seq
+  if (raw.seq <= fromSeq) return
+  const slim = slimUsageEvent(raw)
+  if (slim !== undefined) slimEvents.push(slim)
+}
+
 export function tryRecoverCorruptZstdSessionUsage(rawLogPath, fromSeq = -1) {
   if (typeof rawLogPath !== 'string' || !rawLogPath.trim()) return undefined
   const resolved = resolve(rawLogPath.trim())
   if (!isAbsolute(resolved) || !resolved.toLowerCase().endsWith('.v4.jsonl.zstd') || !existsSync(resolved)) return undefined
-  const compressed = readFileSync(resolved)
-  const text = zstdDecompressSync(compressed).toString('utf8')
+  const decompressed = zstdDecompressSync(readFileSync(resolved))
   const slimEvents = []
-  let maxSeq = fromSeq
-  for (const line of text.split(/\r?\n/u)) {
-    if (!line || line[0] !== '{') continue
-    let raw
-    try { raw = JSON.parse(line) } catch { continue }
-    if (!Number.isSafeInteger(raw?.seq)) continue
-    if (raw.seq > maxSeq) maxSeq = raw.seq
-    if (raw.seq <= fromSeq) continue
-    const slim = slimUsageEvent(raw)
-    if (slim !== undefined) slimEvents.push(slim)
+  const state = { maxSeq: fromSeq }
+  let start = 0
+  while (start < decompressed.length) {
+    const nl = decompressed.indexOf(0x0a, start)
+    const end = nl === -1 ? decompressed.length : nl
+    let trimEnd = end
+    if (trimEnd > start && decompressed[trimEnd - 1] === 0x0d) trimEnd -= 1
+    if (trimEnd > start && decompressed[start] === 0x7b) {
+      ingestUsageJsonLine(decompressed.toString('utf8', start, trimEnd), fromSeq, slimEvents, state)
+    }
+    if (nl === -1) break
+    start = nl + 1
   }
   slimEvents.sort((a, b) => a.seq - b.seq)
-  return { slimEvents, maxSeq }
+  return { slimEvents, maxSeq: state.maxSeq }
+}
+
+export async function tryRecoverCorruptZstdSessionUsageAsync(rawLogPath, fromSeq = -1, signal) {
+  if (typeof rawLogPath !== 'string' || !rawLogPath.trim()) return undefined
+  const resolved = resolve(rawLogPath.trim())
+  if (!isAbsolute(resolved) || !resolved.toLowerCase().endsWith('.v4.jsonl.zstd') || !existsSync(resolved)) return undefined
+  const slimEvents = []
+  const state = { maxSeq: fromSeq }
+  const source = createReadStream(resolved)
+  const zstd = createZstdDecompress()
+  const onAbort = () => {
+    source.destroy(signal?.reason ?? new Error('aborted'))
+    zstd.destroy(signal?.reason ?? new Error('aborted'))
+  }
+  if (signal?.aborted) throw signal.reason ?? new Error('aborted')
+  signal?.addEventListener('abort', onAbort, { once: true })
+  let streamErr
+  source.on('error', (err) => { streamErr ??= err; zstd.destroy(err) })
+  zstd.on('error', (err) => { streamErr ??= err })
+  source.pipe(zstd)
+  const rl = createInterface({ input: zstd, crlfDelay: Infinity })
+  try {
+    for await (const line of rl) {
+      if (signal?.aborted) throw signal.reason ?? new Error('aborted')
+      ingestUsageJsonLine(line, fromSeq, slimEvents, state)
+    }
+    if (streamErr) throw streamErr
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+    rl.close()
+    source.destroy()
+    zstd.destroy()
+  }
+  slimEvents.sort((a, b) => a.seq - b.seq)
+  return { slimEvents, maxSeq: state.maxSeq }
 }
 
 // Folds Session events, oldest first, into one row per billed attempt, as DSH's own
@@ -490,7 +538,7 @@ export function install(rt) {
         if (signal.aborted) throw pageErr
         const errText = String(pageErr?.message ?? pageErr ?? '')
         const rawLogMatch = /SessionFormatError/i.test(errText) ? RAW_ZSTD_LOG_RE.exec(errText) : null
-        const recovered = rawLogMatch ? tryRecoverCorruptZstdSessionUsage(rawLogMatch[1], from) : undefined
+        const recovered = rawLogMatch ? await tryRecoverCorruptZstdSessionUsageAsync(rawLogMatch[1], from, signal).catch(() => undefined) : undefined
         if (!recovered) throw pageErr
         const effThrough = Number.isSafeInteger(through) && through > recovered.maxSeq ? through : recovered.maxSeq
         if (effThrough <= from) {

@@ -14,6 +14,7 @@ import { evaluateWindowsHeadlessCommandPolicy } from './headless-window-policy.j
 import { readAvatar } from './avatar.js'
 import { COLORS, EXTRA_COLORS, MESSAGE_INLINE_MAX, REPLY_KIND, ROOM_MODES, SOURCE_KIND, TEXT_KEPT } from './constants.js'
 import { within } from './folders.js'
+import { isProtectedBot } from './privacy.js'
 import { missingFileRefs } from './claims.js'
 import { absoluteLinks } from './links.js'
 import { NAME_MAX } from './requests.js'
@@ -259,10 +260,11 @@ export function install(rt) {
 
   const botLine = (bot, self, sender, groupOwner, callerRoomObj) => {
     // A private Bot is only named to the others: not what it does, where, or what now.
-    if (bot.private === true && bot.id !== self) return `- ${bot.name} (${[bot.role, 'private Bot, closed to other Bots'].filter(Boolean).join(', ')})`
+    const closedBot = rt.isPrivate?.(bot.id) === true || isProtectedBot(bot)
+    if (closedBot && bot.id !== self) return `- ${bot.name} (${[bot.role, 'private Bot, closed to other Bots'].filter(Boolean).join(', ')})`
     const model = bot.appliedModel ?? bot.model
     const section = sectionNameOf(bot.sectionId)
-    const tags = [bot.role, section ? `section "${section}"` : '', model ? `model ${model}` : '', bot.workDir ? `works in ${bot.workDir}` : '', rt.isMain(bot.id) ? 'Main Bot' : '', bot.private === true ? 'private' : '', bot.id === self ? 'you' : ''].filter(Boolean).join(', ')
+    const tags = [bot.role, section ? `section "${section}"` : '', model ? `model ${model}` : '', bot.workDir ? `works in ${bot.workDir}` : '', rt.isMain(bot.id) ? 'Main Bot' : '', closedBot ? 'private' : '', bot.id === self ? 'you' : ''].filter(Boolean).join(', ')
     const job = bot.instructions ? ` — ${bot.instructions.split('\n')[0].slice(0, 120)}` : ''
     const now = bot.id === self ? '' : `\n  now: ${rt.statusOf(bot.id)}`
     let address = sender !== undefined && bot.id !== self ? ` [recipient_id: ${bot.id}]` : ''
@@ -352,7 +354,7 @@ export function install(rt) {
         expiredCount += 1
         if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
           rt.forgetDelivery?.(source.exchangeId)
-          rt.dropWork?.(source.exchangeId)
+          ;(rt.expireWork ?? rt.dropWork)?.(source.exchangeId)
         }
       }
     }
@@ -920,7 +922,7 @@ export function install(rt) {
       // for rollover continuity (null means team workspace, like room.memberDirs); it
       // never rewrites room.memberDirs or the Bot's workDir, and a private Bot's tasks
       // stay inside the Bot's own folder (matching startTask).
-      if (bot.private === true && bot.workDir !== undefined && !within(target, await rt.real(bot.workDir))) {
+      if ((rt.isPrivate?.(bot.id) === true || isProtectedBot(bot)) && bot.workDir !== undefined && !within(target, await rt.real(bot.workDir))) {
         throw new Error(`${bot.name} is a private Bot and its background tasks must stay inside ${bot.workDir}.`)
       }
       await rt.checkPrivacyChange(bot, { moving: true, workDir })

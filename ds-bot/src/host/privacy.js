@@ -25,11 +25,30 @@ const asShell = (path) => {
   return drive ? [slashed, `/${drive[1]}${slashed.slice(2)}`] : [slashed]
 }
 
+export function isEnvIsolatedBot(bot) {
+  if (!bot || typeof bot !== 'object') return false
+  const rawIds = process.env.DSBOT_ISOLATED_SEAT_IDS
+  if (typeof rawIds === 'string' && rawIds.trim() !== '') {
+    const id = String(bot.id ?? '').trim()
+    if (id && rawIds.split(',').some(s => s.trim() === id)) return true
+  }
+  const rawNames = process.env.DSBOT_ISOLATED_SEAT_NAMES
+  if (typeof rawNames === 'string' && rawNames.trim() !== '') {
+    const name = String(bot.name ?? '').trim().toUpperCase()
+    if (name && rawNames.split(',').some(s => s.trim().toUpperCase() === name)) return true
+  }
+  return false
+}
+
+export function isProtectedBot(bot) {
+  return Boolean(bot && (bot.private === true || bot.isPrivate === true || isEnvIsolatedBot(bot)))
+}
+
 export function install(rt) {
   const { ctx, state } = rt
 
-  const isPrivate = id => rt.botOf(id)?.private === true
-  const privateBots = () => Object.values(state.bots).filter(bot => bot.private === true)
+  const isPrivate = id => isProtectedBot(rt.botOf(id))
+  const privateBots = () => Object.values(state.bots).filter(isProtectedBot)
   // Deleting a private Bot does not make the files and memory it leaves behind public.
   const protectedBots = () => [...new Map([...(state.privateArchives ?? []), ...privateBots()].map(bot => [bot.id, bot])).values()]
   // Every Session a private Bot speaks from: its own chat, the parts it opened while it
@@ -301,7 +320,8 @@ export function install(rt) {
       if (bot) refuse(bot)
       // A private Bot's file changes stay in its own folder unless the user allows them.
       if (isPrivate(self) && WRITE_TOOLS.includes(name)) {
-        const own = await spellings(rt.botOf(self).workDir)
+        const ownDir = rt.botOf(self)?.workDir ?? rt.workDirOf?.({ botId: self })
+        const own = ownDir ? await spellings(ownDir) : []
         const base = folder()
         const target = await spellings(base === undefined ? path : resolve(base, path))
         if (!target.every(key => own.some(root => within(key, root)))) await approve(exec, { en: `Let ${rt.botOf(self).name} change ${path}? It is outside its own folder.`, zh: `允许 ${rt.botOf(self).name} 修改 ${path} 吗？它在自己的文件夹之外。` })
@@ -370,7 +390,7 @@ export function install(rt) {
   // a member's own pick in a group counts as that member's folder — because DSH
   // cannot be told which files of a shared folder to hide.
   async function checkChange(bot, { flag, moving, workDir }) {
-    const makes = flag === undefined ? bot.private === true : flag
+    const makes = flag === undefined ? isProtectedBot(bot) : flag
     const dir = moving ? workDir : bot.workDir
     if (!makes) {
       const clash = moving && dir !== undefined ? await privateClash(dir, { except: bot.id }) : undefined
@@ -398,7 +418,7 @@ export function install(rt) {
   }
 
   const checkNoPrivate = (ids) => {
-    const found = ids.map(id => rt.botOf(id)).find(bot => bot?.private === true)
+    const found = ids.map(id => rt.botOf(id)).find(bot => isProtectedBot(bot))
     if (found) throw new Error(`${found.name} is a private Bot and cannot be in a group chat: what is said in a group is read by every member`)
   }
 

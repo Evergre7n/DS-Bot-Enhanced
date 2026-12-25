@@ -1,5 +1,6 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { replaceFileSync } from './files.js'
+import { isProtectedBot } from './privacy.js'
 // Background tasks of a Bot (#783).
 //
 // Each task is a dedicated Session stored in `bot.tasks[]`, never swapped into
@@ -384,7 +385,7 @@ export function install(rt) {
             throw Object.assign(new Error(`Every member of "${room.name}" works in ${room.workDir} here, so background tasks in this group must stay inside it.`), { code: 'bot/invalid' })
           }
         }
-        if (bot.private === true && bot.workDir !== undefined) {
+        if ((rt.isPrivate?.(bot.id) === true || isProtectedBot(bot)) && bot.workDir !== undefined) {
           const realCandidate = await (rt.real ? rt.real(candidate) : Promise.resolve(resolve(candidate)))
           const realOwn = await (rt.real ? rt.real(bot.workDir) : Promise.resolve(resolve(bot.workDir)))
           if (!within(realCandidate, realOwn)) {

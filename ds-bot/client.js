@@ -19306,14 +19306,33 @@ function splitExplicitUserReport(text) {
 function extractExplicitUserReport(text) {
   return splitExplicitUserReport(text)?.userPart ?? null;
 }
+var UPSTREAM_PEER_REPLY_TARGET_RE = /(?:;\s*your answer goes to\s+([^\];(\r\n]+?)\s+once\b|;\s*substantive text you write now is sent to\s+([^\];(\r\n]+?)\s+as\s+an\s+interim\b)/u;
+function extractPeerReplyRecipient(inputs, rosterById = {}) {
+  const list = Array.isArray(inputs) ? inputs : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const inp = list[i];
+    let src = inp?.source;
+    if (!src) continue;
+    if (src.kind === "dsbot-continuation" && src.routing?.info?.kind === "bot") src = src.routing.info;
+    if (src.kind !== "bot" || src.audience === "user" || src.roomId !== void 0) continue;
+    if (src.role === "request" && typeof src.senderSessionId === "string") {
+      return rosterById[src.senderSessionId] ?? { id: src.senderSessionId, name: src.senderName, color: "gray" };
+    }
+    if (typeof src.askerSessionId === "string" && src.askerSessionId !== "") {
+      return rosterById[src.askerSessionId] ?? { id: src.askerSessionId, name: src.askerName, color: "gray" };
+    }
+    const rawText = typeof inp?.text === "string" ? inp.text : Array.isArray(inp?.content) ? inp.content.map((c) => c?.type === "text" ? c.text : "").join("\n") : "";
+    const match = UPSTREAM_PEER_REPLY_TARGET_RE.exec(rawText);
+    const targetName = (match?.[1] ?? match?.[2] ?? "").trim();
+    if (targetName !== "") {
+      const matchedBot = Object.values(rosterById).find((b) => b && typeof b.name === "string" && b.name.trim() === targetName);
+      return matchedBot ?? { id: void 0, name: targetName, color: "gray" };
+    }
+  }
+  return void 0;
+}
 function isPeerRequestInputs(inputs) {
-  return (inputs ?? []).some((input) => {
-    const src = input?.source;
-    if (!src) return false;
-    if (src.kind === "bot" && src.role === "request" && src.audience !== "user" && src.roomId === void 0) return true;
-    if (src.kind === "dsbot-continuation" && src.routing?.info?.kind === "bot" && src.routing.info.role === "request" && src.routing.info.audience !== "user" && src.routing.info.roomId === void 0) return true;
-    return false;
-  });
+  return extractPeerReplyRecipient(inputs) !== void 0;
 }
 function isOwnGroupReportInputs(inputs, sessionId) {
   let hasReport = false;
@@ -34385,7 +34404,9 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
         }
       }
     }
-    const replyBot = isDeliveredFinalReply && peerSrc?.role === "request" ? roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t("a Bot"), color: "gray" } : void 0;
+    const hasNonPassStepText = rawStepTexts.some((s) => String(s ?? "").trim() !== "" && String(s ?? "").trim() !== "[PASS]");
+    const resolvedStepRecipient = isDeliveredFinalReply ? peerSrc?.role === "request" ? roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t("a Bot"), color: "gray" } : hasNonPassStepText ? extractPeerReplyRecipient(inputs, roster.byId) : void 0 : void 0;
+    const replyBot = resolvedStepRecipient ? { ...resolvedStepRecipient, name: resolvedStepRecipient.name ?? t("a Bot") } : void 0;
     const { visibleTexts, bgTexts: promotedBgTexts } = promoteOwnTurnTexts({
       rawTexts: rawStepTexts,
       isNonUserOwnTurn,
@@ -34588,7 +34609,9 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     }
     return void 0;
   })() : void 0;
-  const peerReplyBot = turnClosed2 && !turnFailed && isFinalTextCell && groupPart !== "reasoning" && peerInputSource?.role === "request" ? roster.byId[peerInputSource.senderSessionId] ?? { id: peerInputSource.senderSessionId, name: peerInputSource.senderName ?? t("a Bot"), color: "gray" } : void 0;
+  const hasNonPassRawText = rawTexts.some((s) => String(s ?? "").trim() !== "" && String(s ?? "").trim() !== "[PASS]");
+  const resolvedPeerRecipient = turnClosed2 && !turnFailed && isFinalTextCell && groupPart !== "reasoning" ? peerInputSource?.role === "request" ? roster.byId[peerInputSource.senderSessionId] ?? { id: peerInputSource.senderSessionId, name: peerInputSource.senderName ?? t("a Bot"), color: "gray" } : hasNonPassRawText ? extractPeerReplyRecipient(inputs, roster.byId) : void 0 : void 0;
+  const peerReplyBot = resolvedPeerRecipient ? { ...resolvedPeerRecipient, name: resolvedPeerRecipient.name ?? t("a Bot") } : void 0;
   const { visibleTexts: texts2, bgTexts: promotedBgTexts } = promoteOwnTurnTexts({
     rawTexts,
     isNonUserOwnTurn,

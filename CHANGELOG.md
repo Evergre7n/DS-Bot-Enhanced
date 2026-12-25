@@ -2,6 +2,15 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.40] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.40`)
+
+- **Full-stack adversarial audit hardening (24 findings across P0/P1/P2) & multi-hop peer reply UI display fix**:
+  - **Multi-hop parent-handoff `Replied to <Bot>` rendering** (`ds-bot/src/client/text.js`, `ds-bot/src/client/cells.js`, `ds-bot/client.js`): add `extractPeerReplyRecipient()` so turns triggered by a child `role === 'reply'` / `report` that automatically route the consolidated answer back to an upstream asking Bot (`your answer goes to <Bot>`) render as clickable `Replied to: <Bot>` (`已回复：<Bot>`) lines instead of being mislabeled as `Background note` (`后台小结`).
+  - **Host & runtime cycle/freeze/timeout hardening** (`optional-electron-shell-patches/host.mjs`, `optional-dsh-runtime-patches/patched-agent-loop/index.js`, `optional-dsh-runtime-patches/patched-conversation/client.js`, `ds-bot/src/host/usage.js`, `ds-bot/src/host/parts.js`): keep the event-loop watchdog Worker thread alive by removing inner `timer.unref()`, guard the first `replacements` loop and `overlapsRecovery()` against cycles, bound all 4 remaining `session.prompt()` call sites to 30s and guard `nativeSendDB()` `onblocked` races, stream corrupt `.zstd` usage recovery asynchronously, fix `parts.js` `rootOf`/`flush(true)` history truncation, and switch cold frame offsets to `Float64Array`.
+  - **Handoff finality, isolated-seat privacy & Windows/ACP process hardening** (`ds-bot/src/host/handoffs.js`, `turns.js`, `privacy.js`, `adapter.js`, `acp.js`, `agy-accounts.js`, `antigravity.js`, `claude.js`, `jsonrpc.js`, `lines.js`, `process-liveness.js`, `chat-index.js`, `diagnostics.js`, `tool-circuit-breaker.js`, `dsh-update.js`, `resume.js`, `headless-window-policy.js`, `optional-bridges/zcode-native-bridge/*`, `optional-electron-shell-patches/host-process.mjs`, `scripts/scan.mjs`, `scripts/windows/setup.nsi`): settle waiting parent works via `expireWork()` -> `abandonWork('ttl-expired')` on inbox TTL expiry; wire `DSBOT_ISOLATED_SEAT_IDS/NAMES` into `isProtectedBot()` across all privacy/group/MCP/task surfaces; fix turn-1 `tryAgyFailover` `hasHandedBefore` rollback, `steeredPreempt` block closure & Hydrogen queue dispatch, multi-day quota duration parsing, `acp.js` `promptTurn` cleanup, ZCode `acp-effort.mjs` `rejectHeld`/`activePrompts`/EPIPE guards, Windows `taskkill.exe /T` root-kill races, PID-reuse creation-time checks, decoupled `host-unpacked` shell/plugin version validation, `SQLITE_BUSY` index protection, `lineSplitter.flush()`, expanded log/scanner redaction, and PowerShell expandable Here-String subexpression checks.
+
 ## [18.45.39] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.39`)

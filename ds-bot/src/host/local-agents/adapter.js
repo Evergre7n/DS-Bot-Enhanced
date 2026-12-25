@@ -2586,8 +2586,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     const outcome = await this.deps.failoverAgyAccount(live.agyAccountId, mapped.code, mapped.message).catch(() => undefined)
     if (outcome?.switched !== true) return false
     if (canReplay) {
-      if (live.handedBefore !== undefined) {
+      if (live.hasHandedBefore === true) {
         live.handed = live.handedBefore
+        const recordKey = live.contextKey ?? options?.sessionId ?? live.sessionId
+        if (recordKey && typeof this.deps.saveRecord === 'function' && typeof this.deps.record === 'function') {
+          this.deps.saveRecord(recordKey, this.recordOf(live, { cwd: live.cwd, promptHash: live.promptHash, model: options?.model }))
+        }
       }
       await this.closeLive(live, { idle: true }).catch(() => {})
       return true
@@ -4507,17 +4511,24 @@ export class LocalAgentAdapter extends LlmAdapter {
                 && !options.signal?.aborted
                 && (failure.code === 'TURN_ABORTED_BY_USER' || failure.code === 'ABORTED')) {
               live.steeredPreempt = false
-              const next = live.queue.shift()
-              await this.sendInput(
-                live,
-                next?.nativeQueuedInput === true ? next.text : next,
-                options.signal,
-                options.reasoningEffort,
-                next?.nativeQueuedInput === true ? next.originalInputId : undefined,
-                undefined,
-                undefined,
-                next?.miniMaxHumanInputId,
-              )
+              yield* closeBlocks()
+              attemptThoughtChars = 0
+              const next = live.queue[0]
+              if (next?.hydrogen === true) {
+                await this.dispatchHydrogenQueue(live, next, options, inputTurnId)
+              } else {
+                live.queue.shift()
+                await this.sendInput(
+                  live,
+                  next?.nativeQueuedInput === true ? next.text : next,
+                  options.signal,
+                  options.reasoningEffort,
+                  next?.nativeQueuedInput === true ? next.originalInputId : undefined,
+                  undefined,
+                  undefined,
+                  next?.miniMaxHumanInputId,
+                )
+              }
               inputTurnId = live.inputTurnId
               visibleText = false
               break
