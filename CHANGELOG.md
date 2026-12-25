@@ -2,6 +2,15 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.42] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.42`)
+
+- **Authoritative Antigravity `preferredSlot` persistence & CredMan self-healing against retiring-worker token writebacks** (`ds-bot/src/host/local-agents/agy-accounts.js`, `adapter.js`):
+  - Persist opaque `preferredSlot` (`'A'`|`'B'`) and `preferredAccountId` (SHA-256 hash, zero PII) in `agy-accounts.dpapi.json` whenever a slot is activated (`switchToSlot`, `failoverFromAccount`, or `desktop-login`).
+  - In `syncFromSystemInternal()`, detect when an inactive already-enrolled slot overwrites `gemini:antigravity` (e.g., an in-flight retiring `agy.exe` worker refreshing its old OAuth token mid-turn or during shutdown drain): preserve the refreshed token inside that inactive slot's DPAPI snapshot, immediately write the authoritative `preferredSlot` back into `gemini:antigravity`, and never emit a spurious `'external-login'` switch. Brand-new unseen external logins still enroll normally.
+  - Restrict `LocalAgentAdapter.tryAgyFailover()` strictly to `LOCAL_AGENT_QUOTA` (429/5h quota) and `LOCAL_AGENT_SIGNIN` so transient `403 PERMISSION_DENIED` responses never silently move DS Bot off the user's selected account.
+
 ## [18.45.41] - 2026-12-26
 
 ### Added & Fixed (DS Bot Enhanced `v18.45.41`)

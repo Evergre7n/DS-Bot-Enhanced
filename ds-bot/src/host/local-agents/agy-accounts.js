@@ -418,6 +418,8 @@ export class AgyAccountManager {
     this.cooldownUntil = new Map() // accountId -> timestamp
     this.followedLogin = null
     this.manualOverrideDesktopId = null
+    this.preferredSlot = null
+    this.preferredAccountId = null
     this.activeAccountId = null
     this.activeMask = ''
     this.activeSlot = null
@@ -462,6 +464,15 @@ export class AgyAccountManager {
       this.manualOverrideDesktopId = typeof parsed.manualOverrideDesktopId === 'string' && parsed.manualOverrideDesktopId
         ? parsed.manualOverrideDesktopId
         : null
+      const prefSlot = SLOTS.includes(parsed.preferredSlot) ? parsed.preferredSlot : null
+      const prefId = typeof parsed.preferredAccountId === 'string' && parsed.preferredAccountId ? parsed.preferredAccountId : null
+      if (prefSlot && prefId && this.slots[prefSlot]?.accountId === prefId) {
+        this.preferredSlot = prefSlot
+        this.preferredAccountId = prefId
+      } else {
+        this.preferredSlot = null
+        this.preferredAccountId = null
+      }
       if (parsed.cooldowns && typeof parsed.cooldowns === 'object' && !Array.isArray(parsed.cooldowns)) {
         const now = this.now()
         for (const [accId, until] of Object.entries(parsed.cooldowns)) {
@@ -488,6 +499,8 @@ export class AgyAccountManager {
       version: 1,
       updatedAt: now,
       slots: this.slots,
+      preferredSlot: this.preferredSlot ?? null,
+      preferredAccountId: this.preferredAccountId ?? null,
       followedLogin: this.followedLogin ?? null,
       manualOverrideDesktopId: this.manualOverrideDesktopId ?? null,
       ...(Object.keys(cooldowns).length > 0 ? { cooldowns } : {}),
@@ -604,11 +617,44 @@ export class AgyAccountManager {
       return this.statusView()
     }
 
-    const identity = parseCredentialIdentity(cred.blob)
+    let identity = parseCredentialIdentity(cred.blob)
     if (!identity) {
       this.readFailed = true
       this.signedIn = null
       return this.statusView()
+    }
+
+    let dirty = false
+    let brandNewExternalLogin = false
+    const preferredEntry = this.preferredSlot ? this.slots[this.preferredSlot] : null
+    if (this.preferredSlot !== null && this.preferredAccountId !== null
+      && preferredEntry?.accountId === this.preferredAccountId
+      && identity.accountId !== this.preferredAccountId) {
+      const incomingSlot = this.slotOfAccount(identity.accountId)
+      if (incomingSlot !== null) {
+        // Guard against retiring/in-flight agy.exe workers writing an inactive slot's refreshed
+        // OAuth token back into gemini:antigravity (or CredMan drifting across restarts):
+        // preserve the refreshed token in its own inactive slot, then immediately re-assert
+        // the user's authoritative preferred slot without firing a spurious external-login switch.
+        if (this.slots[incomingSlot].blobHash !== identity.blobHash) {
+          try {
+            this.slots[incomingSlot] = { slot: incomingSlot, ...(await this.encryptCredSnapshot(cred, identity)) }
+            dirty = true
+          } catch (error) {
+            this.onError?.('encryptCredSnapshot', error)
+          }
+        }
+        try {
+          const restored = await this.decryptSlotSnapshot(preferredEntry)
+          await this.backend.writeCred(restored)
+          cred = { blob: restored.blob, userName: restored.userName, persist: restored.persist }
+          identity = restored.identity
+        } catch (error) {
+          this.onError?.('restorePreferredSlot', error)
+        }
+      } else {
+        brandNewExternalLogin = true
+      }
     }
 
     this.signedIn = true
@@ -616,7 +662,6 @@ export class AgyAccountManager {
     this.activeMask = identity.mask
 
     let matchedSlot = this.slotOfAccount(identity.accountId)
-    let dirty = false
     if (matchedSlot !== null) {
       const existing = this.slots[matchedSlot]
       if (existing.blobHash !== identity.blobHash) {
@@ -638,6 +683,11 @@ export class AgyAccountManager {
           this.onError?.('encryptCredSnapshot', error)
         }
       }
+    }
+    if (brandNewExternalLogin) {
+      this.preferredSlot = matchedSlot
+      this.preferredAccountId = identity.accountId
+      dirty = true
     }
     if (unifiedCred) {
       const cleanUnifiedBlob = stripUnifiedCredFields(unifiedCred.blob)
@@ -797,6 +847,9 @@ export class AgyAccountManager {
       this.activeAccountId = identity.accountId
       this.activeMask = identity.mask
       this.activeSlot = slot
+      if (this.preferredAccountId === identity.accountId) {
+        this.preferredSlot = slot
+      }
       this.initialized = true
       await this.persistVault()
       return this.statusView()
@@ -807,6 +860,10 @@ export class AgyAccountManager {
     return this.serialized(async () => {
       if (!SLOTS.includes(slot)) throw new Error('Slot must be A or B')
       this.slots[slot] = null
+      if (this.preferredSlot === slot) {
+        this.preferredSlot = null
+        this.preferredAccountId = null
+      }
       if (this.activeSlot === slot) this.activeSlot = this.slotOfAccount(this.activeAccountId)
       await this.persistVault()
       return this.statusView()
@@ -837,6 +894,8 @@ export class AgyAccountManager {
     this.activeAccountId = decrypted.identity.accountId
     this.activeMask = decrypted.identity.mask
     this.activeSlot = slot
+    this.preferredSlot = slot
+    this.preferredAccountId = decrypted.identity.accountId
     this.initialized = true
     if (reason === 'manual-switch') {
       this.cooldownUntil.delete(this.activeAccountId)

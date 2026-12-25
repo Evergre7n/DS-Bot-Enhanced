@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.42 · Authoritative Antigravity preferred-slot self-healing against retiring-worker writebacks
+
+- **Prevent retiring `agy.exe` OAuth token refreshes & restarts from flipping active account slots** (`ds-bot/src/host/local-agents/agy-accounts.js`, `adapter.js`): persist authoritative `preferredSlot` / `preferredAccountId` in `agy-accounts.dpapi.json`; when `gemini:antigravity` is overwritten by an inactive saved slot (e.g., a retiring worker refreshing its old OAuth token mid-turn or during shutdown), preserve the refreshed token inside the inactive slot and immediately restore `preferredSlot` in Windows Credential Manager without emitting a spurious `'external-login'` swap; keep `tryAgyFailover()` strictly scoped to `LOCAL_AGENT_QUOTA` and `LOCAL_AGENT_SIGNIN`.
+- [Authoritative slot self-healing & upstream auto-continue tests](ds-bot/test/v18-45-41-upstream-auto-continue-and-agy-restart-persist.test.js)
+
 ## v18.45.41 · Upstream continuous auto-continuation engine & persistent Antigravity slot switching
 
 - **Upstream continuous auto-continuation engine (Option 2)** (`ds-bot/src/host/turns.js`, `roster.js`, `channel.js`): classify transient upstream failures (`503`/HTTP `5xx`/`429`/network/timeout/stall/exit) with exponential backoff (`30s -> 60s -> 2m -> 5m -> 10m -> 15m` cap), single-flight canary probing per upstream `(provider, sub-channel)` pool, `800 ms` staggered sibling wakeup, side-effect-safe continuation prompts, and Option 2 `heldPeers` (hold parent failure notices for attempts 1–2, deliver the real answer on recovery, notify parent once on attempt 3 while continuing background probes).

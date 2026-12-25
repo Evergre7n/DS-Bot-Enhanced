@@ -10,7 +10,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { AgyAccountManager, parseCredentialIdentity } from '../src/host/local-agents/agy-accounts.js'
-import { LocalAgentAdapter, isAgyAccountPermissionError, toLlmError } from '../src/host/local-agents/adapter.js'
+import { LocalAgentAdapter, toLlmError } from '../src/host/local-agents/adapter.js'
 import {
   BLOCKING_CODES,
   UPSTREAM_BACKOFF_SCHEDULE_MS,
@@ -340,13 +340,73 @@ test('v18.45.41: AgyAccountManager persists manual override & cooldown across DS
   m3.dispose()
 })
 
-test('v18.45.41: adapter.js maps Antigravity 403 PERMISSION_DENIED and auto-fails over to alternate slot', async () => {
-  assert.equal(isAgyAccountPermissionError('PERMISSION_DENIED (code 403): The caller does not have permission'), true)
-  assert.equal(isAgyAccountPermissionError('503 no healthy upstream'), false)
+test('v18.45.42: AgyAccountManager heals retiring-worker CredMan writeback & restart drift back to preferredSlot', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'agy-self-heal-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
 
+  const mkBlob = (email, token = 't1') => Buffer.from(JSON.stringify({ id_token_email: email, token }))
+  const idA = parseCredentialIdentity(mkBlob('acctA@example.com')).accountId
+  const idB = parseCredentialIdentity(mkBlob('acctB@example.com')).accountId
+  const idC = parseCredentialIdentity(mkBlob('acctC@example.com')).accountId
+  const shared = { credBlob: mkBlob('acctA@example.com', 'a-v1'), desktop: { accountId: idA, generation: 100 }, changes: [] }
+  const makeBackend = () => ({
+    async readCred() { return shared.credBlob ? { blob: shared.credBlob } : null },
+    async writeCred({ blob }) { shared.credBlob = Buffer.from(blob) },
+    async protect(b) { return b },
+    async unprotect(b) { return b },
+  })
+
+  const m1 = new AgyAccountManager({
+    home,
+    backend: makeBackend(),
+    desktopAccount: async () => shared.desktop,
+    onAccountChanged: async info => { shared.changes.push(info) },
+  })
+  await m1.saveCurrentToSlot('A')
+  shared.credBlob = mkBlob('acctB@example.com', 'b-v1')
+  await m1.saveCurrentToSlot('B')
+  // User explicitly chooses Slot A
+  await m1.switchToSlot('A', { reason: 'manual-switch' })
+  assert.equal(parseCredentialIdentity(shared.credBlob).accountId, idA)
+  shared.changes.length = 0
+
+  // Simulate retiring Slot B agy.exe worker refreshing its OAuth token and overwriting gemini:antigravity!
+  const refreshedB = mkBlob('acctB@example.com', 'b-refreshed-v2')
+  shared.credBlob = refreshedB
+  const afterPoll = await m1.syncFromSystem({ notify: true })
+  assert.equal(afterPoll.activeSlot, 'A', 'activeSlot must stay A despite retiring worker B writeback')
+  assert.equal(afterPoll.activeAccountId, idA)
+  assert.equal(parseCredentialIdentity(shared.credBlob).accountId, idA, 'CredMan must be healed back to Slot A')
+  assert.equal(m1.slots.B.blobHash, parseCredentialIdentity(refreshedB).blobHash, 'refreshed B token preserved in inactive slot B')
+  assert.equal(shared.changes.length, 0, 'no spurious external-login switch emitted')
+  m1.dispose()
+
+  // Simulate DS Bot restart while CredMan drifted to Slot B during shutdown drain
+  shared.credBlob = mkBlob('acctB@example.com', 'b-refreshed-v3')
+  const m2 = new AgyAccountManager({
+    home,
+    backend: makeBackend(),
+    desktopAccount: async () => shared.desktop,
+    onAccountChanged: async info => { shared.changes.push(info) },
+  })
+  const afterBoot = await m2.syncFromSystem({ notify: false })
+  assert.equal(afterBoot.activeSlot, 'A', 'restart must heal CredMan back to persisted preferredSlot A')
+  assert.equal(parseCredentialIdentity(shared.credBlob).accountId, idA)
+
+  // Brand-new unseen 3rd account logged in externally still adopts as external-login
+  await m2.clearSlot('B')
+  shared.credBlob = mkBlob('acctC@example.com', 'c-v1')
+  const afterExternalC = await m2.syncFromSystem({ notify: true })
+  assert.equal(afterExternalC.activeAccountId, idC)
+  assert.equal(afterExternalC.activeSlot, 'B')
+  assert.equal(shared.changes.at(-1)?.reason, 'external-login')
+  m2.dispose()
+})
+
+test('v18.45.42: adapter.js tryAgyFailover does NOT switch away from user slot on 403 PERMISSION_DENIED', async () => {
   const agyLive = { spec: { nativeAntigravity: true }, agyAccountId: 'acct-a', nativeProgress: false, pending: new Map(), dead: true }
   const mapped = toLlmError(new Error('PERMISSION_DENIED (code 403): The caller does not have permission'), agyLive)
-  assert.equal(mapped.code, 'LOCAL_AGENT_ACCOUNT_PERMISSION')
+  assert.equal(mapped.code, 'LOCAL_AGENT_ERROR')
 
   const calls = []
   const adapter = new LocalAgentAdapter({
@@ -362,11 +422,10 @@ test('v18.45.41: adapter.js maps Antigravity 403 PERMISSION_DENIED and auto-fail
     new Error('PERMISSION_DENIED (code 403): The caller does not have permission'),
     { allowReplay: true },
   )
-  assert.equal(replayed, true)
-  assert.equal(calls.length, 1)
-  assert.equal(calls[0].reasonCode, 'LOCAL_AGENT_ACCOUNT_PERMISSION')
+  assert.equal(replayed, false, '403 PERMISSION_DENIED must never silently hijack user-selected account')
+  assert.equal(calls.length, 0)
 
-  // Index.js autoResume includes auto-failover:*
+  // Index.js autoResume still includes auto-failover:* for real 429 quota failovers
   const indexSrc = fs.readFileSync(path.join(REPO_ROOT, 'ds-bot/src/host/local-agents/index.js'), 'utf8')
   assert.ok(indexSrc.includes("swapReason.startsWith('auto-failover:')"))
 })

@@ -2571,19 +2571,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
-  // Proactively switch accounts and record real quota/permission cooldown even on mid-turn (nativeProgress=true)
-  // or post-failover errors while strictly refusing to replay turns that already produced side effects.
+  // Proactively switch accounts and record real quota cooldown even on mid-turn (nativeProgress=true)
+  // or post-failover quota errors while strictly refusing to replay turns that already produced side effects.
   async tryAgyFailover(live, options, error, { allowReplay = true } = {}) {
     if (live?.spec?.nativeAntigravity !== true) return false
     if (options?.signal?.aborted) return false
     if (typeof this.deps.failoverAgyAccount !== 'function') return false
     const mapped = toLlmError(error, live)
-    const acctPermissionDenied = !contentReviewCode(error) && isAgyAccountPermissionError(mapped.message)
-    if (acctPermissionDenied && mapped.code !== 'LOCAL_AGENT_ACCOUNT_PERMISSION') {
-      mapped.code = 'LOCAL_AGENT_ACCOUNT_PERMISSION'
-    }
-    if (mapped.code !== 'LOCAL_AGENT_QUOTA' && mapped.code !== 'LOCAL_AGENT_SIGNIN'
-      && mapped.code !== 'LOCAL_AGENT_ACCOUNT_PERMISSION') return false
+    if (mapped.code !== 'LOCAL_AGENT_QUOTA' && mapped.code !== 'LOCAL_AGENT_SIGNIN') return false
     const canReplay = allowReplay === true
       && options?.[AGY_FAILOVER_RETRIED] !== true
       && live.nativeProgress !== true
@@ -5091,11 +5086,6 @@ export function renderReplayText(messages, system, selected, replayInputIds, { b
   return `${head}The conversation so far (oldest first):\n\n${picked.join('\n\n')}`
 }
 
-export function isAgyAccountPermissionError(text) {
-  return typeof text === 'string'
-    && (/\bPERMISSION_DENIED\b[\s\S]{0,160}?(?:\b403\b|caller does not have permission)|\bcaller does not have permission\b/i.test(text))
-}
-
 export function toLlmError(error, live) {
   if (error instanceof LlmError) return error
   const upstream = [error?.data?.error, error?.data].filter(value => value !== null && typeof value === 'object' && !Array.isArray(value))
@@ -5108,7 +5098,6 @@ export function toLlmError(error, live) {
   const overflow = /prompt is too long|context.?(window|length).?(exceeded|is full)|context_length_exceeded|exceeds the (model's )?(maximum )?context|too many tokens/i
   const inferredFromText = overflow.test(text) ? 'CONTEXT_WINDOW_EXCEEDED'
     : /not signed in|not logged in|login required|unauthorized|authentication|auth failed/i.test(text) ? 'LOCAL_AGENT_SIGNIN'
-      : (live?.spec?.nativeAntigravity === true && !contentReviewCode(error) && isAgyAccountPermissionError(text)) ? 'LOCAL_AGENT_ACCOUNT_PERMISSION'
       : /quota|rate.?limit|usage limit|resource.?exhausted|no capacity available|\b429\b|\(2056\)|\bcode[:=\s]*2056\b|exceeded|已达到\s*Token Plan\s*用量上限|套餐.*上限|余额不足/i.test(text) ? 'LOCAL_AGENT_QUOTA'
         : /\bREMOTE_ABORTED_BY_SIGNAL\b|\bTURN_ABORTED_BY_USER\b|aborted by (?:user|signal)/i.test(text) ? 'TURN_ABORTED_BY_USER'
           : /\bSSH_NETWORK_DISCONNECTED\b|\bLOCAL_AGENT_NETWORK_DISCONNECTED\b|ECONNRESET|EPIPE|Broken pipe|Connection reset by peer|socket hang up|network issue connecting to the server/i.test(text) ? 'LOCAL_AGENT_NETWORK_DISCONNECTED'
