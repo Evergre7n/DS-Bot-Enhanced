@@ -259,7 +259,11 @@ export function install(rt) {
       }
       await adapter?.onAgyAccountChanged?.(info?.accountId)
       void rt.catalog?.({ fresh: true }).catch(() => {})
-      rt.unblockBots?.({ localAgentRoute: 'local-antigravity', autoResume: ['manual-switch', 'external-login', 'desktop-login'].includes(info?.reason) })
+      const swapReason = String(info?.reason ?? '')
+      rt.unblockBots?.({
+        localAgentRoute: 'local-antigravity',
+        autoResume: ['manual-switch', 'external-login', 'desktop-login'].includes(swapReason) || swapReason.startsWith('auto-failover:'),
+      })
     },
   })
   agyAccounts.startWatching()

@@ -2,6 +2,19 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.41] - 2026-12-26
+
+### Added & Fixed (DS Bot Enhanced `v18.45.41`)
+
+- **Upstream continuous auto-continuation engine (Option 2 peer-hold + single-flight canary + sibling wakeup)** (`ds-bot/src/host/turns.js`, `roster.js`, `channel.js`):
+  - Classify transient upstream failures (numeric HTTP status codes like ZCode `code: "503"`, HTTP `408/409/425/429/5xx`, network disconnects, ACP progress/stall timeouts, empty responses, and unexpected CLI exits) via `isUpstreamRecoverableFailure()` while strictly excluding permanent/auth/policy/permission/context/user-abort/quota errors.
+  - Drive continuous exponential backoff (`30s -> 60s -> 2m -> 5m -> 10m -> 15m` cap) on a `15s` sweep with single-flight canary probing per upstream `(provider, sub-channel)` pool, `800 ms` staggered sibling wakeup upon canary recovery (`unblockUpstreamPoolSiblings()`), and side-effect-safe continuation prompts (`buildUpstreamContinueText()`).
+  - Hold `peerRequest` / `work` parent failure notices across the first 2 short retries (`30s`, `60s`), deliver the real completed answer directly to waiting parents if attempt 1 or 2 succeeds, and notify waiting parents once if attempt 3 (`2m`) still fails while continuing background recovery probes.
+  - Reset upstream backoff immediately when switching a Bot to another model (`roster.js`) and flush pending held peers cleanly when the user clicks Stop (`stopChat`).
+- **Persist Antigravity account slot switches across DS Bot & Desktop restarts + 403 account-permission auto-failover** (`ds-bot/src/host/local-agents/agy-accounts.js`, `adapter.js`, `index.js`):
+  - Persist opaque `followedLogin`, `manualOverrideDesktopId`, and unexpired `cooldowns` in `agy-accounts.dpapi.json` (zero PII) so manually selected A/B slots survive both DS Bot restarts and Antigravity Desktop restarts on the same Desktop account without `followDesktop()` snapping back, while still following genuine Desktop account changes and empty CLI logins.
+  - Detect Antigravity `PERMISSION_DENIED (code 403): The caller does not have permission` as `LOCAL_AGENT_ACCOUNT_PERMISSION`, apply a persisted 30-minute cooldown, transparently hot-swap and replay zero-progress turns on the alternate slot, and auto-resume blocked sibling Antigravity seats on `auto-failover:*` account swaps.
+
 ## [18.45.40] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.40`)

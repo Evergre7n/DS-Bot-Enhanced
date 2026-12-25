@@ -521,7 +521,18 @@ export function install(rt) {
     }
     if (patch.avatar !== undefined) fields.avatar = cleanAvatar(patch.avatar)
     if (patch.model !== undefined) {
-      if ((modelRef ?? undefined) !== bot.model) fields.blocked = undefined
+      if ((modelRef ?? undefined) !== bot.model) {
+        fields.blocked = undefined
+        if (bot.upstreamRetry !== undefined) {
+          fields.upstreamRetry = {
+            ...bot.upstreamRetry,
+            attempts: 0,
+            retryAfter: Date.now(),
+            probing: false,
+            poolKey: undefined,
+          }
+        }
+      }
       fields.model = modelRef ?? undefined
       modelChanged = true
     }

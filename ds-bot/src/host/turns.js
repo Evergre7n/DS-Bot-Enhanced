@@ -23,13 +23,104 @@ import { usageChunk } from './usage.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
 // until it is fixed (`bot.blocked`, for the repair card).
-export const BLOCKING_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'LOCAL_AGENT_MISSING', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_EXIT'])
+export const BLOCKING_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'LOCAL_AGENT_MISSING', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_ACCOUNT_PERMISSION', 'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_EXIT'])
 // The ones a key set outside a turn can fix, and the ones a sign-in can (unblockBots).
 // A balance only a turn that completes shows fixed, as Retry runs one.
 const KEY_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH'])
 const SIGN_IN_CODES = new Set(['ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID'])
-const LOCAL_AGENT_SWAP_CODES = new Set(['LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_EXIT', 'LOCAL_AGENT_MODEL', 'LOCAL_AGENT_RESUME_UNVERIFIED'])
+const LOCAL_AGENT_SWAP_CODES = new Set(['LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_ACCOUNT_PERMISSION', 'LOCAL_AGENT_EXIT', 'LOCAL_AGENT_MODEL', 'LOCAL_AGENT_RESUME_UNVERIFIED'])
 export const QUOTA_CODES = new Set(['QUOTA', 'ACCOUNT_QUOTA', 'LOCAL_AGENT_QUOTA'])
+
+// Upstream transient failure continuous auto-continuation (exponential backoff capped at 15m).
+// Option 2 peer-handoff policy: hold parent failure notices across the first 2 short retries
+// (30s, 60s), deliver the real answer on recovery, and notify parent once if attempt #3 still fails.
+export const UPSTREAM_BACKOFF_SCHEDULE_MS = [30_000, 60_000, 120_000, 300_000, 600_000, 900_000]
+export const UPSTREAM_PEER_HOLD_MAX_ATTEMPTS = 2
+export const RECOVERY_SWEEP_INTERVAL_MS = 15_000
+export const NON_RETRYABLE_UPSTREAM_CODES = new Set([
+  'MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH',
+  'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID',
+  'LOCAL_AGENT_MISSING', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_ACCOUNT_PERMISSION',
+  'LOCAL_AGENT_PERMISSION', 'LOCAL_AGENT_MODEL', 'LOCAL_AGENT_APPROVAL_UNSUPPORTED',
+  'LOCAL_AGENT_PROJECT_TOOL_DENIED', 'LOCAL_AGENT_PROJECT_TOOL_RECOVERY_UNVERIFIED',
+  'LOCAL_AGENT_PROJECT_SCOPE_UNVERIFIED', 'CONTEXT_WINDOW_EXCEEDED',
+  'HOSTED_ENGINE_ROUTE', 'TURN_ABORTED_BY_USER', 'DIRECT_RECOVERY_REVIEW_REQUIRED',
+  'SHUTDOWN_CLOSED', 'NATIVE_CONTINUATION_UNVERIFIED', 'PEER_RECEIPT_PAYLOAD_UNVERIFIED',
+])
+export const UPSTREAM_RETRY_CODES = new Set([
+  'UPSTREAM_ERROR', 'ACP_UPSTREAM_ERROR', 'SERVER_ERROR', 'SERVICE_UNAVAILABLE',
+  'BAD_GATEWAY', 'GATEWAY_TIMEOUT', 'OVERLOADED', 'RATE_LIMIT', 'TOO_MANY_REQUESTS',
+  'TIMEOUT', 'REQUEST_TIMEOUT', 'ACP_PROGRESS_TIMEOUT', 'EXECUTION_STALLED_TIMEOUT',
+  'LOCAL_AGENT_NETWORK_DISCONNECTED', 'SSH_NETWORK_DISCONNECTED', 'NETWORK_ERROR',
+  'FETCH_FAILED', 'EMPTY_RESPONSE', 'REMOTE_PROCESS_EXIT_NONZERO', 'LOCAL_AGENT_EXIT',
+  'SESSION_BUSY', 'ACP_BUSY', 'NATIVE_DISPATCH_UNCONFIRMED',
+])
+const UPSTREAM_TRANSIENT_MESSAGE_RE = /\b(?:50[0234]|429|408|no healthy upstream|service unavailable|bad gateway|gateway timeout|overloaded|temporarily unavailable|upstream\b[\s\S]{0,60}?(?:error|failed|unavailable|timeout)|rate[\s_-]*limit|too many requests|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|EPIPE|broken pipe|connection reset|socket hang up|fetch failed|network (?:error|issue|disconnected)|timed?\s*out|progress stall|stalled|empty (?:response|reply)|exited (?:during|unexpectedly|with code)|wallet-floor|grant-unavailable|bad_response_status_code|server_error)\b/i
+const NON_RETRYABLE_MESSAGE_RE = /\b(?:invalid[\s_-]*api[\s_-]*key|incorrect[\s_-]*api[\s_-]*key|authentication[\s_-]*failed|unauthorized|not signed in|not logged in|caller does not have permission|content[\s_-]*(?:policy|review|filter)|context[\s_-]*(?:length|window)[\s_-]*exceeded|prompt is too long|did not produce a verified reply after reading its required documents)\b/i
+
+export function upstreamBackoffMs(attempts) {
+  const index = Math.max(0, Math.min((Number.isFinite(attempts) ? Math.floor(attempts) : 1) - 1, UPSTREAM_BACKOFF_SCHEDULE_MS.length - 1))
+  return UPSTREAM_BACKOFF_SCHEDULE_MS[index]
+}
+
+export function isUpstreamRecoverableFailure(failure) {
+  if (!failure || typeof failure !== 'object') return false
+  if (contentReviewCode(failure)) return false
+  const code = typeof failure.code === 'string' ? failure.code.trim() : ''
+  if (QUOTA_CODES.has(code) || NON_RETRYABLE_UPSTREAM_CODES.has(code)) return false
+  const message = typeof failure.message === 'string' ? failure.message : ''
+  if (NON_RETRYABLE_MESSAGE_RE.test(message)) return false
+  if (typeof failure.status === 'number'
+    && (failure.status === 408 || failure.status === 409 || failure.status === 425 || failure.status === 429
+      || (failure.status >= 500 && failure.status <= 599))) {
+    return true
+  }
+  if (/^(?:408|409|425|429|5\d\d)$/.test(code)) return true
+  if (UPSTREAM_RETRY_CODES.has(code)) return true
+  if (code === '' || code === 'LOCAL_AGENT_ERROR' || code === 'UNKNOWN' || code === 'INTERNAL_ERROR'
+    || code === 'RUNTIME_ERROR' || code === 'ERR_UNKNOWN') {
+    return UPSTREAM_TRANSIENT_MESSAGE_RE.test(message)
+  }
+  return false
+}
+
+export function quotaPoolKeyFor(bot, explicitProvider) {
+  const provider = explicitProvider ?? bot?.blocked?.provider ?? splitRef(bot?.appliedModel ?? bot?.model)?.provider ?? ''
+  if (provider === '') return ''
+  const dir = String(bot?.directory ?? bot?.folder ?? bot?.cwd ?? '').trim().toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '')
+  const scopeTag = provider === 'local-codex-cli' && dir !== '' ? dir : 'shared'
+  return `${provider}::${scopeTag}`
+}
+
+export function upstreamPoolKeyOf(bot, explicitProvider, explicitModel) {
+  const ref = splitRef(bot?.appliedModel ?? bot?.model)
+  const provider = explicitProvider ?? bot?.upstreamRetry?.provider ?? bot?.blocked?.provider ?? ref?.provider ?? ''
+  if (provider === '') return ''
+  const modelId = String(explicitModel ?? ref?.model ?? '').trim()
+  if (provider.startsWith('local-') && (modelId.includes('\\') || modelId.includes('/'))) {
+    const sub = modelId.split(/[\\/]/)[0].trim().toLowerCase()
+    if (sub !== '') return `${provider}::${sub}`
+  }
+  return quotaPoolKeyFor(bot, provider)
+}
+
+export function buildUpstreamContinueText(code, attempts = 1, { recoveredBySibling = false, hasHeldPeers = false } = {}) {
+  const tag = `${code || 'UPSTREAM_ERROR'}${attempts > 1 ? `, auto-retry #${attempts}` : ''}`
+  const suffix = hasHeldPeers
+    ? ' Write your full answer as your final text reply so DS Bot can deliver it automatically to the waiting colleague request.'
+    : ''
+  return `Your previous turn was interrupted by a transient upstream error (${tag})${recoveredBySibling ? ' and the upstream channel has just recovered' : ''}. Before taking any action, inspect the conversation and workspace state to verify which tool calls, file edits, or messages already succeeded. Do NOT repeat completed irreversible side effects; resume from the exact unfinished step and complete any pending work.${suffix}`
+}
+
+function clonePeerSource(src) {
+  if (!src || typeof src !== 'object') return undefined
+  const out = {}
+  for (const key of ['kind', 'form', 'role', 'exchangeId', 'senderSessionId', 'senderName', 'senderChatSessionId',
+    'senderRoomId', 'senderPart', 'peerRequest', 'replyOptional', 'audience', 'work', 'replyTo', 'roomId', 'askedBy', 'imOrigin']) {
+    if (src[key] !== undefined) out[key] = src[key]
+  }
+  return out
+}
 
 // 解析配额错误消息中的重置时刻（仅返回纯数字毫秒时间戳，绝不持久化原始错误文本以防密钥片段泄漏）。
 export function parseQuotaResetAtMs(message, nowMs = Date.now()) {
@@ -616,6 +707,15 @@ export function install(rt) {
   // Exchanges whose promise-only opening the group already got before the retry: the
   // retried turn counts it as shown, so a [PASS] there still hands the result back.
   const promisedOpenings = new Set()
+  // Internal background upstream auto-continue exchanges so they remain folded in exchangeTurns.
+  const internalAutoContinueExchanges = new Set()
+  const rememberInternalAutoContinue = (exchangeId) => {
+    if (typeof exchangeId !== 'string' || exchangeId === '') return
+    internalAutoContinueExchanges.add(exchangeId)
+    if (internalAutoContinueExchanges.size > 500) {
+      internalAutoContinueExchanges.delete(internalAutoContinueExchanges.values().next().value)
+    }
+  }
 
   const STOPPED_KEPT = 200
   const rememberStopped = (set, value) => {
@@ -901,7 +1001,22 @@ export function install(rt) {
       if (review === 'cancelled' && rt.chatOf(botId) === sessionId) rt.retireSettledDirectRecovery?.(agent, requestId)
       return { state: review ?? 'unavailable' }
     }
-    if (!turnRunning && !subRunning) return false
+    const stoppedBot = rt.botOf(botId)
+    let cancelledUpstreamRetry = false
+    if (stoppedBot?.upstreamRetry !== undefined) {
+      const heldPeers = Array.isArray(stoppedBot.upstreamRetry.heldPeers) ? [...stoppedBot.upstreamRetry.heldPeers] : []
+      delete stoppedBot.upstreamRetry
+      cancelledUpstreamRetry = true
+      void rt.save().catch(() => {})
+      if (heldPeers.length > 0) {
+        const stopName = stoppedBot.name ?? 'The other Bot'
+        const stopNotice = `${stopName} was stopped before it completed your message. Its partial output was retained and was not delivered as an answer.`
+        for (const heldSrc of heldPeers) {
+          tellSender(sessionId, heldSrc, stopNotice)
+        }
+      }
+    }
+    if (!turnRunning && !subRunning) return cancelledUpstreamRetry
     await stopSubagents(sessionId)
     if (turnRunning) {
       const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
@@ -1135,7 +1250,12 @@ export function install(rt) {
       && rt.workAsker(work)?.senderSessionId !== undefined
     // A result for a colleague's delegated work continues that colleague's request.
     // Its normal finish/hold/answer path is independent of private-chat visibility.
-    if ((info.work !== undefined && info.audience !== 'user'
+    const isInternalAutoContinue = info?.role === 'continue' && info?.audience !== 'user'
+      && (internalAutoContinueExchanges.has(info.exchangeId) || rt.botOf(rt.selfOf(sessionId))?.upstreamRetry?.internalTurn === true)
+    if (isInternalAutoContinue) {
+      entry.upstreamAutoContinueInternal = true
+      markExchangeTurn(sessionId, entry.turn)
+    } else if ((info.work !== undefined && info.audience !== 'user'
       && !info.abandoned && (
         (rt.ownsWork?.(rt.selfOf(sessionId), info.work) && typeof rt.workAsker?.(info.work)?.senderSessionId === 'string')
         || (info.kind === SOURCE_KIND && ((info.role === 'reply' && rt.botOf(info.senderSessionId) !== undefined)
@@ -1366,14 +1486,7 @@ export function install(rt) {
   // (roster.js). Never the message: a provider may echo part of the key. The provider
   // is the failing route's, which is the Session's last request, else the model the
   // Bot runs on.
-  const quotaPoolKeyOf = (bot, explicitProvider) => {
-    const provider = explicitProvider ?? bot?.blocked?.provider ?? splitRef(bot?.appliedModel ?? bot?.model)?.provider ?? ''
-    if (provider === '') return ''
-    const dir = String(bot?.directory ?? bot?.folder ?? bot?.cwd ?? '').trim().toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '')
-    // 物理隔离独立目录（如 isolated-support）拥有独立 .codex-home，不与主工作区池混用
-    const scopeTag = provider === 'local-codex-cli' && dir !== '' ? dir : 'shared'
-    return `${provider}::${scopeTag}`
-  }
+  const quotaPoolKeyOf = (bot, explicitProvider) => quotaPoolKeyFor(bot, explicitProvider)
 
   const blockBot = (id, session, failure) => {
     const bot = rt.botOf(rt.selfOf(id))
@@ -1426,6 +1539,60 @@ export function install(rt) {
     })
   }
 
+  const dispatchUpstreamAutoContinue = (bot, { recoveredBySibling = false } = {}) => {
+    const retryState = bot?.upstreamRetry
+    if (!bot || !retryState) return
+    const now = Date.now()
+    retryState.probing = true
+    retryState.probeStartedAt = now
+    void rt.save().catch(() => {})
+    const exchangeId = randomUUID()
+    const isInternal = retryState.internalTurn !== false
+    if (isInternal) rememberInternalAutoContinue(exchangeId)
+    void rt.deliver({
+      toId: bot.id,
+      role: 'continue',
+      exchangeId,
+      ...(isInternal ? {} : { audience: 'user' }),
+      text: buildUpstreamContinueText(retryState.code ?? 'UPSTREAM_ERROR', retryState.attempts ?? 1, {
+        recoveredBySibling,
+        hasHeldPeers: (retryState.heldPeers?.length ?? 0) > 0,
+      }),
+    }).catch((err) => {
+      if (bot.upstreamRetry) {
+        bot.upstreamRetry.probing = false
+        bot.upstreamRetry.retryAfter = Date.now() + upstreamBackoffMs(bot.upstreamRetry.attempts ?? 1)
+        void rt.save().catch(() => {})
+      }
+      rt.warn?.('ds-bot: scheduled upstream auto-continue of %s failed: %s', bot.name, err)
+    })
+  }
+
+  const unblockUpstreamPoolSiblings = (completedBotId, session) => {
+    if (rt.readOnly?.() !== undefined) return
+    const completedBot = rt.botOf(completedBotId)
+    if (completedBot === undefined) return
+    const reqCfg = session?.requestHeader?.()?.config
+    const poolKey = upstreamPoolKeyOf(completedBot, reqCfg?.provider, reqCfg?.model)
+    if (poolKey === '') return
+    const siblings = Object.values(state.bots ?? {}).filter(other => other && other.id !== completedBotId
+      && !isPhysicallyIsolatedBot(other)
+      && !other.kickoff
+      && other.blocked === undefined
+      && other.upstreamRetry !== undefined
+      && (other.upstreamRetry.poolKey || upstreamPoolKeyOf(other)) === poolKey)
+    if (siblings.length === 0) return
+    siblings.forEach((sibling, idx) => {
+      const delayMs = 800 * (idx + 1)
+      const timer = setTimeout(() => {
+        if (rt.readOnly?.() !== undefined || sibling.upstreamRetry === undefined) return
+        if (rt.greetingOut?.(sibling.id) || live.get(rt.chatOf(sibling.id))?.turn !== undefined) return
+        dispatchUpstreamAutoContinue(sibling, { recoveredBySibling: true })
+      }, delayMs)
+      timer.unref?.()
+    })
+  }
+
   // A key set (`ref`) or a sign-in may be the user's fix (models.js): the blocks it can
   // fix lift, and a greeting held for one goes out again. A key lifts the key failures
   // of the providers that read it; one whose provider names no key, or that failed on
@@ -1451,7 +1618,7 @@ export function install(rt) {
         if (!autoResume) return
         if (rt.greetingOut?.(bot.id) || live.get(rt.chatOf(bot.id))?.turn !== undefined) return
         const priorCode = priorCodes.get(bot.id)
-        if (priorCode !== 'LOCAL_AGENT_QUOTA' && priorCode !== 'LOCAL_AGENT_SIGNIN') return
+        if (priorCode !== 'LOCAL_AGENT_QUOTA' && priorCode !== 'LOCAL_AGENT_SIGNIN' && priorCode !== 'LOCAL_AGENT_ACCOUNT_PERMISSION') return
         await rt.deliver({
           toId: bot.id,
           role: 'continue',
@@ -1469,7 +1636,13 @@ export function install(rt) {
     if (review) throw Object.assign(new Error('Content review blocked this request.'), { code: review })
     if (await rt.releaseKickoff(bot)) return
     if (rt.greetingOut?.(bot.id) || live.get(rt.chatOf(bot.id))?.turn !== undefined) return
-    const code = bot.blocked?.code
+    if (bot.upstreamRetry !== undefined) {
+      bot.upstreamRetry.probing = true
+      bot.upstreamRetry.probeStartedAt = Date.now()
+      bot.upstreamRetry.internalTurn = false
+      void rt.save().catch(() => {})
+    }
+    const code = bot.blocked?.code ?? bot.upstreamRetry?.code
     await rt.deliver({
       toId: bot.id,
       role: 'continue',
@@ -1806,6 +1979,7 @@ export function install(rt) {
         entry.info = undefined
         entry.patrolQuiet = false
         entry.userReported = false
+        entry.upstreamAutoContinueInternal = false
         entry.scheduleInputs = undefined
         entry.peerReceiptQuiet = false
         entry.peerReceiptPublic = entry.peerReceiptPendingPublic === true
@@ -2210,6 +2384,7 @@ export function install(rt) {
         const shown = entry.shown > 0 || (info?.retried === true && promisedOpenings.delete(info.exchangeId))
         const lastText = nativePeerReply?.text ?? entry.lastText, lastCalled = entry.lastCalled
         const patrolQuiet = entry.patrolQuiet === true
+        const upstreamAutoContinueInternal = entry.upstreamAutoContinueInternal === true
         const userReported = entry.userReported === true
         const scheduleInputs = entry.scheduleInputs
         const peerReceiptQuiet = entry.peerReceiptQuiet === true
@@ -2255,6 +2430,7 @@ export function install(rt) {
         entry.nativePeerReply = undefined
         entry.usage = undefined
         entry.userReported = false
+        entry.upstreamAutoContinueInternal = false
         entry.scheduleInputs = undefined
         const later = entry.later ?? []
         entry.later = []
@@ -2311,20 +2487,103 @@ export function install(rt) {
         const premature = cutOff && prematureCutOff(usage, route)
         rt.noteCutOffTurn?.(id, { withoutText: wroteNothing, premature })
         if (cutOff) noteCutOffTurn(id, { session, wroteNothing, ...(premature ? { outputTokens } : {}) })
+        const primaryBotChat = owner !== undefined && rt.chatOf(owner) === id && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)
+        const peerAskerOf = (src) => {
+          if (!src || src.nativeDeliveryHandled === true) return undefined
+          const work = rt.workOf?.(src)
+          const target = rt.ownsWork?.(owner, work) ? rt.workAsker(work) : src
+          if (!target || !expectsReply(target) || answersUser(target)) return undefined
+          if (typeof target.exchangeId !== 'string' || target.exchangeId === '') return undefined
+          return clonePeerSource(target)
+        }
+        let holdPeerFailureOnUpstream = false
+        let flushedHeldPeers = []
+        let recoveredHeldPeers = []
         if (failure !== undefined) {
           if (watched) rememberFailure(id, turn, failure, session)
-          if (blockBot(id, session, failure) && owner !== undefined && info?.role === 'kickoff') rt.holdKickoffAgain(owner)
+          const blockedNow = blockBot(id, session, failure)
+          if (blockedNow && owner !== undefined && info?.role === 'kickoff') rt.holdKickoffAgain(owner)
           if (groupOwner !== undefined) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'failed', code: failure.code, ...(failure.status ? { status: failure.status } : {}) })
+          if (watched && primaryBotChat) {
+            const selfBot = rt.botOf(owner)
+            if (selfBot !== undefined && !isPhysicallyIsolatedBot(selfBot) && !blockedNow && selfBot.blocked === undefined
+              && isUpstreamRecoverableFailure(failure)) {
+              const prev = selfBot.upstreamRetry
+              const attempts = (Number.isInteger(prev?.attempts) && prev.attempts > 0 ? prev.attempts : 0) + 1
+              const now = Date.now()
+              const delayMs = upstreamBackoffMs(attempts)
+              const poolKey = upstreamPoolKeyOf(selfBot, route?.provider, route?.model) || selfBot.id
+              const internalTurn = prev?.internalTurn !== undefined
+                ? prev.internalTurn === true
+                : Boolean(patrolQuiet || peerReceiptQuiet || upstreamAutoContinueInternal
+                  || (info !== undefined && !answersUser(info) && info.kind !== 'user'))
+              const mergedPeers = new Map()
+              for (const existing of prev?.heldPeers ?? []) {
+                if (typeof existing?.exchangeId === 'string' && existing.exchangeId !== '') {
+                  mergedPeers.set(existing.exchangeId, existing)
+                }
+              }
+              if (info !== undefined && info.role !== 'room' && !speaksInGroup(id, info)) {
+                const asker = peerAskerOf(info)
+                if (asker !== undefined) mergedPeers.set(asker.exchangeId, asker)
+              }
+              for (const req of joined) {
+                if (req?.info?.role === 'room') continue
+                const asker = peerAskerOf(req?.info)
+                if (asker !== undefined) mergedPeers.set(asker.exchangeId, asker)
+              }
+              let keptPeers = []
+              if (attempts <= UPSTREAM_PEER_HOLD_MAX_ATTEMPTS) {
+                holdPeerFailureOnUpstream = true
+                keptPeers = [...mergedPeers.values()]
+              } else {
+                flushedHeldPeers = Array.isArray(prev?.heldPeers) ? [...prev.heldPeers] : []
+              }
+              selfBot.upstreamRetry = {
+                attempts,
+                code: failure.code,
+                ...(failure.status === undefined ? {} : { status: failure.status }),
+                ...(route?.provider ? { provider: route.provider } : {}),
+                poolKey,
+                at: now,
+                retryAfter: now + delayMs,
+                probing: false,
+                internalTurn,
+                ...(keptPeers.length > 0 ? { heldPeers: keptPeers } : {}),
+              }
+              void rt.save().catch(() => {})
+            } else if (selfBot?.upstreamRetry !== undefined) {
+              flushedHeldPeers = Array.isArray(selfBot.upstreamRetry.heldPeers) ? [...selfBot.upstreamRetry.heldPeers] : []
+              delete selfBot.upstreamRetry
+              void rt.save().catch(() => {})
+            }
+          }
+        } else if (reason?.kind === 'aborted') {
+          if (primaryBotChat) {
+            const selfBot = rt.botOf(owner)
+            if (selfBot?.upstreamRetry !== undefined) {
+              flushedHeldPeers = Array.isArray(selfBot.upstreamRetry.heldPeers) ? [...selfBot.upstreamRetry.heldPeers] : []
+              delete selfBot.upstreamRetry
+              void rt.save().catch(() => {})
+            }
+          }
         } else if (reason?.kind === 'completed') {
           forgetFailure(id)
           const selfBotId = rt.selfOf(id)
+          const selfBot = rt.botOf(selfBotId)
+          if (selfBot?.upstreamRetry !== undefined) {
+            recoveredHeldPeers = Array.isArray(selfBot.upstreamRetry.heldPeers) ? [...selfBot.upstreamRetry.heldPeers] : []
+            delete selfBot.upstreamRetry
+            void rt.save().catch(() => {})
+          }
           unblockBot(selfBotId)
           unblockQuotaPoolSiblings(selfBotId, session)
+          unblockUpstreamPoolSiblings(selfBotId, session)
           // A turn picked up after a restart that did not touch its tasks leaves them in doubt.
           if (groupOwner !== undefined && info?.resumed === true) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'restarted' }, since)
           else if (groupOwner !== undefined) rt.unblockTasks?.(groupOwner.roomId, groupOwner.botId)
           // A turn the user opened, or the Retry that answers the user.
-          if (owner !== undefined && !rt.taskOwners?.has(id) && !patrolQuiet && (info === undefined || info.role === 'continue')) rt.userAnswered(owner)
+          if (owner !== undefined && !rt.taskOwners?.has(id) && !patrolQuiet && !upstreamAutoContinueInternal && (info === undefined || info.role === 'continue')) rt.userAnswered(owner)
         }
         // A model that writes its tool call as text ends the turn as if it were done,
         // though nothing ran. It gets one more turn on the same trigger, so a waiting
@@ -2462,6 +2721,7 @@ export function install(rt) {
             : undefined
         const answer = (source, reply) => {
           if (!expectsReply(source) || answersUser(source)) return
+          if (failure !== undefined && holdPeerFailureOnUpstream) return
           // 仅无义务的显式消息可选择静默；自动终回执从未成为 request，静默 [PASS] 结案时同步释放 state.works 记录。
           if (failure === undefined && reason?.kind === 'completed' && source.peerRequest === true
             && source.replyOptional === true && reply.trim() === '[PASS]') {
@@ -2535,7 +2795,16 @@ export function install(rt) {
             session, event, info, originTurn, texts, text => absoluteLinks(text, rt.sessionFolder?.(session)))
           finish(info, typeof final === 'string' ? final : replyText())
         }
+        const coveredExchangeIds = new Set()
+        if (info !== undefined) {
+          const asker = peerAskerOf(info)
+          if (asker !== undefined) coveredExchangeIds.add(asker.exchangeId)
+        }
         for (const request of joined) {
+          if (request?.info?.role !== 'room') {
+            const asker = peerAskerOf(request?.info)
+            if (asker !== undefined) coveredExchangeIds.add(asker.exchangeId)
+          }
           if (request.info.role === 'room' && stoppedRoomTurns.delete(request.info.exchangeId)) continue
           // A failed or stopped turn closes the request like any other; a finished
           // one hands it back to the Bot to answer next.
@@ -2560,6 +2829,23 @@ export function install(rt) {
             ...(request.info.senderPart ? { fromPart: request.info.senderPart } : {}),
             deferred: true,
           }).catch(error => rt.warn('ds-bot: deferred request delivery failed: %s', error))
+        }
+        if (flushedHeldPeers.length > 0) {
+          for (const heldSrc of flushedHeldPeers) {
+            if (coveredExchangeIds.has(heldSrc.exchangeId)) continue
+            if (failure !== undefined) {
+              tellSender(id, heldSrc, `${name} could not answer your message after automatic retries: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`, undefined, { failure, dedupKey: turnDedupKey })
+            } else if (reason?.kind === 'aborted') {
+              tellSender(id, heldSrc, `${name} was stopped before it completed your message. Its partial output was retained and was not delivered as an answer.`, undefined, turnDedupKey !== undefined ? { dedupKey: turnDedupKey } : undefined)
+            }
+          }
+        }
+        if (failure === undefined && reason?.kind === 'completed' && !(retry && !peerReceiptQuiet) && recoveredHeldPeers.length > 0) {
+          const recoveredText = replyText()
+          for (const heldSrc of recoveredHeldPeers) {
+            if (coveredExchangeIds.has(heldSrc.exchangeId)) continue
+            finish(heldSrc, recoveredText)
+          }
         }
         // A retry keeps the line it just showed, so its own final can still fold into it.
         if (!echoed && !retry) rt.dropRoomStepEcho?.(id)
@@ -2676,10 +2962,67 @@ export function install(rt) {
           text: `Your last turn failed (${priorCode}) and the quota cooldown window has elapsed. Continue and finish any unanswered work.`,
         }).catch(err => rt.warn?.('ds-bot: scheduled quota probe of %s failed: %s', bot.name, err))
       }
-    }, 60_000)
+      // One-time bootstrap adoption of recent pre-upgrade / post-restart upstream failures.
+      let adoptedAny = false
+      for (const bot of Object.values(state.bots ?? {})) {
+        if (!bot || bot.kickoff || isPhysicallyIsolatedBot(bot) || bot.blocked !== undefined || bot.upstreamRetry !== undefined) continue
+        const chatSid = rt.chatOf(bot.id)
+        if (!chatSid || live.get(chatSid)?.turn !== undefined) continue
+        const lastFail = bot.failures?.[chatSid]
+        if (!lastFail || !isUpstreamRecoverableFailure(lastFail)) continue
+        if (!Number.isFinite(lastFail.at) || now - lastFail.at > 6 * 3_600_000) continue
+        if (bot.upstreamAdoptedTurn === lastFail.turn) continue
+        bot.upstreamAdoptedTurn = lastFail.turn
+        bot.upstreamRetry = {
+          attempts: 1,
+          code: lastFail.code,
+          ...(lastFail.status === undefined ? {} : { status: lastFail.status }),
+          ...(lastFail.provider ? { provider: lastFail.provider } : {}),
+          poolKey: upstreamPoolKeyOf(bot, lastFail.provider) || bot.id,
+          at: now,
+          retryAfter: now,
+          probing: false,
+          internalTurn: true,
+        }
+        adoptedAny = true
+      }
+      if (adoptedAny) void rt.save().catch(() => {})
+      // Single-flight canary probe per upstream poolKey with exponential backoff (30s -> 15m cap).
+      const activeUpstreamPools = new Set()
+      for (const bot of Object.values(state.bots ?? {})) {
+        if (!bot || !bot.upstreamRetry) continue
+        const pk = bot.upstreamRetry.poolKey || upstreamPoolKeyOf(bot) || bot.id
+        const running = live.get(rt.chatOf(bot.id))?.turn !== undefined
+        const recentProbe = bot.upstreamRetry.probing === true && now - Number(bot.upstreamRetry.probeStartedAt ?? 0) < 120_000
+        if (running || recentProbe) activeUpstreamPools.add(pk)
+      }
+      const upstreamCandidates = Object.values(state.bots ?? {})
+        .filter(bot => bot && !bot.kickoff && !isPhysicallyIsolatedBot(bot) && bot.blocked === undefined && bot.upstreamRetry !== undefined)
+        .sort((a, b) => {
+          const af = a.upstreamRetry.internalTurn === false ? 0 : 1
+          const bf = b.upstreamRetry.internalTurn === false ? 0 : 1
+          if (af !== bf) return af - bf
+          return Number(a.upstreamRetry.retryAfter ?? 0) - Number(b.upstreamRetry.retryAfter ?? 0)
+        })
+      for (const bot of upstreamCandidates) {
+        const retryState = bot.upstreamRetry
+        const dueAt = Number.isFinite(retryState.retryAfter)
+          ? retryState.retryAfter
+          : (Number(retryState.at ?? 0) + upstreamBackoffMs(retryState.attempts ?? 1))
+        if (now < dueAt) continue
+        const poolKey = retryState.poolKey || upstreamPoolKeyOf(bot) || bot.id
+        if (activeUpstreamPools.has(poolKey)) continue
+        if (rt.greetingOut?.(bot.id) || live.get(rt.chatOf(bot.id))?.turn !== undefined) {
+          activeUpstreamPools.add(poolKey)
+          continue
+        }
+        activeUpstreamPools.add(poolKey)
+        dispatchUpstreamAutoContinue(bot)
+      }
+    }, RECOVERY_SWEEP_INTERVAL_MS)
     quotaSweep.unref?.()
     return () => clearInterval(quotaSweep)
-  }, 'ds-bot: quota recovery sweep')
+  }, 'ds-bot: quota and upstream recovery sweep')
 
   Object.assign(rt, { live, liveOf, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, stopSubagents, adoptLiveWork })
 }

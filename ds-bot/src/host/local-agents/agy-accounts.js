@@ -416,6 +416,8 @@ export class AgyAccountManager {
     this.now = now
     this.slots = { A: null, B: null }
     this.cooldownUntil = new Map() // accountId -> timestamp
+    this.followedLogin = null
+    this.manualOverrideDesktopId = null
     this.activeAccountId = null
     this.activeMask = ''
     this.activeSlot = null
@@ -456,6 +458,18 @@ export class AgyAccountManager {
           }
         }
       }
+      this.followedLogin = typeof parsed.followedLogin === 'string' && parsed.followedLogin ? parsed.followedLogin : null
+      this.manualOverrideDesktopId = typeof parsed.manualOverrideDesktopId === 'string' && parsed.manualOverrideDesktopId
+        ? parsed.manualOverrideDesktopId
+        : null
+      if (parsed.cooldowns && typeof parsed.cooldowns === 'object' && !Array.isArray(parsed.cooldowns)) {
+        const now = this.now()
+        for (const [accId, until] of Object.entries(parsed.cooldowns)) {
+          if (typeof accId === 'string' && accId !== '' && Number.isFinite(until) && until > now) {
+            this.cooldownUntil.set(accId, until)
+          }
+        }
+      }
     } catch {
       // Corrupt vault file is ignored safely; fresh snapshots rebuild it.
     }
@@ -463,10 +477,20 @@ export class AgyAccountManager {
 
   persistVault() {
     if (!this.vaultPath || this.disposed) return Promise.resolve()
+    const now = this.now()
+    const cooldowns = {}
+    for (const [accId, until] of this.cooldownUntil) {
+      if (typeof accId === 'string' && accId !== '' && Number.isFinite(until) && until > now) {
+        cooldowns[accId] = until
+      }
+    }
     const snapshot = JSON.stringify({
       version: 1,
-      updatedAt: this.now(),
+      updatedAt: now,
       slots: this.slots,
+      followedLogin: this.followedLogin ?? null,
+      manualOverrideDesktopId: this.manualOverrideDesktopId ?? null,
+      ...(Object.keys(cooldowns).length > 0 ? { cooldowns } : {}),
     }, null, 2)
     const write = async () => {
       if (this.disposed) return
@@ -665,13 +689,24 @@ export class AgyAccountManager {
     }
     const login = id + '/' + desktop.generation
     if (id === this.activeAccountId) {
+      const changed = this.followedLogin !== login || this.manualOverrideDesktopId !== null
       this.followedLogin = login
+      this.manualOverrideDesktopId = null
       this.pendingLogin = null
       this.failedLogin = null
+      if (changed) await this.persistVault()
       return
     }
-    // 同一次登录只跟随一次，手动选槽与自动切换均持续有效。
-    if (this.followedLogin === login && this.activeAccountId) return
+    // 同一次登录或手动覆盖同一桌面账号期间（含桌面端重启刷新标记时间戳）持续生效；
+    // 仅当 CLI 未登录或桌面端真正更换为另一账号时才跟随切换。
+    if (this.activeAccountId && (this.followedLogin === login || this.manualOverrideDesktopId === id)) {
+      if (this.followedLogin !== login) {
+        this.followedLogin = login
+        await this.persistVault()
+      }
+      this.pendingLogin = null
+      return
+    }
     if (this.failedLogin === login || (!this.activeAccountId && this.restoredLogin === login)) {
       this.desktopState = 'sign-in-required'
       return
@@ -693,8 +728,10 @@ export class AgyAccountManager {
       }
       this.restoredLogin = login
       this.followedLogin = login
+      this.manualOverrideDesktopId = null
       this.pendingLogin = null
       this.desktopState = 'matched'
+      await this.persistVault()
     } catch {
       this.failedLogin = login
       this.desktopState = 'sign-in-required'
@@ -819,9 +856,23 @@ export class AgyAccountManager {
 
   switchToSlot(slot, options) {
     return this.serialized(async () => {
+      const reason = options?.reason ?? 'manual-switch'
       const result = await this.switchToSlotInternal(slot, options)
-      if (this.pendingLogin) this.followedLogin = this.pendingLogin
+      if (this.desktopAccount && !this.disposed) {
+        const desktop = await this.desktopAccount().catch(() => undefined)
+        if (desktop?.accountId && desktop.generation !== undefined) {
+          this.followedLogin = `${desktop.accountId}/${desktop.generation}`
+          if (reason === 'manual-switch') {
+            this.manualOverrideDesktopId = desktop.accountId !== this.activeAccountId ? desktop.accountId : null
+          }
+        } else if (reason === 'manual-switch') {
+          this.manualOverrideDesktopId = null
+        }
+      } else if (this.pendingLogin) {
+        this.followedLogin = this.pendingLogin
+      }
       this.pendingLogin = null
+      await this.persistVault()
       return result
     })
   }
@@ -843,8 +894,16 @@ export class AgyAccountManager {
       if (currentId) {
         const cooldownMs = reasonCode === 'LOCAL_AGENT_QUOTA'
           ? parseQuotaCooldownMs(detail, this.quotaCooldownMs)
-          : this.quotaCooldownMs
+          : reasonCode === 'LOCAL_AGENT_ACCOUNT_PERMISSION'
+            ? Math.max(this.quotaCooldownMs, 30 * 60_000)
+            : this.quotaCooldownMs
         this.cooldownUntil.set(currentId, now + cooldownMs)
+      }
+      if (this.desktopAccount && !this.disposed) {
+        const desktop = await this.desktopAccount().catch(() => undefined)
+        if (desktop?.accountId && desktop.generation !== undefined) {
+          this.followedLogin = `${desktop.accountId}/${desktop.generation}`
+        }
       }
       const candidateSlot = SLOTS.find((slot) => {
         const entry = this.slots[slot]
@@ -853,9 +912,11 @@ export class AgyAccountManager {
         return until <= now
       })
       if (!candidateSlot) {
+        await this.persistVault()
         return { switched: false, reason: 'no-healthy-alternate-slot' }
       }
       await this.switchToSlotInternal(candidateSlot, { reason: `auto-failover:${reasonCode}` })
+      await this.persistVault()
       return {
         switched: true,
         alreadySwitched: false,

@@ -2014,6 +2014,35 @@ export function install(rt) {
     const defaultMsg = typeof spec?.defaultMessage === 'string' ? spec.defaultMessage.trim() : ''
     const staggerMs = Number.isFinite(spec?.staggerMs) && spec.staggerMs >= 0 ? Math.min(spec.staggerMs, 10_000) : 850
     const results = []
+    const applyBotModels = Array.isArray(spec?.applyBotModels) ? spec.applyBotModels : []
+    for (const rawBotId of applyBotModels) {
+      if (typeof rawBotId !== 'string' || rawBotId.trim() === '') continue
+      const botId = rawBotId.trim()
+      const bot = rt.botOf(botId)
+      if (!bot || isPhysicallyIsolatedBot(bot) || exclude.has(botId)) continue
+      try {
+        await rt.applyModel(bot, { force: true, requireDurability: true })
+        results.push({ kind: 'apply-model', botId, name: bot.name, model: bot.model, ok: true, at: Date.now() })
+      } catch (error) {
+        results.push({ kind: 'apply-model', botId, name: bot.name, model: bot.model, ok: false, error: error?.message ?? String(error), at: Date.now() })
+      }
+    }
+    const resumeBotIds = Array.isArray(spec?.resumeBotIds) ? spec.resumeBotIds : []
+    for (const rawBotId of resumeBotIds) {
+      if (typeof rawBotId !== 'string' || rawBotId.trim() === '') continue
+      const botId = rawBotId.trim()
+      const bot = rt.botOf(botId)
+      if (!bot || isPhysicallyIsolatedBot(bot) || exclude.has(botId)) continue
+      try {
+        await rt.resumeBot(bot)
+        results.push({ kind: 'resume-bot', botId, name: bot.name, ok: true, at: Date.now() })
+      } catch (error) {
+        results.push({ kind: 'resume-bot', botId, name: bot.name, ok: false, error: error?.message ?? String(error), at: Date.now() })
+      }
+      if (staggerMs > 0) {
+        await new Promise((resolve) => { const t = setTimeout(resolve, staggerMs); t.unref?.() })
+      }
+    }
     const peerDeliveries = Array.isArray(spec?.peerDeliveries) ? spec.peerDeliveries : []
     for (const item of peerDeliveries) {
       if (!item || typeof item !== 'object') continue

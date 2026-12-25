@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.41 · Upstream continuous auto-continuation engine & persistent Antigravity slot switching
+
+- **Upstream continuous auto-continuation engine (Option 2)** (`ds-bot/src/host/turns.js`, `roster.js`, `channel.js`): classify transient upstream failures (`503`/HTTP `5xx`/`429`/network/timeout/stall/exit) with exponential backoff (`30s -> 60s -> 2m -> 5m -> 10m -> 15m` cap), single-flight canary probing per upstream `(provider, sub-channel)` pool, `800 ms` staggered sibling wakeup, side-effect-safe continuation prompts, and Option 2 `heldPeers` (hold parent failure notices for attempts 1–2, deliver the real answer on recovery, notify parent once on attempt 3 while continuing background probes).
+- **Persistent Antigravity A/B slot switching & 403 account-tier failover** (`ds-bot/src/host/local-agents/{agy-accounts,adapter,index}.js`): persist opaque `followedLogin`, `manualOverrideDesktopId`, and unexpired `cooldowns` in `agy-accounts.dpapi.json` so manual switches survive both DS Bot restarts and Antigravity Desktop restarts; detect Antigravity 403 `PERMISSION_DENIED` (`LOCAL_AGENT_ACCOUNT_PERMISSION`) with 30-minute persisted cooldown failover and enable `auto-failover:*` sibling auto-resume.
+- [Upstream auto-continue & AGY restart persistence tests](ds-bot/test/v18-45-41-upstream-auto-continue-and-agy-restart-persist.test.js)
+
 ## v18.45.40 · Full-stack 24-item adversarial audit hardening & multi-hop peer reply UI fix
 
 - **Multi-hop peer reply display (`Replied to <Bot>`)** (`ds-bot/src/client/text.js`, `ds-bot/src/client/cells.js`, `ds-bot/client.js`): recognize upstream parent-handoff recipients (`extractPeerReplyRecipient()`) on `role === 'reply'` turns so delivered multi-hop answers render as `Replied to: <Bot>` rather than `Background note`.
