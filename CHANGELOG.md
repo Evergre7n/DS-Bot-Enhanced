@@ -2,6 +2,14 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.39] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.39`)
+
+- **Wake idle agents on in-place patrol alert coalescing & prioritize active bot own-chats on startup recovery**:
+  - In `coalesceOrEnqueuePatrolWake()` (`ds-bot/src/host/channel.js`), call `agent.wakeDriver()` whenever a live incoming patrol alert coalesces in-place via `agent.inbox.replace()` into a sitting `next-turn` item while the agent is idle (keeping fold-only `incoming === null` non-waking so user-stopped sessions are never woken on open).
+  - In `resumeAll()` (`ds-bot/src/host/resume.js`), prioritize active bot own-chat sessions (`currentBotChats`) ahead of archived segments and room sessions in Tier 1 recovery so queued messages drain immediately after restart.
+
 ## [18.45.38] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.38`)

@@ -379,6 +379,12 @@ export function coalesceOrEnqueuePatrolWake(agent, incoming) {
   for (let i = 1; i < existingPatrols.length; i += 1) {
     agent.inbox.remove(existingPatrols[i].id)
   }
+  // agent.inbox.replace() mutates the queue in place without driving the scheduler;
+  // wake an idle agent immediately when a live incoming patrol alert coalesces into a sitting item.
+  const isIdle = agent?.phase?.kind === 'idle' || (agent?.phase === undefined && agent?.status === 'idle')
+  if (isIdle && typeof agent?.wakeDriver === 'function') {
+    agent.wakeDriver()
+  }
   return {
     coalesced: true,
     mutated: true,

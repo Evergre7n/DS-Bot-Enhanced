@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.39 · Wake idle agents on in-place patrol coalesce & prioritize active bot startup recovery
+
+- **Wake idle agents after in-place patrol alert merge** (`ds-bot/src/host/channel.js`): when a live incoming patrol reminder merges via `agent.inbox.replace()` into an already-queued `next-turn` item while the agent is idle, call `agent.wakeDriver()` immediately so the bottom queue bar never stays stalled; preserve non-waking behavior for fold-only (`incoming === null`) open sweeps.
+- **Tier 1 own-chat recovery priority** (`ds-bot/src/host/resume.js`): sort active bot own-chat sessions ahead of archived segments and room sessions in Tier 1 startup recovery so pending queues are not delayed behind slow historical sessions.
+- [Idle-wake patrol coalescing regression tests](ds-bot/test/v18-45-39-patrol-coalesce-wake-idle.test.js)
+
 ## v18.45.38 · Antigravity 1.6.4 unified-keyring failover isolation & mid-turn quota switch
 
 - **Unified-keyring isolation for A/B slot switching** (`ds-bot/src/host/local-agents/antigravity.js`, `index.js`): allow `antigravityEnv()` to preserve an explicit `AGY_UNIFIED_LOGIN=0` passed by managed `AntigravityEngine` instances (blocking inherited `process.env` smuggling) and propagate `isolateUnifiedLogin` through `spawnWorker(cwd)` so `agy.exe 1.6.4+` always honors DS Bot's active `gemini:antigravity` slot without being hijacked by Desktop's `gemini:antigravity-unified` token or disturbing Desktop sessions.

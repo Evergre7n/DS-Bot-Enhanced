@@ -2540,9 +2540,13 @@ export function install(rt) {
     for (const row of pendingRecoveryTurns.values()) if (row?.sessionId) hotSessionIds.add(row.sessionId)
     for (const key of deliveries.keys()) hotSessionIds.add(key)
     for (const key of Object.keys(upgrade)) if (upgrade[key]?.length) hotSessionIds.add(key)
+    const currentBotChats = new Set()
     for (const botId of Object.keys(state.bots ?? {})) {
       const currentChat = rt.chatOf?.(botId)
-      if (currentChat) hotSessionIds.add(currentChat)
+      if (currentChat) {
+        hotSessionIds.add(currentChat)
+        currentBotChats.add(currentChat)
+      }
     }
     for (const room of Object.values(state.rooms ?? {})) {
       for (const sid of Object.values(room?.sessions ?? {})) {
@@ -2562,6 +2566,10 @@ export function install(rt) {
       const aMain = Number((rt.isMain?.(rt.selfOf?.(a)) ?? rt.isMainBot?.(rt.selfOf?.(a))) === true)
       const bMain = Number((rt.isMain?.(rt.selfOf?.(b)) ?? rt.isMainBot?.(rt.selfOf?.(b))) === true)
       if (bMain !== aMain) return bMain - aMain
+      // Prioritize active bot own-chat sessions ahead of archived segments and room sessions on startup recovery.
+      const aCur = Number(currentBotChats.has(a))
+      const bCur = Number(currentBotChats.has(b))
+      if (bCur !== aCur) return bCur - aCur
       const aLive = Number(Boolean(ctx.get('agents').get(a)))
       const bLive = Number(Boolean(ctx.get('agents').get(b)))
       if (bLive !== aLive) return bLive - aLive
