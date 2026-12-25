@@ -64,8 +64,12 @@ export function presetOf(rt, sessionId) {
   return room?.permission ?? bot?.permission ?? rt.permissionCatalog?.()?.defaultPreset ?? 'workspace-write'
 }
 
-const spawnEngine = (kind, route, spec, miniMaxReadback) => (kind === 'acp'
-  ? new (spec.nativeAntigravity === true ? AntigravityEngine : AcpEngine)(route, spec, { findExecutable, miniMaxReadback })
+const spawnEngine = (kind, route, spec, miniMaxReadback, isolateUnifiedLogin) => (kind === 'acp'
+  ? new (spec.nativeAntigravity === true ? AntigravityEngine : AcpEngine)(route, spec, {
+      findExecutable,
+      miniMaxReadback,
+      ...(spec.nativeAntigravity === true ? { isolateUnifiedLogin } : {}),
+    })
   : kind === 'codex'
     ? new CodexEngine(route, spec, { findExecutable })
     : new ClaudeEngine(route, spec, { findExecutable }))
@@ -281,8 +285,13 @@ export function install(rt) {
     agyAccountId: () => agyAccounts.cachedAccountId(),
     ensureAgyAccountId: () => agyAccounts.ensureCurrentAccountId(),
     failoverAgyAccount: (failedId, reasonCode, detail) => agyAccounts.failoverFromAccount(failedId, reasonCode, detail),
-    spawnEngine: (kind, route, spec) => spawnEngine(kind, route, spec,
-      spec.nativeMiniMax === true ? miniMaxReadbackFor(rt, route) : undefined),
+    spawnEngine: (kind, route, spec) => spawnEngine(
+      kind,
+      route,
+      spec,
+      spec.nativeMiniMax === true ? miniMaxReadbackFor(rt, route) : undefined,
+      spec.nativeAntigravity === true ? () => agyAccounts.supported() && Boolean(agyAccounts.cachedAccountId()) : undefined,
+    ),
     usedModels: route => usedRefs().map(ref => splitRef(ref)).filter(used => used?.provider === route).map(used => used.model),
     record: sessionId => store().sessions[sessionId],
     flushRecords: () => rt.save(),
@@ -719,6 +728,9 @@ export function install(rt) {
 
   async function warmCatalog({ rescan = false } = {}) {
     await initialScan
+    if (!disposed && !rescan) {
+      await agyAccounts.syncFromSystem({ notify: false }).catch(() => undefined)
+    }
     if (rescan && !disposed) {
       clearDesktopContextWindowCache()
       adapter.dropModelCache()

@@ -2,6 +2,15 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.38] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.38`)
+
+- **Antigravity 1.6.4+ unified-keyring failover isolation & mid-turn quota proactive switch**:
+  - Pass explicit `AGY_UNIFIED_LOGIN=0` from managed `AntigravityEngine` workers (`ds-bot/src/host/local-agents/antigravity.js`, `index.js`) when the Windows dual-slot credential vault is active so `agy.exe 1.6.4+` honors DS Bot's `gemini:antigravity` slot target instead of being overridden by Antigravity Desktop's `gemini:antigravity-unified` credential, while leaving Desktop credentials completely untouched.
+  - Add read-only `readUnifiedCred()` bootstrap and empty-slot auto-enrollment (`stripUnifiedCredFields()`) in `ds-bot/src/host/local-agents/agy-accounts.js` so users who sign in via Antigravity 1.6.4+ Desktop or CLI unified login seamlessly seed `gemini:antigravity` and populate empty A/B slots without writing back to `gemini:antigravity-unified`.
+  - Allow `LocalAgentAdapter.tryAgyFailover()` (`ds-bot/src/host/local-agents/adapter.js`) to proactively switch slots, record parsed `Resets in ...` cooldowns, and recycle exhausted workers even when `LOCAL_AGENT_QUOTA` / `LOCAL_AGENT_SIGNIN` occurs mid-turn (`nativeProgress === true`) or on a retried alternate slot, while strictly never replaying side-effectful turns.
+
 ## [18.45.37] - 2026-12-25
 
 ### Fixed (DS Bot Enhanced `v18.45.37`)

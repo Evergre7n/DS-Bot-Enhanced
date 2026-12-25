@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.38 · Antigravity 1.6.4 unified-keyring failover isolation & mid-turn quota switch
+
+- **Unified-keyring isolation for A/B slot switching** (`ds-bot/src/host/local-agents/antigravity.js`, `index.js`): allow `antigravityEnv()` to preserve an explicit `AGY_UNIFIED_LOGIN=0` passed by managed `AntigravityEngine` instances (blocking inherited `process.env` smuggling) and propagate `isolateUnifiedLogin` through `spawnWorker(cwd)` so `agy.exe 1.6.4+` always honors DS Bot's active `gemini:antigravity` slot without being hijacked by Desktop's `gemini:antigravity-unified` token or disturbing Desktop sessions.
+- **Read-only unified credential bootstrap & empty-slot auto-enroll** (`ds-bot/src/host/local-agents/agy-accounts.js`): add read-only `read_unified` support in the Windows CredMan worker and `stripUnifiedCredFields()` to bootstrap an empty `gemini:antigravity` entry and auto-enroll newly signed-in unified accounts into an empty slot without modifying `gemini:antigravity-unified`.
+- **Proactive failover on mid-turn quota exhaustion** (`ds-bot/src/host/local-agents/adapter.js`): extend `tryAgyFailover(..., { allowReplay })` to trigger slot failover, record parsed cooldowns, and recycle exhausted workers even after mid-turn progress (`nativeProgress === true`), while strictly preventing duplicate replay of side-effectful turns.
+- [Unified-keyring isolation & mid-turn failover regression tests](ds-bot/test/v18-45-38-agy-unified-isolation-and-midturn-failover.test.js)
+
 ## v18.45.37 · Bounded composer send timeout, cycle guards & Worker event-loop freeze watchdog
 
 - **30s bounded composer send timeout** (`optional-dsh-runtime-patches/patched-conversation/client.js`): guard `sendNativeIntent()`'s `session.prompt()` with a 30s `AbortController` deadline so a wedged host or dropped RPC never freezes the composer permanently in `sending`, while keeping the original draft and `requestId` intact in IndexedDB for idempotent retry.

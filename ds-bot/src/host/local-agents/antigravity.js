@@ -252,11 +252,12 @@ function withAntigravityOpenLock(task) {
 }
 
 export class AntigravityEngine {
-  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts = new Map(), antigravityPreflight = {} }) {
+  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts = new Map(), antigravityPreflight = {}, isolateUnifiedLogin = false }) {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
     this.antigravityPreflight = antigravityPreflight
+    this.isolateUnifiedLogin = typeof isolateUnifiedLogin === 'function' ? isolateUnifiedLogin : () => Boolean(isolateUnifiedLogin)
     this.defaultEfforts = defaultEfforts
     this.sessionEfforts = sessionEfforts
     this.hasModelConfig = false
@@ -334,7 +335,7 @@ export class AntigravityEngine {
     const worker = new AntigravityEngine(
       this.route,
       { ...this.engine, cwdPerProcess: false, ...(cwd ? { spawnCwd: cwd } : {}) },
-      { findExecutable: this.findExecutable, defaultEfforts: new Map(this.defaultEfforts), sessionEfforts: this.sessionEfforts, antigravityPreflight: this.antigravityPreflight },
+      { findExecutable: this.findExecutable, defaultEfforts: new Map(this.defaultEfforts), sessionEfforts: this.sessionEfforts, antigravityPreflight: this.antigravityPreflight, isolateUnifiedLogin: this.isolateUnifiedLogin },
     )
     worker.ownedByPool = true
     return worker
@@ -382,9 +383,10 @@ export class AntigravityEngine {
       setTimeout(() => { try { rmSync(peerTmpDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 }) } catch {} }, 150).unref?.()
     }
     // 直接以 windowsHide 启动 agy.exe，不经 codex-headless 私有桌面包装，并为每个 worker 进程提供独立 TEMP/TMP 目录。
+    const isolateUnified = Boolean(this.isolateUnifiedLogin?.())
     const child = spawnAgent(bin, this.engine.args ?? [], {
       ...(spawnCwd !== undefined ? { cwd: spawnCwd } : {}),
-      env: antigravityEnv({ ...this.engine.env, TEMP: peerTmpDir, TMP: peerTmpDir }),
+      env: antigravityEnv({ ...this.engine.env, TEMP: peerTmpDir, TMP: peerTmpDir, ...(isolateUnified ? { AGY_UNIFIED_LOGIN: '0' } : {}) }),
       stdio: ['pipe', 'pipe', 'inherit'],
       windowsHide: true,
       directSpawn: true,
@@ -1863,8 +1865,12 @@ const compactionStatus = status => (status === 'completed' ? 'completed' : statu
 export function antigravityEnv(extra = {}) {
   const env = cleanEnv(extra)
   const keepManagedVersion = env.AGY_CLI_DISABLE_AUTO_UPDATE === 'true'
+  // Only honor explicit extra.AGY_UNIFIED_LOGIN === '0' (never inherited from process.env) so managed dual-slot
+  // workers read gemini:antigravity without being overridden by Desktop's gemini:antigravity-unified entry.
+  const isolateUnifiedLogin = extra?.AGY_UNIFIED_LOGIN === '0'
   for (const key of Object.keys(env)) if (/^(?:ANTIGRAVITY_|AGY_|DEEPSEEK_)/i.test(key)) delete env[key]
   if (keepManagedVersion) env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true'
+  if (isolateUnifiedLogin) env.AGY_UNIFIED_LOGIN = '0'
   if (process.platform === 'win32') {
     const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH')
     if (pathKey && typeof env[pathKey] === 'string') {

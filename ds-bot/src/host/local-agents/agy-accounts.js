@@ -98,6 +98,23 @@ export function desktopAccountReader(profile = homedir(), roaming = process.env.
   }
 }
 
+// Strip Desktop unified-login metadata when seeding or auto-enrolling from gemini:antigravity-unified
+// into gemini:antigravity; DS Bot never writes back to gemini:antigravity-unified.
+export function stripUnifiedCredFields(blob) {
+  if (!Buffer.isBuffer(blob) || blob.length === 0) return blob
+  try {
+    const parsed = JSON.parse(blob.toString('utf8'))
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        && ('unified' in parsed || 'writer_id' in parsed)) {
+      const clean = { ...parsed }
+      delete clean.unified
+      delete clean.writer_id
+      return Buffer.from(JSON.stringify(clean), 'utf8')
+    }
+  } catch {}
+  return blob
+}
+
 export function parseCredentialIdentity(blob) {
   if (!Buffer.isBuffer(blob) || blob.length === 0) return undefined
   const blobHash = sha16(blob)
@@ -111,6 +128,7 @@ const PYTHON_WIN32_WORKER = `
 import base64, ctypes, ctypes.wintypes as wt, json, sys
 
 TARGET = 'gemini:antigravity'
+TARGET_UNIFIED = 'gemini:antigravity-unified'
 ENTROPY = b'ds-bot-agy-account-slot-v1'
 
 class FILETIME(ctypes.Structure):
@@ -158,9 +176,9 @@ def make_blob(raw):
 
 ent_blob, _ent_keep = make_blob(ENTROPY)
 
-def do_read():
+def do_read(target=TARGET):
     pcred = ctypes.POINTER(CREDENTIALW)()
-    ok = adv.CredReadW(TARGET, 1, 0, ctypes.byref(pcred))
+    ok = adv.CredReadW(target, 1, 0, ctypes.byref(pcred))
     if not ok or not pcred:
         return None
     try:
@@ -229,7 +247,9 @@ for line in sys.stdin:
         req_id = msg.get('id')
         op = msg.get('op')
         if op == 'read':
-            res = do_read()
+            res = do_read(TARGET)
+        elif op == 'read_unified':
+            res = do_read(TARGET_UNIFIED)
         elif op == 'write':
             res = do_write(msg['blobB64'], msg.get('userName') or 'antigravity', msg.get('persist') or 2)
         elif op == 'protect':
@@ -314,6 +334,15 @@ export function createWin32CredBackend(pythonExe = resolvePythonExe()) {
   return {
     async readCred() {
       const res = await request({ op: 'read' })
+      if (!res || typeof res.blobB64 !== 'string') return null
+      return {
+        blob: Buffer.from(res.blobB64, 'base64'),
+        userName: res.userName || 'antigravity',
+        persist: Number(res.persist) || CRED_PERSIST_LOCAL_MACHINE,
+      }
+    },
+    async readUnifiedCred() {
+      const res = await request({ op: 'read_unified' })
       if (!res || typeof res.blobB64 !== 'string') return null
       return {
         blob: Buffer.from(res.blobB64, 'base64'),
@@ -504,6 +533,27 @@ export class AgyAccountManager {
     const wasInitialized = this.initialized
     this.initialized = true
 
+    const unifiedCred = typeof this.backend.readUnifiedCred === 'function'
+      ? await this.backend.readUnifiedCred().catch(() => null)
+      : null
+    if (!cred && unifiedCred) {
+      const cleanBlob = stripUnifiedCredFields(unifiedCred.blob)
+      const unifiedIdentity = parseCredentialIdentity(cleanBlob)
+      if (unifiedIdentity) {
+        const seeded = {
+          blob: cleanBlob,
+          userName: 'antigravity',
+          persist: Number(unifiedCred.persist) || CRED_PERSIST_LOCAL_MACHINE,
+        }
+        try {
+          await this.backend.writeCred(seeded)
+          cred = seeded
+        } catch (error) {
+          this.onError?.('seedFromUnified', error)
+        }
+      }
+    }
+
     if (!cred) {
       this.signedIn = null
       this.activeAccountId = null
@@ -544,6 +594,26 @@ export class AgyAccountManager {
           dirty = true
         } catch (error) {
           this.onError?.('encryptCredSnapshot', error)
+        }
+      }
+    }
+    if (unifiedCred) {
+      const cleanUnifiedBlob = stripUnifiedCredFields(unifiedCred.blob)
+      const unifiedIdentity = parseCredentialIdentity(cleanUnifiedBlob)
+      if (unifiedIdentity && this.slotOfAccount(unifiedIdentity.accountId) === null) {
+        const emptySlot = SLOTS.find(slot => this.slots[slot] === null)
+        if (emptySlot !== undefined) {
+          try {
+            const unifiedSnap = {
+              blob: cleanUnifiedBlob,
+              userName: 'antigravity',
+              persist: Number(unifiedCred.persist) || CRED_PERSIST_LOCAL_MACHINE,
+            }
+            this.slots[emptySlot] = { slot: emptySlot, ...(await this.encryptCredSnapshot(unifiedSnap, unifiedIdentity)) }
+            dirty = true
+          } catch (error) {
+            this.onError?.('enrollUnifiedSlot', error)
+          }
         }
       }
     }
@@ -644,7 +714,22 @@ export class AgyAccountManager {
     return this.serialized(async () => {
       if (!SLOTS.includes(slot)) throw new Error('Slot must be A or B')
       if (!this.supported()) throw new Error('Antigravity slot switching requires Windows Credential Manager')
-      const cred = await this.backend.readCred()
+      let cred = await this.backend.readCred()
+      if (!cred && typeof this.backend.readUnifiedCred === 'function') {
+        const unifiedCred = await this.backend.readUnifiedCred().catch(() => null)
+        if (unifiedCred) {
+          const cleanBlob = stripUnifiedCredFields(unifiedCred.blob)
+          if (parseCredentialIdentity(cleanBlob)) {
+            const seeded = {
+              blob: cleanBlob,
+              userName: 'antigravity',
+              persist: Number(unifiedCred.persist) || CRED_PERSIST_LOCAL_MACHINE,
+            }
+            await this.backend.writeCred(seeded)
+            cred = seeded
+          }
+        }
+      }
       if (!cred) throw new Error('Antigravity is not currently signed in; run agy acp --login first')
       const identity = parseCredentialIdentity(cred.blob)
       if (!identity) throw new Error('Current Antigravity credential could not be parsed')

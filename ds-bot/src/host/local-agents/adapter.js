@@ -2553,7 +2553,11 @@ export class LocalAgentAdapter extends LlmAdapter {
         yield* this.stream({ ...options, [RESUME_RETRIED]: true })
         return
       }
-      if ((!patrol?.commit || zeroProgressBeforeFailure) && await this.tryAgyFailover(live, options, error)) {
+      const canReplayAgy = (!patrol?.commit || zeroProgressBeforeFailure)
+        && options?.[AGY_FAILOVER_RETRIED] !== true
+        && live.nativeProgress !== true
+        && live.pending.size === 0
+      if (await this.tryAgyFailover(live, options, error, { allowReplay: canReplayAgy })) {
         yield* this.stream({ ...options, [AGY_FAILOVER_RETRIED]: true })
         return
       }
@@ -2567,20 +2571,31 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
-  async tryAgyFailover(live, options, error) {
+  // Proactively switch accounts and record real quota cooldown even on mid-turn (nativeProgress=true)
+  // or post-failover quota errors while strictly refusing to replay turns that already produced side effects.
+  async tryAgyFailover(live, options, error, { allowReplay = true } = {}) {
     if (live?.spec?.nativeAntigravity !== true) return false
-    if (options?.[AGY_FAILOVER_RETRIED] === true || options?.signal?.aborted) return false
-    if (live.nativeProgress === true || live.pending?.size > 0) return false
+    if (options?.signal?.aborted) return false
     if (typeof this.deps.failoverAgyAccount !== 'function') return false
     const mapped = toLlmError(error, live)
     if (mapped.code !== 'LOCAL_AGENT_QUOTA' && mapped.code !== 'LOCAL_AGENT_SIGNIN') return false
+    const canReplay = allowReplay === true
+      && options?.[AGY_FAILOVER_RETRIED] !== true
+      && live.nativeProgress !== true
+      && (live.pending?.size ?? 0) === 0
     const outcome = await this.deps.failoverAgyAccount(live.agyAccountId, mapped.code, mapped.message).catch(() => undefined)
     if (outcome?.switched !== true) return false
-    if (live.handedBefore !== undefined) {
-      live.handed = live.handedBefore
+    if (canReplay) {
+      if (live.handedBefore !== undefined) {
+        live.handed = live.handedBefore
+      }
+      await this.closeLive(live, { idle: true }).catch(() => {})
+      return true
     }
-    await this.closeLive(live, { idle: true }).catch(() => {})
-    return true
+    if ((live.pending?.size ?? 0) === 0 && !live.dead) {
+      await this.closeLive(live, { idle: true }).catch(() => {})
+    }
+    return false
   }
 
   isNativeEngineActive(live) {
