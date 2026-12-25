@@ -6254,7 +6254,9 @@ var ReactLoopAgent = class {
 
 				event = original;
 
-				while (replacements.has(event.seq) && !isCompact(replacements.get(event.seq))) event = replacements.get(event.seq);
+				const seenSeq = new Set();
+
+				while (replacements.has(event.seq) && !isCompact(replacements.get(event.seq)) && !seenSeq.has(event.seq)) { seenSeq.add(event.seq); event = replacements.get(event.seq); }
 
 			}
 

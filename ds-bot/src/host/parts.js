@@ -1063,7 +1063,13 @@ export function install(rt) {
     const parents = new Map()
     let currentRoot, unresolvedRoot
     function rootOf(turn) {
-      while (parents.has(turn)) turn = parents.get(turn)
+      const seen = new Set()
+      while (parents.has(turn) && !seen.has(turn)) {
+        seen.add(turn)
+        const next = parents.get(turn)
+        if (next === turn) break
+        turn = next
+      }
       return turn
     }
     function processTurn(turn) {

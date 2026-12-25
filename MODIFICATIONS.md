@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.37 · Bounded composer send timeout, cycle guards & Worker event-loop freeze watchdog
+
+- **30s bounded composer send timeout** (`optional-dsh-runtime-patches/patched-conversation/client.js`): guard `sendNativeIntent()`'s `session.prompt()` with a 30s `AbortController` deadline so a wedged host or dropped RPC never freezes the composer permanently in `sending`, while keeping the original draft and `requestId` intact in IndexedDB for idempotent retry.
+- **Host cycle guards & Worker event-loop watchdog** (`ds-bot/src/host/parts.js`, `optional-dsh-runtime-patches/patched-agent-loop/index.js`, `optional-electron-shell-patches/host.mjs`): add `seen`-set cycle guards to `partLines()` `rootOf()` and `effectiveOrigin()` `replacements` traversal, and start an unref'd Worker-thread heartbeat watchdog in `host.mjs` that appends `HOST_EVENT_LOOP_FROZEN` to `diagnostics.jsonl` and `stderr` whenever the main thread stalls for `>=30s`.
+- [Anti-freeze, cycle-guard & send-timeout regression tests](ds-bot/test/v18-45-37-antifreeze-watchdog-and-send-timeout.test.js)
+
 ## v18.45.36 · Full Antigravity A/B slot display in local Settings & parsed quota-reset cooldown
 
 - **Local desktop Settings full slot address display** (`ds-bot/src/host/channel.js`): allow `isLocalAccountSettings(request)` to accept DSH's `http://dsh.internal` local HTTP bridge requests after strictly validating `Host` and `Origin` against loopback (`127.0.0.1` / `[::1]` / `localhost`), while rejecting `liveshare.internal`, missing/non-loopback `Host`, and cross-origin callers so A/B account cards display complete email addresses without leaking them into shared state or logs.

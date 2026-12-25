@@ -2,6 +2,12 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.37] - 2026-12-25
+
+### Fixed (DS Bot Enhanced `v18.45.37`)
+
+- **Prevent permanent composer `sending` freeze, guard host cycle loops & add event-loop watchdog**: wrap `session.prompt()` inside `sendNativeIntent()` (`optional-dsh-runtime-patches/patched-conversation/client.js`) with a bounded `30s` timeout that abandons stalled RPCs and unlocks the composer with a clear error while retaining the draft and idempotent `requestId` in IndexedDB; add cycle guards to `rootOf()` in `ds-bot/src/host/parts.js` and the `replacements` chain walk in `optional-dsh-runtime-patches/patched-agent-loop/index.js`; and add an unref'd Worker-thread event-loop watchdog in `optional-electron-shell-patches/host.mjs` that logs `HOST_EVENT_LOOP_FROZEN` diagnostics if the host main thread stalls for `>=30s`.
+
 ## [18.45.36] - 2026-12-25
 
 ### Fixed (DS Bot Enhanced `v18.45.36`)

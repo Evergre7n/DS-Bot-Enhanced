@@ -6,6 +6,54 @@
 // Follows DeepSeek Harness apps/desktop-host/src/index.ts (MIT); see NOTICE.
 import './host-process.mjs'
 import { readFileSync } from 'node:fs'
+import { Worker } from 'node:worker_threads'
+
+// Unref Worker-thread event-loop watchdog: logs HOST_EVENT_LOOP_FROZEN if the main host thread stops ticking for >=30s.
+function installEventLoopWatchdog() {
+  if (process.env.DS_BOT_CHECK || process.env.DSBOT_DISABLE_WATCHDOG === '1') return
+  try {
+    const sab = new SharedArrayBuffer(8)
+    const heartbeat = new BigInt64Array(sab)
+    Atomics.store(heartbeat, 0, BigInt(Date.now()))
+    const tick = setInterval(() => {
+      Atomics.store(heartbeat, 0, BigInt(Date.now()))
+    }, 3_000)
+    tick.unref?.()
+    const diagPath = process.env.DS_BOT_HOME ? `${process.env.DS_BOT_HOME}/bot/logs/diagnostics.jsonl` : ''
+    const workerCode = `
+      const { workerData } = require('node:worker_threads');
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const hb = new BigInt64Array(workerData.sab);
+      let reportedForBeat = 0n;
+      const timer = setInterval(() => {
+        const last = Atomics.load(hb, 0);
+        const lagMs = Date.now() - Number(last);
+        if (lagMs >= 30_000 && reportedForBeat !== last) {
+          reportedForBeat = last;
+          const line = JSON.stringify({
+            time: Date.now(),
+            level: 'error',
+            source: 'host',
+            code: 'HOST_EVENT_LOOP_FROZEN',
+            text: 'Host main event loop stopped responding for ' + Math.round(lagMs / 1000) + 's (pid=' + workerData.pid + ').',
+          });
+          try { process.stderr.write('[ds-bot-watchdog] ' + line + '\n'); } catch {}
+          if (workerData.diagPath) {
+            try {
+              fs.mkdirSync(path.dirname(workerData.diagPath), { recursive: true });
+              fs.appendFileSync(workerData.diagPath, line + '\n', 'utf8');
+            } catch {}
+          }
+        }
+      }, 5_000);
+      timer.unref?.();
+    `
+    const worker = new Worker(workerCode, { eval: true, workerData: { sab, diagPath, pid: process.pid } })
+    worker.unref?.()
+    worker.on('error', () => {})
+  } catch {}
+}
 import { inspect } from 'node:util'
 import { loadLayeredEnv, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
 import { runProfile } from '@deepseek-ai/dsh/profile-boot'
@@ -24,6 +72,7 @@ const send = (message) => new Promise((resolve, reject) => {
 })
 
 async function main() {
+  installEventLoopWatchdog()
   const pnpm = process.argv[2]
   const check = process.env.DS_BOT_CHECK || undefined
   const profile = check === undefined ? loadAppProfile() : loadCheckProfile()

@@ -5271,7 +5271,34 @@ window.__ModuleLoader__.load({
 				try {
 					await nextPaint(); if (signal?.aborted) { submission.abandon(); throw signal.reason ?? new Error("发送中止，原请求未改号。"); }
 					const content = await Promise.all(entry.content.map(p => p.type === "native-image" ? this.encodeImage(attachments[p.index].file).then(data => ({ type: "image", ...data })) : p));
-					result = await session.prompt(content, entry.mode, signal, entry.requestId, { peerReplyIntent: entry.peerReplyIntent });
+					// Bound sendNativeIntent RPC to 30s so a stalled host never freezes the composer permanently in `sending`
+					// while keeping the original requestId and draft in IndexedDB for idempotent retry.
+					const promptWithTimeout = async (payload) => {
+						const timeoutMs = 30_000;
+						const timerCtrl = new AbortController();
+						let timedOut = false;
+						const onParentAbort = () => timerCtrl.abort(signal?.reason);
+						if (signal?.aborted) timerCtrl.abort(signal.reason);
+						else signal?.addEventListener("abort", onParentAbort, { once: true });
+						const timer = setTimeout(() => {
+							timedOut = true;
+							timerCtrl.abort(new Error("Send timed out after 30s without host acknowledgement; your draft and request ID are preserved for retry."));
+						}, timeoutMs);
+						try {
+							return await Promise.race([
+								session.prompt(payload, entry.mode, timerCtrl.signal, entry.requestId, { peerReplyIntent: entry.peerReplyIntent }),
+								new Promise((_, reject) => {
+									timerCtrl.signal.addEventListener("abort", () => {
+										reject(timedOut ? timerCtrl.signal.reason : (signal?.reason ?? new Error("Send aborted; original request ID retained.")));
+									}, { once: true });
+								}),
+							]);
+						} finally {
+							clearTimeout(timer);
+							signal?.removeEventListener("abort", onParentAbort);
+						}
+					};
+					result = await promptWithTimeout(content);
 					if (result?.ok === false && !accepted && result.error?.code === "session/attachment-invalid" && result.error.details?.reason === "FILE_NOT_STAGED" && attachments.length) {
 						// 宿主冷启会失去临时上传回执。仅重存原 Blob，业务仍使用同一原 ID；宿主的幂等判定先于附件校验。
 						if (await nativeSendObserved(session, entry.requestId)) {
