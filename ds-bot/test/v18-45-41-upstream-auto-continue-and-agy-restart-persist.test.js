@@ -60,14 +60,18 @@ test('v18.45.41: isUpstreamRecoverableFailure & upstreamBackoffMs classification
   assert.equal(isUpstreamRecoverableFailure({ code: 'LOCAL_AGENT_QUOTA', message: 'Individual quota reached. Resets in 1h.' }), false)
   assert.equal(isUpstreamRecoverableFailure({ code: 'LOCAL_AGENT_ERROR', message: 'PERMISSION_DENIED (code 403): The caller does not have permission' }), false)
 
-  // Pool key isolates local ACP sub-provider channels
+  // Pool key isolates individual models behind multi-model local ACP gateways
   assert.equal(
     upstreamPoolKeyOf({ appliedModel: 'local-acp-agent-zcode1/new-provider-2\\gemini-4-neon' }),
-    'local-acp-agent-zcode1::new-provider-2',
+    'local-acp-agent-zcode1::shared::new-provider-2/gemini-4-neon',
+  )
+  assert.notEqual(
+    upstreamPoolKeyOf({ appliedModel: 'local-acp-agent-zcode1/new-provider-2\\gemini-4-neon' }),
+    upstreamPoolKeyOf({ appliedModel: 'local-acp-agent-zcode1/new-provider-2\\deepseek-v4.1-flash' }),
   )
   assert.equal(
     upstreamPoolKeyOf({ appliedModel: 'local-antigravity/gemini-4-carbon' }),
-    'local-antigravity::shared',
+    'local-antigravity::shared::gemini-4-carbon',
   )
   assert.ok(buildUpstreamContinueText('503', 2, { hasHeldPeers: true }).includes('Do NOT repeat completed irreversible side effects'))
   assert.ok(BLOCKING_CODES.has('LOCAL_AGENT_ACCOUNT_PERMISSION'))
@@ -90,6 +94,7 @@ function createMockTurnsHarness() {
       parent: { id: 'parent', name: 'ParentBot', model: 'local-antigravity/gemini-4-carbon', appliedModel: 'local-antigravity/gemini-4-carbon' },
       childA: { id: 'childA', name: 'ChildA', model: 'local-acp-agent-zcode1/new-provider-2\\gemini-4-neon', appliedModel: 'local-acp-agent-zcode1/new-provider-2\\gemini-4-neon' },
       childB: { id: 'childB', name: 'ChildB', model: 'local-acp-agent-zcode1/new-provider-2\\gemini-4-neon', appliedModel: 'local-acp-agent-zcode1/new-provider-2\\gemini-4-neon' },
+      childOtherModel: { id: 'childOtherModel', name: 'ChildOther', model: 'local-acp-agent-zcode1/new-provider-2\\deepseek-v4.1-flash', appliedModel: 'local-acp-agent-zcode1/new-provider-2\\deepseek-v4.1-flash' },
     },
     rooms: {},
     works: {},
@@ -97,7 +102,7 @@ function createMockTurnsHarness() {
     views: {},
     exchangeTurns: {},
   }
-  const chatOwners = new Map([['parent', 'parent'], ['childA', 'childA'], ['childB', 'childB']])
+  const chatOwners = new Map([['parent', 'parent'], ['childA', 'childA'], ['childB', 'childB'], ['childOtherModel', 'childOtherModel']])
   const rt = {
     ctx,
     state,
@@ -185,19 +190,29 @@ test('v18.45.41: Option 2 holds peer failure across attempts 1-2 and delivers re
     assert.ok(h.state.works['ex-opt2-recover'], 'work must still stay open on attempt 2')
     assert.equal(h.state.bots.childA.upstreamRetry.attempts, 2)
 
-    // Also place sibling childB in upstreamRetry on the same poolKey to verify 800ms sibling wakeup
+    // Also place sibling childB (same model) and childOtherModel (different model on same gateway) in upstreamRetry
     h.state.bots.childB.upstreamRetry = {
       attempts: 1,
       code: '503',
       provider: 'local-acp-agent-zcode1',
-      poolKey: 'local-acp-agent-zcode1::new-provider-2',
+      poolKey: 'local-acp-agent-zcode1::shared::new-provider-2/gemini-4-neon',
+      at: Date.now(),
+      retryAfter: Date.now() + 60_000,
+      probing: false,
+      internalTurn: true,
+    }
+    h.state.bots.childOtherModel.upstreamRetry = {
+      attempts: 2,
+      code: '503',
+      provider: 'local-acp-agent-zcode1',
+      poolKey: 'local-acp-agent-zcode1::new-provider-2', // legacy coarse key must still isolate by live model
       at: Date.now(),
       retryAfter: Date.now() + 60_000,
       probing: false,
       internalTurn: true,
     }
 
-    // Retry succeeds on turn 3 -> real answer delivered to parent AND sibling woken after ~800ms
+    // Retry succeeds on turn 3 -> real answer delivered to parent AND same-model sibling woken after ~800ms
     h.emitter.emit('session/event', sessA, { type: 'turn/start', seq: 7, data: { turn: 3 } })
     h.emitter.emit('session/event', sessA, { type: 'user/message', seq: 8, data: { source: { kind: 'bot', role: 'continue', exchangeId: 'cont-2' }, content: [{ type: 'text', text: 'continue' }] } })
     h.emitter.emit('session/event', sessA, { type: 'assistant/message', seq: 9, data: { message: { content: [{ type: 'text', text: 'All upstream checks passed.' }] } } })
@@ -212,8 +227,10 @@ test('v18.45.41: Option 2 holds peer failure across attempts 1-2 and delivers re
 
     await new Promise(resolve => setTimeout(resolve, 950))
     const siblingWake = h.deliveries.find(d => d.toId === 'childB' && d.role === 'continue')
-    assert.ok(siblingWake, 'sibling in same upstream poolKey must be woken after canary recovery')
+    assert.ok(siblingWake, 'sibling on same model must be woken after canary recovery')
     assert.ok(siblingWake.text.includes('upstream channel has just recovered'))
+    const crossModelWake = h.deliveries.find(d => d.toId === 'childOtherModel')
+    assert.equal(crossModelWake, undefined, 'different model on same gateway must NOT be woken prematurely')
   } finally {
     h.dispose()
   }

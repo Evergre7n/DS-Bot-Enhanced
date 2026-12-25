@@ -96,12 +96,9 @@ export function upstreamPoolKeyOf(bot, explicitProvider, explicitModel) {
   const ref = splitRef(bot?.appliedModel ?? bot?.model)
   const provider = explicitProvider ?? bot?.upstreamRetry?.provider ?? bot?.blocked?.provider ?? ref?.provider ?? ''
   if (provider === '') return ''
-  const modelId = String(explicitModel ?? ref?.model ?? '').trim()
-  if (provider.startsWith('local-') && (modelId.includes('\\') || modelId.includes('/'))) {
-    const sub = modelId.split(/[\\/]/)[0].trim().toLowerCase()
-    if (sub !== '') return `${provider}::${sub}`
-  }
-  return quotaPoolKeyFor(bot, provider)
+  const modelId = String(explicitModel ?? ref?.model ?? '').trim().toLowerCase().replace(/\\/g, '/')
+  const base = quotaPoolKeyFor(bot, provider)
+  return modelId !== '' && modelId !== 'default' ? `${base}::${modelId}` : base
 }
 
 export function buildUpstreamContinueText(code, attempts = 1, { recoveredBySibling = false, hasHeldPeers = false } = {}) {
@@ -1580,7 +1577,7 @@ export function install(rt) {
       && !other.kickoff
       && other.blocked === undefined
       && other.upstreamRetry !== undefined
-      && (other.upstreamRetry.poolKey || upstreamPoolKeyOf(other)) === poolKey)
+      && (upstreamPoolKeyOf(other, other.upstreamRetry.provider) || other.upstreamRetry.poolKey) === poolKey)
     if (siblings.length === 0) return
     siblings.forEach((sibling, idx) => {
       const delayMs = 800 * (idx + 1)
@@ -2991,7 +2988,8 @@ export function install(rt) {
       const activeUpstreamPools = new Set()
       for (const bot of Object.values(state.bots ?? {})) {
         if (!bot || !bot.upstreamRetry) continue
-        const pk = bot.upstreamRetry.poolKey || upstreamPoolKeyOf(bot) || bot.id
+        const pk = upstreamPoolKeyOf(bot, bot.upstreamRetry.provider) || bot.upstreamRetry.poolKey || bot.id
+        if (bot.upstreamRetry.poolKey !== pk) bot.upstreamRetry.poolKey = pk
         const running = live.get(rt.chatOf(bot.id))?.turn !== undefined
         const recentProbe = bot.upstreamRetry.probing === true && now - Number(bot.upstreamRetry.probeStartedAt ?? 0) < 120_000
         if (running || recentProbe) activeUpstreamPools.add(pk)
@@ -3010,7 +3008,8 @@ export function install(rt) {
           ? retryState.retryAfter
           : (Number(retryState.at ?? 0) + upstreamBackoffMs(retryState.attempts ?? 1))
         if (now < dueAt) continue
-        const poolKey = retryState.poolKey || upstreamPoolKeyOf(bot) || bot.id
+        const poolKey = upstreamPoolKeyOf(bot, retryState.provider) || retryState.poolKey || bot.id
+        if (retryState.poolKey !== poolKey) retryState.poolKey = poolKey
         if (activeUpstreamPools.has(poolKey)) continue
         if (rt.greetingOut?.(bot.id) || live.get(rt.chatOf(bot.id))?.turn !== undefined) {
           activeUpstreamPools.add(poolKey)

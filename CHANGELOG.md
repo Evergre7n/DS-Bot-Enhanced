@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.43] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.43`)
+
+- **Per-model upstream recovery pool isolation for multi-model ACP gateways** (`ds-bot/src/host/turns.js`):
+  - Key `upstreamPoolKeyOf()` by normalized `(provider, scope, modelId)` (`${base}::${modelId}`) and recompute pool keys dynamically during `unblockUpstreamPoolSiblings()` and the `15s` recovery sweep so healthy turn completions on unrelated models behind the same multi-model gateway (e.g., DeepSeek/Kimi/GLM vs. Gemini) never prematurely wake failing models out of exponential backoff (`30s -> 60s -> 2m -> 5m -> 10m -> 15m`), while seats sharing the exact same failing model still coordinate via one single-flight canary and `800 ms` staggered sibling wakeup.
+
 ## [18.45.42] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.42`)
