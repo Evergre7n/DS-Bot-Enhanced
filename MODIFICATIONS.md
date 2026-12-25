@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.36 · Full Antigravity A/B slot display in local Settings & parsed quota-reset cooldown
+
+- **Local desktop Settings full slot address display** (`ds-bot/src/host/channel.js`): allow `isLocalAccountSettings(request)` to accept DSH's `http://dsh.internal` local HTTP bridge requests after strictly validating `Host` and `Origin` against loopback (`127.0.0.1` / `[::1]` / `localhost`), while rejecting `liveshare.internal`, missing/non-loopback `Host`, and cross-origin callers so A/B account cards display complete email addresses without leaking them into shared state or logs.
+- **Parsed quota reset cooldown** (`ds-bot/src/host/local-agents/{agy-accounts,index,adapter}.js`): forward `LOCAL_AGENT_QUOTA` message detail into `failoverFromAccount()` and parse `Resets in ...` intervals via `parseQuotaCooldownMs()` (clamped up to `6h`) so two exhausted slots stop ping-ponging every `60s` and killing active sibling Antigravity sessions.
+- [Antigravity A/B slot Settings & quota-cooldown tests](ds-bot/test/v18-45-36-agy-slots-and-quota-cooldown.test.js)
+
 ## v18.45.32–v18.45.35 · Graceful-shutdown mid-step durability, steer/quota/busy self-healing & ACP max-context negotiation
 
 - **Graceful-shutdown mid-step text durability & parallel local-agent teardown (`v18.45.35`)** (`optional-dsh-runtime-patches/patched-dsh-shutdown-drain/shutdown-drain.js`, `optional-dsh-runtime-patches/patched-agent-loop/index.js`, `ds-bot/src/host/local-agents/adapter.js`, `ds-bot/src/host/resume.js`): run a bounded post-`cancel` `settle` hook (`3.5s` normal / `1.2s` freeze, `disposeMs` `5s -> 9s`) so cancelled turns finish committing streamed `interruptedBlocks()` (`assistant/message` with `interrupted: true`) and `ctx.sessions.flush(session)` before `dispose()`; close all active lives and engines concurrently via `Promise.allSettled` in `adapter.js:dispose()`; and treat cleanly flushed `aborted(disposed)` turns symmetrically with `interrupted` across `resume.js` `peerRequest` and `work` recovery.

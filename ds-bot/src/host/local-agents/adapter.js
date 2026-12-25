@@ -2574,7 +2574,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (typeof this.deps.failoverAgyAccount !== 'function') return false
     const mapped = toLlmError(error, live)
     if (mapped.code !== 'LOCAL_AGENT_QUOTA' && mapped.code !== 'LOCAL_AGENT_SIGNIN') return false
-    const outcome = await this.deps.failoverAgyAccount(live.agyAccountId, mapped.code).catch(() => undefined)
+    const outcome = await this.deps.failoverAgyAccount(live.agyAccountId, mapped.code, mapped.message).catch(() => undefined)
     if (outcome?.switched !== true) return false
     if (live.handedBefore !== undefined) {
       live.handed = live.handedBefore

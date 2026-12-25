@@ -280,7 +280,7 @@ export function install(rt) {
     findExecutable,
     agyAccountId: () => agyAccounts.cachedAccountId(),
     ensureAgyAccountId: () => agyAccounts.ensureCurrentAccountId(),
-    failoverAgyAccount: (failedId, reasonCode) => agyAccounts.failoverFromAccount(failedId, reasonCode),
+    failoverAgyAccount: (failedId, reasonCode, detail) => agyAccounts.failoverFromAccount(failedId, reasonCode, detail),
     spawnEngine: (kind, route, spec) => spawnEngine(kind, route, spec,
       spec.nativeMiniMax === true ? miniMaxReadbackFor(rt, route) : undefined),
     usedModels: route => usedRefs().map(ref => splitRef(ref)).filter(used => used?.provider === route).map(used => used.model),

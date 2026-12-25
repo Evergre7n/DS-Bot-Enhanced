@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.36] - 2026-12-25
+
+### Fixed (DS Bot Enhanced `v18.45.36`)
+
+- **Display full Antigravity A/B slot account addresses in local desktop Settings**: update `isLocalAccountSettings(request)` in `ds-bot/src/host/channel.js` to recognize DSH's local HTTP bridge placeholder URL (`http://dsh.internal/api/bot`) and verify the real `Host` / `Origin` headers strictly against loopback (`127.0.0.1`, `[::1]`, `localhost`) while hard-rejecting `liveshare.internal`, remote hosts, and cross-origin requests; plain addresses remain confined to the local Settings response and are never persisted to `state.json` or logs.
+- **Prevent 60s dual-exhausted Antigravity quota failover ping-pong**: add `parseQuotaCooldownMs()` in `ds-bot/src/host/local-agents/agy-accounts.js` (wired from `adapter.js` and `local-agents/index.js`) to parse actual `Resets in ...` cooldown durations (clamped to `[fallback, 6h]`) when `LOCAL_AGENT_QUOTA` fires, stopping minute-by-minute slot thrashing that previously disrupted active sibling turns (`LOCAL_AGENT_RESUME_UNVERIFIED` / `MCP_SESSION_CLOSED`) when both slots hit their 5h cap.
+
 ## [18.45.35] - 2026-12-25
 
 ### Fixed (DS Bot Enhanced `v18.45.32–v18.45.35`)

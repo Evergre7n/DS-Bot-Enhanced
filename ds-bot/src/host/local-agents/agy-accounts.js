@@ -27,6 +27,21 @@ const CRED_PERSIST_LOCAL_MACHINE = 2
 const VAULT_FILE = 'agy-accounts.dpapi.json'
 const SLOTS = ['A', 'B']
 const DEFAULT_QUOTA_COOLDOWN_MS = 60_000
+const MAX_PARSED_QUOTA_COOLDOWN_MS = 6 * 60 * 60_000
+
+// Parse real quota reset duration (e.g. "Resets in 1h9m47s" / "Resets in 55m17s") so two
+// concurrently exhausted slots do not ping-pong every 60s and disrupt active sibling seats.
+export function parseQuotaCooldownMs(detail, fallbackMs = DEFAULT_QUOTA_COOLDOWN_MS) {
+  if (typeof detail !== 'string' || !detail) return fallbackMs
+  const match = /\bResets in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i.exec(detail)
+  if (!match) return fallbackMs
+  const hours = Number(match[1] ?? 0)
+  const mins = Number(match[2] ?? 0)
+  const secs = Number(match[3] ?? 0)
+  const totalMs = ((hours * 3600) + (mins * 60) + secs) * 1000
+  if (!Number.isFinite(totalMs) || totalMs <= 0) return fallbackMs
+  return Math.max(fallbackMs, Math.min(totalMs, MAX_PARSED_QUOTA_COOLDOWN_MS))
+}
 const WATCH_INTERVAL_MS = 3_000
 
 const sha16 = value => createHash('sha256').update(value).digest('hex').slice(0, 16)
@@ -708,7 +723,7 @@ export class AgyAccountManager {
     })
   }
 
-  failoverFromAccount(failedAccountId, reasonCode = 'LOCAL_AGENT_QUOTA') {
+  failoverFromAccount(failedAccountId, reasonCode = 'LOCAL_AGENT_QUOTA', detail = '') {
     return this.serialized(async () => {
       if (!this.supported()) return { switched: false, reason: 'unsupported' }
       await this.syncFromSystemInternal({ notify: false })
@@ -723,7 +738,10 @@ export class AgyAccountManager {
       }
       const now = this.now()
       if (currentId) {
-        this.cooldownUntil.set(currentId, now + this.quotaCooldownMs)
+        const cooldownMs = reasonCode === 'LOCAL_AGENT_QUOTA'
+          ? parseQuotaCooldownMs(detail, this.quotaCooldownMs)
+          : this.quotaCooldownMs
+        this.cooldownUntil.set(currentId, now + cooldownMs)
       }
       const candidateSlot = SLOTS.find((slot) => {
         const entry = this.slots[slot]

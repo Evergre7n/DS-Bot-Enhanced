@@ -1907,12 +1907,38 @@ export function install(rt) {
 
   Object.assign(rt, { sendUser, answerQuestion, answerView })
 
-  // 手机桥走独立的 handle 调用。账号标识只发给通过宿主认证的本机 loopback 设置页（不卡死非必须的 sec-fetch-site 头）。
+  // Phone bridge uses a separate handle() call. Full account addresses are returned only to the
+  // authenticated local loopback Settings page; dsh-client-connection resolves local HTTP requests
+  // against http://dsh.internal while preserving the real loopback authority in the Host header.
+  const isLoopbackHost = host => ['127.0.0.1', '[::1]', '::1', 'localhost'].includes(String(host ?? '').toLowerCase())
   function isLocalAccountSettings(request) {
-    const url = new URL(request.url)
-    if (process.env.DS_BOT_APP !== '1' || !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) return false
+    if (process.env.DS_BOT_APP !== '1') return false
+    let url
+    try { url = new URL(request.url) } catch { return false }
+    const directLoopback = isLoopbackHost(url.hostname)
+    const dshLocalBridge = url.hostname === 'dsh.internal'
+    if (!directLoopback && !dshLocalBridge) return false
+    let effectiveOrigin = url.origin
+    if (dshLocalBridge) {
+      const hostHeader = request.headers.get('host')
+      if (!hostHeader) return false
+      let hostUrl
+      try { hostUrl = new URL(`http://${hostHeader}`) } catch { return false }
+      if (!isLoopbackHost(hostUrl.hostname)) return false
+      effectiveOrigin = hostUrl.origin
+    }
     const origin = request.headers.get('origin')
-    return origin === null || origin === url.origin
+    if (origin === null) return true
+    if (origin === effectiveOrigin) return true
+    try {
+      const originUrl = new URL(origin)
+      const expectedUrl = new URL(effectiveOrigin)
+      return originUrl.protocol === expectedUrl.protocol
+        && originUrl.port === expectedUrl.port
+        && isLoopbackHost(originUrl.hostname)
+    } catch {
+      return false
+    }
   }
 
   // An exact Fetch route on the shared /api channel; the browser authenticates with its session cookie.
