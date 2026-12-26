@@ -317,6 +317,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     try {
       const models = await engine.listModels({ cwd: probeDir, mcp: undefined, ...(fresh ? { fresh: true } : {}) })
       if (models?.some(model => model.id !== 'default')) {
+        this.lastModelDiscoveryError?.delete?.(route)
         this.modelCacheStamps.set(route, externalHarnessConfigStamp({ route, spec }))
         this.modelCache.set(route, models.filter(model => model.id !== 'default')
           .map(model => ({
@@ -332,6 +333,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         this.modelCacheStamps.delete(route)
       }
     } catch (error) {
+      ;(this.lastModelDiscoveryError ??= new Map()).set(route, error)
       const code = error?.code
       this.deps.rt?.warn?.(
         'ds-bot: local agent %s model discovery failed (%s): %s',
@@ -402,7 +404,33 @@ export class LocalAgentAdapter extends LlmAdapter {
           }),
         ])
       } finally { clearTimeout(timer) }
-      if (!this.modelCache.get(route)?.length) throw new LlmError('Native saved thinking-level capability lookup failed; the original input is retained for recovery.', 'LOCAL_AGENT_MODEL')
+      if (!this.modelCache.get(route)?.length) {
+        if (spec?.nativeAntigravity === true) {
+          const rawErr = this.lastModelDiscoveryError?.get(route)
+          const mappedErr = rawErr ? toLlmError(rawErr, { spec, engine: this.engines.get(route) }) : undefined
+          if (mappedErr?.code === 'LOCAL_AGENT_SIGNIN') {
+            const prevId = this.deps.agyAccountId?.()
+            const nextId = await this.deps.ensureAgyAccountId?.().catch(() => undefined)
+            if (nextId && nextId !== prevId) {
+              this.modelCache.delete(route)
+              this.engines.get(route)?.clearModelCache?.()
+              let retryTimer
+              try {
+                await Promise.race([
+                  this.askModels(route, { fresh: true }),
+                  new Promise((_, reject) => { retryTimer = setTimeout(() => reject(new LlmError('Native saved thinking-level capability lookup timed out; the original input is retained for recovery.', 'LOCAL_AGENT_MODEL')), 30_000) }),
+                ])
+              } finally { clearTimeout(retryTimer) }
+            }
+            if (!this.modelCache.get(route)?.length) {
+              const finalRaw = this.lastModelDiscoveryError?.get(route) ?? rawErr
+              const finalMapped = finalRaw ? toLlmError(finalRaw, { spec, engine: this.engines.get(route) }) : mappedErr
+              if (finalMapped?.code === 'LOCAL_AGENT_SIGNIN') throw finalMapped
+            }
+          }
+        }
+        if (!this.modelCache.get(route)?.length) throw new LlmError('Native saved thinking-level capability lookup failed; the original input is retained for recovery.', 'LOCAL_AGENT_MODEL')
+      }
     }
     let listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
     // v18.45.46: an Antigravity re-login can change the served catalogue. When the saved effort is missing from the

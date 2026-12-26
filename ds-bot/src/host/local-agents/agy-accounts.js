@@ -133,6 +133,20 @@ export function stripUnifiedCredFields(blob) {
   return blob
 }
 
+// v18.45.49: detect whether a gemini:antigravity blob carries the exact same OAuth token as the desktop
+// unified credential (minted by the Desktop OAuth client, which cannot be refreshed under AGY_UNIFIED_LOGIN=0).
+export function credMatchesUnifiedToken(credBlob, unifiedBlob) {
+  if (!Buffer.isBuffer(credBlob) || !Buffer.isBuffer(unifiedBlob)) return false
+  try {
+    const a = JSON.parse(credBlob.toString('utf8'))?.token
+    const b = JSON.parse(unifiedBlob.toString('utf8'))?.token
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+    if (typeof a.refresh_token === 'string' && a.refresh_token !== '' && a.refresh_token === b.refresh_token) return true
+    if (typeof a.access_token === 'string' && a.access_token !== '' && a.access_token === b.access_token) return true
+  } catch {}
+  return false
+}
+
 export function parseCredentialIdentity(blob) {
   if (!Buffer.isBuffer(blob) || blob.length === 0) return undefined
   const blobHash = sha16(blob)
@@ -457,6 +471,7 @@ export class AgyAccountManager {
             mask: typeof entry.mask === 'string' ? entry.mask : `#${entry.accountId.slice(0, 6)}`,
             savedAt: Number.isFinite(entry.savedAt) ? entry.savedAt : 0,
             dpapiB64: entry.dpapiB64,
+            ...(entry.tokenOrigin === 'cli' || entry.tokenOrigin === 'unified' ? { tokenOrigin: entry.tokenOrigin } : {}),
           }
         }
       }
@@ -527,7 +542,7 @@ export class AgyAccountManager {
     return next
   }
 
-  async encryptCredSnapshot(cred, identity) {
+  async encryptCredSnapshot(cred, identity, { tokenOrigin } = {}) {
     const envelope = Buffer.from(JSON.stringify({
       version: 1,
       userName: cred.userName || 'antigravity',
@@ -541,6 +556,7 @@ export class AgyAccountManager {
       mask: identity.mask,
       savedAt: this.now(),
       dpapiB64: cipher.toString('base64'),
+      ...(tokenOrigin === 'cli' || tokenOrigin === 'unified' ? { tokenOrigin } : {}),
     }
   }
 
@@ -630,19 +646,31 @@ export class AgyAccountManager {
 
     let dirty = false
     let brandNewExternalLogin = false
+    const credOrigin = unifiedCred && credMatchesUnifiedToken(cred.blob, unifiedCred.blob) ? 'unified' : 'cli'
+    const canOverwriteSlot = (existingSlot, nextOrigin) => !existingSlot || !(existingSlot.tokenOrigin === 'cli' && nextOrigin === 'unified')
+    const desktopUnifiedSwitchedHere = Boolean(
+      this.unifiedAccountId
+      && this.unifiedAccountId === identity.accountId
+      && this.manualOverrideDesktopId !== identity.accountId,
+    )
     const preferredEntry = this.preferredSlot ? this.slots[this.preferredSlot] : null
     if (this.preferredSlot !== null && this.preferredAccountId !== null
       && preferredEntry?.accountId === this.preferredAccountId
       && identity.accountId !== this.preferredAccountId) {
       const incomingSlot = this.slotOfAccount(identity.accountId)
-      if (incomingSlot !== null) {
+      if (desktopUnifiedSwitchedHere) {
+        // v18.45.49: the user actively switched accounts in Antigravity Desktop (both gemini:antigravity-unified
+        // and gemini:antigravity now carry the new account, and no manual override blocks it). Accept the switch
+        // instead of overwriting gemini:antigravity back to an expired previous slot.
+        brandNewExternalLogin = true
+      } else if (incomingSlot !== null) {
         // Guard against retiring/in-flight agy.exe workers writing an inactive slot's refreshed
         // OAuth token back into gemini:antigravity (or CredMan drifting across restarts):
         // preserve the refreshed token in its own inactive slot, then immediately re-assert
         // the user's authoritative preferred slot without firing a spurious external-login switch.
-        if (this.slots[incomingSlot].blobHash !== identity.blobHash) {
+        if (this.slots[incomingSlot].blobHash !== identity.blobHash && canOverwriteSlot(this.slots[incomingSlot], credOrigin)) {
           try {
-            this.slots[incomingSlot] = { slot: incomingSlot, ...(await this.encryptCredSnapshot(cred, identity)) }
+            this.slots[incomingSlot] = { slot: incomingSlot, ...(await this.encryptCredSnapshot(cred, identity, { tokenOrigin: credOrigin })) }
             dirty = true
           } catch (error) {
             this.onError?.('encryptCredSnapshot', error)
@@ -668,9 +696,9 @@ export class AgyAccountManager {
     let matchedSlot = this.slotOfAccount(identity.accountId)
     if (matchedSlot !== null) {
       const existing = this.slots[matchedSlot]
-      if (existing.blobHash !== identity.blobHash) {
+      if (existing.blobHash !== identity.blobHash && canOverwriteSlot(existing, credOrigin)) {
         try {
-          this.slots[matchedSlot] = { slot: matchedSlot, ...(await this.encryptCredSnapshot(cred, identity)) }
+          this.slots[matchedSlot] = { slot: matchedSlot, ...(await this.encryptCredSnapshot(cred, identity, { tokenOrigin: credOrigin })) }
           dirty = true
         } catch (error) {
           this.onError?.('encryptCredSnapshot', error)
@@ -680,7 +708,7 @@ export class AgyAccountManager {
       const emptySlot = SLOTS.find(slot => this.slots[slot] === null)
       if (emptySlot !== undefined) {
         try {
-          this.slots[emptySlot] = { slot: emptySlot, ...(await this.encryptCredSnapshot(cred, identity)) }
+          this.slots[emptySlot] = { slot: emptySlot, ...(await this.encryptCredSnapshot(cred, identity, { tokenOrigin: credOrigin })) }
           matchedSlot = emptySlot
           dirty = true
         } catch (error) {
@@ -696,19 +724,31 @@ export class AgyAccountManager {
     if (unifiedCred) {
       const cleanUnifiedBlob = stripUnifiedCredFields(unifiedCred.blob)
       const unifiedIdentity = parseCredentialIdentity(cleanUnifiedBlob)
-      if (unifiedIdentity && this.slotOfAccount(unifiedIdentity.accountId) === null) {
-        const emptySlot = SLOTS.find(slot => this.slots[slot] === null)
-        if (emptySlot !== undefined) {
-          try {
-            const unifiedSnap = {
-              blob: cleanUnifiedBlob,
-              userName: 'antigravity',
-              persist: Number(unifiedCred.persist) || CRED_PERSIST_LOCAL_MACHINE,
+      if (unifiedIdentity) {
+        const existingUnifiedSlot = this.slotOfAccount(unifiedIdentity.accountId)
+        const unifiedSnap = {
+          blob: cleanUnifiedBlob,
+          userName: 'antigravity',
+          persist: Number(unifiedCred.persist) || CRED_PERSIST_LOCAL_MACHINE,
+        }
+        if (existingUnifiedSlot === null) {
+          const emptySlot = SLOTS.find(slot => this.slots[slot] === null)
+          if (emptySlot !== undefined) {
+            try {
+              this.slots[emptySlot] = { slot: emptySlot, ...(await this.encryptCredSnapshot(unifiedSnap, unifiedIdentity, { tokenOrigin: 'unified' })) }
+              dirty = true
+            } catch (error) {
+              this.onError?.('enrollUnifiedSlot', error)
             }
-            this.slots[emptySlot] = { slot: emptySlot, ...(await this.encryptCredSnapshot(unifiedSnap, unifiedIdentity)) }
+          }
+        } else if (this.slots[existingUnifiedSlot].blobHash !== unifiedIdentity.blobHash
+            && canOverwriteSlot(this.slots[existingUnifiedSlot], 'unified')) {
+          // Keep a unified-origin slot fresh when Desktop refreshes/switches, while never overwriting a true CLI slot.
+          try {
+            this.slots[existingUnifiedSlot] = { slot: existingUnifiedSlot, ...(await this.encryptCredSnapshot(unifiedSnap, unifiedIdentity, { tokenOrigin: 'unified' })) }
             dirty = true
           } catch (error) {
-            this.onError?.('enrollUnifiedSlot', error)
+            this.onError?.('refreshUnifiedSlot', error)
           }
         }
       }
@@ -765,10 +805,13 @@ export class AgyAccountManager {
       this.desktopState = 'sign-in-required'
       return
     }
+    const unifiedConfirmed = typeof this.unifiedAccountId === 'string' && this.unifiedAccountId === id
     if (this.pendingLogin !== login) {
       this.pendingLogin = login
-      this.desktopState = 'switching'
-      return
+      if (!unifiedConfirmed) {
+        this.desktopState = 'switching'
+        return
+      }
     }
     if (!this.canFollow() || (this.cooldownUntil.get(id) ?? 0) > this.now()) {
       this.desktopState = 'deferred'

@@ -2,6 +2,16 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.49] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.49`)
+
+- **Seamless Antigravity Desktop account switching and accurate auth-failure propagation** (`ds-bot/src/host/local-agents/agy-accounts.js`, `index.js`, `adapter.js`):
+  - `syncFromSystemInternal()` now distinguishes an active Desktop unified account switch (`gemini:antigravity-unified` already switched to the same account without a manual override) from a retiring worker writing back to `gemini:antigravity`, instead of reverting the switch back to the previous slot's expired unified token (which failed with `oauth2: "unauthorized_client"` under `AGY_UNIFIED_LOGIN=0`).
+  - Vault slots now track `tokenOrigin` (`cli` vs `unified`) so Desktop unified copies never overwrite an existing independent CLI token, while unified-origin slots stay refreshed.
+  - `index.js:canFollow()` no longer blocks desktop-account follow behind a single busy Antigravity seat because `onAgyAccountChanged()` already marks in-flight workers with `closeAfterTurnForAccountSwap=true`.
+  - `adapter.js:resolveModel()` no longer disguises `-32000 Authentication required` during capability lookup as `LOCAL_AGENT_MODEL` (`Native saved thinking-level capability lookup failed`); it triggers one account sync + fresh probe retry and otherwise surfaces `LOCAL_AGENT_SIGNIN`.
+
 ## [18.45.48] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.48`)

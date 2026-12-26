@@ -238,14 +238,11 @@ export function install(rt) {
   const mcpSecret = loadOrCreateMcpSecret(hostHome)
   const agyAccounts = new AgyAccountManager({
     desktopAccount: process.platform === 'win32' && process.env.DS_BOT_APP === '1' ? desktopAccountReader() : undefined,
-    canFollow: () => {
-      if (!adapter || disposed || globalThis[Symbol.for('ds-bot.quiet-exit.v1')]) return false
-      for (const worker of adapter.live.values()) {
-        if (!worker.dead && worker.spec?.nativeAntigravity && (worker.state !== 'idle' || worker.parked ||
-            worker.pending.size || worker.queue.length || worker.events.length)) return false
-      }
-      return true
-    },
+    // v18.45.49: onAgyAccountChanged already marks busy native Antigravity workers with
+    // closeAfterTurnForAccountSwap=true so in-flight turns finish on their in-memory token.
+    // Blocking desktop account follow until every seat is idle stalled the entire team behind
+    // one long-running seat and forced new turns onto an expired legacy slot.
+    canFollow: () => Boolean(adapter && !disposed && !globalThis[Symbol.for('ds-bot.quiet-exit.v1')]),
     home: hostHome,
     onError: (op, error) => {
       rt.warn?.('ds-bot: agy account vault %s failed: %s', op, String(error?.message ?? error).slice(0, 200))

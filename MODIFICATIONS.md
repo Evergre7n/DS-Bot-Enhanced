@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.49 · Seamless Antigravity desktop account switching
+
+- **Desktop switch recognition, CLI-token protection & `LOCAL_AGENT_SIGNIN` propagation** (`ds-bot/src/host/local-agents/agy-accounts.js`, `index.js`, `adapter.js`): desktop unified account switches are followed without stalling behind long-running seats or reverting to expired tokens, independent CLI slot tokens are protected from unified-token overwrite, and `-32000` discovery failures surface as `LOCAL_AGENT_SIGNIN` after a one-shot account sync.
+- [Antigravity desktop switch & signin propagation tests](ds-bot/test/v18-45-49-agy-desktop-switch-and-signin-propagation.test.js)
+
 ## v18.45.48 · Per-account Antigravity unified-login isolation
 
 - **`shouldIsolateUnifiedLogin()`** (`ds-bot/src/host/local-agents/agy-accounts.js`, `index.js`): agy runs on the desktop unified login when it holds the same account as the active slot, and stays isolated (`AGY_UNIFIED_LOGIN=0`) otherwise.
