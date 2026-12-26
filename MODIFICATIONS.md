@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.53 · Manual-only Antigravity account slots
+
+- **Settings decide the account; per-slot browser sign-in** (`ds-bot/src/host/local-agents/agy-accounts.js`, `index.js`, `channel.js`, `src/client/local-agents-page.js`, locales): independent of Antigravity Desktop, with quota failover kept.
+- [Manual-only account tests](ds-bot/test/v18-45-53-agy-manual-only-accounts.test.js) · [Slot sign-in UI test](ds-bot/test/v18-45-53-agy-slot-sign-in-ui.test.mjs)
+
 ## v18.45.52 · Capability-lookup sign-in failover
 
 - **Route lookup-time `LOCAL_AGENT_SIGNIN` into AGY failover** (`ds-bot/src/host/local-agents/adapter.js`, `agy-accounts.js`): unrefreshable slots are retired and the authenticated slot restored with auto-resume instead of an endless sign-in failure loop.

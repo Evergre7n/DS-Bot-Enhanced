@@ -17,8 +17,8 @@ import { output } from '../tools.js'
 import { NATIVE_SIDE_RECOVERY } from '../native-aside.js'
 import { LocalAgentAdapter } from './adapter.js'
 import { AcpEngine, nativeHarnessRoot } from './acp.js'
-import { AntigravityEngine } from './antigravity.js'
-import { AgyAccountManager, desktopAccountReader } from './agy-accounts.js'
+import { AntigravityEngine, antigravityEnv } from './antigravity.js'
+import { AgyAccountManager, runAgyCliLogin } from './agy-accounts.js'
 import { CodexEngine } from './codex.js'
 import { ClaudeEngine } from './claude.js'
 import { ENGINES, customRoute, engineOf as engineOfRoute, isLocalAgentRoute, signInFor, validateCustom } from './engines.js'
@@ -237,7 +237,15 @@ export function install(rt) {
   let lastQueuePruneAt = 0
   const mcpSecret = loadOrCreateMcpSecret(hostHome)
   const agyAccounts = new AgyAccountManager({
-    desktopAccount: process.platform === 'win32' && process.env.DS_BOT_APP === '1' ? desktopAccountReader() : undefined,
+    // v18.45.53: the account follows only the Settings choice and quota failover, never Antigravity Desktop.
+    followDesktop: false,
+    loginRunner: () => {
+      const agySpec = engineOfRoute('local-antigravity', customAgents())
+      const bin = agySpec ? findEngineExecutable(agySpec, name => findExecutable(name)) : undefined
+      const cwd = mkdtempSync(join(tmpdir(), 'dsb-agy-login-'))
+      return runAgyCliLogin({ bin, cwd, env: antigravityEnv({ ...(agySpec?.env ?? {}), AGY_UNIFIED_LOGIN: '0' }) })
+        .finally(() => { try { rmSync(cwd, { recursive: true, force: true }) } catch {} })
+    },
     // v18.45.49: onAgyAccountChanged already marks busy native Antigravity workers with
     // closeAfterTurnForAccountSwap=true so in-flight turns finish on their in-memory token.
     // Blocking desktop account follow until every seat is idle stalled the entire team behind
@@ -805,6 +813,11 @@ export function install(rt) {
       }
       case 'local-agent-agy-switch-slot': {
         await agyAccounts.switchToSlot(String(body?.slot ?? '').toUpperCase(), { reason: 'manual-switch' })
+        await rt.catalog?.({ fresh: true }).catch(() => {})
+        return freshList(localSettings === true && body?.settings === true)
+      }
+      case 'local-agent-agy-login-slot': {
+        await agyAccounts.loginSlot(String(body?.slot ?? '').toUpperCase())
         await rt.catalog?.({ fresh: true }).catch(() => {})
         return freshList(localSettings === true && body?.settings === true)
       }

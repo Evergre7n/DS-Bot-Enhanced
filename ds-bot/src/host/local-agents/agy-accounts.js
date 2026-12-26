@@ -207,6 +207,8 @@ adv.CredReadW.restype = wt.BOOL
 adv.CredWriteW.argtypes = [ctypes.POINTER(CREDENTIALW), wt.DWORD]
 adv.CredWriteW.restype = wt.BOOL
 adv.CredFree.argtypes = [ctypes.c_void_p]
+adv.CredDeleteW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD]
+adv.CredDeleteW.restype = wt.BOOL
 
 cry.CryptProtectData.argtypes = [ctypes.POINTER(DATA_BLOB), wt.LPCWSTR, ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(DATA_BLOB)]
 cry.CryptProtectData.restype = wt.BOOL
@@ -301,6 +303,8 @@ for line in sys.stdin:
             res = do_protect(msg['dataB64'])
         elif op == 'unprotect':
             res = do_unprotect(msg['dataB64'])
+        elif op == 'delete':
+            res = bool(adv.CredDeleteW(TARGET, 1, 0))
         else:
             raise ValueError(f'Unknown op: {op}')
         sys.stdout.write(json.dumps({'id': req_id, 'ok': True, 'result': res}) + '\\n')
@@ -399,6 +403,9 @@ export function createWin32CredBackend(pythonExe = resolvePythonExe()) {
       if (!Buffer.isBuffer(blob) || blob.length === 0) throw new Error('Invalid Antigravity credential payload')
       await request({ op: 'write', blobB64: blob.toString('base64'), userName, persist })
     },
+    async deleteCred() {
+      return Boolean(await request({ op: 'delete' }))
+    },
     async protect(plainBuf) {
       const b64 = await request({ op: 'protect', dataB64: plainBuf.toString('base64') })
       return Buffer.from(b64, 'base64')
@@ -420,6 +427,50 @@ export function createWin32CredBackend(pythonExe = resolvePythonExe()) {
   }
 }
 
+// v18.45.53: sign one Antigravity account into DS Bot's own CLI credential through the official ACP
+// `authenticate` method. agy opens the system browser for Google sign-in; no console window is shown.
+export function runAgyCliLogin({ bin, env, cwd, timeoutMs = 180_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    if (!bin) { reject(new Error('Antigravity CLI (agy) is not installed')); return }
+    let child
+    try {
+      child = spawn(bin, ['acp'], { cwd, env, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore'] })
+    } catch (error) { reject(error); return }
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    let done = false
+    const stop = () => {
+      try { rl.close() } catch {}
+      try { child.stdin.end() } catch {}
+      try { child.kill() } catch {}
+    }
+    const finish = (error) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      if (error) { stop(); reject(error); return }
+      // Give agy a moment to flush the credential before the process is closed.
+      setTimeout(() => { stop(); resolve() }, 750).unref?.()
+    }
+    const timer = setTimeout(() => finish(new Error('Antigravity sign-in timed out. Finish the browser sign-in within 3 minutes and try again.')), timeoutMs)
+    timer.unref?.()
+    child.once('error', error => finish(error))
+    child.once('exit', () => finish(new Error('Antigravity CLI exited before sign-in completed')))
+    child.stdin.on('error', () => {})
+    rl.on('line', (line) => {
+      let msg
+      try { msg = JSON.parse(line) } catch { return }
+      if (msg?.id === 1) {
+        if (msg.error) { finish(new Error(msg.error.message || 'Antigravity initialize failed')); return }
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'authenticate', params: { methodId: 'oauth-personal' } }) + '\n')
+      } else if (msg?.id === 2) {
+        if (msg.error) finish(new Error(msg.error.message || 'Antigravity sign-in failed'))
+        else finish()
+      }
+    })
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } }) + '\n')
+  })
+}
+
 export class AgyAccountManager {
   constructor({
     home,
@@ -431,6 +482,8 @@ export class AgyAccountManager {
     quotaCooldownMs = DEFAULT_QUOTA_COOLDOWN_MS,
     watchIntervalMs = WATCH_INTERVAL_MS,
     now = () => Date.now(),
+    followDesktop = true,
+    loginRunner,
   } = {}) {
     this.vaultPath = typeof home === 'string' && home ? join(home, VAULT_FILE) : undefined
     this.backend = backend
@@ -441,6 +494,9 @@ export class AgyAccountManager {
     this.quotaCooldownMs = quotaCooldownMs
     this.watchIntervalMs = watchIntervalMs
     this.now = now
+    // v18.45.53: when false (DS Bot app), the account follows only Settings choices and quota failover.
+    this.followDesktopLogin = followDesktop !== false
+    this.loginRunner = loginRunner
     this.slots = { A: null, B: null }
     this.cooldownUntil = new Map() // accountId -> timestamp
     this.followedLogin = null
@@ -624,7 +680,7 @@ export class AgyAccountManager {
     if (typeof this.backend.readUnifiedCred === 'function') {
       this.unifiedAccountId = unifiedCred ? (parseCredentialIdentity(stripUnifiedCredFields(unifiedCred.blob))?.accountId ?? null) : null
     }
-    if (!cred && unifiedCred) {
+    if (!cred && unifiedCred && this.followDesktopLogin) {
       const cleanBlob = stripUnifiedCredFields(unifiedCred.blob)
       const unifiedIdentity = parseCredentialIdentity(cleanBlob)
       if (unifiedIdentity) {
@@ -662,7 +718,8 @@ export class AgyAccountManager {
     const credOrigin = unifiedCred && credMatchesUnifiedToken(cred.blob, unifiedCred.blob) ? 'unified' : 'cli'
     const canOverwriteSlot = (existingSlot, nextOrigin) => !existingSlot || !(existingSlot.tokenOrigin === 'cli' && nextOrigin === 'unified')
     const desktopUnifiedSwitchedHere = Boolean(
-      this.unifiedAccountId
+      this.followDesktopLogin
+      && this.unifiedAccountId
       && this.unifiedAccountId === identity.accountId
       && this.manualOverrideDesktopId !== identity.accountId,
     )
@@ -697,8 +754,18 @@ export class AgyAccountManager {
         } catch (error) {
           this.onError?.('restorePreferredSlot', error)
         }
-      } else {
+      } else if (this.followDesktopLogin) {
         brandNewExternalLogin = true
+      } else {
+        // v18.45.53: manual-only mode never adopts an account written from outside DS Bot.
+        try {
+          const restored = await this.decryptSlotSnapshot(preferredEntry)
+          await this.backend.writeCred(restored)
+          cred = { blob: restored.blob, userName: restored.userName, persist: restored.persist }
+          identity = restored.identity
+        } catch (error) {
+          this.onError?.('restorePreferredSlot', error)
+        }
       }
     }
 
@@ -734,7 +801,7 @@ export class AgyAccountManager {
       this.preferredAccountId = identity.accountId
       dirty = true
     }
-    if (unifiedCred) {
+    if (unifiedCred && this.followDesktopLogin) {
       const cleanUnifiedBlob = stripUnifiedCredFields(unifiedCred.blob)
       const unifiedIdentity = parseCredentialIdentity(cleanUnifiedBlob)
       if (unifiedIdentity) {
@@ -996,6 +1063,68 @@ export class AgyAccountManager {
     })
   }
 
+  // v18.45.53: sign an account into a slot with DS Bot's own (refreshable) CLI credential. The previous
+  // selection stays active unless it was missing or held an unrefreshable desktop token.
+  loginSlot(slot) {
+    return this.serialized(async () => {
+      if (!SLOTS.includes(slot)) throw new Error('Slot must be A or B')
+      if (!this.supported()) throw new Error('Antigravity slot sign-in requires Windows Credential Manager')
+      if (typeof this.loginRunner !== 'function') throw new Error('Antigravity sign-in is not available')
+      const previousSlot = this.preferredSlot
+      const previousEntry = previousSlot ? this.slots[previousSlot] : null
+      let restoreTarget = null
+      try { restoreTarget = previousEntry ? await this.decryptSlotSnapshot(previousEntry) : null } catch {}
+      const before = await this.backend.readCred().catch(() => null)
+      const putBack = async () => {
+        const target = restoreTarget ?? before
+        if (target) await this.backend.writeCred(target).catch(() => {})
+      }
+      if (typeof this.backend.deleteCred === 'function') await this.backend.deleteCred().catch(() => {})
+      let cred = null
+      try {
+        await this.loginRunner()
+        cred = await this.backend.readCred()
+      } catch (error) {
+        await putBack()
+        throw error
+      }
+      const identity = cred ? parseCredentialIdentity(cred.blob) : null
+      if (!cred || !identity) {
+        await putBack()
+        throw new Error('Antigravity sign-in was not completed')
+      }
+      const other = slot === 'A' ? 'B' : 'A'
+      if (this.slots[other]?.accountId === identity.accountId) this.slots[other] = null
+      this.slots[slot] = { slot, ...(await this.encryptCredSnapshot(cred, identity, { tokenOrigin: 'cli' })) }
+      this.cooldownUntil.delete(identity.accountId)
+      const keepPrevious = Boolean(restoreTarget && previousSlot && previousSlot !== slot && this.slots[previousSlot]
+        && this.slots[previousSlot].accountId === restoreTarget.identity.accountId
+        && this.slots[previousSlot].tokenOrigin !== 'unified')
+      const prevActive = this.activeAccountId
+      if (keepPrevious) {
+        await this.backend.writeCred(restoreTarget)
+        this.activeAccountId = restoreTarget.identity.accountId
+        this.activeMask = restoreTarget.identity.mask
+        this.activeSlot = previousSlot
+      } else {
+        this.activeAccountId = identity.accountId
+        this.activeMask = identity.mask
+        this.activeSlot = slot
+        this.preferredSlot = slot
+        this.preferredAccountId = identity.accountId
+      }
+      this.signedIn = true
+      this.initialized = true
+      await this.persistVault()
+      if (prevActive !== this.activeAccountId) {
+        try {
+          await this.onAccountChanged?.({ previousAccountId: prevActive, accountId: this.activeAccountId, slot: this.activeSlot, reason: 'manual-switch' })
+        } catch {}
+      }
+      return this.statusView()
+    })
+  }
+
   failoverFromAccount(failedAccountId, reasonCode = 'LOCAL_AGENT_QUOTA', detail = '') {
     return this.serialized(async () => {
       if (!this.supported()) return { switched: false, reason: 'unsupported' }
@@ -1011,7 +1140,7 @@ export class AgyAccountManager {
       }
       const now = this.now()
       const isolatedSigninFailure = reasonCode === 'LOCAL_AGENT_SIGNIN'
-        && Boolean(currentId && this.unifiedAccountId && this.unifiedAccountId !== currentId)
+        && Boolean(currentId && (!this.followDesktopLogin || (this.unifiedAccountId && this.unifiedAccountId !== currentId)))
       if (currentId) {
         const cooldownMs = reasonCode === 'LOCAL_AGENT_QUOTA'
           ? parseQuotaCooldownMs(detail, this.quotaCooldownMs)
@@ -1040,7 +1169,7 @@ export class AgyAccountManager {
         if (!entry || entry.accountId === currentId) continue
         const until = this.cooldownUntil.get(entry.accountId) ?? 0
         if (until > now) continue
-        if (entry.tokenOrigin === 'unified' && this.unifiedAccountId && entry.accountId !== this.unifiedAccountId) {
+        if (entry.tokenOrigin === 'unified' && (!this.followDesktopLogin || (this.unifiedAccountId && entry.accountId !== this.unifiedAccountId))) {
           try {
             const snap = await this.decryptSlotSnapshot(entry)
             if (isAntigravityTokenExpired(snap.blob, now)) {
@@ -1056,8 +1185,11 @@ export class AgyAccountManager {
         // v18.45.51: if we failed over into an unrefreshable isolated slot (LOCAL_AGENT_SIGNIN) and the desktop
         // unified slot is still authenticated (only in quota cooldown), restore preferredSlot back to the
         // authenticated slot so seats do not stay stranded in permanent sign-in errors after quota resets.
-        if (isolatedSigninFailure && this.unifiedAccountId) {
-          const unifiedSlot = this.slotOfAccount(this.unifiedAccountId)
+        const restoreSlot = !isolatedSigninFailure ? null
+          : this.followDesktopLogin ? (this.unifiedAccountId ? this.slotOfAccount(this.unifiedAccountId) : null)
+            : (SLOTS.find(item => item !== this.activeSlot && this.slots[item] && this.slots[item].tokenOrigin !== 'unified') ?? null)
+        if (restoreSlot) {
+          const unifiedSlot = restoreSlot
           if (unifiedSlot && unifiedSlot !== this.activeSlot) {
             await this.switchToSlotInternal(unifiedSlot, { reason: 'auto-failover:restore-authenticated-slot' }).catch(() => {})
           }
@@ -1092,6 +1224,7 @@ export class AgyAccountManager {
   shouldIsolateUnifiedLogin() {
     const active = this.cachedAccountId()
     if (!active) return false
+    if (this.followDesktopLogin === false) return true
     if (typeof this.unifiedAccountId !== 'string' || this.unifiedAccountId === '') return true
     return this.unifiedAccountId !== active
   }
@@ -1104,6 +1237,7 @@ export class AgyAccountManager {
       activeAccountId: this.activeAccountId,
       activeMask: this.activeMask || null,
       activeSlot: this.activeSlot,
+      ...(this.followDesktopLogin ? {} : { manualOnly: true }),
       ...(this.desktopAccount ? { desktopState: this.desktopState, desktopSlot: this.desktopSlot } : {}),
       slots: SLOTS.map((slot) => {
         const entry = this.slots[slot]
@@ -1116,6 +1250,7 @@ export class AgyAccountManager {
           active: this.activeAccountId !== null && entry.accountId === this.activeAccountId,
           savedAt: entry.savedAt,
           inCooldown: cooldownRemainingMs > 0,
+          ...(!this.followDesktopLogin && entry.tokenOrigin === 'unified' ? { needsLogin: true } : {}),
         }
       }),
     }

@@ -2239,6 +2239,10 @@ var JA = {
   "To add an account, run agy acp --login, then save it in an empty slot.": "アカウントを追加するには、agy acp --login を実行してから、空いているスロットに保存してください。",
   "Switch to slot {slot}": "スロット {slot} に切り替え",
   "Save current account to slot {slot}": "現在のアカウントをスロット {slot} に保存",
+  "Waiting for background command": "バックグラウンドコマンドを待機中",
+  "Sign in to slot {slot}": "スロット {slot} にサインイン",
+  "Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.": "スロットの「サインイン」からブラウザーで Google アカウントを認証します。DS Bot がアカウントを切り替えるのは、ここで切り替えたときと 429 でフェイルオーバーしたときだけで、デスクトップ版とは連動しません。",
+  "Finish signing in in the browser…": "ブラウザーでサインインを完了してください…",
   "Show in File Explorer": "エクスプローラーで表示",
   "Open with default app": "既定のアプリで開く",
   "View full image": "画像を拡大表示",
@@ -5163,6 +5167,10 @@ var KO = {
   "To add an account, run agy acp --login, then save it in an empty slot.": "계정을 추가하려면 agy acp --login을 실행한 뒤 빈 슬롯에 저장하세요.",
   "Switch to slot {slot}": "슬롯 {slot}(으)로 전환",
   "Save current account to slot {slot}": "현재 계정을 슬롯 {slot}에 저장",
+  "Waiting for background command": "백그라운드 명령 대기 중",
+  "Sign in to slot {slot}": "슬롯 {slot}에 로그인",
+  "Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.": "슬롯의 로그인을 눌러 브라우저에서 Google 계정을 인증하세요. DS Bot은 여기서 직접 전환하거나 429로 장애 조치될 때만 계정을 바꾸며 데스크톱 앱과는 연동되지 않습니다.",
+  "Finish signing in in the browser…": "브라우저에서 로그인을 완료하세요…",
   "Show in File Explorer": "파일 탐색기에서 보기",
   "Open with default app": "기본 앱으로 열기",
   "View full image": "이미지 크게 보기",
@@ -8088,6 +8096,10 @@ var ES = {
   "To add an account, run agy acp --login, then save it in an empty slot.": "Para añadir una cuenta, ejecuta agy acp --login y guárdala en una ranura vacía.",
   "Switch to slot {slot}": "Cambiar a la ranura {slot}",
   "Save current account to slot {slot}": "Guardar la cuenta actual en la ranura {slot}",
+  "Waiting for background command": "Esperando el comando en segundo plano",
+  "Sign in to slot {slot}": "Iniciar sesión en la ranura {slot}",
+  "Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.": "Usa Iniciar sesión en una ranura para autorizar su cuenta de Google en el navegador. DS Bot solo cambia de cuenta cuando cambias aquí o cuando un error 429 la conmuta, sin depender de la app de escritorio.",
+  "Finish signing in in the browser…": "Termina de iniciar sesión en el navegador…",
   "Show in File Explorer": "Mostrar en el Explorador de archivos",
   "Open with default app": "Abrir con la aplicación predeterminada",
   "View full image": "Ver imagen en tamaño completo",
@@ -10969,6 +10981,10 @@ var FR = {
   "To add an account, run agy acp --login, then save it in an empty slot.": "Pour ajouter un compte, exécutez agy acp --login, puis enregistrez-le dans un emplacement vide.",
   "Switch to slot {slot}": "Basculer vers l’emplacement {slot}",
   "Save current account to slot {slot}": "Enregistrer le compte actuel dans l’emplacement {slot}",
+  "Waiting for background command": "En attente de la commande en arrière-plan",
+  "Sign in to slot {slot}": "Se connecter à l’emplacement {slot}",
+  "Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.": "Utilisez Se connecter sur un emplacement pour autoriser son compte Google dans le navigateur. DS Bot ne change de compte que si vous basculez ici ou après une erreur 429, indépendamment de l’application de bureau.",
+  "Finish signing in in the browser…": "Terminez la connexion dans le navigateur…",
   "Show in File Explorer": "Afficher dans l’Explorateur de fichiers",
   "Open with default app": "Ouvrir avec l’application par défaut",
   "View full image": "Afficher l’image en grand",
@@ -13893,6 +13909,10 @@ var DE = {
   "To add an account, run agy acp --login, then save it in an empty slot.": "Führe agy acp --login aus und speichere das Konto auf einem freien Platz.",
   "Switch to slot {slot}": "Zu Platz {slot} wechseln",
   "Save current account to slot {slot}": "Aktuelles Konto auf Platz {slot} speichern",
+  "Waiting for background command": "Warte auf Hintergrundbefehl",
+  "Sign in to slot {slot}": "Bei Platz {slot} anmelden",
+  "Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.": "Mit Anmelden auf einem Platz autorisierst du dessen Google-Konto im Browser. DS Bot wechselt das Konto nur, wenn du hier wechselst oder nach einem Fehler 429 umgeschaltet wird, unabhängig von der Desktop-App.",
+  "Finish signing in in the browser…": "Schließe die Anmeldung im Browser ab…",
   "Show in File Explorer": "Im Datei-Explorer anzeigen",
   "Open with default app": "Mit der Standard-App öffnen",
   "View full image": "Bild in voller Größe anzeigen",
@@ -15397,6 +15417,9 @@ var ZH = {
   "To add an account, run agy acp --login, then save it in an empty slot.": "添加账号时，先运行 agy acp --login，再将当前账号存入空槽位。",
   "Switch to slot {slot}": "切换到槽位 {slot}",
   "Save current account to slot {slot}": "将当前账号存入槽位 {slot}",
+  "Sign in to slot {slot}": "登录槽位 {slot}",
+  "Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.": "在槽位上点「登录」，在浏览器中授权该 Google 账号。DS Bot 只在你在这里手动切换、或额度用完自动转移时更换账号，与桌面端无关。",
+  "Finish signing in in the browser…": "请在浏览器中完成登录…",
   "Bring up related memory": "自动带上相关记忆",
   "Group memory size": "群记忆容量",
   "Bot memory size": "Bot 记忆容量",
@@ -45983,12 +46006,17 @@ var AGY_DESKTOP_STATUS = /* @__PURE__ */ new Map([
 ]);
 function AgyAccountSlots({ agyAccounts, onAction }) {
   const [busy, setBusy] = (0, import_react53.useState)(false);
+  const [signingIn, setSigningIn] = (0, import_react53.useState)(null);
   const openSlot = agyAccounts.slots.some((item) => !item.saved);
   const desktopStatus = AGY_DESKTOP_STATUS.get(agyAccounts.desktopState);
   const act = (endpoint, slot) => {
     if (busy) return;
     setBusy(true);
-    Promise.resolve(onAction(endpoint, { slot })).finally(() => setBusy(false));
+    if (endpoint === "local-agent-agy-login-slot") setSigningIn(slot);
+    Promise.resolve(onAction(endpoint, { slot })).finally(() => {
+      setBusy(false);
+      setSigningIn(null);
+    });
   };
   return (0, import_react53.createElement)(
     "div",
@@ -45998,6 +46026,7 @@ function AgyAccountSlots({ agyAccounts, onAction }) {
       { className: "bt-la-agy-grid" },
       agyAccounts.slots.map((item) => {
         const canSwitch = typeof onAction === "function" && item.saved && !item.active;
+        const canLogin = typeof onAction === "function" && agyAccounts.manualOnly === true;
         const canSave = typeof onAction === "function" && agyAccounts.signedIn === true && (!item.saved || !item.active && agyAccounts.activeSlot === null);
         return (0, import_react53.createElement)(
           "div",
@@ -46008,11 +46037,12 @@ function AgyAccountSlots({ agyAccounts, onAction }) {
             (0, import_react53.createElement)("strong", null, `${t("Account slot")} ${item.slot}`),
             item.active ? (0, import_react53.createElement)("span", null, t("Active slot")) : null,
             item.saved && item.slot === agyAccounts.desktopSlot ? (0, import_react53.createElement)("span", null, t("Desktop account")) : null,
-            item.inCooldown ? (0, import_react53.createElement)("span", { className: "bt-la-agy-cooldown" }, t("429 cooldown")) : null
+            item.inCooldown ? (0, import_react53.createElement)("span", { className: "bt-la-agy-cooldown" }, t("429 cooldown")) : null,
+            item.needsLogin ? (0, import_react53.createElement)("span", { className: "bt-la-agy-cooldown" }, t("Sign-in needed")) : null
           ),
           item.saved && item.email ? (0, import_react53.createElement)("span", { className: "bt-la-agy-email", dir: "ltr" }, item.email) : null,
           !item.saved ? (0, import_react53.createElement)("span", { className: "bt-set-hint" }, t("Empty slot")) : null,
-          canSwitch || canSave ? (0, import_react53.createElement)(
+          canSwitch || canSave || canLogin ? (0, import_react53.createElement)(
             "div",
             { className: "bt-la-agy-meta" },
             canSwitch ? (0, import_react53.createElement)("button", {
@@ -46028,7 +46058,14 @@ function AgyAccountSlots({ agyAccounts, onAction }) {
               "aria-label": t("Save current account to slot {slot}", { slot: item.slot }),
               disabled: busy,
               onClick: () => act("local-agent-agy-save-slot", item.slot)
-            }, t("Save current")) : null
+            }, t("Save current")) : null,
+            canLogin ? (0, import_react53.createElement)("button", {
+              type: "button",
+              className: "bt-soft bt-soft-sm",
+              "aria-label": t("Sign in to slot {slot}", { slot: item.slot }),
+              disabled: busy,
+              onClick: () => act("local-agent-agy-login-slot", item.slot)
+            }, t("Sign in")) : null
           ) : null
         );
       })
@@ -46039,7 +46076,13 @@ function AgyAccountSlots({ agyAccounts, onAction }) {
       { className: "bt-set-hint" },
       t("AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.")
     ) : null,
-    openSlot && agyAccounts.desktopState !== "sign-in-required" ? (0, import_react53.createElement)(
+    signingIn ? (0, import_react53.createElement)("span", { className: "bt-set-hint", role: "status" }, t("Finish signing in in the browser…")) : null,
+    agyAccounts.manualOnly ? (0, import_react53.createElement)(
+      "span",
+      { className: "bt-set-hint" },
+      t("Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.")
+    ) : null,
+    !agyAccounts.manualOnly && openSlot && agyAccounts.desktopState !== "sign-in-required" ? (0, import_react53.createElement)(
       "span",
       { className: "bt-set-hint" },
       t("To add an account, run agy acp --login, then save it in an empty slot.")

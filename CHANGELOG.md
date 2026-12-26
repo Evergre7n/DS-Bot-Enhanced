@@ -2,6 +2,15 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.53] - 2026-12-26
+
+### Changed (DS Bot Enhanced `v18.45.53`)
+
+- **Antigravity accounts follow only the DS Bot Settings choice** (`ds-bot/src/host/local-agents/agy-accounts.js`, `index.js`, `channel.js`, `src/client/local-agents-page.js`):
+  - The desktop app is no longer followed: Antigravity Desktop logins neither switch nor enroll accounts, and an account written to the CLI credential from outside DS Bot is restored to the chosen slot. agy always runs isolated (`AGY_UNIFIED_LOGIN=0`) on DS Bot's own CLI credential. Quota (429) failover between slots stays.
+  - Each slot card has **Sign in**: DS Bot starts a hidden `agy acp` and calls the official ACP `authenticate` method (`oauth-personal`), the user finishes Google sign-in in the browser, and the resulting refreshable CLI token is stored in that slot. A slot that still holds an unrefreshable desktop token is marked **Sign-in needed**.
+  - The credential helper gains a `delete` operation limited to DS Bot's own `gemini:antigravity` target.
+
 ## [18.45.52] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.52`)

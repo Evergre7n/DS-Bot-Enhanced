@@ -1382,6 +1382,7 @@ export function install(rt) {
         case 'local-agent-context-window':
         case 'local-agent-agy-save-slot':
         case 'local-agent-agy-switch-slot':
+        case 'local-agent-agy-login-slot':
         case 'local-agent-agy-clear-slot':
           await rt.load()
           return ok(await rt.localAgentsEndpoint(endpoint, body, localSettings))

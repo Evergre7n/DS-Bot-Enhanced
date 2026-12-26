@@ -142,17 +142,20 @@ const AGY_DESKTOP_STATUS = new Map([
 
 function AgyAccountSlots({ agyAccounts, onAction }) {
   const [busy, setBusy] = useState(false)
+  const [signingIn, setSigningIn] = useState(null)
   const openSlot = agyAccounts.slots.some(item => !item.saved)
   const desktopStatus = AGY_DESKTOP_STATUS.get(agyAccounts.desktopState)
   const act = (endpoint, slot) => {
     if (busy) return
     setBusy(true)
-    Promise.resolve(onAction(endpoint, { slot })).finally(() => setBusy(false))
+    if (endpoint === 'local-agent-agy-login-slot') setSigningIn(slot)
+    Promise.resolve(onAction(endpoint, { slot })).finally(() => { setBusy(false); setSigningIn(null) })
   }
   return h('div', { className: 'bt-la-agy-slots' },
     h('div', { className: 'bt-la-agy-grid' },
       agyAccounts.slots.map(item => {
         const canSwitch = typeof onAction === 'function' && item.saved && !item.active
+        const canLogin = typeof onAction === 'function' && agyAccounts.manualOnly === true
         const canSave = typeof onAction === 'function' && agyAccounts.signedIn === true
           && (!item.saved || (!item.active && agyAccounts.activeSlot === null))
         return h('div', { key: item.slot, className: 'bt-la-agy-slot', 'data-active': item.active ? '' : undefined },
@@ -160,10 +163,11 @@ function AgyAccountSlots({ agyAccounts, onAction }) {
             h('strong', null, `${t('Account slot')} ${item.slot}`),
             item.active ? h('span', null, t('Active slot')) : null,
             item.saved && item.slot === agyAccounts.desktopSlot ? h('span', null, t('Desktop account')) : null,
-            item.inCooldown ? h('span', { className: 'bt-la-agy-cooldown' }, t('429 cooldown')) : null),
+            item.inCooldown ? h('span', { className: 'bt-la-agy-cooldown' }, t('429 cooldown')) : null,
+            item.needsLogin ? h('span', { className: 'bt-la-agy-cooldown' }, t('Sign-in needed')) : null),
           item.saved && item.email ? h('span', { className: 'bt-la-agy-email', dir: 'ltr' }, item.email) : null,
           !item.saved ? h('span', { className: 'bt-set-hint' }, t('Empty slot')) : null,
-          canSwitch || canSave ? h('div', { className: 'bt-la-agy-meta' },
+          canSwitch || canSave || canLogin ? h('div', { className: 'bt-la-agy-meta' },
             canSwitch ? h('button', {
               type: 'button',
               className: 'bt-soft bt-soft-sm',
@@ -177,12 +181,22 @@ function AgyAccountSlots({ agyAccounts, onAction }) {
               'aria-label': t('Save current account to slot {slot}', { slot: item.slot }),
               disabled: busy,
               onClick: () => act('local-agent-agy-save-slot', item.slot),
-            }, t('Save current')) : null) : null)
+            }, t('Save current')) : null,
+            canLogin ? h('button', {
+              type: 'button',
+              className: 'bt-soft bt-soft-sm',
+              'aria-label': t('Sign in to slot {slot}', { slot: item.slot }),
+              disabled: busy,
+              onClick: () => act('local-agent-agy-login-slot', item.slot),
+            }, t('Sign in')) : null) : null)
       })),
     desktopStatus ? h('span', { className: 'bt-set-hint', role: 'status' }, t(desktopStatus)) : null,
     agyAccounts.desktopState ? h('span', { className: 'bt-set-hint' },
       t('AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.')) : null,
-    openSlot && agyAccounts.desktopState !== 'sign-in-required' ? h('span', { className: 'bt-set-hint' },
+    signingIn ? h('span', { className: 'bt-set-hint', role: 'status' }, t('Finish signing in in the browser…')) : null,
+    agyAccounts.manualOnly ? h('span', { className: 'bt-set-hint' },
+      t('Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.')) : null,
+    !agyAccounts.manualOnly && openSlot && agyAccounts.desktopState !== 'sign-in-required' ? h('span', { className: 'bt-set-hint' },
       t('To add an account, run agy acp --login, then save it in an empty slot.')) : null)
 }
 
