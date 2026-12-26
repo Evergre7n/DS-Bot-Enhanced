@@ -2,6 +2,14 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.45] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.45`)
+
+- **Stopped background tasks no longer leave ghost running turns** (`ds-bot/src/host/resume.js`):
+  - A stopped or settled task leaves `chatOwners` before its final `turn/end` lands; the session-event handler returned early for non-Bot sessions, so the task's last running-turn note stayed in `inflight.json` indefinitely (read as a 40-minute stall and offered to restart recovery).
+  - The non-Bot branch now drops the note for a matching final `turn/end`, while shutdown disposals (`aborted/disposed`) and interrupted schedule turns stay noted exactly as before.
+
 ## [18.45.44] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.44`)

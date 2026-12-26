@@ -1078,7 +1078,15 @@ export function install(rt) {
         if (retiredConsumed) persist()
       }
     }
-    if (!rt.isBotSession(id)) return
+    if (!rt.isBotSession(id)) {
+      // v18.45.45: a stopped or settled background task leaves chatOwners before its final turn/end lands.
+      // Still drop that turn's running note, so inflight.json never keeps a ghost turn that later reads as a
+      // stall or is offered to restart recovery. Shutdown disposals and interrupted schedule turns stay noted.
+      if (event.type === 'turn/end' && turns[id] !== undefined && turns[id].turn === event.data?.turn
+          && !(event.data?.reason?.kind === 'aborted' && event.data.reason.reason?.kind === 'disposed')
+          && !(event.data?.reason?.kind === 'interrupted' && turns[id].scheduleOrigin)) update(id, () => undefined)
+      return
+    }
     const retained = scheduleRecoveries[id]
     if (retained && event.type === 'turn/end' && finalScheduleReason(event.data?.reason) &&
         Object.values(retained).some(row => row.turn === event.data.turn)) {

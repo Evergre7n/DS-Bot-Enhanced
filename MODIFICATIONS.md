@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.45 · Stopped tasks leave no ghost running turns
+
+- **Drop the inflight note on a stopped task's final turn/end** (`ds-bot/src/host/resume.js`): background tasks that already left `chatOwners` still clear their running-turn note, so `inflight.json` cannot keep ghost turns that look like stalls or get offered to restart recovery.
+- [Stopped-task inflight cleanup tests](ds-bot/test/v18-45-45-stopped-task-inflight-cleanup.test.js)
+
 ## v18.45.44 · Built-in browser cannot crash the Host
 
 - **playwright-core Host guard** (`optional-dsh-runtime-patches/patched-playwright-core/coreBundle.host-guard.patch.json`): duplicate child `frameAttached` is idempotent and CDP listener failures stay inside Playwright, so a `browser_open` on a page with racing iframes no longer kills the whole Host through the fail-loud `unhandledRejection` handler.

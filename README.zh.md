@@ -4,7 +4,7 @@
 
 **面向 20+ 长驻智能体、跨多渠道模型 API 与原生本地 CLI 后端的 7×24 生产级多智能体协作桌面平台。**
 
-[**Windows x64 · 下载 v18.45.44**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.44/DS-Bot-Enhanced-18.45.44-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.44/SHA256SUMS.txt)
+[**Windows x64 · 下载 v18.45.45**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.45/DS-Bot-Enhanced-18.45.45-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.45/SHA256SUMS.txt)
 
 [English](README.md) | 中文 · [修改台账](MODIFICATIONS.md) · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md)
 
