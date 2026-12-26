@@ -39,6 +39,26 @@ The first-run location picker can change the last two locations. An upstream tea
 
 Use **Quit after current turns** in the tray, wait for the application to close and uninstall through Windows Installed apps. The uninstaller targets the installed files and keeps the workspace, conversations and profile. The installer refuses to overwrite a nonempty destination. Install future builds manually from this fork's Releases. No automatic update feed is published for this installer.
 
+### Upgrade without running a new installer (strict Defender ASR)
+
+Some devices enforce the Defender attack surface reduction rule *Block executable files from running unless they meet a prevalence, age, or trusted list criterion* (`01443614-cd74-433a-b99e-2ecdc07bfc25`). The rule blocks a freshly published, unsigned Setup.exe, and when it is set by policy Windows Security offers no **Allow** button. Every Enhanced release keeps the upstream DS Bot executables byte-for-byte, so an existing installation can instead be upgraded with the files-only archive `DS-Bot-Enhanced-<version>-win-x64-overlay.zip`. It contains no executables: only the files that differ from the pinned upstream base (`resources\app.asar`, changed `app.asar.unpacked` files, `resources\app-update.yml`, notices and `Enhanced.json`), plus `Enhanced-overlay.json` listing the SHA-256 of every file.
+
+1. This path requires DS Bot Enhanced to be installed already. A first installation still needs the Setup.exe.
+2. Check the archive against `SHA256SUMS.txt` from the same release:
+
+       Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.53-win-x64-overlay.zip
+
+3. Choose **Quit after current turns** in the tray and wait until the desktop and host processes have exited.
+4. Extract over the installation and remove the archive manifest so a later uninstall leaves an empty folder:
+
+       $app = "$env:LOCALAPPDATA\Programs\DS Bot Enhanced"
+       Expand-Archive -LiteralPath .\DS-Bot-Enhanced-18.45.53-win-x64-overlay.zip -DestinationPath $app -Force
+       Remove-Item -LiteralPath "$app\Enhanced-overlay.json"
+
+5. Start **DS Bot Enhanced**. `Enhanced.json` in the installation folder shows the new version.
+
+No security setting is changed. The archive is built by `scripts/windows/overlay_zip.py` from the same verified stage as the installer, and the build fails if an executable would have to change. Code signing would remove the need for this path. It requires a signing certificate or a Trusted Signing account that this fork does not hold yet.
+
 ## Rebuild the Windows distribution
 
 This is an overlay build. It starts from the published Windows runtime of [Fei-Craft/DS-Bot v0.3.10](https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.3.10) and uses this fork's tracked plugin, generated client, desktop modules and selected runtime modules. The pinned upstream executable is extracted without running its installer. This preserves the matching runtime and native libraries along with their notices. The source under `app/` is also used for development. Its older standalone builder alone does not assemble the Enhanced overlays.
