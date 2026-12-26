@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.50 · Stream reader-dead & empty-response auto-continuation
+
+- **Expand recoverable upstream stream failures** (`ds-bot/src/host/turns.js`): `ERR_INVALID_STATE` with transient stream/reader-dead messages, `LOCAL_AGENT_EMPTY_RESPONSE`, `ERR_STREAM_PREMATURE_CLOSE`, and Undici stream timeouts now enter exponential-backoff auto-continuation instead of stranding the seat.
+- [Upstream stream reader-dead retry tests](ds-bot/test/v18-45-50-upstream-stream-reader-dead-retry.test.js)
+
 ## v18.45.49 · Seamless Antigravity desktop account switching
 
 - **Desktop switch recognition, CLI-token protection & `LOCAL_AGENT_SIGNIN` propagation** (`ds-bot/src/host/local-agents/agy-accounts.js`, `index.js`, `adapter.js`): desktop unified account switches are followed without stalling behind long-running seats or reverting to expired tokens, independent CLI slot tokens are protected from unified-token overwrite, and `-32000` discovery failures surface as `LOCAL_AGENT_SIGNIN` after a one-shot account sync.

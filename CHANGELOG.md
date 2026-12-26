@@ -2,6 +2,14 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.50] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.50`)
+
+- **Upstream auto-continuation covers stream-reader death & empty-response wrappers** (`ds-bot/src/host/turns.js`):
+  - Classify `ERR_INVALID_STATE` when paired with stream-abort / reader-dead / Cloudflare 52x messages (such as `ZCode turn failed: ERR_INVALID_STATE reader dead` triggered by an upstream Cloudflare 5xx HTML page), as well as `LOCAL_AGENT_EMPTY_RESPONSE`, `ERR_STREAM_PREMATURE_CLOSE`, and Undici socket/body/headers/connect timeouts as recoverable upstream failures.
+  - Unrelated `ERR_INVALID_STATE` errors without transient stream indicators and non-retryable auth/policy errors remain excluded.
+
 ## [18.45.49] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.49`)

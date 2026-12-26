@@ -52,10 +52,11 @@ export const UPSTREAM_RETRY_CODES = new Set([
   'BAD_GATEWAY', 'GATEWAY_TIMEOUT', 'OVERLOADED', 'RATE_LIMIT', 'TOO_MANY_REQUESTS',
   'TIMEOUT', 'REQUEST_TIMEOUT', 'ACP_PROGRESS_TIMEOUT', 'EXECUTION_STALLED_TIMEOUT',
   'LOCAL_AGENT_NETWORK_DISCONNECTED', 'SSH_NETWORK_DISCONNECTED', 'NETWORK_ERROR',
-  'FETCH_FAILED', 'EMPTY_RESPONSE', 'REMOTE_PROCESS_EXIT_NONZERO', 'LOCAL_AGENT_EXIT',
+  'FETCH_FAILED', 'EMPTY_RESPONSE', 'LOCAL_AGENT_EMPTY_RESPONSE', 'REMOTE_PROCESS_EXIT_NONZERO', 'LOCAL_AGENT_EXIT',
   'SESSION_BUSY', 'ACP_BUSY', 'NATIVE_DISPATCH_UNCONFIRMED',
+  'ERR_STREAM_PREMATURE_CLOSE', 'UND_ERR_SOCKET', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT',
 ])
-const UPSTREAM_TRANSIENT_MESSAGE_RE = /\b(?:50[0234]|429|408|no healthy upstream|service unavailable|bad gateway|gateway timeout|overloaded|temporarily unavailable|upstream\b[\s\S]{0,60}?(?:error|failed|unavailable|timeout)|rate[\s_-]*limit|too many requests|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|EPIPE|broken pipe|connection reset|socket hang up|fetch failed|network (?:error|issue|disconnected)|timed?\s*out|progress stall|stalled|empty (?:response|reply)|exited (?:during|unexpectedly|with code)|wallet-floor|grant-unavailable|bad_response_status_code|server_error)\b/i
+const UPSTREAM_TRANSIENT_MESSAGE_RE = /\b(?:50[0234]|429|408|no healthy upstream|service unavailable|bad gateway|gateway timeout|overloaded|temporarily unavailable|upstream\b[\s\S]{0,60}?(?:error|failed|unavailable|timeout)|rate[\s_-]*limit|too many requests|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|EPIPE|broken pipe|connection reset|socket hang up|fetch failed|network (?:error|issue|disconnected)|timed?\s*out|progress stall|stalled|empty (?:response|reply)|exited (?:during|unexpectedly|with code)|wallet-floor|grant-unavailable|bad_response_status_code|server_error|reader dead|stream (?:closed|aborted|destroyed|ended)|controller is already closed|premature close|body timeout|headers timeout|unexpected end of (?:json|stream|input)|cloudflare|52[0-6])\b/i
 const NON_RETRYABLE_MESSAGE_RE = /\b(?:invalid[\s_-]*api[\s_-]*key|incorrect[\s_-]*api[\s_-]*key|authentication[\s_-]*failed|unauthorized|not signed in|not logged in|caller does not have permission|content[\s_-]*(?:policy|review|filter)|context[\s_-]*(?:length|window)[\s_-]*exceeded|prompt is too long|did not produce a verified reply after reading its required documents)\b/i
 
 export function upstreamBackoffMs(attempts) {
@@ -78,7 +79,7 @@ export function isUpstreamRecoverableFailure(failure) {
   if (/^(?:408|409|425|429|5\d\d)$/.test(code)) return true
   if (UPSTREAM_RETRY_CODES.has(code)) return true
   if (code === '' || code === 'LOCAL_AGENT_ERROR' || code === 'UNKNOWN' || code === 'INTERNAL_ERROR'
-    || code === 'RUNTIME_ERROR' || code === 'ERR_UNKNOWN') {
+    || code === 'RUNTIME_ERROR' || code === 'ERR_UNKNOWN' || code === 'ERR_INVALID_STATE') {
     return UPSTREAM_TRANSIENT_MESSAGE_RE.test(message)
   }
   return false
