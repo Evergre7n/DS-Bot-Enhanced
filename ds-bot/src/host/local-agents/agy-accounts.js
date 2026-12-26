@@ -147,6 +147,19 @@ export function credMatchesUnifiedToken(credBlob, unifiedBlob) {
   return false
 }
 
+// v18.45.51: check whether an Antigravity OAuth blob's access token has expired (within skewMs).
+export function isAntigravityTokenExpired(blob, now = Date.now(), skewMs = 60_000) {
+  if (!Buffer.isBuffer(blob) || blob.length === 0) return false
+  try {
+    const expiry = JSON.parse(blob.toString('utf8'))?.token?.expiry
+    if (typeof expiry !== 'string' || expiry === '') return false
+    const ts = Date.parse(expiry)
+    return Number.isFinite(ts) && ts <= now + skewMs
+  } catch {
+    return false
+  }
+}
+
 export function parseCredentialIdentity(blob) {
   if (!Buffer.isBuffer(blob) || blob.length === 0) return undefined
   const blobHash = sha16(blob)
@@ -997,13 +1010,22 @@ export class AgyAccountManager {
         }
       }
       const now = this.now()
+      const isolatedSigninFailure = reasonCode === 'LOCAL_AGENT_SIGNIN'
+        && Boolean(currentId && this.unifiedAccountId && this.unifiedAccountId !== currentId)
       if (currentId) {
         const cooldownMs = reasonCode === 'LOCAL_AGENT_QUOTA'
           ? parseQuotaCooldownMs(detail, this.quotaCooldownMs)
-          : reasonCode === 'LOCAL_AGENT_ACCOUNT_PERMISSION'
+          : (reasonCode === 'LOCAL_AGENT_ACCOUNT_PERMISSION' || isolatedSigninFailure)
             ? Math.max(this.quotaCooldownMs, 30 * 60_000)
             : this.quotaCooldownMs
         this.cooldownUntil.set(currentId, now + cooldownMs)
+        if (isolatedSigninFailure) {
+          const failedSlot = this.slotOfAccount(currentId)
+          if (failedSlot && this.slots[failedSlot]) {
+            // Mark legacy-unrefreshable snapshot as unified-origin so future 429 failovers skip it while expired.
+            this.slots[failedSlot] = { ...this.slots[failedSlot], tokenOrigin: 'unified' }
+          }
+        }
       }
       if (this.desktopAccount && !this.disposed) {
         const desktop = await this.desktopAccount().catch(() => undefined)
@@ -1011,15 +1033,37 @@ export class AgyAccountManager {
           this.followedLogin = `${desktop.accountId}/${desktop.generation}`
         }
       }
-      const candidateSlot = SLOTS.find((slot) => {
+      let candidateSlot = null
+      let skippedExpiredUnified = false
+      for (const slot of SLOTS) {
         const entry = this.slots[slot]
-        if (!entry || entry.accountId === currentId) return false
+        if (!entry || entry.accountId === currentId) continue
         const until = this.cooldownUntil.get(entry.accountId) ?? 0
-        return until <= now
-      })
+        if (until > now) continue
+        if (entry.tokenOrigin === 'unified' && this.unifiedAccountId && entry.accountId !== this.unifiedAccountId) {
+          try {
+            const snap = await this.decryptSlotSnapshot(entry)
+            if (isAntigravityTokenExpired(snap.blob, now)) {
+              skippedExpiredUnified = true
+              continue
+            }
+          } catch {}
+        }
+        candidateSlot = slot
+        break
+      }
       if (!candidateSlot) {
+        // v18.45.51: if we failed over into an unrefreshable isolated slot (LOCAL_AGENT_SIGNIN) and the desktop
+        // unified slot is still authenticated (only in quota cooldown), restore preferredSlot back to the
+        // authenticated slot so seats do not stay stranded in permanent sign-in errors after quota resets.
+        if (isolatedSigninFailure && this.unifiedAccountId) {
+          const unifiedSlot = this.slotOfAccount(this.unifiedAccountId)
+          if (unifiedSlot && unifiedSlot !== this.activeSlot) {
+            await this.switchToSlotInternal(unifiedSlot, { reason: 'restore-authenticated-slot' }).catch(() => {})
+          }
+        }
         await this.persistVault()
-        return { switched: false, reason: 'no-healthy-alternate-slot' }
+        return { switched: false, reason: skippedExpiredUnified ? 'alternate-slot-unified-token-expired' : 'no-healthy-alternate-slot' }
       }
       await this.switchToSlotInternal(candidateSlot, { reason: `auto-failover:${reasonCode}` })
       await this.persistVault()

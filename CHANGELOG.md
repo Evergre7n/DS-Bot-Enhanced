@@ -2,6 +2,14 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.51] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.51`)
+
+- **429 auto-failover no longer strands seats on an expired desktop-unified alternate slot** (`ds-bot/src/host/local-agents/agy-accounts.js`):
+  - `failoverFromAccount()` now checks whether a `unified`-origin alternate slot that differs from the Desktop unified login has an expired access token (which always fails with `oauth2: "unauthorized_client"` under `AGY_UNIFIED_LOGIN=0`) and skips it instead of dropping seats from recoverable quota cooldown into permanent `LOCAL_AGENT_SIGNIN`.
+  - If an older untagged slot hits `LOCAL_AGENT_SIGNIN` in isolated mode while the Desktop unified slot is only in quota cooldown, the failing slot is tagged `tokenOrigin: 'unified'` with a 30-minute cooldown and the authenticated Desktop slot is restored as active/preferred so seats recover automatically once quota resets.
+
 ## [18.45.50] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.50`)

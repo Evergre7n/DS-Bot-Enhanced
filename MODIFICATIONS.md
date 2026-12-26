@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.51 · Guard AGY 429 failover against expired unified-origin slots
+
+- **Skip expired unified-origin alternate slots & restore authenticated slot on isolated `LOCAL_AGENT_SIGNIN`** (`ds-bot/src/host/local-agents/agy-accounts.js`): prevents 429 auto-failover from stranding `preferredSlot` on a legacy-unrefreshable desktop token.
+- [AGY failover expired-unified guard tests](ds-bot/test/v18-45-51-agy-failover-expired-unified-guard.test.js)
+
 ## v18.45.50 · Stream reader-dead & empty-response auto-continuation
 
 - **Expand recoverable upstream stream failures** (`ds-bot/src/host/turns.js`): `ERR_INVALID_STATE` with transient stream/reader-dead messages, `LOCAL_AGENT_EMPTY_RESPONSE`, `ERR_STREAM_PREMATURE_CLOSE`, and Undici stream timeouts now enter exponential-backoff auto-continuation instead of stranding the seat.
