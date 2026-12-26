@@ -1,0 +1,22 @@
+{
+  "target": "node_modules/playwright-core/lib/coreBundle.js",
+  "package": "playwright-core",
+  "version": "1.64.1",
+  "baseSHA256": "829521b67ed7be90c7d6d6098ff39f2241562d47e4ad7ccab13710924a56001d",
+  "baseBytes": 3585406,
+  "patchedSHA256": "c5ab179ef2855400ed08b8ee8e89b30db3f50051f7e2af37b79b60eff2feae39",
+  "patchedBytes": 3585698,
+  "reason": "A duplicate child Page.frameAttached CDP event made FrameManager.frameAttached assert; the assertion escaped CRSession event dispatch as an unhandled rejection and the Host's fail-loud handler exited the whole process (all Bots restarted). Make the attach idempotent and keep CDP listener failures inside Playwright.",
+  "replacements": [
+    {
+      "label": "FrameManager.frameAttached idempotent child attach",
+      "old": "        } else {\n          assert(!this._frames.has(frameId));\n          const frame = new Frame(this._page, frameId, parentFrame);\n",
+      "new": "        } else {\n          const knownFrame = this._frames.get(frameId);\n          if (knownFrame)\n            return knownFrame;\n          const frame = new Frame(this._page, frameId, parentFrame);\n"
+    },
+    {
+      "label": "CRSession event dispatch contains listener failures",
+      "old": "          Promise.resolve().then(() => {\n            if (this._eventListener)\n              this._eventListener(object.method, object.params);\n            this.emit(object.method, object.params);\n          });\n",
+      "new": "          Promise.resolve().then(() => {\n            if (this._eventListener)\n              this._eventListener(object.method, object.params);\n            this.emit(object.method, object.params);\n          }).catch((error) => {\n            try {\n              console.error(\"[playwright-guard] CDP event \" + String(object.method) + \" listener failed; the Host keeps running:\", error);\n            } catch {\n            }\n          });\n"
+    }
+  ]
+}

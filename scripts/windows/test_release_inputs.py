@@ -5,7 +5,8 @@ import tarfile
 import tempfile
 import unittest
 
-from assemble import RUNTIME, RUNTIME_FILES, SHELL, SHELL_COMMON, SHELL_VARIANTS, shell_overlays
+from assemble import (RUNTIME, RUNTIME_FILES, SHELL, SHELL_COMMON, SHELL_VARIANTS, TEXT_PATCHES,
+                      apply_text_patch, shell_overlays)
 from installer import verify_stage
 from release_inputs import (ARCHIVE, BASE_HASH, BASE_VERSION, PRODUCT, STAMP, fingerprint_payload,
                             payload_files, read_source, sha)
@@ -127,6 +128,28 @@ class StageTest(unittest.TestCase):
             q = Path(rel)
             mapped = (rel in RUNTIME_FILES) or (q.parent.name in RUNTIME)
             self.assertTrue(mapped, f'Unmapped runtime patch: {rel}')
+
+    def test_text_patches_are_pinned_and_reject_drift(self):
+        root = Path(__file__).resolve().parents[2]
+        found = sorted(p.relative_to(root).as_posix() for p in (root / 'optional-dsh-runtime-patches').rglob('*.patch.json'))
+        self.assertEqual(found, sorted(TEXT_PATCHES))
+        for rel in TEXT_PATCHES:
+            doc = json.loads((root / rel).read_text(encoding='utf-8'))
+            self.assertTrue(doc['target'].startswith('node_modules/playwright-core/'))
+            self.assertEqual(len(doc['baseSHA256']), 64)
+            self.assertGreaterEqual(len(doc['replacements']), 1)
+            with self.assertRaisesRegex(ValueError, 'base drift'):
+                apply_text_patch(b'not the pinned base', doc)
+        base = b'alpha ONE beta TWO gamma'
+        want = b'alpha 1 beta 2 gamma'
+        fake = dict(target='node_modules/playwright-core/x.js', baseSHA256=sha(base), baseBytes=len(base),
+                    patchedSHA256=sha(want), patchedBytes=len(want),
+                    replacements=[dict(label='one', old='ONE', new='1'), dict(label='two', old='TWO', new='2')])
+        self.assertEqual(apply_text_patch(base, fake), want)
+        dup = b'ONE ONE TWO'
+        fake_dup = dict(fake, baseSHA256=sha(dup), baseBytes=len(dup))
+        with self.assertRaisesRegex(ValueError, 'not unique'):
+            apply_text_patch(dup, fake_dup)
 
     def test_unpacked_sidecar_version_guard_and_uninstaller_cleanup(self):
         root = Path(__file__).resolve().parents[2]

@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.44 · Built-in browser cannot crash the Host
+
+- **playwright-core Host guard** (`optional-dsh-runtime-patches/patched-playwright-core/coreBundle.host-guard.patch.json`): duplicate child `frameAttached` is idempotent and CDP listener failures stay inside Playwright, so a `browser_open` on a page with racing iframes no longer kills the whole Host through the fail-loud `unhandledRejection` handler.
+- [playwright-core Host guard tests](ds-bot/test/v18-45-44-playwright-host-guard.test.js)
+
 ## v18.45.43 · Per-model upstream recovery pool isolation
 
 - **Isolate multi-model ACP gateway upstream recovery pools per model ID** (`ds-bot/src/host/turns.js`): include the normalized model ID in `upstreamPoolKeyOf()` and refresh pool keys dynamically in `unblockUpstreamPoolSiblings()` and the `15s` sweep so healthy completions on unrelated models behind the same gateway never prematurely wake failing models out of exponential backoff.

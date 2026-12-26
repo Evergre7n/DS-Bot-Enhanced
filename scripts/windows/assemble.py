@@ -42,6 +42,24 @@ RUNTIME_FILES = {
     'optional-dsh-runtime-patches/patched-dsh-tool-fs-search/lib/index.js': 'node_modules/@deepseek-ai/dsh-tool-fs-search/lib/index.js',
     'optional-dsh-runtime-patches/patched-dsh-shutdown-drain/shutdown-drain.js': 'node_modules/@deepseek-ai/dsh/lib/shutdown-drain.js',
 }
+# Pinned text patches for third-party files that ship inside the upstream app.asar.
+# Each JSON carries the exact base hash, the exact result hash and exact-once replacements.
+TEXT_PATCHES = (
+    'optional-dsh-runtime-patches/patched-playwright-core/coreBundle.host-guard.patch.json',
+)
+
+def apply_text_patch(raw, doc):
+    if sha(raw) != doc['baseSHA256'] or len(raw) != doc['baseBytes']:
+        raise ValueError('Text patch base drift: ' + doc['target'])
+    text = raw.decode('utf-8')
+    for rep in doc['replacements']:
+        if text.count(rep['old']) != 1:
+            raise ValueError('Text patch anchor not unique: ' + rep['label'])
+        text = text.replace(rep['old'], rep['new'], 1)
+    out = text.encode('utf-8')
+    if sha(out) != doc['patchedSHA256'] or len(out) != doc['patchedBytes']:
+        raise ValueError('Text patch result drift: ' + doc['target'])
+    return out
 
 def read_asar(file):
     raw = file.read_bytes()
@@ -202,6 +220,12 @@ def overlay(source, revision, target, listing):
         if key in changes:
             raise ValueError(key)
         changes[key] = module_bytes(source[name])
+    for name in TEXT_PATCHES:
+        doc = json.loads(source[name])
+        key = doc['target']
+        if key in changes or not key.startswith('node_modules/playwright-core/'):
+            raise ValueError('Unexpected text patch target: ' + key)
+        changes[key] = apply_text_patch(before(key), doc)
     if json.loads(changes[PLUGIN+'package.json'])['version'] != version:
         raise ValueError('Plugin version mismatch')
     for key in [PLUGIN+'client.js', PLUGIN+'src/host/resume.js', 'src/tray.mjs',

@@ -2,6 +2,15 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.44] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.44`)
+
+- **Host no longer exits when the built-in browser hits a duplicate iframe attach** (`optional-dsh-runtime-patches/patched-playwright-core/coreBundle.host-guard.patch.json`, applied by `scripts/windows/assemble.py`):
+  - A duplicate child `Page.frameAttached` CDP event made `FrameManager.frameAttached` assert; the error escaped `CRSession` event dispatch as an unhandled rejection and the Host's fail-loud handler exited the whole process, restarting every Bot.
+  - Child frame attach is now idempotent (returns the known frame), and CDP event listener failures are logged as `[playwright-guard]` instead of escaping as unhandled rejections.
+  - The patch is pinned to the exact upstream `playwright-core 1.64.1` base hash and result hash; any drift fails the build.
+
 ## [18.45.43] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.43`)
