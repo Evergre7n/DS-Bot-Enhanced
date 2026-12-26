@@ -152,6 +152,14 @@ function digestChunks(messages) {
 
 const RESUME_RETRIED = Symbol('resume retried')
 const AGY_FAILOVER_RETRIED = Symbol('Antigravity quota failover retried')
+const AGY_STALE_RETRIED = Symbol('Antigravity stale conversation retried')
+// v18.45.46: refusals an Antigravity conversation created under a previous login of the same account can return
+// after a desktop re-login, while a fresh conversation on the same token works.
+export function isAgyStaleConversationError(error) {
+  const parts = []
+  for (let cur = error, depth = 0; cur && depth < 4; cur = cur.cause, depth++) parts.push(String(cur?.message ?? cur))
+  return /PERMISSION_DENIED|\(code 403\)|caller does not have permission|Select an available model/i.test(parts.join(' | '))
+}
 const AGY_QUEUE_REVIEW = 'plugin:ds-bot/agy-queue-review'
 const AGY_QUEUE_HISTORY_HELD = Symbol('Antigravity history contains a held original')
 
@@ -301,13 +309,13 @@ export class LocalAgentAdapter extends LlmAdapter {
     return warning === undefined ? { models } : { models, warning }
   }
 
-  async askModels(route, { stampChanged = false } = {}) {
+  async askModels(route, { stampChanged = false, fresh = false } = {}) {
     const engine = this.engine(route)
     const spec = engineOf(route, this.deps.customAgents())
     const probeDir = this.deps.probeCwd()
     let warning
     try {
-      const models = await engine.listModels({ cwd: probeDir, mcp: undefined })
+      const models = await engine.listModels({ cwd: probeDir, mcp: undefined, ...(fresh ? { fresh: true } : {}) })
       if (models?.some(model => model.id !== 'default')) {
         this.modelCacheStamps.set(route, externalHarnessConfigStamp({ route, spec }))
         this.modelCache.set(route, models.filter(model => model.id !== 'default')
@@ -396,7 +404,25 @@ export class LocalAgentAdapter extends LlmAdapter {
       } finally { clearTimeout(timer) }
       if (!this.modelCache.get(route)?.length) throw new LlmError('Native saved thinking-level capability lookup failed; the original input is retained for recovery.', 'LOCAL_AGENT_MODEL')
     }
-    const listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
+    let listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
+    // v18.45.46: an Antigravity re-login can change the served catalogue. When the saved effort is missing from the
+    // cached entry, re-probe once (at most every 60 s per route, 30 s bound) instead of failing every turn on a stale
+    // catalogue. The effort itself is never clamped or aliased.
+    if (spec?.nativeAntigravity === true && requestedReasoningEffort !== undefined && model !== 'default'
+        && !(listed?.reasoning?.efforts ?? []).some(effort => effort?.id === requestedReasoningEffort)
+        && Date.now() - (this.agyCatalogRefreshAt?.get(route) ?? 0) > 60_000) {
+      ;(this.agyCatalogRefreshAt ??= new Map()).set(route, Date.now())
+      this.modelCache.delete(route)
+      this.engines.get(route)?.clearModelCache?.()
+      let refreshTimer
+      try {
+        await Promise.race([
+          this.askModels(route, { fresh: true }),
+          new Promise((_, reject) => { refreshTimer = setTimeout(() => reject(new LlmError('Antigravity catalogue refresh timed out; the original input is retained for recovery.', 'LOCAL_AGENT_MODEL')), 30_000) }),
+        ])
+      } catch { /* keep the strict check below */ } finally { clearTimeout(refreshTimer) }
+      listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
+    }
     const cached = this.zcodeExactModels.get(route)?.get(model)
     let reasoning = spec?.nativeZcode ? cached?.reasoning : listed?.reasoning
     if (spec?.nativeZcode && requestedReasoningEffort !== undefined && model !== 'default') {
@@ -2553,6 +2579,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         yield* this.stream({ ...options, [RESUME_RETRIED]: true })
         return
       }
+      if ((!patrol?.commit || zeroProgressBeforeFailure) && await this.tryAgyStaleConversationReset(live, options, error)) {
+        yield* this.stream({ ...options, [AGY_STALE_RETRIED]: true })
+        return
+      }
       const canReplayAgy = (!patrol?.commit || zeroProgressBeforeFailure)
         && options?.[AGY_FAILOVER_RETRIED] !== true
         && live.nativeProgress !== true
@@ -2569,6 +2599,29 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       throw error
     }
+  }
+
+  // v18.45.46: after the same Antigravity account logs in again, resuming a conversation created under the previous
+  // login can be refused (403 PERMISSION_DENIED / "Select an available model"). With no side effects yet, retire that
+  // native conversation once, drop the cached catalogue and replay the turn on a fresh conversation.
+  async tryAgyStaleConversationReset(live, options, error) {
+    if (live?.spec?.nativeAntigravity !== true) return false
+    if (options?.signal?.aborted || options?.[AGY_STALE_RETRIED] === true) return false
+    if (live.nativeProgress === true || (live.pending?.size ?? 0) !== 0) return false
+    if (typeof live.cliSessionId !== 'string' || live.cliSessionId === '') return false
+    if (!isAgyStaleConversationError(error)) return false
+    live.runawayPoisonedCliSessionId = live.cliSessionId
+    live.poisonedByRunaway = true
+    this.modelCache?.delete?.(live.route)
+    this.engines?.get?.(live.route)?.clearModelCache?.()
+    if (live.hasHandedBefore === true) live.handed = live.handedBefore
+    const recordKey = live.contextKey ?? options?.sessionId ?? live.sessionId
+    if (recordKey && typeof this.deps?.saveRecord === 'function' && typeof this.deps?.record === 'function') {
+      this.deps.saveRecord(recordKey, this.recordOf(live, { cwd: live.cwd, promptHash: live.promptHash, model: options?.model }))
+    }
+    this.deps?.rt?.warn?.('ds-bot: Antigravity refused a resumed conversation (%s); retrying once on a fresh conversation', String(error?.message ?? error).slice(0, 160))
+    await this.closeLive(live, { idle: true }).catch(() => {})
+    return true
   }
 
   // Proactively switch accounts and record real quota cooldown even on mid-turn (nativeProgress=true)

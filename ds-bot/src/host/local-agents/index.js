@@ -294,7 +294,10 @@ export function install(rt) {
       route,
       spec,
       spec.nativeMiniMax === true ? miniMaxReadbackFor(rt, route) : undefined,
-      spec.nativeAntigravity === true ? () => agyAccounts.supported() && Boolean(agyAccounts.cachedAccountId()) : undefined,
+      spec.nativeAntigravity === true
+        ? () => agyAccounts.supported() && Boolean(agyAccounts.cachedAccountId())
+          && (typeof agyAccounts.shouldIsolateUnifiedLogin !== 'function' || agyAccounts.shouldIsolateUnifiedLogin())
+        : undefined,
     ),
     usedModels: route => usedRefs().map(ref => splitRef(ref)).filter(used => used?.provider === route).map(used => used.model),
     record: sessionId => store().sessions[sessionId],

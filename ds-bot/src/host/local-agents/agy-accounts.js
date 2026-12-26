@@ -591,6 +591,10 @@ export class AgyAccountManager {
     const unifiedCred = typeof this.backend.readUnifiedCred === 'function'
       ? await this.backend.readUnifiedCred().catch(() => null)
       : null
+    // v18.45.48: remember which account the desktop unified login currently holds (null when there is none).
+    if (typeof this.backend.readUnifiedCred === 'function') {
+      this.unifiedAccountId = unifiedCred ? (parseCredentialIdentity(stripUnifiedCredFields(unifiedCred.blob))?.accountId ?? null) : null
+    }
     if (!cred && unifiedCred) {
       const cleanBlob = stripUnifiedCredFields(unifiedCred.blob)
       const unifiedIdentity = parseCredentialIdentity(cleanBlob)
@@ -992,6 +996,17 @@ export class AgyAccountManager {
 
   cachedAccountId() {
     return this.activeAccountId
+  }
+
+  // v18.45.48: isolate agy from the desktop unified login only when that login holds a different account than
+  // DS Bot's active slot, or when it is unknown. For the same account the unified login is the one Antigravity
+  // serves at full entitlement; forcing the legacy path on a desktop-minted token degrades the catalogue and
+  // refuses conversations created before the re-login.
+  shouldIsolateUnifiedLogin() {
+    const active = this.cachedAccountId()
+    if (!active) return false
+    if (typeof this.unifiedAccountId !== 'string' || this.unifiedAccountId === '') return true
+    return this.unifiedAccountId !== active
   }
 
   statusView() {

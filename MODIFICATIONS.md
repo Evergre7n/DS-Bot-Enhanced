@@ -4,6 +4,21 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.48 · Per-account Antigravity unified-login isolation
+
+- **`shouldIsolateUnifiedLogin()`** (`ds-bot/src/host/local-agents/agy-accounts.js`, `index.js`): agy runs on the desktop unified login when it holds the same account as the active slot, and stays isolated (`AGY_UNIFIED_LOGIN=0`) otherwise.
+- [Per-account unified-login isolation tests](ds-bot/test/v18-45-48-agy-unified-isolation-per-account.test.js)
+
+## v18.45.47 · Fresh-worker Antigravity catalogue refresh
+
+- **`listModels({ fresh: true })`** (`ds-bot/src/host/local-agents/antigravity.js`, `adapter.js`): the stale-catalogue re-probe bypasses the cache and active workers so a worker switched into an old conversation's project cannot block a saved thinking level.
+- [Fresh catalogue probe tests](ds-bot/test/v18-45-47-agy-fresh-catalogue-probe.test.js)
+
+## v18.45.46 · Antigravity same-account re-login recovery
+
+- **Fresh conversation on a refused resume** (`ds-bot/src/host/local-agents/adapter.js`): `403 PERMISSION_DENIED` / `Select an available model` on a resumed Antigravity conversation retires it once and replays the turn on a fresh conversation before any side effect; stale catalogues are re-probed once instead of failing every turn.
+- [Antigravity re-login recovery tests](ds-bot/test/v18-45-46-agy-relogin-stale-conversation.test.js)
+
 ## v18.45.45 · Stopped tasks leave no ghost running turns
 
 - **Drop the inflight note on a stopped task's final turn/end** (`ds-bot/src/host/resume.js`): background tasks that already left `chatOwners` still clear their running-turn note, so `inflight.json` cannot keep ghost turns that look like stalls or get offered to restart recovery.

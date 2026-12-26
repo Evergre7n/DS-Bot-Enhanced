@@ -2,6 +2,31 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.48] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.48`)
+
+- **Antigravity unified-login isolation is decided per account** (`ds-bot/src/host/local-agents/agy-accounts.js`, `index.js`):
+  - DS Bot launched agy with `AGY_UNIFIED_LOGIN=0` whenever it managed an account. After the desktop re-logged into the same account, the credential was desktop-minted; forced through the legacy login path it got a degraded catalogue (no Helium, fewer thinking levels) and conversations created before the re-login were refused with `403`.
+  - The account manager now remembers which account the desktop unified login holds, and isolation applies only when that account differs from the active slot or is unknown.
+
+## [18.45.47] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.47`)
+
+- **Antigravity catalogue refresh probes on a fresh worker** (`ds-bot/src/host/local-agents/antigravity.js`, `adapter.js`):
+  - A worker that resumed a conversation created under a previous login switches to that conversation's project and can advertise a stale catalogue (a saved thinking level missing), so the v18.45.46 re-probe kept failing every turn before reaching the fresh-conversation path.
+  - The bounded re-probe now uses `listModels({ fresh: true })`, which skips the cached catalogue and any active worker and asks a temporary worker instead. Ordinary listings are unchanged.
+
+## [18.45.46] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.46`)
+
+- **Antigravity seats recover by themselves after the same account logs in again** (`ds-bot/src/host/local-agents/adapter.js`):
+  - A desktop re-login rewrites the credential for the same account. Resuming a native conversation created under the previous login was then refused on every turn with `403 PERMISSION_DENIED` or `Select an available model`, although a fresh conversation on the same token worked.
+  - With no native side effect yet, the adapter now retires that conversation once, drops the cached catalogue and replays the turn on a fresh conversation (single-shot, never after tool calls or progress).
+  - When a saved thinking level is missing from the cached Antigravity catalogue, the catalogue is re-probed once (at most every 60 s per route, 30 s bound) before the strict check; efforts are never clamped or aliased.
+
 ## [18.45.45] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.45`)

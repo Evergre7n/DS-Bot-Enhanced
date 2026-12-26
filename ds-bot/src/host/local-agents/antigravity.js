@@ -1606,14 +1606,16 @@ export class AntigravityEngine {
     return this.listed
   }
 
-  async listModels({ cwd, mcp }) {
-    if (this.cachedModels !== undefined && Date.now() - this.cachedModels.at < 300_000) {
+  // v18.45.47: `fresh` bypasses the cached catalogue and any active worker. A worker that resumed a conversation
+  // created under a previous login has switched to that conversation's project and can advertise a stale catalogue.
+  async listModels({ cwd, mcp, fresh = false }) {
+    if (!fresh && this.cachedModels !== undefined && Date.now() - this.cachedModels.at < 300_000) {
       return this.cachedModels.models
     }
     if (this.modelsInFlight !== undefined) return this.modelsInFlight
     const run = (async () => {
       if (this.engine.cwdPerProcess) {
-        const live = this.activeWorker()
+        const live = fresh ? undefined : this.activeWorker()
         if (live !== undefined) {
           const target = live.engine.spawnCwd && existsSync(live.engine.spawnCwd) ? live.engine.spawnCwd : cwd
           const models = await live.listModels({ cwd: target, mcp })
