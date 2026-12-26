@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.52 · Capability-lookup sign-in failover
+
+- **Route lookup-time `LOCAL_AGENT_SIGNIN` into AGY failover** (`ds-bot/src/host/local-agents/adapter.js`, `agy-accounts.js`): unrefreshable slots are retired and the authenticated slot restored with auto-resume instead of an endless sign-in failure loop.
+- [Capability-lookup sign-in failover tests](ds-bot/test/v18-45-52-agy-signin-lookup-failover.test.js)
+
 ## v18.45.51 · Guard AGY 429 failover against expired unified-origin slots
 
 - **Skip expired unified-origin alternate slots & restore authenticated slot on isolated `LOCAL_AGENT_SIGNIN`** (`ds-bot/src/host/local-agents/agy-accounts.js`): prevents 429 auto-failover from stranding `preferredSlot` on a legacy-unrefreshable desktop token.

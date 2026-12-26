@@ -4,7 +4,7 @@
 
 **Production-grade multi-agent desktop orchestration for 20+ persistent Bots across heterogeneous model APIs and native local CLI harnesses.**
 
-[**Windows x64 · Download v18.45.51**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.51/DS-Bot-Enhanced-18.45.51-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.51/SHA256SUMS.txt)
+[**Windows x64 · Download v18.45.52**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.52/DS-Bot-Enhanced-18.45.52-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.52/SHA256SUMS.txt)
 
 English | [中文](README.zh.md) · [Modifications Ledger](MODIFICATIONS.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md)
 

@@ -425,7 +425,30 @@ export class LocalAgentAdapter extends LlmAdapter {
             if (!this.modelCache.get(route)?.length) {
               const finalRaw = this.lastModelDiscoveryError?.get(route) ?? rawErr
               const finalMapped = finalRaw ? toLlmError(finalRaw, { spec, engine: this.engines.get(route) }) : mappedErr
-              if (finalMapped?.code === 'LOCAL_AGENT_SIGNIN') throw finalMapped
+              if (finalMapped?.code === 'LOCAL_AGENT_SIGNIN') {
+                // v18.45.52: a sign-in failure during capability lookup happens before stream(), so tryAgyFailover
+                // never ran. Hand it to the account manager (throttled per route) so an unrefreshable slot is retired
+                // and the authenticated slot restored, instead of failing every turn forever.
+                const lastFailoverAt = this.agySigninFailoverAt?.get(route) ?? 0
+                if (Date.now() - lastFailoverAt > 60_000 && typeof this.deps.failoverAgyAccount === 'function') {
+                  ;(this.agySigninFailoverAt ??= new Map()).set(route, Date.now())
+                  const failedId = this.deps.agyAccountId?.()
+                  await this.deps.failoverAgyAccount(failedId, 'LOCAL_AGENT_SIGNIN', finalMapped.message).catch(() => undefined)
+                  const afterId = this.deps.agyAccountId?.()
+                  if (afterId && afterId !== failedId) {
+                    this.modelCache.delete(route)
+                    this.engines.get(route)?.clearModelCache?.()
+                    let signinTimer
+                    try {
+                      await Promise.race([
+                        this.askModels(route, { fresh: true }),
+                        new Promise((_, reject) => { signinTimer = setTimeout(() => reject(new LlmError('Native saved thinking-level capability lookup timed out; the original input is retained for recovery.', 'LOCAL_AGENT_MODEL')), 30_000) }),
+                      ])
+                    } catch { /* fall through to the strict check */ } finally { clearTimeout(signinTimer) }
+                  }
+                }
+                if (!this.modelCache.get(route)?.length) throw finalMapped
+              }
             }
           }
         }

@@ -1059,7 +1059,7 @@ export class AgyAccountManager {
         if (isolatedSigninFailure && this.unifiedAccountId) {
           const unifiedSlot = this.slotOfAccount(this.unifiedAccountId)
           if (unifiedSlot && unifiedSlot !== this.activeSlot) {
-            await this.switchToSlotInternal(unifiedSlot, { reason: 'restore-authenticated-slot' }).catch(() => {})
+            await this.switchToSlotInternal(unifiedSlot, { reason: 'auto-failover:restore-authenticated-slot' }).catch(() => {})
           }
         }
         await this.persistVault()

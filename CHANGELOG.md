@@ -2,6 +2,14 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.52] - 2026-12-26
+
+### Fixed (DS Bot Enhanced `v18.45.52`)
+
+- **Sign-in failures during capability lookup now reach the Antigravity account failover** (`ds-bot/src/host/local-agents/adapter.js`, `agy-accounts.js`):
+  - A `LOCAL_AGENT_SIGNIN` raised while resolving the model happens before `stream()`, so `tryAgyFailover()` never ran and seats on an unrefreshable slot failed every turn. `resolveModel()` now calls `failoverAgyAccount(…, 'LOCAL_AGENT_SIGNIN')` (throttled to once per 60 s per route) and re-probes when the active account changed.
+  - Restoring the authenticated Desktop slot now uses an `auto-failover:` reason so blocked seats are unblocked and resume automatically.
+
 ## [18.45.51] - 2026-12-26
 
 ### Fixed (DS Bot Enhanced `v18.45.51`)
