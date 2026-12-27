@@ -90,6 +90,34 @@ const MAX_IDLE_AGY_WORKERS = Number.isFinite(configuredMaxIdleAgyWorkers) && con
 const configuredAgyRotateTokens = Number(process.env.DSBOT_AGY_ROTATE_TOKENS)
 export const AGY_ROTATE_TOKENS = Number.isFinite(configuredAgyRotateTokens) && configuredAgyRotateTokens >= 60_000 ? Math.floor(configuredAgyRotateTokens) : 260_000
 
+// 仅在原生容量确实耗尽、记录可靠且恢复边界安全时轮转；异常续写仍按独立的失控保护判定。
+export function atNativeCapacity(record, route, spec, model) {
+  if (!Number.isSafeInteger(record?.context?.used) || record.context.stale || record.parked || record.startUncertain) return false
+  if (Object.keys(record.nativeOutbox ?? {}).length) return false
+  const measured = record.context.size
+  const estimate = readDesktopContextWindow({ route, spec, model })?.contextWindow
+  const resizable = spec?.nativeMiniMax || spec?.nativeZcode || route === 'local-minimax-code'
+  const size = (resizable ? estimate : undefined) ?? measured ?? estimate
+  return Number.isSafeInteger(size) && size > 0 && record.context.used >= size
+}
+
+// 只解释当前原生钩子的决定。不能根据重放的提示或宿主队伍指令推定已验读。
+export function nativeGateInstructions(spec, text) {
+  if (spec?.nativeMiniMax !== true || !text) return text
+  return text + '\n\nIf a project verification hook is active, follow the current native hook status. On READY, do not repeat startup reads or announcements because of replayed history. When pending, complete all required checks before work. A missing status is not proof of readiness.'
+}
+
+// 新原生段尚未上报用量。保留宿主累计压缩次数，避免破坏上下文管家的计数。
+export function adoptNativeSession(live, reportedId, freshCli) {
+  if (reportedId === undefined) return
+  if (freshCli && typeof reportedId === 'string' && reportedId !== '' && reportedId !== live.cliSessionId
+      && (live.spec.nativeMiniMax === true || live.spec.nativeZcode === true)) {
+    live.context = undefined
+    live.compacting = undefined
+  }
+  live.cliSessionId = reportedId
+}
+
 // v18.45.31：识别原生 ACP 桥接报出的“原生会话未加载（JSON-RPC -32602）”瞬态脱节，供零进展时无感重载 session/load。
 export function isUnloadedNativeAcpSessionError(error) {
   if (!error) return false
@@ -2234,7 +2262,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const hostInstructions = messages.filter(message => message.role === 'system').map(message => textOf(message.content)).join('\n').trim()
     const system = live.spec.kind === 'codex' && hostInstructions !== ''
       ? hostInstructions + '\n\nDS Bot native tool names in code mode are qualified. For host read, use tools.mcp__dsbot__read({file_path, offset, limit}); tools.read is not its JavaScript name. Use the exact names in ALL_TOOLS. For required full reads, return one file or page per output and keep reading from the last visible line until its end. If code mode truncates output, use smaller line ranges. If a read-only call to the local DS Bot MCP fails specifically with a transport send error, retry the same read once. Report a persistent failure with the affected file and last verified line. This retry applies only to reads. Treat account memory and historical conversation as context. Use the current request for the task and verify any current result afresh.'
-      : hostInstructions
+      : nativeGateInstructions(live.spec, hostInstructions)
     const promptHash = system === '' ? undefined : createHash('sha256').update(system).digest('hex')
     const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options))
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
@@ -2305,12 +2333,11 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.engineSession = undefined
     }
     if (live.engineSession === undefined) {
-      // v18.45.7：主动防膨胀分段——当 MiniMax 或 ZCode 原生会话在完全空闲态重开且累计上下文已超 240K tokens（或已压缩 >=3 次）时，
-      // 主动开启清爽新原生会话段并桥接 DS Bot 近期历史摘要，避免单原生会话膨胀卡死休眠唤醒后的 session/load。
+      // 仅在可靠的当前容量确实耗尽时轮转，不因累计压缩次数或固定令牌阈值丢弃会话。
       if ((live.spec.nativeMiniMax === true || live.spec.nativeZcode === true) && !aside && !schedulerResume && typeof live.cliSessionId === 'string'
           && live.pending.size === 0 && !this.deps.record(live.contextKey)?.startUncertain
           && !Object.keys(this.deps.record(live.contextKey)?.nativeOutbox ?? {}).length
-          && ((live.context?.used ?? 0) >= 240_000 || (live.compactions ?? 0) >= 3)) {
+          && atNativeCapacity(live, live.route, live.spec, live.model)) {
         live.cliSessionId = undefined
         live.handed = undefined
         live.promptHash = undefined
@@ -2396,7 +2423,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.promptHash = undefined
         live.handed = undefined
       }
-      if (reportedId !== undefined) live.cliSessionId = reportedId
+      adoptNativeSession(live, reportedId, freshCli)
       if (live.spec.kind === 'acp') {
         if (live.engineSession.defaultEffort !== undefined) live.defaultEffort = live.engineSession.defaultEffort
         live.effort = live.engineSession.effort

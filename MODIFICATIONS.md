@@ -4,6 +4,14 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.54 · Native session continuity
+
+MiniMax now takes project startup checks from the current native hook. A replayed reminder alone does not request another read. When verification is pending, the required checks still apply.
+
+MiniMax and ZCode can resume an idle native session below its reported or configured capacity, even after three compactions or 240,000 tokens. Opening a fresh native session clears the previous usage measurement. The cumulative compaction count stays available for diagnostics.
+
+The installer includes the host adapter changes. Project-specific hooks and private rules remain local to each installation.
+
 ## v18.45.53 · Manual-only Antigravity account slots
 
 - **Settings decide the account; per-slot browser sign-in** (`ds-bot/src/host/local-agents/agy-accounts.js`, `index.js`, `channel.js`, `src/client/local-agents-page.js`, locales): independent of Antigravity Desktop, with quota failover kept.

@@ -2,6 +2,14 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.54] - 2026-12-27
+
+### Fixed
+
+MiniMax now takes project startup checks from the current native hook. A replayed reminder alone does not request another read. When verification is pending, the required checks still apply.
+
+MiniMax and ZCode can resume an idle native session below its reported or configured capacity, even after three compactions or 240,000 tokens. Opening a fresh native session clears the previous usage measurement. The cumulative compaction count stays available for diagnostics.
+
 ## [18.45.53] - 2026-12-26
 
 ### Changed (DS Bot Enhanced `v18.45.53`)
