@@ -4,7 +4,7 @@
 
 **面向 20+ 长驻智能体、跨多渠道模型 API 与原生本地 CLI 后端的 7×24 生产级多智能体协作桌面平台。**
 
-[**Windows x64 · 下载 v18.45.54**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.54/DS-Bot-Enhanced-18.45.54-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.54/SHA256SUMS.txt) · [安装包被 Defender ASR 拦截时的免安装升级](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
+[**Windows x64 · 下载 v18.45.55**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.55/DS-Bot-Enhanced-18.45.55-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.55/SHA256SUMS.txt) · [安装包被 Defender ASR 拦截时的免安装升级](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
 
 [English](README.md) | 中文 · [修改台账](MODIFICATIONS.md) · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md)
 
@@ -30,6 +30,12 @@
   - 引入 `WeakMap` 席位名册等值选择器、单对话流共享 rAF `MutationObserver`、主题与标题栏采样幂等短路（消除每 1.5 秒一次的全局样式重算、GPU 读回与 Electron `AXTree` IPC 风暴）、`FreezeGate` 切席防白屏门闩，以及跨后台累积与切席瞬间的 **连续工作步骤智能合并折叠**；
   - **增强型文件链接胶囊**：对话内本地文件与代码行号胶囊支持右键快捷菜单（在文件资源管理器中定位、默认程序打开、复制规范路径等）、无 Worker 直连防卡死文件上传及剪贴板截图直传增强。
 - **零抢焦点无头电脑操控与多主帅抢占调度** —— 支持多主帅（Main Bot）高优抢占、运行中实时插话转向与 `/side` 旁路提问；Windows 电脑操控（`cua-driver`）在 `background` 级别下强制拦截一切前台抢焦点操作、默认最小化无头拉起进程，并对盘符与斜杠路径做规范化授权继承，确保后台智能体群在同机办公时全程静默零黑窗、零弹窗打扰。
+
+## 任务看板
+
+从左侧「任务看板」查看整个团队，也可在私聊或群聊里查看相关任务。选择 Bot，填写目标和验收条件，预览后确认派发。接单 Bot 登记后开始工作。卡面显示标题、负责人和进度，详情保留来源、依赖、交付证据和历次验收意见。
+
+原派单方验收后任务才完成。打回时填写原因，原负责人在同一卡上继续。暂停和取消只针对选中的任务。若尚不能安全停下，卡片会显示待确认。到期和进展提醒只在界面显示，不主动唤醒 Bot。
 
 ## 同脑同上下文
 

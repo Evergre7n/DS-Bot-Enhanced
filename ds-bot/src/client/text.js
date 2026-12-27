@@ -4,7 +4,7 @@
 import { dateLocale, t } from './i18n.js'
 import { isNativeHumanRestartSource, isStandalonePassText } from '../shared/native-human-restart.js'
 import { stripRunawayRoleBoundary } from '../shared/runaway-turn-guard.js'
-import { hasScheduleInputs, isImplicitUserFacingReport } from '../shared/user-report-promotion.js'
+import { isImplicitUserFacingReport } from '../shared/user-report-promotion.js'
 import { mentionSpans } from '../shared/mentions.js'
 
 export const MENTION_ORIGIN = 'https://bots.local/'
@@ -970,18 +970,26 @@ const stepHasReasoning = (step) => (step?.blocks ?? []).some(block => block?.kin
 // of them — before the thinking row, else before the reply.
 export const relayPart = (data, groupPart) => groupPart === undefined || (stepHasReasoning(data) ? groupPart === 'reasoning' : groupPart === 'response')
 export function relaysBefore(contexts, steps, step) {
-  const index = steps.findIndex(entry => entry?.step === step?.step)
-  if (index === -1) return []
-  let prev = -Infinity
-  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
-    if (stepShows(steps[cursor])) { prev = steps[cursor].time; break }
+  if (!contexts?.length || !steps.length) return []
+  let before = relayBounds.get(steps)
+  if (!before) {
+    before = new Map()
+    let last = -Infinity
+    for (const item of steps) {
+      if (!before.has(item?.step)) before.set(item?.step, last)
+      if (stepShows(item)) last = item.time
+    }
+    relayBounds.set(steps, before)
   }
+  if (!before.has(step?.step)) return []
+  const prev = before.get(step.step)
   // The lower bound is inclusive: a relay steered right after the previous
   // step's assistant/message can share its millisecond, and it still belongs to
   // this step — its own model call follows the previous one. The upper bound
   // stays strict: a step's time is its settled message or first visible token.
   return (contexts ?? []).filter(data => isRelayContext(data) && typeof data.time === 'number' && data.time >= prev && data.time < step.time)
 }
+const relayBounds = new WeakMap()
 
 // Back-to-back Bot-to-Bot messages fold into one "N messages with" line. A
 // hidden exchange turn holds a request and its reply; a visible one (a reply, or a

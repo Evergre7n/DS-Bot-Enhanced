@@ -25,7 +25,7 @@ function start(home) {
   let sessions = 0
   ctx.logger.warn = (...args) => sent.push(format(...args))
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { ...ctx.llm, listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
       get: id => workspaces.get(id),
       resolveByPath: async path => [...workspaces.values()].find(workspace => workspace.path === path),

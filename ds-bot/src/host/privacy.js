@@ -91,6 +91,7 @@ export function install(rt) {
   ].filter(Boolean).map(spellings))).flat()
   const sharedFiles = async () => (await Promise.all([
     rt.statePath,
+    join(rt.home, 'task-board-v1.json'),
     join(rt.home, 'chat-index.sqlite'),
     join(rt.home, 'chat-index.sqlite-wal'),
     join(rt.home, 'chat-index.sqlite-shm'),
@@ -434,5 +435,6 @@ export function install(rt) {
   // What the settings list shows. Session ids stay on the host.
   const archivesView = () => (state.privateArchives ?? []).map(({ id, name, workDir }) => ({ id, name, ...(workDir === undefined ? {} : { workDir }) }))
 
+  rt.allowedBoardFile = async (path, self, base) => !(await ownerOfPath(path, { self, base }))
   Object.assign(rt, { isPrivate, privateClash, checkPrivacyChange: checkChange, checkNoPrivate, releaseArchive, archivesView })
 }

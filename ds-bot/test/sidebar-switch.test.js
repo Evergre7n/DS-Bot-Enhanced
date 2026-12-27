@@ -20,7 +20,7 @@ const { outputFiles } = await build({
     contents: "export { SHELL_CSS } from './src/client/styles.js'\nexport { SIDEBAR_CSS, TeamSidebar, PluginsButton } from './src/client/sidebar.js'\nexport { dshCollapsed, installFrameWatch, sidebarTrackWidth, chatRoom } from './src/client/frame-watch.js'",
     resolveDir: PLUGIN,
   },
-  bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
+  bundle: true, keepNames: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
 let renderRefs
@@ -30,6 +30,7 @@ let stateIndex = 0
 let scheduleStateRender
 let layoutEffects
 const react = {
+  memo: component => component,
   createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
   useContext: ctx => ctx.value,
   useCallback: fn => fn,
@@ -764,7 +765,7 @@ async function withDom(html, run) {
   const dom = new JSDOM(html)
   const { document, MutationObserver } = dom.window
   const globals = {
-    document, MutationObserver, performance, setTimeout, clearTimeout,
+    document, Element: dom.window.Element, MutationObserver, performance, setTimeout, clearTimeout,
     requestAnimationFrame: next => setTimeout(next, 0), cancelAnimationFrame: clearTimeout,
     CSS: { escape: value => value },
   }

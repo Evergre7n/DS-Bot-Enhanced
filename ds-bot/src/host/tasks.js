@@ -147,6 +147,7 @@ export function install(rt) {
       const task = result.task
       const done = task.status === 'done' ? ` Finished: "${task.result}"` : task.status === 'cancelled' ? ' Cancelled.' : ''
       await rt.save()
+      if (action === 'open') await rt.board?.attach?.(exec.agent.id, 'group_task', task.id)
       return `${action === 'open' ? `Opened ${task.id}: ${task.goal}` : `Updated ${task.id} (${task.status}).`}${done}\n\n${ledger(room, self)}`
     },
   }))

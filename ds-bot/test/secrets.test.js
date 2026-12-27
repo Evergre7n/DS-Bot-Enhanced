@@ -307,9 +307,9 @@ test('tool results and model requests lose the values', async (t) => {
   t.after(bench.stop)
   const value = fresh()
   await bench.call('secret-set', { name: 'DEMO_TOKEN', value })
-  // The team tools' listener (working_directory) registers first; the schedule list's
-  // registers after this one.
-  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  // 执行整条中间件链，让新增工具、监听器及其顺序都参与脱敏断言。
+  const execute = (exec, run) => bench.listeners['tools/execute']
+    .reduceRight((next, listener) => () => listener(exec, next), run)()
   const ok = await execute({}, async () => ({ isError: false, value: { kind: 'foreground', stdout: { text: `${value}\n`, truncated: false } }, content: [{ type: 'text', text: value }], meta: { stdout: value } }))
   assert.equal(ok.isError, false)
   assert.deepEqual(ok.value, { kind: 'foreground', stdout: { text: '[secret:DEMO_TOKEN]\n', truncated: false } })
@@ -563,7 +563,7 @@ test('a secrets file that is not JSON is kept aside, and the store goes on', asy
 function stubCordisHost(ctx) {
   const noop = () => () => {}
   const services = {
-    llm: { listProviders: () => [], registerAdapter: () => { const h = () => {}; h.replace = () => {}; return h } },
+    llm: { adapterStream() { throw new Error('Unexpected model request') }, listProviders: () => [], registerAdapter: () => { const h = () => {}; h.replace = () => {}; return h } },
     tools: { register: noop, guard: noop, schemas: () => [] },
     systemPrompt: { section: noop },
     sessionController: { runningSessions: () => [], running: () => new Set(), list: () => [], get: () => undefined, resolveAgent: async () => undefined, watch: noop },

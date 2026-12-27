@@ -211,7 +211,13 @@ async function createRealLoopRig(t, { prefs = {}, failForkAndCreate = false, hol
     return run(0)
   })
 
-  const rt = createRuntime(ctx, { home })
+  const constitutionGateConfigPath = join(home, 'fixture-policy.json')
+  const repositoryRoot = join(home, 'other-repository')
+  mkdirSync(repositoryRoot, { recursive: true })
+  writeFileSync(constitutionGateConfigPath, JSON.stringify({
+    version: 1, limitBytes: 10000, repositoryRoot, contractPath: join(home, 'fixture-contract'), boundBotIds: [],
+  }))
+  const rt = createRuntime(ctx, { home, constitutionGateConfigPath })
   t.after(async () => {
     for (const agent of agents.values()) {
       try { agent.cancel({ kind: 'disposed' }) } catch {}

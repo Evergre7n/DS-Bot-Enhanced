@@ -2399,7 +2399,7 @@ test('v18.7 Gate #24 (Antigravity 20KB overflow eviction immunity): compactTools
   assert.ok(maxEntry.sz < 1_100, `Largest compacted tool ${maxEntry.name} (${maxEntry.sz} B) must stay under 1,100 B`)
 
   // Verify the exact 8 previously-evicted core tools remain intact with schema structure preserved
-  for (const critical of ['message_bot', 'read_bot_chats', 'update_bot', 'update_group', 'bot_remember', 'create_bot', 'schedule_edit', 'group_goal']) {
+  for (const critical of ['message_bot', 'read_bot_chats', 'update_bot', 'update_group', 'bot_remember', 'create_bot', 'schedule_edit', 'group_goal', 'task_board']) {
     const entry = compacted.find(item => item.name === critical)
     assert.ok(entry, `Critical tool ${critical} must be present`)
     assert.ok(entry.inputSchema?.properties && Object.keys(entry.inputSchema.properties).length > 0, `${critical} must retain all parameter properties`)

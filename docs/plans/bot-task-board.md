@@ -1,0 +1,42 @@
+# A task board for the Bot team
+
+The person who delegates work needs to see when a Bot accepted it, what remains, and which result is ready to review. A successful send establishes delivery. The receiving Bot registers the work under its own identity. Only the original issuer can approve a specific submission.
+
+## A single deliverable
+
+The board keeps one card per deliverable. A request to diagnose, repair, package and verify a change belongs on one checklist. Explicitly independent deliverables get separate cards. The source message and goal key allow a replay to find its existing record. Additional requirements extend that record. If several cards could match, the Bot asks which one to continue.
+
+For example, a user asks the lead to fix an import failure. The lead assigns a separate compatibility review to another Bot. That Bot registers a child card and submits evidence. The lead reviews the child. Acceptance advances one checklist item on the parent. The user still reviews the lead's final delivery. A required dependency must pass or its issuer must explicitly waive the requirement and record a reason.
+
+## Intake and execution
+
+- The draft editor keeps text local through preview. Confirming a dispatch creates a pending offer and calls the ordinary authenticated message channel with a stable request ID.
+- Formal peer requests can set `assignment` and `task_parent` on `message_bot`. In groups, a lead and its explicitly named collaborators receive linked work. Separate assignments stay independent. Ambiguous responsibility requires clarification.
+- The intake rules inspect the current request, excluding quoted messages, status acknowledgements and routine schedules. They recognize common Chinese and English requests, including requests for a written investigation result. Use the board or explicit tool fields for unambiguous assignments.
+- Each receiving Bot invokes its own scoped `task_board` tool before transmitting a recognized task to its provider. Existing host policy checks still apply. The receipt must identify the correct saved card. The host binds the source and execution turn before work starts. A pending registration blocks host tools as well as the first native business request. The host can return a fixed clarification without starting a model.
+- A refused or stopped offer shows a reason. An unverified local adapter or unavailable registration tool leaves work pending. A receipt write failure after a send is reported separately. The board does not automatically resend tasks.
+- On a normal wake a Bot may inspect unresolved linked work and explicitly confirm backfill. The board never wakes every Bot to reconstruct a team's past. Existing group tasks, group to-dos, background jobs and schedules keep their original controls.
+
+## Progress and controls
+
+Bots report steps with outcomes, blocking reasons, recovery and submissions. A child counts as one required step until approved. Without a checklist the face shows the current stage. The last progress timestamp changes with actual work. Editing notes or sending reminders leaves that timestamp alone.
+
+The owner can edit priority, due date and notes. Dispatch, reminder, return, pause and cancel are separate actions. If an active run cannot be safely stopped at card scope, control remains pending until the executing Bot records a checkpoint. A request never clears another card, a Bot's inbox or the whole Bot. A resume releases the card's hold.
+
+Submission requires a summary, completed items and verifiable evidence. A Bot can use `message:next` to cite its next matching final conclusion. A failed or interrupted turn cannot supply this proof. A return requires a reason and a confirmed send, retains prior evidence, and reopens the same card. Each action has a separate identifier so a later reminder cannot replace a queued return. Acceptance is bound to the latest delivery ID. A chat verdict must name the card or respond directly to that delivery.
+
+## Scope and storage
+
+The authenticated owner can see the whole team. Bots see work they participate in. A group view is scoped to its own room. Cross-scope dependencies expose only necessary progress. A background report in a shared session is returned to the group only after checking the task, its owner, the originating room, current membership and isolation settings. File references are checked against current workspace permissions and the recorded file identity. Message evidence must resolve to its recorded session and author. Missing references show as unavailable.
+
+The host serializes writes to `task-board-v1.json` and a matching `task-board-v1.json.delta` file in its Bot data directory. The storage owner is checked again during replacement. The board keeps submission history and original references. Closed cards are collapsed by default and remain searchable. Back up the Bot data directory together with the session store. A downgrade can leave both files in place for a later upgrade.
+
+## Interaction and performance
+
+The sidebar opens a team board or compact list. Conversation shortcuts narrow the scope. Faces contain only title, owner and progress. Filters, details and review controls carry the remaining information. Overdue, stalled, blocked and review counts are passive. They produce no messages or model calls.
+
+The host publishes compact rows and a version. Badge reads do not include card bodies. Chat updates reuse unchanged roster rows, and bounded history caches evict older content. Inactive conversation panels release retained data over time. Drafts, mid-scroll panels and pending submissions receive separate protection.
+
+## Verification
+
+Run the board, delivery, interaction, history and compaction tests on an isolated profile. Start the test server with a disposable data directory and `DS_BOT_NO_SYSTEM_ACCOUNTS=1` to disable the native Antigravity account watcher. Run `dev/smoke.mjs` against the local mock provider. Check the authenticated channel, the receiving Bot's tool calls, refusal before registration, duplicate dispatch, evidence, return, stale approval and final approval. Verify the same admission sequence on every enabled adapter before rollout. Include membership changes, control checkpoints, restarts, ordinary chat, long conversations and repeated switching. Keep performance measurements separate from claims about a particular user's live machine.

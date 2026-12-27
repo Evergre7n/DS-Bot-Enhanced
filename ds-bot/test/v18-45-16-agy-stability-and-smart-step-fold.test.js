@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
-import { LoopbackMcp, compactToolsPreserveAll } from '../src/host/local-agents/mcp.js'
+import { LoopbackMcp } from '../src/host/local-agents/mcp.js'
 import { isRetriableZcodeTransportError } from '../src/host/local-agents/acp.js'
 
 test('v18.45.16 [Fix 1]: 6 active Antigravity seats stay resident without LRU worker thrashing (cap=10, 120m idle keepalive, maxWorkerMcpOpens=64)', () => {

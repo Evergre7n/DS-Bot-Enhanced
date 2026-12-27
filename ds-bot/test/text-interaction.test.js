@@ -12,7 +12,7 @@ const bundle = await build({
     contents: "export { AssistantCell, Bubbles, ChatRows, ThinkingRow, ToolCell } from './src/client/cells.js'\nexport { UserMessageCell } from './src/client/user-message.js'",
     resolveDir: root,
   },
-  bundle: true, format: 'cjs', platform: 'node', write: false, logLevel: 'silent',
+  bundle: true, keepNames: true, format: 'cjs', platform: 'node', write: false, logLevel: 'silent',
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
 const module = { exports: {} }
@@ -37,7 +37,7 @@ runInNewContext(bundle.outputFiles[0].text, {
 })
 const { AssistantCell, Bubbles, ChatRows, ThinkingRow, ToolCell, UserMessageCell } = module.exports
 
-const renderers = ['Bubbles', 'Bubble', 'ChatRows', 'EarlierUser', 'GroupMessage', 'GroupReplies', 'SpeakerHead', 'ThinkingRow', 'ToolCell', 'ProjectedContent']
+const renderers = ['Bubbles', 'Bubble', 'BotMarkdown', 'ChatRows', 'EarlierUser', 'GroupMessage', 'GroupReplies', 'SpeakerHead', 'ThinkingRow', 'ToolCell', 'ProjectedContent']
 const expand = (node) => {
   if (Array.isArray(node)) return node.flatMap(expand)
   if (node === null || typeof node !== 'object') return node
@@ -80,7 +80,9 @@ test('only a persistent settled Assistant reply exposes its text to the native q
     assert.ok(bubble, JSON.stringify(patch))
     assert.equal(bubble.props['data-text-interaction-source'], expected, JSON.stringify(patch))
     assert.equal(sources(tree).length, expected === '' ? 1 : 0)
-    assert.equal(findAll(tree, node => node.type === MarkdownText)[0].props['data-text-interaction-source'], undefined)
+    const rich = findAll(tree, node => node.type === MarkdownText)
+    assert.equal(rich.length, 1)
+    assert.equal(rich[0].props['data-text-interaction-source'], undefined)
   }
 })
 
@@ -91,6 +93,9 @@ test('settled reasoning joins the interaction only after its live stream ends', 
   assert.equal(row.props.textInteractionSource, true)
   const box = findAll(expand(row), node => withClass(node, 'bt-think-text'))[0]
   assert.equal(box.props['data-text-interaction-source'], '')
+  const pending = assistantProps({ status:'running', blocks:[{kind:'reasoning',text:'In progress'}] }, {thinking:true})
+  pending.node.location.turn.status = 'open'
+  assert.equal(findAll(AssistantCell(pending),node => node.type === ThinkingRow)[0].props.textInteractionSource, false)
   const live = findAll(expand(ThinkingRow({ text: 'Still thinking', live: true, textInteractionSource: true })), node => withClass(node, 'bt-think-text'))[0]
   assert.equal(live.props['data-text-interaction-source'], undefined)
 })

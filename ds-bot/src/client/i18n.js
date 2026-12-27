@@ -8,6 +8,7 @@ import { DSH_KO, HOST_ERRORS_KO, KO } from './locales/ko.js'
 import { DSH_ES, HOST_ERRORS_ES, ES } from './locales/es.js'
 import { DSH_FR, HOST_ERRORS_FR, FR } from './locales/fr.js'
 import { DSH_DE, HOST_ERRORS_DE, DE } from './locales/de.js'
+import { installBoardLabels } from './locales/board.js'
 
 export const NAMESPACE = 'ds-bot'
 
@@ -2319,6 +2320,7 @@ const HOST_ZH = {
 }
 Object.assign(ZH, HOST_ZH)
 
+installBoardLabels(ZH, JA, KO, ES, FR, DE)
 const ZH_TW = convertDict(ZH)
 const HOST_ERRORS_ZH_TW = convertHostErrors(HOST_ERRORS)
 

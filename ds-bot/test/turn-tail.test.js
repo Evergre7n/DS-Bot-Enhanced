@@ -7,7 +7,7 @@ import { contentText } from '../src/client/text.js'
 
 const bundle = await build({
   entryPoints: [fileURLToPath(new URL('../src/client/cells.js', import.meta.url))],
-  bundle: true, format: 'cjs', platform: 'node', write: false,
+  bundle: true, keepNames: true, format: 'cjs', platform: 'node', write: false,
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
 function MarkdownText() { return null }
@@ -47,7 +47,7 @@ const find = (node, match) => {
 const roster = { bots: [], byId: { b: { id: 'b', name: 'Writer' } }, roomsById: {}, exchangeTurns: {} }
 const finished = { turn: 3, status: 'closed', end: { time: 2_000 } }
 function cellProps({ closingSeq = 10, turn = finished } = {}) {
-  const asked = []
+  const asked = [], opened = []
   const links = { resolve: () => undefined }
   const props = {
     node: {
@@ -56,7 +56,7 @@ function cellProps({ closingSeq = 10, turn = finished } = {}) {
       data: { turn: 3, step: 1, seq: 10, status: 'done', finalNode: { seq: 10 }, blocks: [{ kind: 'text', text: 'The brief is in `/work/brief.md`.' }] },
     },
     sessionId: 'b',
-    openFile: () => {},
+    opened, openFile: (...args) => { opened.push(args) },
     fileMentions: (owner) => { asked.push(owner); return links },
     useTurnData: key => (key === 'turn-tail' ? { closing: { finalNode: { seq: closingSeq } } } : undefined),
     useRoster: select => select(roster),
@@ -67,7 +67,31 @@ function cellProps({ closingSeq = 10, turn = finished } = {}) {
   }
   return { props, asked, links }
 }
-const markdownOf = props => find(expand(AssistantCell(props), ['Bubbles', 'Bubble']), node => node.type === MarkdownText)
+const markdownOf = props => find(expand(AssistantCell(props), ['Bubbles', 'Bubble', 'BotMarkdown']), node => node.type === MarkdownText)
+
+test('only settled plain bubble text can skip the full parser; live text and rich syntax keep all delegates', () => {
+  const { Bubbles } = module.exports
+  const render = (text, options = {}) => expand(Bubbles({
+    texts: [text], selfId:'b', sessionId:'b', roster, actions:{}, ...options,
+  }), ['Bubble', 'BotMarkdown'])
+  for (const text of ['核对完成。', 'Stage 3 complete', '附件已更新，等你验收']) {
+    const tree = render(text)
+    const [p] = find(tree, n => n.type === 'p')
+    assert.equal(p.children.join(''), text)
+    assert.equal(find(tree, n => n.type === MarkdownText).length, 0)
+    const [tools] = find(tree, n => n.type?.name === 'MessageTools')
+    assert.equal(tools.props.expose, false)
+    const [row] = find(tree, n => n.props.className === 'bt-msg')
+    assert.ok(row.props.onPointerEnter && row.props.onFocusCapture)
+  }
+  for (const rich of ['## 标题','[方案](https://example.test)','1. list','**b**','a_b_c','A &amp; B',
+    'www.example.test','mail@example.test','Line\nTwo','<quote>','    code','- task','~strike~','$x$','| a |']) {
+    assert.equal(find(render(rich), n => n.type === MarkdownText).length, 1, rich)
+  }
+  for (const options of [{ streaming:true }, { mentions:{} }]) {
+    assert.equal(find(render('Done', options), n => n.type === MarkdownText).length, 1)
+  }
+})
 
 test('a reply that closes its turn links the files the turn changed or delivered', () => {
   const { props, asked, links } = cellProps()
@@ -76,7 +100,10 @@ test('a reply that closes its turn links the files the turn changed or delivered
   assert.equal(asked.length, 1)
   assert.equal(asked[0].turn, finished)
   assert.equal(asked[0].seq, 10)
-  assert.equal(asked[0].openFile, props.openFile)
+  assert.equal(typeof asked[0].openFile, 'function')
+  assert.deepEqual(props.opened, [])
+  asked[0].openFile('/work/brief.md', { line: 1 })
+  assert.deepEqual(props.opened, [['/work/brief.md', { line: 1 }]])
 })
 
 test('a reply that does not close its turn, or one still running, links nothing', () => {
@@ -177,7 +204,7 @@ test('content text and Bubbles drop DSML closing tags while keeping Markdown str
   const bubbles = find(expand(AssistantCell({
     ...cellProps().props,
     sessionId: 'b',
-  }), ['Bubbles', 'Bubble']), node => node.type === MarkdownText)
+  }), ['Bubbles', 'Bubble', 'BotMarkdown']), node => node.type === MarkdownText)
   assert.equal(bubbles.length, 1)
   const { props } = cellProps()
   const { Bubbles } = module.exports
@@ -186,7 +213,7 @@ test('content text and Bubbles drop DSML closing tags while keeping Markdown str
     roster,
     selfId: 'b',
     actions: props.actions,
-  }), ['Bubble']), node => node.type === MarkdownText)
+  }), ['Bubble', 'BotMarkdown']), node => node.type === MarkdownText)
   assert.equal(groupOut.length, 1)
   assert.equal(groupOut[0].props.text, '群里回复')
   const emptyOut = find(expand(Bubbles({
@@ -194,6 +221,6 @@ test('content text and Bubbles drop DSML closing tags while keeping Markdown str
     roster,
     selfId: 'b',
     actions: props.actions,
-  }), ['Bubble']), node => node.type === MarkdownText)
+  }), ['Bubble', 'BotMarkdown']), node => node.type === MarkdownText)
   assert.equal(emptyOut.length, 0)
 })

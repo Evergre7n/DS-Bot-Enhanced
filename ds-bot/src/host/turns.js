@@ -10,6 +10,7 @@ import { installCanceledDirectWorks, isCanceledDirectReceipt } from './canceled-
 import { randomUUID } from 'node:crypto'
 import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import { HANDOFF_ACK, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPLY_KIND, SOURCE_KIND, STEER_CUT } from './constants.js'
+import { pruneExpiredUnreadRequests } from './delivery.js'
 import { cleanText } from './diagnostics.js'
 import { absoluteLinks } from './links.js'
 import { splitRef, stripLegacyUserReportFooter, textOf } from './text.js'
@@ -1024,7 +1025,13 @@ export function install(rt) {
       catch (error) { rt.warn('ds-bot: native cancellation preparation failed: %s', error) }
       try { await rt.markStagedPrivateReceiptStop?.(agent) }
       catch (error) { rt.warn('ds-bot: private receipt stop proof unavailable: %s', error) }
+      const queued = [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
       agent?.cancel?.({ kind: 'user' })
+      if (queued.length) {
+        const kept = new Set([...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])].map(m => m.id))
+        await rt.board?.stopped?.(botId, queued.filter(m => !kept.has(m.id)).map(m => m.source?.rpcId ?? m.source?.exchangeId ?? m.id),
+          'Stopped before registration').catch(error => rt.warn('Task board: %s', error))
+      }
       await rt.commitNativePeerCancellation?.(agent, nativeCanceled)
     }
     return true
@@ -1236,6 +1243,8 @@ export function install(rt) {
 
   // A group Session is hidden as a whole, so its turns need no marking. A handoff
   // package that only opens a part is acknowledged with a fixed line, also hidden.
+  const unifiedRoomTurn = info => info?.unifiedBrain === true &&
+    (info.role === 'room' || (info.role === 'task-report' && Boolean(info.roomId)))
   const claimTrigger = (sessionId, entry, info) => {
     entry.info = info
     // A turn that was stopped for a part switch brings its joined requests along.
@@ -1263,7 +1272,7 @@ export function install(rt) {
     } else if (entry.peerReceiptPublic !== true && standalonePeerReceipt(sessionId, info)) {
       entry.peerReceiptQuiet = true
       markExchangeTurn(sessionId, entry.turn)
-    } else if ((expectsReply(info) && !answersUser(info)) || info.role === 'room' || (info.role === 'handoff' && info.resume !== true)) {
+    } else if ((expectsReply(info) && !answersUser(info)) || info.role === 'room' || unifiedRoomTurn(info) || (info.role === 'handoff' && info.resume !== true)) {
       markExchangeTurn(sessionId, entry.turn)
     }
   }
@@ -2116,7 +2125,7 @@ export function install(rt) {
         }
         // v18.36 兜底红线：真人直接私聊消息落入主 Session 时，绝不允许沿用单大脑群路由或留在 exchangeTurns 隐藏进后台小结。
         if ((source?.kind === 'user' || source?.kind === REPLY_KIND) && rt.chatOwners.has(id) && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)) {
-          if (entry.info?.role === 'room' && entry.info.unifiedBrain === true) entry.info = undefined
+          if (unifiedRoomTurn(entry.info)) entry.info = undefined
           if (entry.turn !== undefined) unmarkExchangeTurn(id, entry.turn)
         }
         if (source === undefined || source?.kind === 'user' || source?.kind === REPLY_KIND
@@ -2361,7 +2370,7 @@ export function install(rt) {
         const steerCut = cut !== undefined && event.data?.reason?.kind === 'aborted'
           && event.data.reason.reason?.kind === 'hook' && event.data.reason.reason.reason === STEER_CUT
         if (steerCut) {
-          const carryInfo = entry.info?.role === 'room' && entry.info.unifiedBrain === true ? undefined : entry.info
+          const carryInfo = unifiedRoomTurn(entry.info) ? undefined : entry.info
           entry.carry = { since: entry.since, patrolQuiet: entry.patrolQuiet === true, userReported: entry.userReported === true, ...(Array.isArray(entry.scheduleInputs) ? { scheduleInputs: [...entry.scheduleInputs] } : {}), opened: entry.opened === true, info: carryInfo, joined: entry.joined ?? [], later: entry.later ?? [], texts: entry.texts.slice(0, cut.texts), shown: entry.shown, answers: entry.answers, toolCount: entry.toolCount ?? 0, peerReceiptPublic: entry.peerReceiptPublic === true }
         }
         // 失败不解封自由正文。无正文的结构化诊断与原生 repair/approval 卡保留。
@@ -2596,12 +2605,7 @@ export function install(rt) {
         // 隐式同事终回执只在本物理回合真实落终态后结算；正文收据本身不放行。
         if (watched && nativePeerReply) void rt.finalizeNativePeerReply(session, event, nativePeerReply.id, { retry: retry && !peerReceiptQuiet }).catch(() => {})
         const rawReceiptReply = texts.join('\n').trim()
-        const normalizedReceiptReply = rawReceiptReply.replace(/^[`*\s]+|[`*\s.。!！]+$/gu, '')
-        // v18.13：除裸 [PASS] 外，若模型在简短内部台账确认后以独立尾行 [PASS] 明确签收，也视为合法静默放行，避免误判 PEER_REPLY_UNROUTED 并触发无效重试。
-        const lastReceiptLine = rawReceiptReply.split(/\r?\n/).map(line => line.trim()).filter(Boolean).at(-1) ?? ''
-        const normalizedLastLine = lastReceiptLine.replace(/^[`*\s]+|[`*\s.。!！]+$/gu, '')
         const isPassToken = s => /^\[PASS\](?:$|[\s:：—\-·,，;；(（/]|[A-Za-z0-9_.-]{1,64}$)/i.test(s)
-        const isPassReply = isPassToken(normalizedReceiptReply) || isPassToken(normalizedLastLine)
         const isProgressReceipt = info?.role === 'reply' && info?.parentExchangeId !== undefined && info?.replyTo === undefined
 
         // v18.28：自动拯救滞留在后台小结（回执轮/巡检轮/后台同事轮）中忘了调用 message_bot 的跨席位回复（严守 IsolatedBot6 隔离与 1 跳防乒乓）
@@ -2932,15 +2936,7 @@ export function install(rt) {
       const now = Date.now()
       // 0-Token 清理所有已加载 Agent 收件箱中超时未读的 ttl_minutes 低优排队单，免唤醒模型写“零执行证明”
       for (const agent of (ctx.get?.('agents')?.list?.() ?? [])) {
-        for (const msg of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
-          const src = msg?.source
-          if (src?.kind !== SOURCE_KIND || src.role !== 'request' || src.deferred || src.resumed) continue
-          if (!Number.isFinite(src.expiresAt) || now < src.expiresAt) continue
-          if (agent.inbox?.remove?.(msg.id) === true && typeof src.exchangeId === 'string' && src.exchangeId !== '') {
-            rt.forgetDelivery?.(src.exchangeId)
-            ;(rt.expireWork ?? rt.dropWork)?.(src.exchangeId)
-          }
-        }
+        void pruneExpiredUnreadRequests(rt, agent, now)
       }
       const probedPools = new Set()
       for (const bot of Object.values(state.bots ?? {})) {

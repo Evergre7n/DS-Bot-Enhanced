@@ -67,6 +67,7 @@ function start() {
   }
   Object.assign(ctx, {
     llm: {
+      adapterStream: ctx.llm.adapterStream,
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
       listModels: async () => [{ id: 'v4' }, { id: 'vision', inputModalities: ['text', 'image'] }],
       resolveModelInfo: async (_provider, model) => ({

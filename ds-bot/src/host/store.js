@@ -44,6 +44,7 @@ export function install(rt) {
   // Bumped each time the in-memory state is replaced from the file, so a queued
   // save cannot write a snapshot taken of the state it replaced.
   let lockEpoch = 0
+  let boardGeneration = 0
   const stamp = () => {
     try {
       const { mtimeMs, size } = statSync(statePath)
@@ -58,6 +59,7 @@ export function install(rt) {
     try {
       mkdirSync(home, { recursive: true })
       holder = lock.claim()
+      boardGeneration++
     } catch (error) {
       // An unusable lock (a read-only or odd file system) must not stop the team; a
       // save that then cannot write still rejects.
@@ -626,7 +628,17 @@ export function install(rt) {
     }
   }
 
-  const save = ({ required = false, profile, registration } = {}) => {
+  // 仅在需要回收交接全文时收集引用。与当前写批次共用快照，避免反复读取整份团队文件。
+  const handoffFiles = () => {
+    const files = new Set()
+    for (const work of Object.values(state.works ?? {})) {
+      for (const list of [work?.results, work?.progress]) {
+        if (Array.isArray(list)) for (const result of list) if (result?.file) files.add(result.file)
+      }
+    }
+    return files
+  }
+  const save = ({ required = false, profile, registration, afterHandoffSave } = {}) => {
     if (stopped) return required ? Promise.reject(new Error('The Bot team cannot be saved after this host stopped.')) : writing
     indexSessions()
     // A reading host keeps the file's revision, so its window does not skip the next change.
@@ -636,10 +648,12 @@ export function install(rt) {
     if (profile === undefined && registration === undefined && queuedStateSave && !queuedStateSave.targeted &&
         queuedStateSave.tail === writing && queuedStateSave.epoch === lockEpoch && adopting === undefined) {
       queuedStateSave.required ||= required
+      if (afterHandoffSave) (queuedStateSave.handoffs ??= []).push(afterHandoffSave)
       if (required) flushSaveDebounce()
       return queuedStateSave.promise
     }
     const batch = { required, epoch: lockEpoch, targeted: profile !== undefined || registration !== undefined }
+    if (afterHandoffSave) batch.handoffs = [afterHandoffSave]
     const run = writing.then(async () => {
       if (!batch.required && !batch.targeted && process.env.DS_BOT_APP === '1' && !stopped) {
         await new Promise((resolve) => {
@@ -670,6 +684,7 @@ export function install(rt) {
       if (profile?.fields.sectionId !== undefined && !hasSection(profile.fields.sectionId)) throw new Error('The Bot section changed before its profile could be saved.')
       const beforeProfile = profile === undefined ? undefined : { ...profile.bot }
       const snapshot = JSON.stringify(stateForSave(profile, registration))
+      const referenced = batch.handoffs && handoffFiles()
       const temp = `${statePath}.${process.pid}.${randomUUID()}.tmp`
       try {
         await mkdir(home, { recursive: true })
@@ -695,6 +710,12 @@ export function install(rt) {
         if (profile !== undefined) applyProfile(profile.bot, profile.fields, beforeProfile)
         if (registration !== undefined) state.localAgents.custom = registration.next
         seen = stamp()
+        // 正常返回也可能是跳过、延迟写入或关停。只允许成功替换且仍持锁的本批次回收。
+        if (referenced && !lockBroken && epoch === lockEpoch) {
+          for (const done of batch.handoffs) {
+            try { if (lock.owns()) done(referenced) } catch (error) { warn('ds-bot: handoff cleanup skipped: %s', error) }
+          }
+        }
         rt.capabilitiesStateSaved?.()
         for (const listener of savedListeners) {
           try { listener() } catch (error) { warn('ds-bot: saved listener failed: %s', error) }
@@ -898,11 +919,24 @@ export function install(rt) {
       delete globalThis[UNIFY_SCHEDULE_SESSION_KEY]
     }
   }, 'ds-bot: schedule unified-brain probe')
+  // 只接受该成员已结算的同群后台任务。排队期间成员或隔离属性可能改变，回传时仍须复验。
+  const canUnifyRoomReport = (room, member, taskId) => typeof taskId === 'string' && taskId.length > 0
+    && canUnifyGroupSession(room, member) && member.tasks?.some(task => task.id === taskId
+      && task.roomId === room.id && ['completed','failed','stopped','interrupted'].includes(task.status)) === true
   const activeRoomOf = (sessionId, info) => {
     if (sessionId === undefined) return undefined
     const staticOwner = groupOwners.get(sessionId)
     if (staticOwner !== undefined) return staticOwner
     const activeInfo = info ?? rt.live?.get(sessionId)?.info
+    if (activeInfo?.role === 'task-report' && activeInfo.kind === 'bot' && activeInfo.form === 'relay'
+        && activeInfo.unifiedBrain === true && !activeInfo.senderSessionId && !activeInfo.audience
+        && activeInfo.roomId && !activeInfo.abandoned && !activeInfo.senderRoomId) {
+      const botId = selfOf(sessionId)
+      const room = roomOf(activeInfo.roomId)
+      if (botId && chatOf(botId) === sessionId && canUnifyRoomReport(room,botOf(botId),activeInfo.taskId)) {
+        return { botId, roomId:room.id, unified:true }
+      }
+    }
     if (activeInfo?.role === 'room' && typeof activeInfo.roomId === 'string' && activeInfo.roomId !== '') {
       const botId = selfOf(sessionId)
       if (botId !== undefined) return { botId, roomId: activeInfo.roomId, unified: true }
@@ -986,9 +1020,12 @@ export function install(rt) {
 
   Object.assign(rt, {
     state, load, save, refresh, readOnly, hasLoaded, retireParts, isRetiring, syncReadOnly, own, onSaved, closeCard,
+    // 看板沿用团队锁。交接后重新读取独立快照，提交前再次核对磁盘上的持有者。
+    boardGeneration: () => boardGeneration,
+    ownsBoardStorage: () => storeReady && !stopped && !lockBroken && !readOnly() && lock.owns(),
     botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession,
     chatOwners, taskOwners, groupOwners, roomOwners, pastOwners, isLegacyGroupContext, markScopedGroupContext,
-    canUnifyGroupSession, canUnifyPeerBrain, canUnifyScheduleBrain, isIsolatedForUnify, activeRoomOf, archiveUnifiedGroupSession,
+    canUnifyGroupSession, canUnifyRoomReport, canUnifyPeerBrain, canUnifyScheduleBrain, isIsolatedForUnify, activeRoomOf, archiveUnifiedGroupSession,
     groupSessionsOf, dropGroupSession, retireGroupSession, findBot, findRooms, isAdminOf,
   })
 }

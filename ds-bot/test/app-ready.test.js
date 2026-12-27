@@ -21,6 +21,7 @@ const { outputFiles } = await build({
 
 let hooks
 const react = {
+  memo: component => component,
   createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), Fragment: Symbol('Fragment'),
   useRef: initial => hooks.ref(initial), useEffect: (run, deps) => hooks.effect(run, deps), useLayoutEffect() {},
   useMemo: make => make(), useState: initial => [initial, () => {}], useId: () => 'id',

@@ -65,6 +65,13 @@ async function elicitTurn(thread, turnId, text) {
 }
 
 function runTurn(thread, turnId, text, effort, images = []) {
+  if (process.argv.includes('--board-proof') && text.includes('DSBOT-BOARD-PROBE')) {
+    return void import('./board-proof.mjs').then(proof => proof.nativeProof(text)).then(answer => {
+      notice('item/completed', { threadId:thread.id, turnId, item:{ id:'proof', type:'agentMessage', text:answer } })
+      thread.turn = undefined
+      notice('turn/completed', { threadId:thread.id, turn:{ id:turnId, status:'completed' } })
+    })
+  }
   if (/elicit \S+ \S+/.test(text)) return void elicitTurn(thread, turnId, text)
   // An approval request whose turn stays alive: an answer has to steer this turn.
   if (text.includes('late-double')) {
@@ -145,6 +152,7 @@ process.stdin.on('data', (chunk) => {
       continue
     }
     const { id, method, params = {} } = message
+    if (process.argv.includes('--board-proof') && !['thread/start','thread/resume','turn/start'].includes(method)) record(method, params)
     switch (method) {
       case 'initialize': reply(id, { userAgent: 'fake-codex' }); break
       case 'initialized': break

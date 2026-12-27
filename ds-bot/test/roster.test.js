@@ -51,6 +51,7 @@ function start(team, { models = [], reasoning = {}, archiveError, keys, selectio
   ctx.logger.warn = (...args) => warnings.push(format(...args))
   Object.assign(ctx, {
     llm: {
+      adapterStream: ctx.llm.adapterStream,
       listProviders: () => (models.length > 0 ? [{ id: 'deepseek', name: 'DeepSeek' }] : []),
       listModels: async () => models.map(id => ({ id })),
       resolveModelInfo: async (provider, model) => reasoning[`${provider}/${model}`] ?? {},

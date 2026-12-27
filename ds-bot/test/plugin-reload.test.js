@@ -99,6 +99,7 @@ function dshSide() {
 // memory is left behind.
 async function loadPlugin(dsh, home, { served } = {}) {
   const ctx = fakeContext({ services: dsh.services })
+  dsh.props.llm.adapterStream ??= ctx.llm.adapterStream
   Object.assign(ctx, dsh.props)
   if (served !== undefined) ctx.tools.schemas = () => served.map(name => ({ name }))
   return { ctx, rt: createRuntime(ctx, { home }) }

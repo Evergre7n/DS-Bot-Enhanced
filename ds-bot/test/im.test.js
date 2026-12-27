@@ -102,7 +102,7 @@ async function start({ platform = 'telegram', adapter, seed, home, services = {}
     return agents.get(id)
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [] },
+    llm: { adapterStream: ctx.llm.adapterStream, listProviders: () => [] },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
     sessionController: {
       prompt: async (request) => { prompts.push(request); return { ok: true } },
@@ -3106,6 +3106,7 @@ async function startSwitchHarness(t, { tokens = new Map([['a', 1_000]]), cwd = (
   }
   Object.assign(ctx, {
     llm: {
+      adapterStream: ctx.llm.adapterStream,
       listProviders: () => [],
       listModels: async () => [],
       resolveModelInfo: async () => ({ context: { contextWindow: 200_000 }, defaultMaxTokens: 0 }),

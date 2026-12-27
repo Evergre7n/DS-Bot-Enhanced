@@ -111,7 +111,7 @@ async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM
     return agents.get(sessionId)
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { adapterStream: ctx.llm.adapterStream, listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
       get: () => undefined,
       list: () => [{ id: 'w1', path: team }],
@@ -590,4 +590,75 @@ test('a configured small output limit is an ordinary cutoff, including reasoning
   }
   assert.equal(host.state().bots.b.sessionId, 'b')
   assert.deepEqual(host.created, [])
+})
+
+test('cached handoff failures do not enumerate all Sessions, while a changed model rechecks the inbox', async t => {
+  const services = {}
+  const host = await start({ services })
+  t.after(() => host.stop())
+  const owner = { botId: 'b' }
+  const entries = host.rt.state.switching = { old: owner, older: owner }
+  const records = Object.fromEntries(Object.keys(entries).map(id => [id, JSON.stringify([owner, 'b', null, null])]))
+  writeFileSync(join(host.home, 'switching-unrecoverable-v1.json'), JSON.stringify(records))
+  let lists = 0
+  const inspected = []
+  services.sessionQuery = {
+    async listSessions() {
+      lists++
+      return ['unrelated', 'old', 'older'].map(id => ({ header: { id }, persisted: true, live: false }))
+    },
+  }
+  services.sessionProjectionCache = {
+    cachedSnapshot(header, fields) {
+      inspected.push([header.id, fields])
+      return { values: { inbox: { 'next-turn': [], 'next-step': [] } } }
+    },
+  }
+  await host.rt.heldBack()
+  assert.equal(lists, 0)
+  assert.deepEqual(Object.keys(entries), ['old', 'older'])
+  assert.deepEqual(inspected, [])
+  host.rt.botOf('b').model = 'mock/changed'
+  await host.rt.heldBack()
+  assert.equal(lists, 1)
+  assert.deepEqual(inspected, [['old', ['inbox']], ['older', ['inbox']]])
+  assert.deepEqual(host.archived.map(([id]) => id), ['old', 'older'])
+  assert.deepEqual(entries, {})
+  assert.ok(!host.resolved.includes('old') && !host.resolved.includes('older'))
+})
+
+test('a held handoff with forward ids must retain its original input on a changed selection without listing history', async t => {
+  const services = {}
+  const host = await start({ services })
+  t.after(() => host.stop())
+  const held = { botId: 'b', forwardIds: ['message-foreground'], confirmedNativeHandoff: { ref: 'mock/before', target: 'b' } }
+  host.rt.state.switching = { old: held }
+  let lists = 0
+  services.sessionQuery = { async listSessions() { lists++; return [] } }
+  services.sessionProjectionCache = { cachedSnapshot: () => ({ values: { inbox: {} } }) }
+  await host.rt.heldBack()
+  assert.deepEqual(host.rt.state.switching, { old: held })
+  assert.ok(host.warnings.some(s => s.includes('selection changed')))
+  assert.ok(!host.resolved.includes('old'))
+  assert.deepEqual(host.archived, [])
+  assert.equal(lists, 0)
+})
+
+test('a handoff changed while history is loading is not deleted or archived by the earlier pass', async t => {
+  const services = {}
+  const host = await start({ services })
+  t.after(() => host.stop())
+  const newer = { botId: 'a', forwardIds: ['another-id'] }
+  host.rt.state.switching = { old: { botId: 'b' } }
+  services.sessionQuery = {
+    async listSessions() {
+      host.rt.state.switching.old = newer
+      return [{ header: { id: 'old' }, persisted: true, live: false }]
+    },
+  }
+  services.sessionProjectionCache = { cachedSnapshot: () => ({ values: { inbox: {} } }) }
+  const pass = await host.rt.heldBack()
+  assert.deepEqual(host.rt.state.switching, { old: newer })
+  assert.deepEqual(host.archived, [])
+  assert.equal(pass.deferredForActivity, true)
 })

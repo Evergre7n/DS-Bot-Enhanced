@@ -41,6 +41,7 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
   let sessions = 0
   Object.assign(ctx, {
     llm: {
+      adapterStream: ctx.llm.adapterStream,
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
       listModels: async () => [{ id: 'deepseek-v4-flash' }],
       resolveModelInfo: async () => ({}),

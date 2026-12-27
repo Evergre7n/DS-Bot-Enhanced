@@ -36,6 +36,7 @@ async function start() {
   let sessions = 0
   Object.assign(ctx, {
     llm: {
+      adapterStream: ctx.llm.adapterStream,
       listProviders: () => [{ id: 'deepseek' }],
       listModels: async () => [{ id: 'v4-flash', name: 'v4-flash' }],
       resolveModelInfo: async () => ({}),

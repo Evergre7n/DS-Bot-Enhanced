@@ -586,6 +586,11 @@ export function install(rt) {
     rt.ledger.append(bookOf(room.id), record)
     // The phone link hears every line the chat will draw (mobile.js).
     rt.roomLineAdded?.(room, record)
+    if (rt.board && !record.kind) {
+      const text = record.displayText ?? record.text ?? ''
+      const targets = text.includes('@') ? mentionsIn(text, room.members.map(rt.botOf).filter(Boolean), record.references).found : []
+      rt.board.roomLine?.(room, record, targets)
+    }
     if (!memberLine(record)) return record
     room.log = [...room.log, cutLine(record)].slice(-ROOM_LOG_MAX)
     for (const listener of roomLineListeners) {
@@ -1299,7 +1304,11 @@ export function install(rt) {
       signal.addEventListener('abort', () => finish(null), { once: true })
     })
     try {
-      await rt.deliver({ fromId: undefined, toId: member.id, sessionId, role: 'room', roomId: room.id, exchangeId, note, text, images, files, steer: shouldSteer, ...(unified ? { unifiedBrain: true } : {}), ...(mainPriority ? { priority: true } : {}), ...(by ? { askedBy: by } : {}) })
+      const roster = room.members.map(rt.botOf).filter(Boolean)
+      const boardRefs = await rt.board?.roomInputs(room, member.id, unseenLines(room, member.id)
+        .filter(record => record.seq >= round.startSeq && record.seq <= seenAt && record.text)
+        .map(record => ({ record, mentioned: mentionsIn(record.displayText ?? record.text, roster, record.references).found })))
+      await rt.deliver({ fromId: undefined, toId: member.id, sessionId, role: 'room', roomId: room.id, exchangeId, note, text, images, files, boardRefs, steer: shouldSteer, ...(unified ? { unifiedBrain: true } : {}), ...(mainPriority ? { priority: true } : {}), ...(by ? { askedBy: by } : {}) })
       // The prompt reached the member: its read position moves on.
       room.seen[member.id] = seenAt
       // Still held by an earlier request: this turn cannot start until the user answers.

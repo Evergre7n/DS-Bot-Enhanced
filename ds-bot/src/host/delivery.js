@@ -14,6 +14,32 @@ const RECEIPT_RESTART = 'Resume handling this same private receipt below. Use th
 const RECEIPT_CLOSED = 'This exchange is closed. End this receipt with exactly [PASS].'
 const RECEIPT_ROUTING = 'This is the private, one-time routing correction for this same receipt. If no further action remains, return exactly [PASS]. Only use message_bot for a distinct unfinished action and check its actual delivery result. If the user must intervene, use a native ask_user or show_view card. Keep this receipt private. A failed send remains unresolved.'
 
+// 入站、启动恢复与常规清扫共用同一截止条件。已被回合接收的工作及其续跑不在此范围内。
+export const requestExpired = (source, now = Date.now()) =>
+  source?.role === 'request' && !source.deferred && !source.resumed && Number.isFinite(source.expiresAt) && now >= source.expiresAt
+
+export function expireUnread(rt, botId, exchangeId) {
+  if (typeof exchangeId !== 'string' || !exchangeId) return
+  rt.forgetDelivery?.(exchangeId)
+  ;(rt.expireWork ?? rt.dropWork)?.(exchangeId)
+  return rt.board?.stopped?.(botId, [exchangeId], 'Request expired')
+    .catch(error => rt.warn('Task board: %s', error))
+}
+
+export function pruneExpiredUnreadRequests(rt, agent, now = Date.now()) {
+  const inbox = agent?.inbox
+  if (!inbox?.nextStep?.length && !inbox?.nextTurn?.length) return
+  const writes = []
+  for (const message of [...(inbox.nextStep ?? []), ...(inbox.nextTurn ?? [])]) {
+    const source = message?.source
+    if (source?.kind !== SOURCE_KIND || !requestExpired(source, now)) continue
+    if (inbox.remove?.(message.id) !== true) continue
+    const write = expireUnread(rt, rt.selfOf(agent.id), source.exchangeId)
+    if (write) writes.push(write)
+  }
+  if (writes.length) return Promise.all(writes)
+}
+
 export function install(rt) {
   const { ctx, state } = rt
 
@@ -219,7 +245,7 @@ export function install(rt) {
   // result that came back goes on with. `merged`: a request that takes in an earlier
   // one its recipient had not read, under that one's exchange. `fromPart`: the Session
   // of the sending Bot, which a reply comes back to when that is a background part.
-  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, workAlert = false, unifiedBrain, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
+  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, workAlert = false, unifiedBrain, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, boardAssignment, boardRefs, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw new Error(`Unknown Bot ${toId}`)
@@ -239,6 +265,8 @@ export function install(rt) {
     const isOwnMainTarget = targetSessionId === rt.chatOf(toId)
     const effectiveUnifiedBrain = unifiedBrain !== false && isOwnMainTarget && (
       (role === 'room' && room !== undefined && rt.canUnifyGroupSession?.(room, to) === true)
+      || (role === 'task-report' && !fromId && !fromRoomId && !audience && !abandoned
+        && rt.canUnifyRoomReport?.(room, to, taskId) === true)
       || (roomId === undefined && fromRoomId === undefined && rt.canUnifyPeerBrain?.(to, from) === true)
       || (roomId === undefined && fromRoom !== undefined
         && rt.canUnifyGroupSession?.(fromRoom, to) === true
@@ -250,6 +278,7 @@ export function install(rt) {
       form: 'relay',
       role,
       exchangeId,
+      ...(role === 'room' && boardRefs?.length ? { boardRefs } : {}),
       ...(mainBotPriority ? { mainBotPriority: true } : {}),
       ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt: Math.trunc(expiresAt) } : {}),
       ...(autoRoutedNote ? { autoRoutedNote: true } : {}),
@@ -380,22 +409,33 @@ export function install(rt) {
     })
     if (verifiedPeerReply && !verifiedPeerReply(agent)) throw new Error('Private reply was canceled or its authority changed before admission')
     const humanUrgentFollowup = audience === 'user' && (resumed === true || role === 'continue')
-    if (steer) agent.steer(message)
-    else if ((humanUrgentFollowup || mainBotPriority) && typeof agent.inbox?.prepend === 'function') {
-      agent.followup(message)
-      const inNextTurn = agent.inbox.nextTurn ?? []
-      if (inNextTurn.length > 1 && inNextTurn[0]?.id !== message.id) {
-        const isHumanTier = item => item?.source?.kind === 'user'
-          || item?.source?.kind === 'user-question-reply'
-          || (item?.source?.kind === 'bot' && item?.source?.audience === 'user' && (item?.source?.resumed === true || item?.source?.role === 'continue'))
-        const afterHigher = inNextTurn.findIndex(item => item.id !== message.id
-          && !isHumanTier(item)
-          && (humanUrgentFollowup || item?.source?.mainBotPriority !== true))
-        if (afterHigher === 0 && agent.inbox.remove(message.id)) {
-          agent.inbox.prepend('next-turn', message)
+    const enqueue = () => {
+      if (steer) agent.steer(message)
+      else if ((humanUrgentFollowup || mainBotPriority) && typeof agent.inbox?.prepend === 'function') {
+        agent.followup(message)
+        const inNextTurn = agent.inbox.nextTurn ?? []
+        if (inNextTurn.length > 1 && inNextTurn[0]?.id !== message.id) {
+          const isHumanTier = item => item?.source?.kind === 'user'
+            || item?.source?.kind === 'user-question-reply'
+            || (item?.source?.kind === 'bot' && item?.source?.audience === 'user' && (item?.source?.resumed === true || item?.source?.role === 'continue'))
+          const afterHigher = inNextTurn.findIndex(item => item.id !== message.id
+            && !isHumanTier(item)
+            && (humanUrgentFollowup || item?.source?.mainBotPriority !== true))
+          if (afterHigher === 0) {
+            if (rt.movePendingToFront) rt.movePendingToFront(targetSessionId, agent.inbox, message)
+            else if (agent.inbox.remove(message.id)) agent.inbox.prepend('next-turn', message)
+          }
         }
-      }
-    } else agent.followup(message)
+      } else agent.followup(message)
+    }
+    if (rt.board && (role === 'request' || (role === 'reply' && boardAssignment)) && fromId && !roomId
+        && !fromRoomId && !abandoned && !deferred && !resumed && !retried && !resent && !replay && !workAlert && !verifiedPeerReply) {
+      await rt.board.transmit({
+        source: 'bot', role, botId: toId, issuerId: fromId, inputId: exchangeId, text: boardAssignment?.text ?? text,
+        sessionId: targetSessionId, senderSessionId: boardAssignment?.senderSessionId ?? fromSessionId ?? fromPart,
+        messageId: message.id, assignment: boardAssignment?.assignment, parentId: boardAssignment?.parentId,
+      }, enqueue)
+    } else enqueue()
     const durable = await ctx.sessions.flush(agent.session)
     if (verifiedPeerReply && durable !== true) throw new Error('Private reply recipient journal unacknowledged')
     // The staged-reply owner verifies the exact journal envelope and writes its

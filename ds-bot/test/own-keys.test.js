@@ -50,6 +50,7 @@ function start() {
   const ctx = fakeContext({ services: { schedule: scheduleService() } })
   Object.assign(ctx, {
     llm: {
+      adapterStream: ctx.llm.adapterStream,
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
       listModels: async () => [{ id: 'v4' }],
       resolveModelInfo: async () => ({}),

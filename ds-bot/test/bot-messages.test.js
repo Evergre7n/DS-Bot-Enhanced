@@ -353,7 +353,7 @@ function turnsHost() {
   let listener
   const delivered = []
   const rt = {
-    ctx: { on: (name, fn) => { if (name === 'session/event') listener = fn } },
+    ctx: { effect() {}, on: (name, fn) => { if (name === 'session/event') listener = fn } },
     state: { exchangeTurns: {}, questions: {} },
     bots: { a: { id: 'a', name: 'Chief' }, b: { id: 'b', name: 'Writer' } },
     isBotSession: () => true,
@@ -695,7 +695,9 @@ test('a Bot may take part in the same work again, but not message one that waits
   // work, and the result says where its answer goes.
   const refused = /^Not sent: (Chief|Writer) is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back\./
   assert.match(await tool('message_bot', { to: 'Chief', message: 'please accept it' }, 'c'), refused)
-  assert.match(await tool('message_bot', { to: 'Writer', message: 'it passes' }, 'c'), refused)
+  // 单独派发的复核以原请求的最终答复回填。上游的上游仍走通用防死锁提示。
+  const automatic = /^No separate message was sent\. This Bot is waiting for the result of your current named assignment\..*once on the original request\./
+  assert.match(await tool('message_bot', { to: 'Writer', message: 'it passes' }, 'c'), automatic)
   assert.deepEqual(callsOf(agents, 'a'), [])
   assert.equal(callsOf(agents, 'b').length, 1)
   end('c', 'it passes')
@@ -709,7 +711,7 @@ test('a Bot may take part in the same work again, but not message one that waits
   end('a')
   take('c')
   assert.match(await tool('message_bot', { to: 'Writer', message: 'what did you change last?' }, 'c'), /^Delivered to Writer/)
-  assert.match(await tool('message_bot', { to: 'Chief', message: 'done' }, 'c'), refused)
+  assert.match(await tool('message_bot', { to: 'Chief', message: 'done' }, 'c'), automatic)
 })
 
 test('message_bot tells the Bot not to message one that waits for its result', async (t) => {

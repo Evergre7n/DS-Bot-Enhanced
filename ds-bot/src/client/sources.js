@@ -24,28 +24,31 @@ export const isMainOf = (roster, id) => id !== undefined && (roster.mainBotIds ?
 // A Bot's chat is a chain of Sessions ("parts"): the Bot id is its first part's id
 // and `sessionId` its current one. Every part id finds the Bot; Session state
 // (running, unread, turns) is read from the current part, team state from the Bot id.
-export function indexRoster(value) {
-  const byId = {}
-  for (const bot of value.bots) {
+export function indexRoster(value, previous) {
+  const sameBots = previous?.ready && value.bots === previous.bots
+  const sameRooms = previous?.ready && value.rooms === previous.rooms
+  const sameAgents = previous?.ready && value.agents === previous.agents
+  const byId = sameBots ? previous.byId : {}
+  if (!sameBots) for (const bot of value.bots) {
     // Background tasks map back to their Bot so when a busy foreground moves to
     // background, the main view automatically follows the Bot's new foreground sessionId.
     const tasks = (bot.tasks ?? []).flatMap(task => [task.sessionId, ...(task.parts ?? [])])
     for (const id of [...(bot.parts ?? []), ...tasks, bot.sessionId ?? bot.id, bot.id]) byId[id] = bot
   }
-  const roomsById = {}
+  const roomsById = sameRooms ? previous.roomsById : {}
   // A group's own Session is a chain of parts like a Bot's chat: `room.id` is its
   // first part's id and `sessionId` its current one; every part id finds the room.
-  for (const room of value.rooms) {
+  if (!sameRooms) for (const room of value.rooms) {
     for (const id of [room.id, room.sessionId, ...(room.ownParts ?? [])]) roomsById[id] = room
   }
   // The DSH Agent is not a Bot: it indexes by its own id and by each Session it owns.
-  const agentsById = {}
-  const agentOf = {}
-  for (const agent of value.agents ?? []) {
+  const agentsById = sameAgents ? previous.agentsById : {}
+  const agentOf = sameAgents ? previous.agentOf : {}
+  if (!sameAgents) for (const agent of value.agents ?? []) {
     agentsById[agent.id] = agent
     for (const sessionId of agent.sessions ?? []) agentOf[sessionId] = agent.id
   }
-  rememberCustomAgentClis((value.models ?? [])
+  if (!previous?.ready || previous.models !== value.models) rememberCustomAgentClis((value.models ?? [])
     .filter(model => typeof model?.provider === 'string' && model.provider.startsWith('local-acp-'))
     .map(model => ({ route: model.provider, name: model.providerName })))
   return { ...value, agents: value.agents ?? [], sections: value.sections ?? [], byId, roomsById, agentsById, agentOf, ready: true }

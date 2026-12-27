@@ -438,6 +438,7 @@ export function install(rt) {
     }
 
     const { sessionId, forked, task } = await rt.openTaskPart(bot, fromSessionId, baseTask, { workDir: resolvedDir })
+    await rt.board?.attach?.(fromSessionId, 'background', task.id)
     if (taskWorkId !== undefined) {
       rt.openWork?.(taskWorkId, { from: bot.id, parent: parentWork, name: `task "${name}"`, child: id })
     }
@@ -1009,6 +1010,7 @@ export function install(rt) {
       const liveOld = rt.live.get(oldSid)
       if (liveOld !== undefined) liveOld.steeredAt = undefined
       await rt.save()
+      await rt.board?.attach?.(oldSid, 'background', task.id)
       await rt.moveSchedules?.(oldSid, newSid)
         .catch(error => rt.warn('ds-bot: moving schedules for %s after handoff failed: %s', bot.name, error))
       await syncRoute?.().catch(error => rt.warn('ds-bot: route sync for foreground part of %s failed: %s', bot.name, error))
@@ -1073,7 +1075,7 @@ export function install(rt) {
   // Spawns a dedicated background task (`origin: 'bot-handoff'`) for an incoming peer
   // Bot request while the target Bot's foreground chat is busy, without switching the
   // user's visible foreground session or interrupting desktop drafts/IME.
-  async function spawnBotHandoffTask(target, fromSessionId, { fromBot, fromPart, parentWork, text, files = [], length, exchangeId }) {
+  async function spawnBotHandoffTask(target, fromSessionId, { fromBot, fromPart, parentWork, text, files = [], length, exchangeId, boardAssignment }) {
     const id = newId()
     const now = Date.now()
     const title = oneLine(`From ${fromBot.name}: ${text}`, TITLE_MAX)
@@ -1095,6 +1097,7 @@ export function install(rt) {
       await rt.deliver({
         fromId: fromBot.id,
         toId: target.id,
+        boardAssignment,
         sessionId,
         ...(fromPart ? { fromPart } : {}),
         text,

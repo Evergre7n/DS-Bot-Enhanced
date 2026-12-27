@@ -163,7 +163,7 @@ test('a multiline Telegram group mention answers a token form without losing fie
     inbox: { nextStep: [], nextTurn: [], remove: () => false }, async whenIdle() {},
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [] },
+    llm: { adapterStream: ctx.llm.adapterStream, listProviders: () => [] },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
     sessionController: {
       prompt: async request => { prompts.push(request); return { ok: true } },
@@ -508,7 +508,7 @@ test('IM runtime forwards captionless video and notifies Bot when >20MB Telegram
     },
   })
   Object.assign(ctx, {
-    llm: { listProviders: () => [] },
+    llm: { adapterStream: ctx.llm.adapterStream, listProviders: () => [] },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
     sessionController: {
       prompt: async (request) => { prompts.push(request); return { ok: true } },

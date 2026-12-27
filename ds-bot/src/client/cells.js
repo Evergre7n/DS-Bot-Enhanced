@@ -1,3 +1,4 @@
+import { followGroup, groupCache, sameGroupPage } from './group-watch.js'
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { createContext, createElement as h, Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -25,6 +26,7 @@ import { turnReasoning, thinkingStep, opensReply, stepActivity } from './turn-re
 import { compressedRelayPreview, parseReplies, relayRange, stackReplies } from '../shared/group-replies.js'
 import { FOLD_AT, FOLD_HUGE, stripLongNote, useFold } from './fold.js'
 import { ReplyGuide } from './reading.js'
+import { onDeckDeparture } from './ram-deck.js'
 import { noHover, useViewport, viewBottom } from './motion.js'
 import { BtwCardView } from './btw.js'
 import { partIndexOf, withBtwRows } from './btw-model.js'
@@ -258,11 +260,17 @@ function Bubble({ text, index, roster, selfId, actions, sessionId, msgKey, menti
     () => (shown === '' ? '' : linkMentions(normalizeFileLinks(shown), roster?.bots ?? [], selfId)),
     [shown, botsSig, selfId],
   )
-  const body = linkedText === '' ? null : h(BotMarkdown, { text: linkedText, streaming: live, labels: mdLabels(), variant: 'compact', fileMentions: mentions, actions, sessionId })
+  // 只放行确定不含 Markdown 语法的单行短句。流式、提及和复杂内容继续走原渲染器。
+  const literal = !live && sessionId && !mentions && linkedText.length <= 512
+    && linkedText.trim() === linkedText && /^[\p{L}\p{M}\p{N} ，。！？；：、（）【】“”’·…,!?]+$/u.test(linkedText)
+  const body = linkedText === '' ? null : literal ? h('p', { 'data-markdown-variant':'compact' }, linkedText)
+    : h(BotMarkdown, { text: linkedText, streaming: live, labels: mdLabels(), variant: 'compact', fileMentions: mentions, actions, sessionId })
   const row = useRef(null)
   // Touch has no hover: a tap on the bubble opens its tools, a tap elsewhere
   // closes them. Interactive targets keep their own meaning.
   const [toolsOpen, setToolsOpen] = useState(false)
+  const [hover, setHover] = useState(false)
+  const [focus, setFocus] = useState(false)
   useDismiss(toolsOpen, () => setToolsOpen(false), [row])
   const tapTools = (event) => {
     if (!noHover() || event.target instanceof Element && event.target.closest('a,button,input,textarea,select,pre,code,[role=button],[role=link]')) return
@@ -270,14 +278,22 @@ function Bubble({ text, index, roster, selfId, actions, sessionId, msgKey, menti
   }
   const bubble = useRef(null)
   const area = foldArea(body, code, codeHead, actions)
-  return h('div', { ref: row, className: 'bt-msg', onClick: tapTools },
+  return h('div', {
+    // 纯文本没有可聚焦的子元素，键盘先进入消息再访问按需挂载的操作。
+    ref: row, className: 'bt-msg', tabIndex: live ? undefined : 0, onClick: tapTools,
+    onPointerEnter: event => { if (event.pointerType !== 'touch') setHover(true) },
+    onPointerLeave: () => setHover(false),
+    onPointerCancel: () => setHover(false),
+    onFocusCapture: () => setFocus(true),
+    onBlurCapture: () => setFocus(false),
+  },
     h('div', { className: 'bt-msg-line' },
       lead,
       h('div', { ref: bubble, className: 'bt-bubble', 'data-folded': folded || undefined, 'data-text-interaction-source': textInteractionSource ? '' : undefined },
         control ? h('div', { className: 'bt-fold-body' }, area) : area,
         control),
       h(ReplyGuide, { box: bubble, active: !live && !folded }),
-      live ? null : h(MessageTools, { text: folded ? text : shown, name: roster.byId[selfId]?.name ?? t('Bot'), sessionId, react: key ? emoji => actions.toggleReaction(msgKey, index, emoji) : undefined, actions, open: toolsOpen })),
+      live ? null : h(MessageTools, { text: folded ? text : shown, name: roster.byId[selfId]?.name ?? t('Bot'), sessionId, react: key ? emoji => actions.toggleReaction(msgKey, index, emoji) : undefined, actions, open: toolsOpen, expose: hover || focus })),
     picked.length ? h('div', { className: 'bt-reacts' }, picked.map(emoji => h('button', {
       key: emoji, type: 'button', className: 'bt-react', 'aria-label': t('Remove reaction {emoji}', { emoji }), onClick: () => actions.toggleReaction(msgKey, index, emoji),
     }, emoji))) : null)
@@ -292,6 +308,7 @@ const STRIP_HALF = (REACTIONS.length * 34 + 10) / 2 + 8
 function useDismiss(open, close, refs) {
   useEffect(() => {
     if (!open) return undefined
+    const offDeck = onDeckDeparture(close)
     const onDown = (event) => {
       if (refs.some(ref => ref.current?.contains(event.target))) return
       close()
@@ -300,13 +317,13 @@ function useDismiss(open, close, refs) {
     window.addEventListener('mousedown', onDown)
     window.addEventListener('touchstart', onDown)
     window.addEventListener('keydown', onKey, true)
-    return () => { window.removeEventListener('mousedown', onDown); window.removeEventListener('touchstart', onDown); window.removeEventListener('keydown', onKey, true) }
+    return () => { offDeck?.(); window.removeEventListener('mousedown', onDown); window.removeEventListener('touchstart', onDown); window.removeEventListener('keydown', onKey, true) }
   }, [open])
 }
 
 // The hover toolbar beside a reply bubble: Add reaction, Reply, More. `open` is
 // the touch fallback: a tap on the bubble toggles it (see Bubble).
-function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
+function MessageTools({ text, name, sessionId, react, actions, open: tapped, expose = true }) {
   // The anchor element is kept, not its rect: the visible viewport can move
   // (on-screen keyboard) while the popover is open.
   const [panel, setPanel] = useState(null)
@@ -327,6 +344,8 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
       ? { left: Math.min(Math.max(rect.left + rect.width / 2, STRIP_HALF), window.innerWidth - STRIP_HALF), top: rect.top - 6, '--bt-origin': 'bottom center' }
       : { left: Math.min(rect.left, window.innerWidth - 208), ...(below ? { top: rect.bottom + 4 } : { bottom: viewBottom() - rect.top + 4, '--bt-origin': 'bottom left' }) }
   }, [panel, tick])
+  // 保留菜单、触屏和焦点状态。未交互的消息不需要创建一整排隐藏按钮及其图标。
+  if (!expose && !tapped && !panel) return null
   const copy = () => {
     void navigator.clipboard?.writeText(text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1000) })
   }
@@ -643,32 +662,108 @@ function getCoalesceObjId(obj) {
   }
   return id
 }
+// 宿主为同一回合共享不可变快照。按快照而非会话编号缓存，切换、回放和重载都能自然失效。
+const stepFacts = new WeakMap()
+const turnFacts = new WeakMap()
+const reportPresence = new WeakMap()
+
+function describeStep(step) {
+  const known = stepFacts.get(step)
+  if (known) return known
+  let text = false, tool = false, activity = false
+  for (const block of step?.blocks ?? []) {
+    if (block?.kind === 'text') {
+      const value = stripToolCallTags(block.text).trim()
+      if (value && value !== HANDOFF_ACK_TEXT) text = true
+    }
+    if (block?.kind === 'tool_use' || block?.kind === 'tool-call' || block?.type === 'tool-call') tool = true
+    if (block?.kind === 'reasoning' && /(?:^|\r?\n)▸\s+\S/u.test(String(block.text ?? ''))) activity = true
+  }
+  const value = { text, tool, activity }
+  if (step && typeof step === 'object') stepFacts.set(step, value)
+  return value
+}
+function hasUserReport(tools) {
+  if (!Array.isArray(tools)) return false
+  if (reportPresence.has(tools)) return reportPresence.get(tools)
+  const found = tools.some(data => {
+    const root = data?.root ?? data?.data?.root ?? data
+    return root ? userReports(callTree(root)).length > 0 : false
+  })
+  reportPresence.set(tools, found)
+  return found
+}
+
+function indexSteps(steps) {
+  const cached = turnFacts.get(steps)
+  if (cached) return cached
+  let running = false, failed = false, settled = 0, lastTime, lastWork = -1
+  let lastText, textSeq = -Infinity, seq = -Infinity, ordered = true
+  const indices = new Map(), byNumber = new Map(), previous = new Map()
+  let prior
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i]
+    if (!indices.has(step)) indices.set(step, i)
+    if (!byNumber.has(step?.step)) byNumber.set(step?.step, i)
+    const status = step?.status
+    if (status === 'running') running = true
+    else settled++
+    if (step?.error !== undefined || status === 'error' || status === 'failed') failed = true
+    if (typeof step?.time === 'number') lastTime = step.time
+    const id = step?.finalNode?.seq
+    if (Number.isInteger(id)) {
+      if (id <= seq) ordered = false
+      previous.set(id, prior)
+      prior = step
+      seq = id
+    }
+    const facts = describeStep(step)
+    if (facts.text) {
+      lastText = step
+      const at = id ?? step?.seq
+      if (Number.isInteger(at)) textSeq = Math.max(textSeq, at)
+    }
+    if (facts.text || facts.tool || facts.activity) lastWork = i
+  }
+  const result = { running, settled, failed, lastTime, lastWork, indices, byNumber, lastText, textSeq,
+    thinking: thinkingStep(steps), previous: id => ordered && previous.has(id) ? previous.get(id)
+      : steps.findLast(step => Number.isInteger(step?.finalNode?.seq) && step.finalNode.seq < id) }
+  turnFacts.set(steps, result)
+  return result
+}
+
+// 纯推理流仍可复用前一次合并结果。正文字数相同也要区分实际文本与活动行。
+const latestFolds = new WeakMap()
+function foldRevision(steps, index) {
+  if (index.foldId !== undefined) return index.foldId
+  const last = steps.at(-1)
+  if (!last || last.status !== 'running' || steps.length < 2) return index.foldId = getCoalesceObjId(steps)
+  const first = steps[0]
+  if (!first || typeof first !== 'object') return index.foldId = getCoalesceObjId(steps)
+  const before = latestFolds.get(first)
+  const tail = JSON.stringify([last.step, last.seq, last.time, last.finalNode?.seq,
+    (last.blocks ?? []).map(block => block?.kind === 'reasoning'
+      ? ['activity', String(block.text ?? '').split('\n').filter(s => s.startsWith('▸ '))]
+      : [block?.kind, block?.type, block?.text])])
+  if (before && before.tail === tail && before.prefix.length === steps.length - 1
+    && before.prefix.every((id, i) => getCoalesceObjId(steps[i]) === id)) {
+    index.foldId = before.id
+  } else {
+    index.foldId = getCoalesceObjId(steps)
+    latestFolds.set(first, { id: index.foldId, tail, prefix: steps.slice(0, -1).map(getCoalesceObjId) })
+  }
+  return index.foldId
+}
+
 const turnStepCoalesceCache = new WeakMap()
 
 function getCoalescedTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, turnClosed = false, turnFailed = false }) {
   if (!ownBotChat || !Array.isArray(tools)) return null
   const safeSteps = Array.isArray(steps) ? steps : EMPTY_TURN_STEPS
-  const lastStep = safeSteps.at(-1)
   const lastInput = Array.isArray(inputs) ? inputs.at(-1) : undefined
-  // IMPORTANT: Do NOT include `getCoalesceObjId(safeSteps)` in `subKey`!
-  // During streaming reasoning, `useTurnSteps` allocates a fresh `steps` array on every token chunk (30-60Hz),
-  // which previously caused 0% cache hits and forced O(N) full-turn `callTree` + sort passes across 1,000+ steps per token!
-  // Instead, fingerprint only step count + last step's non-reasoning text/tool block count & status.
-  let lastVisibleSig = ''
-  if (lastStep?.blocks) {
-    let txtLen = 0
-    let toolCnt = 0
-    for (const b of lastStep.blocks) {
-      if (b?.kind === 'text') txtLen += (b.text?.length ?? 0)
-      else if (b?.kind !== 'reasoning') toolCnt += 1
-    }
-    lastVisibleSig = `${txtLen}:${toolCnt}`
-  }
-  let settledCnt = 0
-  for (const s of safeSteps) {
-    if (s?.status !== 'running') settledCnt += 1
-  }
-  const subKey = `${safeSteps.length}:${settledCnt}:${lastStep?.step ?? lastStep?.seq ?? ''}:${lastStep?.status ?? ''}:${lastVisibleSig}:${tools.length}:${isNonUserOwnTurn ? 1 : 0}:${turnClosed ? 1 : 0}:${turnFailed ? 1 : 0}:${sessionId ?? ''}:${getCoalesceObjId(roster?.byId)}:${Array.isArray(inputs) ? inputs.length : 0}:${lastInput?.seq ?? ''}`
+  const id = foldRevision(safeSteps, indexSteps(safeSteps))
+  const subKey = [id, isNonUserOwnTurn, turnClosed, turnFailed, sessionId, getCoalesceObjId(roster?.byId),
+    getCoalesceObjId(roster?.roomsById), inputs?.length, lastInput?.seq, getCoalesceObjId(lastInput?.source)].join(':')
   let bucket = turnStepCoalesceCache.get(tools)
   if (bucket !== undefined && bucket.has(subKey)) {
     return bucket.get(subKey)
@@ -687,11 +782,9 @@ function getCoalescedTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn,
 function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, turnClosed = false, turnFailed = false }) {
   if (!ownBotChat || !Array.isArray(tools)) return null
   const safeSteps = Array.isArray(steps) ? steps : []
-  const hasCliStepActivity = safeSteps.some(step => stepActivity(step).length > 0)
-  const turnHasUserReport = tools.some((toolData) => {
-    const root = toolData?.root ?? toolData?.data?.root ?? toolData
-    return root ? userReports(callTree(root)).length > 0 : false
-  })
+  const turnHasUserReport = hasUserReport(tools)
+  const facts = indexSteps(safeSteps)
+  const hasCliStepActivity = facts.hasActivity ??= safeSteps.some(step => stepActivity(step).length > 0)
   const items = []
 
   // Identify the single final text-bearing step so intermediate tool steps NEVER falsely claim "Replied to <Bot>"
@@ -699,9 +792,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
   for (let i = safeSteps.length - 1; i >= 0; i -= 1) {
     const st = safeSteps[i]
     if (quietPeerPass(inputs, st, roster, sessionId)) continue
-    const hasTxt = (st?.blocks ?? []).some(
-      b => b.kind === 'text' && stripToolCallTags(b.text).trim() !== '' && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT,
-    )
+    const hasTxt = describeStep(st).text
     if (hasTxt) {
       finalTextStepIdx = i
       break
@@ -717,12 +808,8 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
         : (Number.MAX_SAFE_INTEGER - 2000 + idx)
     const peerPass = quietPeerPass(inputs, step, roster, sessionId)
     const stepRunning = step?.status === 'running'
-    const stepHasToolCall = (step?.blocks ?? []).some(block => block.kind === 'tool_use' || block.kind === 'tool-call' || block.type === 'tool-call')
-    const hasLaterStepWork = stepHasToolCall || safeSteps.slice(idx + 1).some(later => (later?.blocks ?? []).some(
-      b => b?.kind === 'tool_use' || b?.kind === 'tool-call' || b?.type === 'tool-call'
-        || (b?.kind === 'reasoning' && /(?:^|\r?\n)▸\s+\S/u.test(String(b.text ?? '')))
-        || (b?.kind === 'text' && stripToolCallTags(b.text).trim() !== '' && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT),
-    ))
+    const stepHasToolCall = describeStep(step).tool
+    const hasLaterStepWork = stepHasToolCall || idx < facts.lastWork
     const userForegroundStepTexts = !isNonUserOwnTurn
       ? (step?.blocks ?? [])
           .filter(block => block?.kind === 'text')
@@ -873,6 +960,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   const patrolQuiet = hasAudienceSources && privatePatrol(roster, sessionId, inputs, patrolSeq(data)) && contentSourceAudience(sessionId, inputs, data.turn, patrolSeq(data), actions) === 'quiet'
   const patrol = !ownBotChat && patrolQuiet
   const [mentionLightbox, setMentionLightbox] = useState(null)
+  useEffect(() => mentionLightbox ? onDeckDeparture(() => setMentionLightbox(null)) : undefined, [mentionLightbox])
   const mentionOpenFile = useCallback((filePath, options) => {
     const clean = String(filePath ?? '').split(/[?#]/u)[0]
     if (IMAGE_FILE_EXT.test(clean)) {
@@ -918,10 +1006,10 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   const hidden = ownBotChat
     ? false
     : (patrol || (hasAudienceSources && privateSourceContent(roster, sessionId, inputs, data.turn, patrolSeq(data), actions)) || peerPass || Boolean(roster.roomsById[sessionId]) || isHiddenTurn(roster, sessionId, data.turn))
-  const prior = data.status === 'settled' && Number.isInteger(data.finalNode?.seq)
-    ? steps.findLast(step => Number.isInteger(step.finalNode?.seq) && step.finalNode.seq < data.finalNode.seq)
-    : undefined
+  const members = steps.length ? steps : [data]
+  const facts = indexSteps(members)
   const currentMessage = projectedAssistantMessage(data)
+  const prior = currentMessage && data.status === 'settled' ? facts.previous(data.finalNode.seq) : undefined
   const priorMessage = projectedAssistantMessage(prior)
   const repeated = !hidden && currentMessage !== undefined && priorMessage !== undefined
     && repeatedToolAnswer(currentMessage, [priorMessage], () => (
@@ -932,53 +1020,28 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
       && !inputs.some(input => patrolSeq(input) > priorMessage.seq && patrolSeq(input) < currentMessage.seq)
     ))
   const running = data.status === 'running'
-  const members = steps.length ? steps : [data]
   const shown = thinkingShown(roster.prefs)
   const reasoning = groupPart === 'response' || !shown ? '' : turnReasoning(steps, data)
   // A live step or still-open Turn keeps the row ticking without disappearing across tool execution gaps.
-  const thinking = groupPart === 'response' || !shown ? undefined : thinkingStep(members)
+  const thinking = groupPart === 'response' || !shown ? undefined : facts.thinking
   const turnStillOpen = node.location?.turn?.status !== undefined
     ? node.location.turn.status !== 'closed'
-    : (thinking !== undefined || members.some(step => step.status === 'running'))
+    : facts.running
   const turnEndReason = node.location?.turn?.endReason ?? node.location?.turn?.reason
   const turnFailed = ['error', 'aborted', 'cancelled', 'canceled', 'blocked'].includes(turnEndReason?.kind)
-    || members.some(step => step?.error !== undefined || step?.status === 'error' || step?.status === 'failed')
+    || facts.failed
   const turnClosed = !turnStillOpen && !running
-  const dataHasToolCall = (data?.blocks ?? []).some(block => block.kind === 'tool_use' || block.kind === 'tool-call' || block.type === 'tool-call')
-  const turnHasUserReport = Array.isArray(rawTurnTools) && rawTurnTools.some((toolData) => {
-    const root = toolData?.root ?? toolData?.data?.root ?? toolData
-    return root ? userReports(callTree(root)).length > 0 : false
-  })
+  const dataHasToolCall = describeStep(data).tool
+  const turnHasUserReport = hasUserReport(rawTurnTools)
   const allUnfilteredTexts = groupPart === 'reasoning' || repeated || (ownBotChat && peerPass) ? [] : data.blocks
     .filter(block => block.kind === 'text')
     .map(block => stripToolCallTags(block.text))
     .filter(text => text.trim() !== '' && text.trim() !== HANDOFF_ACK_TEXT && !(isNonUserOwnTurn && text.trim() === '[PASS]'))
-  const isFinalTextCell = (() => {
-    if (allUnfilteredTexts.length === 0 || dataHasToolCall) return false
-    const mySeq = data?.finalNode?.seq ?? data?.seq
-    for (const s of members) {
-      if (s === data) continue
-      const hasTxt = (s?.blocks ?? []).some(
-        b => b.kind === 'text' && stripToolCallTags(b.text).trim() !== '' && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT,
-      )
-      if (!hasTxt) continue
-      const sSeq = s?.finalNode?.seq ?? s?.seq
-      if (Number.isInteger(mySeq) && Number.isInteger(sSeq) && sSeq > mySeq) return false
-    }
-    if (!Number.isInteger(mySeq) && members.length > 1) {
-      const lastTxtStep = members.findLast(s => (s?.blocks ?? []).some(
-        b => b.kind === 'text' && stripToolCallTags(b.text).trim() !== '' && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT,
-      ))
-      if (lastTxtStep && lastTxtStep !== data) return false
-    }
-    return true
-  })()
-  const memberIdx = members.indexOf(data)
-  const hasLaterMemberWork = dataHasToolCall || (memberIdx >= 0 && members.slice(memberIdx + 1).some(later => (later?.blocks ?? []).some(
-    b => b?.kind === 'tool_use' || b?.kind === 'tool-call' || b?.type === 'tool-call'
-      || (b?.kind === 'reasoning' && /(?:^|\r?\n)▸\s+\S/u.test(String(b.text ?? '')))
-      || (b?.kind === 'text' && stripToolCallTags(b.text).trim() !== '' && stripToolCallTags(b.text).trim() !== HANDOFF_ACK_TEXT),
-  )))
+  const mySeq = data?.finalNode?.seq ?? data?.seq
+  const isFinalTextCell = allUnfilteredTexts.length > 0 && !dataHasToolCall
+    && (Number.isInteger(mySeq) ? facts.textSeq <= mySeq : !facts.lastText || facts.lastText === data)
+  const memberIdx = facts.indices.get(data) ?? facts.byNumber.get(data.step) ?? -1
+  const hasLaterMemberWork = dataHasToolCall || (memberIdx >= 0 && memberIdx < facts.lastWork)
   const { preToolBgTexts, tailTexts: rawTexts } = (groupPart === 'reasoning' || repeated || (ownBotChat && peerPass))
     ? { preToolBgTexts: [], tailTexts: [] }
     : (ownBotChat && isNonUserOwnTurn
@@ -1038,10 +1101,11 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
     : { lines: [], notes: [] }
   const bgSummaryLines = bgSummaryData.lines
   const rawBgNotes = bgSummaryData.notes
-  const textInteractionSource = data.status === 'settled' && data.finalNode?.messageId !== undefined && texts.length > 0
+  const textInteractionSource = data.status === 'settled' && data.finalNode?.messageId !== undefined
+    && (texts.length > 0 || (turnClosed && !turnFailed && !hidden && reasoning !== '' && !allCellBgTexts.length))
   const liveThink = groupPart !== 'response' && shown && turnStillOpen && texts.length === 0
-  const liveAnchorTime = thinking?.time ?? members.findLast(step => typeof step.time === 'number')?.time
-  const ms = useThinkingMs({ sessionId, turn: data.turn, settledSteps: members.filter(step => step.status !== 'running').length, skip: hidden || reasoning === '' })
+  const liveAnchorTime = thinking?.time ?? facts.lastTime
+  const ms = useThinkingMs({ sessionId, turn: data.turn, settledSteps: facts.settled, skip: hidden || reasoning === '' })
   // A streaming reply stands in for the activity row.
   useLiveNote(actions, sessionId, `text:${node.key ?? data.seq}`, !hidden && running && texts.length > 0 ? { text: true } : null)
   const coalescedMap = getCoalescedTurnStepItems({
@@ -1080,7 +1144,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   const rawActivity = bgSummaryLines.length > 0 ? [...baseActivity, ...bgSummaryLines] : baseActivity
   const stepFallbackIdx = data?.step != null || data?.seq != null || data?.finalNode?.seq != null
     ? 0
-    : Math.max(0, members.indexOf(data))
+    : Math.max(0, memberIdx)
   const isStepOwnerPart = relayPart(data, groupPart)
   const stepEntry = coalescedMap === null
     ? null
@@ -1094,7 +1158,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   // The flat layout heads a reply with who speaks, once per Turn: in the step that opens
   // it, in that step's reasoning part when the reasoning shows there.
   const speaker = layoutOf(roster.prefs) === 'flat' ? roster.byId[sessionId] : undefined
-  const head = speaker !== undefined && texts.length > 0 && opensReply(steps, data, shown)
+  const head = speaker !== undefined && texts.length > 0 && opensReply(steps, data, shown, isNonUserOwnTurn)
     && (reasoning !== '' || (texts.length > 0 && !(groupPart === 'response' && shown && turnReasoning(steps, data) !== '')))
   return h(Fragment, null,
     ownBotChat ? h('span', { ref: flowProbeRef, 'data-own-chat-step-anchor': '', 'data-bt-empty': true, hidden: true }) : null,
@@ -1156,6 +1220,8 @@ const STEP_ANCHOR_SEL = '.bt-astack, .bt-ububble, .bt-urow, [data-chat-flow-kind
 const STEP_FLOW_SCAN_SEL = `${STEP_ANCHOR_SEL}, details[data-steps-fold], details.bt-think, .bt-event, .bt-time-sep`
 const observedStepFlows = new WeakMap()
 const pendingStepFlows = new WeakSet()
+// 每个会话仅保留最后一次成功同步的标记。后台变更使标记失效，切回时合并处理。
+const syncedStepFlows = new WeakSet()
 const stepFollowerControllers = new WeakMap()
 let syncingStepFlow = false
 let deckSwitchStepSyncInstalled = false
@@ -1164,7 +1230,9 @@ let deckActivationObserver = null
 export function flushActiveDeckStepFolds({ immediate = true, root = undefined } = {}) {
   if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return 0
   const scope = root && typeof root.querySelectorAll === 'function' ? root : document
-  let rawFlows = [...scope.querySelectorAll('[data-dsbot-deck-active="true"] [data-chat-flow]')]
+  // 每个工作步骤也有自己的内层 flow，切换时只访问顶层记录容器。
+  const outer = '[data-chat-flow]:not([data-step-process-content])'
+  let rawFlows = [...scope.querySelectorAll(scope === document ? '[data-dsbot-deck-active="true"] ' + outer : outer)]
   if (rawFlows.length === 0) {
     if (scope !== document && typeof scope.matches === 'function' && scope.matches('[data-dsbot-deck-active="true"]')) {
       rawFlows = [...scope.querySelectorAll('[data-chat-flow]')]
@@ -1179,8 +1247,9 @@ export function flushActiveDeckStepFolds({ immediate = true, root = undefined } 
   }
   for (const flow of uniqueFlows) {
     ensureOwnChatStepObserver(flow)
+    if (syncedStepFlows.has(flow)) continue
     if (immediate && !syncingStepFlow) syncOwnChatStepFolds(flow)
-    scheduleOwnChatStepFolds(flow)
+    else scheduleOwnChatStepFolds(flow)
   }
   return uniqueFlows.size
 }
@@ -1188,7 +1257,9 @@ export function flushActiveDeckStepFolds({ immediate = true, root = undefined } 
 export function ensureDeckSwitchStepSync() {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !deckSwitchStepSyncInstalled) {
     deckSwitchStepSyncInstalled = true
-    window.addEventListener('dsbot-deck-switch', () => {
+    window.addEventListener('dsbot-deck-switch', event => {
+      // 外部事件可能早于切槽提交。已有激活观察者时由实际属性切换驱动，避免每帧扫整页。
+      if (deckActivationObserver && event?.detail?.phase) return
       flushActiveDeckStepFolds({ immediate: true })
     })
   }
@@ -1197,15 +1268,15 @@ export function ensureDeckSwitchStepSync() {
     if (targetRoot) {
       deckActivationObserver = new MutationObserver((records) => {
         if (syncingStepFlow) return
+        const active = new Set()
         for (const rec of records) {
           const el = rec?.target
           if (!el || el.nodeType !== 1 || typeof el.getAttribute !== 'function') continue
           const isNowActive = el.getAttribute('data-dsbot-deck-active') === 'true'
             || (rec.attributeName === 'data-dsbot-deck-inactive' && el.getAttribute('data-dsbot-deck-inactive') !== 'true')
-          if (isNowActive) {
-            flushActiveDeckStepFolds({ immediate: true, root: el })
-          }
+          if (isNowActive) active.add(el)
         }
+        for (const root of active) flushActiveDeckStepFolds({ immediate: true, root })
       })
       try {
         deckActivationObserver.observe(targetRoot, {
@@ -1329,7 +1400,7 @@ export function syncOwnChatStepFolds(rawFlow) {
         if (expanded) {
           if (el.hasAttribute?.('data-step-coalesced-hidden')) el.removeAttribute?.('data-step-coalesced-hidden')
           if (el.hasAttribute?.('data-steps-fold')) {
-            el.setAttribute?.('data-step-follower-open', '')
+            if (!el.hasAttribute?.('data-step-follower-open')) el.setAttribute?.('data-step-follower-open', '')
             if (!el.open) el.open = true
             stepFollowerControllers.get(el)?.(true)
           }
@@ -1400,6 +1471,7 @@ export function syncOwnChatStepFolds(rawFlow) {
     }
     releasePendingTimeSeps()
     flushRun(currentRun)
+    if (observedStepFlows.has(flow)) syncedStepFlows.add(flow)
   } finally {
     // 同步排空本轮折叠写入自身产生的 MutationRecord，彻底阻止 MutationObserver 微任务自激循环
     try { observedStepFlows.get(flow)?.takeRecords?.() } catch {}
@@ -1445,15 +1517,16 @@ ensureLocaleStepSync()
 function scheduleOwnChatStepFolds(rawFlow) {
   const flow = resolveRootChatFlow(rawFlow) ?? rawFlow
   if (!flow) return
+  syncedStepFlows.delete(flow)
   if (isInsideInactiveDeck(flow)) {
-    if (flow.dataset) flow.dataset.stepsDirty = '1'
+    if (flow.dataset && flow.dataset.stepsDirty !== '1') flow.dataset.stepsDirty = '1'
     return
   }
   if (pendingStepFlows.has(flow)) return
   pendingStepFlows.add(flow)
   deferStepPass(() => {
     pendingStepFlows.delete(flow)
-    if (flow.isConnected !== false && !isInsideInactiveDeck(flow)) syncOwnChatStepFolds(flow)
+    if (!syncedStepFlows.has(flow) && flow.isConnected !== false && !isInsideInactiveDeck(flow)) syncOwnChatStepFolds(flow)
   })
 }
 
@@ -1463,15 +1536,10 @@ function ensureOwnChatStepObserver(rawFlow) {
   ensureDeckSwitchStepSync()
   const observer = new MutationObserver((records) => {
     if (syncingStepFlow) return
-    if (isInsideInactiveDeck(flow)) {
-      if (flow.dataset) flow.dataset.stepsDirty = '1'
-      return
-    }
     const hasLiveThinkTransition = Array.isArray(records) && records.some(r => r?.type === 'attributes' && r.attributeName === 'data-live-think')
     if (!hasLiveThinkTransition && Array.isArray(records) && records.length > 0 && records.every(isIrrelevantStreamMutation)) return
     scheduleOwnChatStepFolds(flow)
   })
-  observedStepFlows.set(flow, observer)
   try {
     observer.observe(flow, {
       childList: true,
@@ -1479,6 +1547,7 @@ function ensureOwnChatStepObserver(rawFlow) {
       attributes: true,
       attributeFilter: ['data-live-think'],
     })
+    observedStepFlows.set(flow, observer)
   } catch {}
 }
 
@@ -1700,6 +1769,11 @@ function SpeakerHead({ bot, time }) {
 }
 
 const CHAIN_BREAK_SEL = '.bt-group-msg, .bt-umsg, .bt-urow, [data-chat-flow-kind=user], [data-chat-flow-kind=command-input], .bt-q-inline, .bt-event, .bt-time-sep, .bt-new-sep, .bt-part-line, .bt-btw-card, .bt-learn-card'
+function chainFlag(node, key, on) {
+  if (on) {
+    if (node.dataset[key] !== '') node.dataset[key] = ''
+  } else if (node.dataset[key] !== undefined) delete node.dataset[key]
+}
 export function syncGroupChains(flow) {
   const items = [...flow.querySelectorAll(CHAIN_BREAK_SEL)]
   for (let i = 0; i < items.length; i += 1) {
@@ -1710,12 +1784,12 @@ export function syncGroupChains(flow) {
     const botId = curr.dataset.botId
     const chainPrev = Boolean(botId && prev?.classList.contains('bt-group-msg') && prev.dataset.botId === botId)
     const chainNext = Boolean(botId && next?.classList.contains('bt-group-msg') && next.dataset.botId === botId)
-    if (chainPrev) curr.dataset.chainPrev = ''; else delete curr.dataset.chainPrev
-    if (chainNext) curr.dataset.chainNext = ''; else delete curr.dataset.chainNext
+    chainFlag(curr, 'chainPrev', chainPrev)
+    chainFlag(curr, 'chainNext', chainNext)
     const turn = curr.closest('[data-chat-group-key]')
     if (turn) {
-      if (chainPrev) turn.dataset.btChainPrev = ''; else delete turn.dataset.btChainPrev
-      if (chainNext) turn.dataset.btChainNext = ''; else delete turn.dataset.btChainNext
+      chainFlag(turn, 'btChainPrev', chainPrev)
+      chainFlag(turn, 'btChainNext', chainNext)
     }
   }
 }
@@ -2813,31 +2887,21 @@ function RelayEvent({ reply, bot, sessionId, actions }) {
 }
 
 // Rows a later call closed do not change: each is read from the group's book once per page.
-const settledRows = new Map()
+const settledRows = groupCache()
 
-function GroupReplies({ sessionId, callId, done, content, roster, useRoster, actions, useUi, useWork }) {
+function GroupReplies({ sessionId, callId, done, content, roster, useRoster = select => select(roster), actions, useUi, useWork }) {
   const gate = useContext(FreezeGateContext)
   const [live, setLive] = useState({ replies: [], speaking: [] })
   useEffect(() => {
     if (done) return undefined
-    let stop = false
-    let timer
-    let seen = ''
-    const tick = async () => {
-      if (stop || gate?.isFrozen?.()) return
-      const result = await actions.roomProgress(sessionId)
-      if (stop || gate?.isFrozen?.()) return
-      const entry = (result ?? []).find(item => item.callId === callId) ?? (result ?? [])[0]
-      const key = entry ? JSON.stringify([entry.replies, entry.speaking]) : ''
-      if (entry && key !== seen) { seen = key; setLive({ replies: entry.replies ?? [], speaking: [entry.speaking ?? []].flat() }) }
-      timer = setTimeout(tick, document.hidden ? 5000 : 1000)
-    }
-    const offUnfreeze = gate?.subscribeUnfreeze?.(() => {
-      clearTimeout(timer)
-      if (!stop) void tick()
+    return followGroup(gate, () => actions.roomProgress(sessionId), result => {
+      const entry = result.find(item => item.callId === callId) ?? result[0]
+      if (entry) {
+        const next = { replies: entry.replies ?? [], speaking: [entry.speaking ?? []].flat() }
+        setLive(prev => sameGroupPage(prev, next) ? prev : next)
+      }
+      return true
     })
-    void tick()
-    return () => { stop = true; clearTimeout(timer); offUnfreeze?.() }
   }, [done, sessionId, callId, gate])
   // A settled round names where its rows are in the group's book; one from before
   // the ledger carries them in its result.
@@ -2854,40 +2918,24 @@ function GroupReplies({ sessionId, callId, done, content, roster, useRoster, act
     return () => { stop = true }
   }, [sessionId, preview])
   const rowsKey = range === undefined ? undefined : `${sessionId}:${range.from}:${range.to ?? ''}:${range.anchor ?? ''}`
-  const [view, setView] = useState(() => (rowsKey === undefined ? null : settledRows.get(rowsKey) ?? null))
-  // An open cell that is quiet is read again when the team changes, not on a clock.
+  const [page, setPage] = useState(() => ({ key: rowsKey, data: rowsKey === undefined ? null : settledRows.get(rowsKey) }))
+  const view = page.key === rowsKey ? page.data : undefined
+  // 活动的群定期更新，静默时仅在团队变化后检查，已封账的页不再订阅。
   const needsQuietRevision = view?.open === true && view.active !== true
-  const quietKey = useRoster
-    ? useRoster(value => (needsQuietRevision ? value?.revision : undefined))
-    : (needsQuietRevision ? roster.revision : undefined)
+  const quietKey = useRoster(value => (needsQuietRevision ? value?.revision : undefined))
+  const closed = view?.open === false
   useEffect(() => {
-    if (rowsKey === undefined) return undefined
+    if (rowsKey === undefined || closed) return undefined
     const known = settledRows.get(rowsKey)
-    if (known !== undefined) { setView(known); return undefined }
-    // The newest call's rows grow while the group works: they are read every second then,
-    // and once when the group is quiet, until the next call closes them.
-    let stop = false
-    let timer
-    let seen = ''
-    const tick = async () => {
-      if (stop || gate?.isFrozen?.()) return
-      const next = await actions.groupRows(sessionId, range.from, range.to, range.anchor)
-      if (stop || gate?.isFrozen?.()) return
-      if (next !== null && Array.isArray(next?.rows)) {
-        if (!next.open) setCappedMap(settledRows, rowsKey, next)
-        const key = JSON.stringify(next)
-        if (key !== seen) { seen = key; setView(next) }
-        if (!next.open || next.active !== true) return
-      }
-      timer = setTimeout(tick, document.hidden ? 5000 : 1000)
-    }
-    const offUnfreeze = gate?.subscribeUnfreeze?.(() => {
-      clearTimeout(timer)
-      if (!stop) void tick()
+    if (known !== undefined) { setPage({ key: rowsKey, data: known }); return undefined }
+    return followGroup(gate, () => actions.groupRows(sessionId, range.from, range.to, range.anchor), next => {
+      if (!Array.isArray(next.rows)) return true
+      if (!next.open) settledRows.set(rowsKey, next)
+      setPage(prev => prev.key === rowsKey && sameGroupPage(prev.data, next)
+        ? prev : { key: rowsKey, data: next })
+      return !!next.open && next.active === true
     })
-    void tick()
-    return () => { stop = true; clearTimeout(timer); offUnfreeze?.() }
-  }, [rowsKey, quietKey, gate])
+  }, [rowsKey, quietKey, gate, closed])
   let replies = live.replies
   let broken = false
   if (range !== undefined) {
@@ -2904,7 +2952,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, useRoster, act
   // Every member answering in the round is typing; what each is doing comes as text,
   // so the cell redraws only when that changes.
   const pending = range !== undefined ? (view?.open ? view.speaking ?? [] : []) : done ? [] : live.speaking
-  const doing = JSON.parse(useWork?.(work => JSON.stringify(pending.map((id) => {
+  const doing = JSON.parse(useWork?.(work => pending.length === 0 ? '[]' : JSON.stringify(pending.map((id) => {
     const tool = work.bots?.[id]?.tool
     return tool ? [tool, workPhrase(work.bots[id])] : []
   }))) ?? '[]')
@@ -3094,7 +3142,7 @@ function renderCall(call, { sessionId, roster, useRoster, actions, useUi, useWor
       return done && target ? h(EventLine, { prefix: t('Updated'), bots: [target], onOpen: bot => actions.openSession(bot.id) }) : h(CellEmpty)
     }
     case 'group_relay':
-      return h(GroupReplies, { sessionId, callId: call.callId, done, content: call.content, roster, useRoster, actions, useUi, useWork })
+      return h(GroupReplies, { key: useRoster ? 'live' : 'snapshot', sessionId, callId: call.callId, done, content: call.content, roster, useRoster, actions, useUi, useWork })
     case 'create_group':
     case 'update_group':
     case 'delete_group':
@@ -3254,13 +3302,14 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
         : allCalls.filter(call => (toolName(call) === 'ask_user' || toolName(call) === 'show_view') && call.callId && closed?.[call.callId] !== undefined))
     : allCalls
   const steps = ownBotChat ? (rawTurnSteps ?? EMPTY_TURN_STEPS) : EMPTY_TURN_STEPS
+  const facts = indexSteps(steps)
   const drawn = calls.filter(call => DRAWN.has(toolName(call)) || isComputerCall(toolName(call)))
   const turnStillOpen = node.location?.turn?.status !== undefined
     ? node.location.turn.status !== 'closed'
-    : steps.some(step => step?.status === 'running')
+    : facts.running
   const turnEndReason = node.location?.turn?.endReason ?? node.location?.turn?.reason
   const turnFailed = ['error', 'aborted', 'cancelled', 'canceled', 'blocked'].includes(turnEndReason?.kind)
-    || steps.some(step => step?.error !== undefined || step?.status === 'error' || step?.status === 'failed')
+    || facts.failed
   const turnClosed = !turnStillOpen
   const coalescedMap = getCoalescedTurnStepItems({ steps, tools: rawTurnTools, ownBotChat, isNonUserOwnTurn, inputs, roster, sessionId, turnClosed, turnFailed })
   const toolFallbackIdx = root?.callId != null || root?.callSeq != null || root?.seq != null
@@ -3276,7 +3325,8 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
   if (coalescedEntry) {
     stepLines = coalescedEntry.lines.map((line, index) => ({ key: `${root.callId ?? 'run'}:${index}`, line }))
   } else if (ownBotChat) {
-    const hasCliStepActivity = steps.some(step => stepActivity(step).length > 0)
+    // 工具列表仍在加载时，各行也要共享同一回合的活动判定。
+    const hasCliStepActivity = facts.hasActivity ??= steps.some(step => stepActivity(step).length > 0)
     stepLines = calls
       .filter(call => !DRAWN.has(toolName(call)) && !isComputerCall(toolName(call)))
       .filter(call => !(hasCliStepActivity && /^(?:dsbot-|mcp-)/.test(String(call.callId ?? ''))))

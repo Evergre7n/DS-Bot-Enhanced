@@ -17,7 +17,7 @@ const seed = () => ({
     a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 },
     b: { id: 'b', name: 'Writer', role: 'Write', sessionId: 'b', createdAt: 2 },
   },
-  rooms: { r1: { id: 'r1', name: 'Ops', members: ['a', 'b'], mode: 'admin', admin: 'b', named: true, sessions: { b: 'gb' }, log: [], seq: 0, seen: {} } },
+  rooms: { r1: { id: 'r1', name: 'Ops', members: ['a', 'b'], mode: 'admin', admin: 'b', named: true, sessions: { b: 'gb' }, scopedGroupContexts: { gb: true }, log: [], seq: 0, seen: {} } },
   agents: {},
   exchanges: [],
   exchangeTurns: {},
@@ -113,7 +113,8 @@ const settleState = async (t, home, check) => {
 }
 const settle = async (check) => {
   const until = Date.now() + 3000
-  while (!check() && Date.now() < until) await new Promise(resolve => setImmediate(resolve))
+  // 避免在 Windows 文件替换期间无间隔反复打开同一个生产格式的快照。
+  while (!check() && Date.now() < until) await realDelay(10)
   assert.ok(check(), 'condition not reached')
 }
 const text = message => message.content.map(block => block.text ?? '').join('\n')
@@ -152,17 +153,30 @@ async function openRoomTurn(t, host) {
   return () => result
 }
 
+// 重启后必须能从原会话证明被中断的回合。只保存真实发出的事件，不能杜撰来源。
+function restartFromJournal(home, before) {
+  const log = new Map(['a', 'b', 'gb', 'r1'].map(id => [id, [...before.agentOf(id).session.events]]))
+  return start(home, log)
+}
+
 test('a group turn cut off by a restart is picked up once, and the group is told', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
+  // 这个场景要求 Writer 在独立的 gb 会话发言。普通内群已与私聊共用会话。
+  const savedIds = process.env.DSBOT_ISOLATED_SEAT_IDS
+  process.env.DSBOT_ISOLATED_SEAT_IDS = [savedIds, 'a'].filter(Boolean).join(',')
+  t.after(() => {
+    if (savedIds === undefined) delete process.env.DSBOT_ISOLATED_SEAT_IDS
+    else process.env.DSBOT_ISOLATED_SEAT_IDS = savedIds
+  })
   const home = freshHome(t)
   const first = await start(home)
   await openRoomTurn(t, first)
   void first.askApproval('gb')
-  await settle(() => inflight(home).gb?.approval !== undefined)
+  await settleState(t, home, () => inflight(home).gb?.approval !== undefined)
   assert.deepEqual([inflight(home).gb.botId, inflight(home).gb.roomId, inflight(home).gb.trigger.role], ['b', 'r1', 'room'])
   await first.stop()
 
-  const second = await start(home)
+  const second = await restartFromJournal(home, first)
   t.mock.timers.tick(3000)
   await settle(() => second.agentOf('gb').calls.length === 1)
   const post = second.agentOf('r1').calls[0]
@@ -182,9 +196,9 @@ test('a group turn cut off by a restart is picked up once, and the group is told
 
   // Cut off again while picking it up: the group hears it, and the turn stays stopped.
   run(second, 'gb', 2, resumed)
-  await settle(() => inflight(home).gb?.resumed === true)
+  await settleState(t, home, () => inflight(home).gb?.resumed === true)
   await second.stop()
-  const third = await start(home)
+  const third = await restartFromJournal(home, second)
   t.mock.timers.tick(3000)
   await settle(() => third.agentOf('r1').calls.length === 1)
   assert.equal(third.agentOf('r1').calls[0].source.again, true)
@@ -197,10 +211,10 @@ test('a request cut off by a restart goes on under the same exchange; own-chat w
   const first = await start(home)
   run(first, 'b', 1, { content: [{ type: 'text', text: '[Message from Chief]\nDraft the plan' }], source: { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'x1', senderName: 'Chief', senderSessionId: 'a', hop: 0 } })
   run(first, 'a', 1, { content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
-  await settle(() => inflight(home).b?.trigger !== undefined && inflight(home).a !== undefined)
+  await settleState(t, home, () => inflight(home).b?.trigger !== undefined && inflight(home).a !== undefined)
   await first.stop()
 
-  const second = await start(home)
+  const second = await restartFromJournal(home, first)
   t.mock.timers.tick(3000)
   await settle(() => second.agentOf('b').calls.length === 1 && second.agentOf('a').calls.length === 1)
   const request = second.agentOf('b').calls[0]
@@ -219,18 +233,20 @@ test('when only DS Bot restarts, a turn still running or finished meanwhile is n
   const first = await start(home)
   run(first, 'b', 1, { content: [{ type: 'text', text: '[Message from Chief]\nDraft the plan' }], source: { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'x1', senderName: 'Chief', senderSessionId: 'a', hop: 0 } })
   run(first, 'a', 1, { content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
-  await settle(() => inflight(home).b?.trigger !== undefined && inflight(home).a !== undefined)
+  await settleState(t, home, () => inflight(home).b?.trigger !== undefined && inflight(home).a !== undefined)
   await first.stop()
 
   // DSH went on: Writer is still at work, and Chief's turn ends before the pick-up.
-  const second = await start(home)
+  const second = await restartFromJournal(home, first)
   second.agentOf('b').status = 'running'
   second.emit('a', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   t.mock.timers.tick(3000)
   // One read per check: two reads can see the old notes and the cleared ones.
-  await settle(() => {
-    const noted = inflight(home)
-    return noted.b?.trigger?.exchangeId === 'x1' && noted.a === undefined
+  await settleState(t, home, () => {
+    const { turns, recoveryTurns = [] } = notes(home)
+    // 重启时仍在运行的原始回合单独保存在 recoveryTurns 中，必须只保留一份。
+    const pending = id => [turns[id], ...recoveryTurns.filter(row => row.sessionId === id).map(row => row.record)].filter(Boolean)
+    return pending('b').length === 1 && pending('b')[0].trigger?.exchangeId === 'x1' && pending('a').length === 0
   })
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual([second.agentOf('a').calls.length, second.agentOf('b').calls.length], [0, 0])
@@ -238,18 +254,20 @@ test('when only DS Bot restarts, a turn still running or finished meanwhile is n
   // Writer's turn stays noted, so a real restart still picks it up.
   second.emit('b', 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'disposed' } } })
   await second.stop()
-  const third = await start(home)
+  const third = await restartFromJournal(home, second)
   t.mock.timers.tick(3000)
   await settle(() => third.agentOf('b').calls.length === 1)
   assert.deepEqual([third.agentOf('b').calls[0].source.exchangeId, third.agentOf('a').calls.length], ['x1', 0])
 })
 
 // Chief asks Writer for the plan; Writer's turn takes it up and the work waits.
-const askWriter = async (host, home) => {
+const askWriter = async (host, home, t) => {
   await host.tool('message_bot', { to: 'Writer', message: 'Draft the plan' }, 'a')
   const request = host.agentOf('b').calls[0]
   run(host, 'b', 1, request)
-  await settle(() => inflight(home).b?.trigger?.exchangeId === request.source.exchangeId)
+  const persisted = () => inflight(home).b?.trigger?.exchangeId === request.source.exchangeId
+  if (t) await settleState(t, home, persisted)
+  else await settle(persisted)
   return request
 }
 
@@ -294,7 +312,7 @@ test('an answer a turn produced while DS Bot was not watching goes to the Bot th
   const home = freshHome(t)
   const logs = new Map()
   const first = await start(home, logs)
-  const request = await askWriter(first, home)
+  const request = await askWriter(first, home, t)
   const exchangeId = request.source.exchangeId
   // Writer answers, and DS Bot restarts before it sees the end of that turn.
   logs.set('b', writerLog(request, 'The plan is ready.'))
@@ -326,7 +344,7 @@ test('a turn whose record cannot be read says the result is unknown, and is not 
   const home = freshHome(t)
   const logs = new Map()
   const first = await start(home, logs)
-  const request = await askWriter(first, home)
+  const request = await askWriter(first, home, t)
   const exchangeId = request.source.exchangeId
   logs.set('b', writerLog(request, 'The plan is ready.'))
   await first.stop()
@@ -360,7 +378,7 @@ test('a turn that ended without saying anything says it finished', async (t) => 
   const home = freshHome(t)
   const logs = new Map()
   const first = await start(home, logs)
-  const request = await askWriter(first, home)
+  const request = await askWriter(first, home, t)
   const exchangeId = request.source.exchangeId
   logs.set('b', writerLog(request, undefined))
   await first.stop()
@@ -382,7 +400,7 @@ test('a turn that ended on the token limit gives what it said, marked as not com
   const home = freshHome(t)
   const logs = new Map()
   const first = await start(home, logs)
-  const request = await askWriter(first, home)
+  const request = await askWriter(first, home, t)
   const exchangeId = request.source.exchangeId
   logs.set('b', writerLog(request, 'The plan is ready, up to the limit.', { kind: 'max-tokens' }, { provider: 'gateway', model: 'step-5' }))
   await first.stop()
@@ -412,7 +430,7 @@ test('a turn cut off on the token limit without any text is not reported as fini
   const home = freshHome(t)
   const logs = new Map()
   const first = await start(home, logs)
-  const request = await askWriter(first, home)
+  const request = await askWriter(first, home, t)
   const exchangeId = request.source.exchangeId
   logs.set('b', writerLog(request, undefined, { kind: 'max-tokens' }, { provider: 'gateway', model: 'step-5' }))
   await first.stop()
@@ -494,7 +512,7 @@ test('an answer that already went up is not sent again', async (t) => {
   const home = freshHome(t)
   const logs = new Map()
   const first = await start(home, logs)
-  const request = await askWriter(first, home)
+  const request = await askWriter(first, home, t)
   const exchangeId = request.source.exchangeId
   logs.set('b', writerLog(request, 'The plan is ready.'))
   // Chief already has the answer: another run delivered it.
@@ -581,7 +599,9 @@ test('a message a shutdown cancelled is sent again once; one still waiting, take
   await settle(() => second.agentOf('b').calls.length === 1)
   const [again] = second.agentOf('b').calls
   assert.deepEqual([again.source.exchangeId, again.source.role], [plan.source.exchangeId, 'request'])
-  assert.match(text(again), /^\[Message from Chief · DeepSeek Harness restarted before it could reach you\]\nDraft the plan$/)
+  const before = text(plan)
+  assert.match(before, /^\[Message from Chief\] \[Your final response is delivered to the sender on this assignment\.[^\n]*\]\nDraft the plan$/)
+  assert.equal(text(again), before.replace('[Message from Chief]', '[Message from Chief · DeepSeek Harness restarted before it could reach you]'))
   // The resend is the same exchange, not a new one.
   const exchanges = (await second.call('exchange', { a: 'a', b: 'b' })).value
   assert.equal(exchanges.length, 4)

@@ -135,6 +135,7 @@ async function setup({ state = team(), scripts = [], gate = false, messages, seq
   const ctx = fakeContext({ services })
   services.sessionProjections = projectionRegistry(ctx)
   ctx.llm = {
+    adapterStream: ctx.llm.adapterStream,
     listProviders: () => [],
     listModels: async () => [],
     resolveModelInfo: async () => ({ reasoning: { efforts: [] } }),

@@ -1,0 +1,179 @@
+// 统一在原生引擎接收输入前拦截。新接入端先保留待登记，验证后再加入。
+const supported = new Set(['local-codex-cli','local-antigravity','local-acp-agent-zcode1',
+  'local-acp-agent-minimax1','local-minimax-code','local-cursor-cli','local-opencode','local-acp-agent-dsh1'])
+// 复用宿主定义的物理隔离与私密席位边界，不依赖模型或名称约定。
+export function boardIsolated(rt, id) {
+  return rt.isPrivate?.(id) === true || rt.isIsolatedForUnify?.(rt.botOf?.(id)) === true
+}
+export function canEnforce(provider) {
+  return typeof provider === 'string' && provider.trim() !== '' && (!provider.startsWith('local-') || supported.has(provider))
+}
+
+// 只判断当前真正交付的原文。引用、历史、续跑标记和调度消息不构成新授权。
+const ACTION = /^(?:翻译|译成|校对|润色|改写|归档|压缩|解压|编译|构建|导入|整理成|排版|绘制|画出|补测|核实|列明|跑一|重试|重建|替换|移除|回查|修补|编制|优化|提速|重构|解决|改造|梳理|复现|定位|排除|启动|整合|接入|评估|评审|审计|对账|汇总|收集|统计|写个|列一|输出|收尾|查原因|查明|调查|排查|核查|彻查|分析|修复|修好|修正|改进|改成|修改|更新|同步|调整|实现|执行|落实|制作|做一|做个|整理|完成|撰写|编写|开发|交付|提供|产出|提交|提交给|增加|添加|新增|设计|生成|发布|部署|上线|安装|打包|推送|合并|重启|重跑|验证|测试|复核|审核|审查|检查|验收|跟进|回填|回滚|迁移|排期|派发|负责|写出|写一|列出|导出|发送|通知|转发|创建|新建|删除|清理|开启|关闭|停止|配置|备份|监控|观察|给出|把|将|(?:translate|export|import|compile|convert|summari[sz]e|rewrite|package|archive|fix|optimi[sz]e|improve|refactor|resolve|build|make|investigate|review|run|test|update|write|prepare|verify|implement|publish|create|send|delete|change|draft|ship|deploy|check|complete|audit|produce|deliver|add|remove|restart|migrate)\b)/iu
+const RESULT = /(?:给(?:我|出)|提交|交付|产出|形成|提供|汇报|回传|写出|输出|返回).{0,24}(?:结论|结果|清单|报告|方案|分析|证据|意见|判断|原因|文档|文件|总结|答复)|(?:要求|负责|务必|必须|需要你|请你|希望|帮我|请|麻烦你).{0,45}(?:优化|提速|整合|排查|定位|核实|修复|解决|完成|执行|提交|交付|部署|验证|打包|重启|同步|合并|开发|实现|增加|复核|检查|查明|调查|发布|整理|收集|审查)|\b(?:report (?:the|your)|return (?:a|the)|deliver (?:a|the))\b/iu
+const QUESTION = /^(?:请问|想知道|告诉我|是否|什么|有无|你知道|怎么|谁|为何|为什么|在哪|如何|解释|讲解|你觉得|现在进度|进展如何|这个.*(?:是什么意思|是什么|怎么|为什么)|(?:what|who|how|when|where|why|is|are|does|do you know)\b)/iu
+const ACK = /^(?:收到|已(?:收到|完成|处理|签收|通过|转发|提交|修复|关闭|更新|验收|记录|落地|同步|部署|确认|交付|发给|检查|核实|回复|登记|知悉)|回执|进度汇报|结论[：:]|完毕|谢谢|了解|noted\b|acknowledged\b|done\b|thanks?\b)/iu
+// 引用中的命令和 @点名不能替用户派单。保留字符偏移，以便引用原文作标题。
+const maskQuotes = text => text.replace(/“[^“”\n]*”|「[^「」\n]*」|『[^『』\n]*』|"[^"\n]*"|\x60[^\x60\n]*\x60/gu, part => ' '.repeat(part.length))
+const asksAbout = /(?:要多久|多长时间|耗时多久|(?:需要|要|花)多少(?:时间|钱)|有(?:什么)?风险吗|(?:是否|会不会).{0,40}(?:安全|影响|风险)|会.{0,32}吗|的原理是什么|在哪[里儿]?|怎么样|[了过]吗)[？?。！!]*$/u
+// 引文、粘贴的代码块和文件内指令都不属于当前派单。逐行过滤，避免长文本回溯。
+export function requestText(value) {
+  const lines = []
+  let fence = ''
+  for (const line of String(value ?? '').slice(0, 16000).split(/\r?\n/u)) {
+    if (/^\s*>/u.test(line)) continue
+    const mark = line.match(/^\s*(\x60{3,}|~{3,})/u)?.[1]
+    if (fence) {
+      if (mark?.startsWith(fence) && line.trim() === mark) fence = ''
+    } else if (mark) fence = mark
+    else lines.push(line)
+  }
+  return lines.join('\n').trim()
+}
+const clean = value => value.replace(/^\s*\[?T-[a-z0-9-]{8,36}\]?\s*[，,:：]?\s*/iu, '').trim()
+const intro = /^(?:(?:麻烦|请|能否|可以|能不能|帮忙|帮我|请你|希望|我要|你来|你先|你|先|马上|尽快|立刻|现在|继续|再|去|直接|开始|一起|正式派发|派单|任务|执行要求|委托|please\b|could you\b|can you\b|would you\b)[，,:：\s]*)+/iu
+const strip = value => value.replace(intro, '').trim()
+// “测试时只用…”和“每次发布后都要…”约束当前交付。区分时区、时间等名词和进度咨询。
+function jobConstraint(text) {
+  const phase = text.match(/^(?:请|麻烦)?(?:(?:每次|本次|这次|此次|本轮|这轮)?(?:测试|验证|验收|复核|调查|开发|实现|修复|交付|更新|发布|打包|编译|上线|合并|部署|安装|重启|运行|执行)(?:时(?:候)?(?!间|区|钟|序|长|限|差|段|效)|期间|之?[前后])|(?:每次|本次|这次|此次|本轮|这轮)(?:测试|验证|交付|开发|更新|发布|打包|上线|安装|部署|重启)|(?:when (?:testing|packaging|deploying)|for this (?:task|release|build|update))\b)[，,：:\s]*/iu)?.[0]
+  if (!phase) return
+  const rest = text.slice(phase.length)
+  if (/[?？]$/u.test(rest) || /哪[个些里]|多少|多久|什么|如何|怎么|是否|吗[。！!]*$/u.test(rest) || QUESTION.test(rest)) return 'chat'
+  if (/^(?:请|仅|只|必须|务必|都要|还要|都需|需要|不要|不用|不准|不得|不允许|禁止|别忘|记得|调用|使用|采用|改用|用|遵循|注意|一律|优先|only\b|always\b|also\b|use\b|do not\b|please\b)/iu.test(rest)
+    || ACTION.test(strip(rest))) return 'append'
+}
+const refs = /\bT-[a-z0-9-]{8,36}\b/giu
+export function taskReference(text) {
+  const ids = [...new Set(String(text).match(refs) ?? [])]
+  return ids.length === 1 ? ids[0] : undefined
+}
+// 普通编号或执行步骤不足以拆卡。派单方明确要求独立交付时才生成多个目标。
+function independentGoals(text, source) {
+  const intro = /^(?:(?:请|麻烦|给你|以下|有|这|完成|处理|负责|我有|[0-9一二三四五六七八九十两个项份件张条]|please|the\s+following|\s){1,40})?(?:(?:独立(?:任务|目标|交付物|工单)|分开交付|分别交付|分别建卡|分开验收|分别验收)(?:[，,]\s*分别验收)?|independent (?:tasks|goals|deliverables))\s*[：:\n]/iu
+  const next = /(?:[。；;\n]\s*|[，,]\s*)(?:另一个独立(?:任务|目标)|另一项独立(?:任务|目标)|另建(?:一张)?卡|另开(?:一个)?(?:独立)?任务|separate task)\s*[：:]\s*/iu
+  const prefix = text.slice(0, 96).match(intro)?.[0]
+  const parts = prefix ? text.slice(prefix.length).split(/(?:\n|[；;]|[，,]\s*(?=\d{1,2}[、.)）]))/u) : text.split(next)
+  if (parts.length < 2 || parts.length > 26) return
+  const normalized = parts.map(s => s.trim().replace(/^(?:[-*]\s+|[（(]?(?:\d{1,2}|[一二三四五六七八九十]+)[、.)）]\s*)/u, '')).filter(Boolean)
+  if (normalized.length < 2 || normalized.length > 20 || new Set(normalized).size !== normalized.length) return
+  const goals = normalized.map((part, i) => {
+    const plan = decide(part, source, true)
+    return plan.kind === 'assign' ? { goalKey: i ? 'goal:' + (i + 1) : 'primary', title: plan.title, steps: plan.steps } : undefined
+  })
+  if (goals.every(Boolean)) return goals
+}
+
+export function decide(raw, source = { kind: 'user' }, single = false) {
+  const chat = { kind: 'chat' }
+  if (source.kind !== 'user' && !(source.kind === 'bot' && ['request', 'room'].includes(source.role))) return chat
+  if (source.abandoned || source.handoff || source.workAlert || source.role === 'continue') return chat
+  const withoutQuotes = requestText(raw)
+  const text = clean(withoutQuotes).slice(0, 6000)
+  if (!text) return chat
+  if (verdictText(text)) return chat
+  const title = text.split(/\r?\n/u)[0].slice(0, 120)
+  if (!single) {
+    const goals = independentGoals(text, source)
+    if (goals) return { kind:'assign', title:goals[0].title, steps:goals[0].steps, goals }
+  }
+  if (!source.assignment) {
+    const named = taskReference(withoutQuotes)
+    const signal = maskQuotes(text).trim().replace(/^请问(?:能否|可否|可以|能不能)(?=帮我|帮忙|请你)/u, '')
+    const pieces = signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)
+    const request = /^(?:请(?!问|不要|不用|勿|解释)|麻烦|帮我|帮忙|先|还要|需要你|下一步请|请你|务必|must\b|please\b)/iu
+    const report = /^(?:结论|报告|验收结果|回执|巡检结果|例行巡检|进度汇报|status|report)[：:\s，,]/iu
+    const question = /^(?:(?:请|麻烦你?)?(?:不要|不用|无需|勿|不必|不需要|暂不|别|只想问|只是问|仅咨询|仅供参考|解释|说明一下)|请问|do not\b|don.t\b|for information\b)/iu
+    const completed = /^(?:修复|验证|优化|检查|测试|调查|部署|接单|发布|更新|打包|重启|合并|同步|回滚|安装|复核|任务)(?:工作)?(?:已|未|正在|成功|失败|完毕|完成|结果|进度|状态)/u
+    const explicitLater = pieces.slice(1).some(p => request.test(p) && !question.test(p) && (ACTION.test(strip(p)) || RESULT.test(p)))
+    if (!explicitLater && (question.test(signal) || report.test(signal) || ACK.test(signal) || completed.test(signal))) return chat
+    if (!explicitLater && asksAbout.test(signal) && !RESULT.test(signal)) return chat
+    const constraint = jobConstraint(signal)
+    if (constraint === 'append') return { kind:'append', title }
+    if (constraint === 'chat' && !explicitLater) return chat
+    if (named && /^(?:继续|补充|追加|返工|请继续|再)/u.test(text)) return { kind: 'append', title }
+    if (/^(?:(?:请)?在(?:此次|这次|本次|这张|原有|原)(?:更新|修复|升级|任务|卡|单)|之前的任务|给(?:这|原来那)个任务再|继续(?:做|处理)?(?:上次|刚才|上一轮)的(?:任务|工作)|补充(?:要求|说明)?|追加(?:要求|条件)?|还有一点|同时还要|顺便|沿用原卡|接着做|继续(?:做|处理|上次|刚才)?[。！!]?($|，)|返工|also\b|in addition\b|continue\b)/iu.test(text)) {
+      return { kind: 'append', title, deliverable: RESULT.test(signal) || pieces.some(p => ACTION.test(strip(p))) }
+    }
+    const outcome = explicitLater || RESULT.test(signal) || pieces.slice(1).some(p => !completed.test(p)
+      && !QUESTION.test(p) && !question.test(p) && !/[?？]$/u.test(p) && ACTION.test(strip(p)))
+    if (!outcome && (QUESTION.test(signal) || ACK.test(signal))) return chat
+    if (!outcome && /^(?:看一下|看看|瞅瞅|处理一下|看下|再看看|take a look\b|look into this\b)/iu.test(strip(signal))) return { kind: 'clarify' }
+    if (!outcome && !ACTION.test(strip(signal)) && !/^(?:任务|正式派发|派单|委托|交办|assignment|task)[：:\s]/iu.test(text)) return chat
+    if (!outcome && /(?:如何|怎么|为什么|是吗|了吗|了没|了吗[？?]|了[？?]|的原因[？?])/u.test(text)) return chat
+  }
+  const parts = text.split(/(?:[、，；;。\n]|,\s+|(?:然后|接着|再把|之后再|最后)|\s+(?:and then|then)\s+)/iu).map(s => strip(s.trim())).filter(Boolean)
+  const steps = parts.length >= 2 && parts.length <= 20 && parts.every(s => s.length <= 120 && ACTION.test(s)) ? parts : []
+  return { kind: 'assign', title, steps }
+}
+
+export function verdictText(raw) {
+  const text = String(raw ?? '').trim().replace(/[。.！!\s]+$/u, '')
+  const named = taskReference(text)
+  const trim = value => value.replace(/^[，,:：\s]+|[，,:：\s]+$/gu, '')
+  const parts = named ? text.split(named).map(trim) : [trim(text)]
+  if (parts.length > 2 || (parts[0] && parts[1] && parts[0] !== '同意')) return
+  const verdict = parts.join('')
+  if (!/^(?:(?:同意)?(?:验收)?通过|验收合格|可以了|确认验收|accepted|approved|approve|accept)$/iu.test(verdict)) return
+  return { named }
+}
+export function approval(cards, raw, replyId) {
+  const verdict = verdictText(raw)
+  if (!verdict || (!verdict.named && !replyId)) return
+  const { named } = verdict
+  const matches = cards.filter(row => {
+    const d = row.deliveries.at(-1)
+    if (!d || row.status !== 'review' || row.command) return false
+    if (named && row.id.toLowerCase() !== named.toLowerCase()) return false
+    return !replyId || d.messageId === replyId || d.evidence.includes('message:' + replyId)
+  })
+  if (matches.length === 1) return { action: 'accept', id: matches[0].id, deliveryId: matches[0].deliveries.at(-1).id }
+}
+
+export function roomAssignments(raw, mentioned) {
+  const text = requestText(raw)
+  // 精确使用群聊已解析的点名。长名字优先，避免 @Bot10 同时命中 @Bot1。
+  const names = [...new Map(mentioned.map(bot => [bot.id, bot])).values()].sort((a,b) => b.name.length - a.name.length)
+  const people = []
+  for (const at of maskQuotes(text).matchAll(/@/gu)) {
+    const begin = at.index + 1
+    const bot = names.find(b => b.name && text.startsWith(b.name, begin) && !/[A-Za-z0-9_-]/u.test(text[begin + b.name.length] ?? ''))
+    if (bot && !people.some(row => row.bot.id === bot.id)) people.push({ bot, pos: at.index })
+  }
+  if (!people.length) return []
+  const stripPunct = s => s.replace(/^[，,：:、；;。\s]+|[，,：:、；;。\s]+$/gu, '')
+  const segments = people.map(({ bot, pos }, i) => ({
+    botId: bot.id, part: stripPunct(text.slice(pos + bot.name.length + 1, people[i + 1]?.pos)),
+  }))
+  const head = stripPunct(text.slice(0, people[0].pos))
+  const full = stripPunct([head, ...segments.map(s => s.part)].filter(Boolean).join('，'))
+  const duty = /^(?:牵头|负责|协助|配合|主导|lead\b|assist\b)\s*/iu
+  const goal = part => stripPunct(part.replace(duty, ''))
+  const classify = part => {
+    const target = goal(part)
+    const plan = decide(target)
+    if (target && part.startsWith('负责') && plan.kind === 'chat' && !QUESTION.test(target)
+        && !ACK.test(target) && !/(?:[?？]|吗|什么|哪[个项些]|进度|如何|情况)/u.test(target)) {
+      return { kind:'assign', title:target.slice(0,120), steps:[] }
+    }
+    return plan
+  }
+  if (segments.length === 1) {
+    const entry = classify(segments[0].part || head)
+    if (entry.goals) return entry.goals.map(goal => ({ ...goal, kind:'assign', botId:segments[0].botId }))
+    return entry.kind === 'chat' ? [] : [{ ...entry, botId: segments[0].botId }]
+  }
+  const lead = segments.filter(s => /^(?:牵头|主导|lead\b)/iu.test(s.part))
+  const explicit = segments.map(s => ({ ...classify(s.part), botId: s.botId }))
+  if (lead.length === 1 && (explicit.some(r => r.kind === 'assign') || classify(full).kind === 'assign')) {
+    const leader = lead[0].botId
+    const shared = head || explicit.find(entry => entry.kind === 'assign')?.title || full
+    return [lead[0], ...segments.filter(s => s.botId !== leader)].map(s => ({
+      botId: s.botId, title: (goal(s.part) || shared).slice(0,120), kind: 'assign', parentBotId: s.botId === leader ? undefined : leader,
+    }))
+  }
+  if (explicit.every(r => r.kind === 'assign')) return explicit
+  if (classify(full).kind === 'chat' && explicit.every(r => r.kind === 'chat') &&
+      !segments.every(s => duty.test(s.part) && !goal(s.part))) return []
+  return segments.map(s => ({ botId: s.botId, kind: 'clarify' }))
+}

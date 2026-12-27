@@ -79,7 +79,7 @@ async function boot(home, seed) {
     return agents.get(sessionId)
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { adapterStream: ctx.llm.adapterStream, listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
       get: () => undefined,
       resolveByPath: async () => undefined,

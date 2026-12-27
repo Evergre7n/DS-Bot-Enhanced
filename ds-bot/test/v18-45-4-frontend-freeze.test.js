@@ -483,3 +483,138 @@ test('v18.45.4: static contract guards across index.js, header.js, btw.js, learn
     assert.match(src, /isRelevantMutation/, `${rel} must filter irrelevant body/head mutations before scheduling captionColors`)
   }
 })
+
+test('switching a long history scans changed folds only once and preserves inactive changes', async () => {
+  let scans = 0, hidden = false
+  const frames = [], callbacks = new Map(), events = new Map()
+  class Observer {
+    constructor(callback) { this.callback = callback }
+    observe(root) { callbacks.set(root, this.callback) }
+    takeRecords() { return [] }
+  }
+  class Node {
+    constructor() { this.dataset = {}; this.nodeType = 1 }
+    closest(selector) {
+      if (selector === '[data-chat-flow]') return this
+      if (selector.includes('deck-inactive')) return hidden ? this : null
+      return null
+    }
+    querySelector() { return true }
+    querySelectorAll(selector) {
+      if (selector.includes('details[data-steps-fold]')) scans++
+      return []
+    }
+  }
+  const flow = new Node()
+  const body = {}
+  const deck = {
+    nodeType: 1, matches: () => true, getAttribute: attr => attr.endsWith('-active') && !hidden ? 'true' : null,
+    querySelectorAll: () => [flow],
+  }
+  const { exports } = await loadCellsBundle({
+    MutationObserver: Observer, Element: Node, requestAnimationFrame: fn => frames.push(fn),
+    document: { body, querySelectorAll: () => [flow] },
+    window: { addEventListener: (name, fn) => events.set(name, fn) },
+  })
+  const paint = () => { for (const fn of frames.splice(0)) fn() }
+  exports.ensureDeckSwitchStepSync()
+  const activate = () => {
+    callbacks.get(body)(['active','inactive'].map(name => ({ target: deck, attributeName: 'data-dsbot-deck-' + name })))
+    for (const phase of ['sync','raf1','raf2','settled']) { events.get('dsbot-deck-switch')?.({ detail: { phase } }); paint() }
+  }
+  activate()
+  assert.equal(scans, 1)
+  activate()
+  assert.equal(scans, 1)
+  hidden = true
+  callbacks.get(flow)([{ type: 'childList', target: flow }])
+  paint()
+  assert.equal(scans, 1)
+  hidden = false
+  activate()
+  assert.equal(scans, 2)
+  callbacks.get(flow)([{ type: 'attributes', attributeName: 'data-live-think' }])
+  callbacks.get(flow)([{ type: 'childList', target: flow }])
+  paint()
+  assert.equal(scans, 3)
+})
+
+test('group updates never rewrite stable chain flags but clear them when an adjacent sender changes', async () => {
+  const { exports } = await loadCellsBundle()
+  let writes = 0
+  const msg = botId => ({
+    dataset: new Proxy({ botId }, {
+      set(o, k, v) { writes++; o[k] = v; return true },
+      deleteProperty(o, k) { writes++; delete o[k]; return true },
+    }),
+    closest: () => null, classList: { contains: name => name === 'bt-group-msg' },
+  })
+  const items = [msg('a'),msg('a'),msg('b')]
+  const sync = () => exports.syncGroupChains({ querySelectorAll: () => items })
+  sync()
+  assert.equal(items[0].dataset.chainNext, '')
+  assert.equal(items[1].dataset.chainPrev, '')
+  writes = 0
+  sync()
+  assert.equal(writes, 0)
+  items[1].dataset.botId = 'b'
+  sync()
+  assert.equal(items[0].dataset.chainNext, undefined)
+  assert.equal(items[2].dataset.chainPrev, '')
+})
+
+function longRunFixture(size, count = true, toolProjection = true) {
+  const roster = makeRoster({ exchangeTurns: {} })
+  const reads = { status: 0, blocks: 0, tools: 0 }
+  const steps = Array.from({ length: size }, (_, i) => {
+    const seq = 3 * i + 2
+    const blocks = [{ kind: 'reasoning', text: toolProjection ? '▸ Read note-' + i + '\nChecking a change.' : 'Checking a change.' },{kind: 'text', text: 'Reviewed the result of operation ' + i}]
+    const step = { turn: 9, step: i + 1, seq, status: 'settled', time: 100 + seq, finalNode: { seq, messageId: 'm' + seq }, blocks }
+    if (count) Object.defineProperties(step, {
+      status: { get() { reads.status++; return 'settled' } },
+      blocks: { get() { reads.blocks++; return blocks } },
+    })
+    return step
+  })
+  const tools = steps.map(({ seq }, i) => {
+    const root = { kind: 'tool-result', name: 'read_file', callId: 'r' + i, seq: seq + 1, call: { name: 'read_file', argsRaw: '{}' }, content: [], isError: false, subCalls: [], turn: 9 }
+    return count ? { get root() { reads.tools++; return root } } : { root }
+  })
+  const trigger = [{ data: { seq: 1, source: { kind: 'user' } } }]
+  const empty = []
+  const props = {
+    sessionId: 'bot-a', useRoster: select => select(roster), useUi: select => select({ reactions: {}, visits: {} }),
+    actions: { noteLive() {} }, useHeldCards: select => select({}), useTurnSteps: () => steps, useTurnTools: () => toolProjection ? tools : undefined,
+    useTurnContext: () => empty, useTurnTrigger: () => trigger, useTurnUser: () => empty, useTurnSteering: () => empty,
+  }
+  const location = { turn: { turn: 9, status: 'closed' } }
+  const visit = (h, i) => {
+    h.resetRender()
+    const cell = h.exports.AssistantCell({ ...props, node: { key: 's' + i, location, data: steps[i] } })
+    h.resetRender()
+    const tool = h.exports.ToolCell({ ...props, node: { key: 't' + i, location, data: tools[i] } })
+    return [cell,tool]
+  }
+  return { steps, tools, reads, visit, roster, trigger }
+}
+
+test('rendering a long turn shares step and report indexes between assistant and tool rows', async () => {
+  const h = await loadCellsBundle()
+  const size = 160
+  const example = longRunFixture(size)
+  for (let i = 0; i < size; i++) {
+    const [step, tool] = example.visit(h, i)
+    assert.ok(step && tool)
+  }
+  for (const [key, visits] of Object.entries(example.reads)) {
+    assert.ok(visits <= 50 * size, key + ' visited ' + visits + ' times for ' + size + ' steps')
+  }
+})
+
+test('a missing turn tool projection cannot cause one complete activity scan per tool row', async () => {
+  const h = await loadCellsBundle()
+  const size = 260
+  const example = longRunFixture(size, true, false)
+  for (let i = 0; i < size; i++) assert.ok(example.visit(h, i)[1])
+  assert.ok(example.reads.blocks <= 50 * size, 'block reads ' + example.reads.blocks)
+})

@@ -1852,6 +1852,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         nativeDelivery: { ...options.nativeDelivery, admittedIds: [control.id] } }
     }
     const schedulerResume = control?.source?.kind === 'dsbot-continuation' && control.source.version === 1
+    // 登记失败时不打开原生引擎，也不发起同一会话的 steer。任务提示不参与规则代际或系统指令哈希。
+    const taskReceipt = await this.deps.rt?.board?.beforeLocal(options)
+    if (taskReceipt?.clarification) return yield* taskReceipt.clarification
     const live = await this.liveFor(options)
     if (!schedulerResume) {
       live.isMainBotPriorityTurn = control?.source?.mainBotPriority === true
@@ -2525,14 +2528,16 @@ export class LocalAgentAdapter extends LlmAdapter {
     } else if (settledText !== '' && live.spec.kind === 'claude') {
       live.continuation = settledText
     }
-    const imageContext = recoveryContext + (fresh
+    const taskContext = taskReceipt && hasBusinessInput ? taskReceipt + '\n\n' : ''
+    if (taskContext && promptText) promptText = taskContext + promptText
+    const imageContext = taskContext + recoveryContext + (fresh
       ? [sentInstructions && !freshCli && live.spec.kind !== 'codex' ? `Updated team instructions (replace earlier ones):\n\n${instructions}` : '', replaySystem === '' ? '' : `The team instructions for this conversation:\n${replaySystem}\n\n`].filter(Boolean).join('\n\n')
       : [sentInstructions && !freshCli && live.spec.kind !== 'codex' ? `Updated team instructions (replace earlier ones):\n\n${instructions}` : '', lateSettled ? settledText : '', contextText].filter(Boolean).join('\n\n'))
     const replacementContext = [instructions, 'The earlier native conversation is unavailable. Handle only the current request and do not repeat earlier work.'].filter(Boolean).join('\n\n')
     const codexInput = hasBusinessInput ? await this.agentInput(
       live,
       miniMaxReplacement ? [control] : fresh ? replayed : remaining,
-      miniMaxReplacement ? replacementContext : imageContext,
+      miniMaxReplacement ? taskContext + replacementContext : imageContext,
       !miniMaxReplacement && fresh,
       replayInputIds,
       options.signal,

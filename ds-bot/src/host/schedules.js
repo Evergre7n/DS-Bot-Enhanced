@@ -335,5 +335,15 @@ export function install(rt) {
 
   // DSH injects its schedule service after the plugin starts; until then a task cannot move.
   const schedulesPending = () => typeof ctx.inject === 'function' && service === null
+  // 看板只能读取当前所属席位或所在群的任务摘要，不带提示词或执行历史。
+  rt.boardSchedule = async (id, who) => {
+    const current = service
+    if (!current?.catalog) return
+    const row = (await current.catalog()).find(item => item.id === id)
+    if (!row || current !== service) return
+    const owner = ownerOf(sessionOf(row))
+    if (!known(owner) || owner.roomId !== who.roomId || (owner.botId !== undefined && owner.botId !== who.botId)) return
+    return { id, title: row.title, status: row.status }
+  }
   Object.assign(rt, { scheduleEndpoint: (endpoint, body) => endpoints[endpoint](body ?? {}), moveSchedules, schedulesPending })
 }

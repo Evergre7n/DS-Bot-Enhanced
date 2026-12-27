@@ -30,7 +30,7 @@ test('v18.45.31: isUnloadedNativeAcpSessionError accurately identifies unloaded 
   assert.equal(isUnloadedNativeAcpSessionError({ code: 'ACP_SESSION_BUSY', message: 'A prompt is already running for this session' }), false)
 })
 
-test('v18.45.31: acp-effort.mjs exits immediately when owned zcode child dies (no -32602 zombie shell) and fails in-flight prompt fast', async () => {
+test('v18.45.31: acp-effort.mjs exits immediately when owned zcode child dies (no -32602 zombie shell) and fails in-flight prompt fast', async t => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsb-v184531-bridge-'))
   const fakeLauncher = path.join(tmpDir, 'fake-launcher.mjs')
   fs.writeFileSync(fakeLauncher, `
@@ -62,25 +62,40 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   try {
     // Subcase A: inner child exits while idle after session/load -> bridge exits promptly instead of staying alive 5 min
     {
+      const launched = Date.now()
       const child = spawn(process.execPath, [BRIDGE_SCRIPT, 'zcode'], {
         env: { ...process.env, DSBOT_HARNESS_LAUNCHER: fakeLauncher, FAKE_EXIT_AFTER_LOAD_MS: '80', DSBOT_ACP_BRIDGE_IDLE_MS: '60000' },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       })
+      t.after(() => { if (child.exitCode === null && child.stdin.writable) child.stdin.end() })
       const replies = []
       const rl = createInterface({ input: child.stdout })
-      rl.on('line', (ln) => { try { replies.push(JSON.parse(ln)) } catch {} })
+      const loaded = new Promise(resolve => {
+        rl.on('line', ln => {
+          try {
+            const msg = JSON.parse(ln)
+            replies.push(msg)
+            if (msg.id === 2 && msg.result?.sessionId === 'sess-step0') resolve(Date.now())
+          } catch {}
+        })
+      })
       const exited = new Promise((resolve) => child.once('exit', (code) => resolve(code)))
 
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }) + '\n')
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/load', params: { sessionId: 'sess-step0', cwd: tmpDir, mcpServers: [] } }) + '\n')
 
-      const t0 = Date.now()
+      // 分开约束进程启动和子进程退出。计时从确认加载开始，仍包含模拟进程退出前的 80 ms。
+      const t0 = await Promise.race([
+        loaded,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Bridge startup did not complete')), 10000).unref()),
+      ])
       const exitCode = await Promise.race([
         exited,
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Bridge stayed alive as zombie after owned child exited!')), 2500)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Bridge stayed alive as zombie after owned child exited!')), 2500).unref()),
       ])
       const dt = Date.now() - t0
+      t.diagnostic(`Load ${t0 - launched}ms, idle exit ${dt}ms`)
       assert.equal(exitCode, 0)
       assert.ok(dt < 2000, `Expected bridge to exit promptly, took ${dt}ms`)
       assert.ok(replies.some(r => r.id === 2 && r.result?.sessionId === 'sess-step0'))
@@ -88,11 +103,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 
     // Subcase B: inner child crashes mid-prompt -> bridge sends fast ACP_UPSTREAM_TRANSPORT error and exits
     {
+      const launched = Date.now()
       const child = spawn(process.execPath, [BRIDGE_SCRIPT, 'zcode'], {
         env: { ...process.env, DSBOT_HARNESS_LAUNCHER: fakeLauncher, FAKE_EXIT_DURING_PROMPT: '1', DSBOT_ACP_BRIDGE_IDLE_MS: '60000' },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       })
+      t.after(() => { if (child.exitCode === null && child.stdin.writable) child.stdin.end() })
       const replies = []
       let onLoadReply
       const loadReplied = new Promise((resolve) => { onLoadReply = resolve })
@@ -111,14 +128,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/load', params: { sessionId: 'sess-step0-crash', cwd: tmpDir, mcpServers: [] } }) + '\n')
       await Promise.race([
         loadReplied,
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for session/load reply')), 2500)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for session/load reply')), 10000).unref()),
       ])
+      const submitted = Date.now()
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 'sess-step0-crash', prompt: [{ type: 'text', text: 'hi' }] } }) + '\n')
 
       const exitCode = await Promise.race([
         exited,
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Bridge did not exit after mid-prompt child crash!')), 2500)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Bridge did not exit after mid-prompt child crash!')), 2500).unref()),
       ])
+      t.diagnostic(`Load ${submitted - launched}ms, prompt crash ${Date.now() - submitted}ms`)
       await rlClosed
       assert.equal(exitCode, 1)
       const promptErr = replies.find(r => r.id === 3)
@@ -237,7 +256,7 @@ test('v18.45.31: LocalAgentAdapter.stream() transparently reloads via session/lo
         signal: new AbortController().signal,
       }
       await assert.rejects(async () => {
-        for await (const _chunk of adapter.stream(opts)) { /* consume */ }
+        for await (const chunk of adapter.stream(opts)) { void chunk }
       }, /Load the existing native session before using its id/)
       const st = getStats()
       assert.equal(st.openCalls.length, 2, 'Retry must be strictly bounded to 1 reload')

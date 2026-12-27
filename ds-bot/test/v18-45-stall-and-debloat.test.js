@@ -121,7 +121,8 @@ test('adapter recycles stalled ACP live worker and settles pending calls on ACP_
   }
   adapter.live.set('s-stall', live)
   await assert.rejects(async () => {
-    for await (const _chunk of adapter.drain(live, { sessionId: 's-stall' })) {
+    for await (const chunk of adapter.drain(live, { sessionId: 's-stall' })) {
+      void chunk
       // consume
     }
   }, { code: 'ACP_PROGRESS_TIMEOUT' })
@@ -260,7 +261,7 @@ test('drain self-heals queued ACP input or times out when underlying engine is a
   }
   adapter2.live.set('drain-orphan', live2)
   await assert.rejects(async () => {
-    for await (const _ch of adapter2.drain(live2, { sessionId: 'drain-orphan' })) {}
+    for await (const chunk of adapter2.drain(live2, { sessionId: 'drain-orphan' })) { void chunk }
   }, { code: 'ACP_PROGRESS_TIMEOUT' })
   assert.equal(live2.dead, true)
   assert.equal(forgot, 1)

@@ -32,7 +32,13 @@ const react = {
   createElement: h, Fragment,
   useEffect: (effect) => { effects.push(effect) },
   useLayoutEffect: (effect) => { effects.push(effect) },
-  useState: initial => [typeof initial === 'function' ? initial() : initial, value => sets.push(value)],
+  useState: initial => {
+    let current = typeof initial === 'function' ? initial() : initial
+    return [current, value => {
+      current = typeof value === 'function' ? value(current) : value
+      sets.push(current)
+    }]
+  },
   useMemo: make => make(), useRef: current => ({ current }), useId: () => 'card-id',
   useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
 }

@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, utimesSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { registerHooks } from 'node:module'
 import vm from 'node:vm'
-import { zstdCompressSync } from 'node:zlib'
 import { listedOpener } from '../src/client/open-listed.js'
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..')
@@ -179,7 +178,8 @@ test('v18.45.20: ClientSessions.seedKnownSession enables instant retain while pe
     if (id === '@deepseek-ai/dsh-client-store') {
       return {
         Notifier: MockNotifier,
-        notifySubscribers(listeners, _label, ...args) {
+        notifySubscribers(listeners, ...args) {
+          args.shift()
           for (const fn of [...listeners]) fn(...args)
         },
         createSnapshotStore(initial) {

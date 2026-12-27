@@ -61,14 +61,23 @@ function runtime(t, saved) {
   return { rt, home, statePath, warnings, dispose }
 }
 
+function failStateWrite(statePath, code) {
+  return patch('writeFile', write => async (path, ...args) => {
+    if (String(path).startsWith(statePath + '.') && String(path).endsWith('.tmp')) {
+      throw Object.assign(new Error('synthetic temp file error'), { code })
+    }
+    return write(path, ...args)
+  })
+}
+
 test('a failed state write rejects and leaves the saved file unchanged', async (t) => {
   const { rt, statePath } = runtime(t)
   await rt.load()
   await rt.save()
   const original = fs.readFileSync(statePath)
-  fs.mkdirSync(`${statePath}.${process.pid}.tmp`)
+  const restore = failStateWrite(statePath, 'EISDIR')
   rt.state.prefs.marker = 'not saved'
-  await assert.rejects(rt.save(), { code: 'EISDIR' })
+  try { await assert.rejects(rt.save(), { code: 'EISDIR' }) } finally { restore() }
   assert.deepEqual(fs.readFileSync(statePath), original)
 })
 
@@ -89,13 +98,11 @@ test('model selection witnesses survive a saved store reload', async (t) => {
 
 test('a failed migration write warns but load() still resolves', async (t) => {
   const { rt, statePath, warnings } = runtime(t, { version: 1, mainBotId: 'chief', bots: { chief: { id: 'chief', name: 'Chief' } } })
-  // The migrated team's first write fails: a directory takes the temp file's path.
-  fs.mkdirSync(`${statePath}.${process.pid}.tmp`)
-  await rt.load()
+  const restore = failStateWrite(statePath, 'EISDIR')
+  try { await rt.load() } finally { restore() }
   assert.equal(rt.readOnly(), undefined)
   assert.ok(warnings.some(args => /saving the migrated Bot team failed/.test(String(args))))
   // Once the disk is free the next save() writes the migrated state.
-  fs.rmSync(`${statePath}.${process.pid}.tmp`, { recursive: true })
   await rt.save()
   const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'))
   assert.equal(saved.mainBotId, undefined)
@@ -642,4 +649,78 @@ test('indexSessions normalizes missing ids, empty sessionId, switched segments, 
   assert.equal(rt.selfOf(''), undefined)
   assert.equal(rt.selfOf(undefined), undefined)
   assert.equal(rt.roomOf(''), undefined)
+})
+
+test('handoff cleanup requires a committed snapshot even when shutdown resolves save', async t => {
+  const { rt, home, statePath, dispose } = runtime(t)
+  await rt.load()
+  const { install: installHandoffs } = await import('../src/host/handoffs.js')
+  for (const id of ['a', 'b', 'c']) rt.state.bots[id] = { id, name: id, sessionId: id, createdAt: 1 }
+  installHandoffs(rt)
+  const long = 'handoff proof'.repeat(500)
+  const file = join(home, 'handoff-results', 'child.txt')
+  rt.openWork('parent', { from: 'a', to: 'b' })
+  rt.openWork('child', { from: 'b', to: 'c', parent: 'parent' })
+  rt.closeWork('child', 'Tester', long)
+  await rt.save({ required: true })
+  assert.equal(JSON.parse(fs.readFileSync(statePath)).works.parent.results[0].file, 'child.txt')
+  assert.equal(fs.readFileSync(file, 'utf8'), long)
+  await dispose()
+  rt.dropWork('parent')
+  await rt.save()
+  assert.equal(fs.readFileSync(file, 'utf8'), long)
+})
+
+test('handoff cleanup follows exactly its coalesced write and observes the saved file references', async t => {
+  const { rt, home } = runtime(t)
+  await rt.load()
+  const { install: installHandoffs } = await import('../src/host/handoffs.js')
+  for (const id of ['a', 'b', 'c']) rt.state.bots[id] = { id, name: id, sessionId: id, createdAt: 1 }
+  installHandoffs(rt)
+  const long = 'handoff proof'.repeat(500)
+  const path = key => join(home, 'handoff-results', key + '.txt')
+  for (const key of ['a', 'b', 'c']) {
+    rt.openWork(key, { from: 'a', to: 'b' })
+    rt.openWork(key + 'child', { from: 'b', to: 'c', parent: key })
+    rt.closeWork(key + 'child', 'Tester', long)
+  }
+  await rt.save({ required: true })
+  const reference = rt.state.works.a.results[0]
+  const seen = []
+  const saving = rt.save({ afterHandoffSave: files => seen.push(...files) })
+  rt.dropWork('a')
+  rt.state.works.c.results.push(reference)
+  rt.closeWork('b', 'Writer', 'done')
+  await saving
+  assert.deepEqual(seen.sort(), ['achild.txt', 'cchild.txt'])
+  assert.equal(fs.existsSync(path('bchild')), false)
+  assert.equal(fs.readFileSync(path('achild'), 'utf8'), long)
+  rt.dropWork('c')
+  await rt.save({ required: true })
+  assert.equal(fs.existsSync(path('achild')), false)
+  assert.equal(fs.existsSync(path('cchild')), false)
+})
+
+test('handoff cleanup is skipped when a transient Windows lock defers the disk write', async t => {
+  const { rt, home, statePath, dispose, warnings } = runtime(t)
+  await rt.load()
+  const { install: installHandoffs } = await import('../src/host/handoffs.js')
+  for (const id of ['a', 'b', 'c']) rt.state.bots[id] = { id, name: id, sessionId: id, createdAt: 1 }
+  installHandoffs(rt)
+  const long = 'uninterrupted'.repeat(400)
+  rt.openWork('parent', { from: 'a', to: 'b' })
+  rt.openWork('child', { from: 'b', to: 'c', parent: 'parent' })
+  rt.closeWork('child', 'Tester', long)
+  await rt.save({ required: true })
+  const restore = failStateWrite(statePath, 'EBUSY')
+  try {
+    rt.dropWork('parent')
+    await rt.save()
+    assert.ok(warnings.some(args => String(args).includes('state write deferred')))
+    assert.equal(JSON.parse(fs.readFileSync(statePath)).works.parent.results[0].file, 'child.txt')
+    assert.equal(fs.readFileSync(join(home, 'handoff-results', 'child.txt'), 'utf8'), long)
+  } finally {
+    await dispose()
+    restore()
+  }
 })

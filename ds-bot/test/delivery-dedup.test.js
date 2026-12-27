@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as realDelay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
-import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createRuntime } from '../index.js'
@@ -42,6 +42,10 @@ async function createLoopRig(t, seed = baseSeed()) {
 
   const root = new Context()
   await mountAgentLoopTestDependencies(root)
+  root.on('session/flush', session => {
+    assert.ok(session.id === 'a' || session.id === 'b')
+    writeFileSync(join(home, session.id + '.log'), JSON.stringify(session.snapshotEvents()), { flush:true })
+  })
 
   const stepGate = Promise.withResolvers()
   const modes = { b: 'two-step-fail', requestId: 'req-dup-1319', callCount: 0 }
@@ -63,7 +67,7 @@ async function createLoopRig(t, seed = baseSeed()) {
     }
     async *stream(options) {
       modes.callCount += 1
-      if (options.sessionId === 'b') {
+      if (options.sessionId === 'b' && modes.b !== 'success') {
         const last = options.messages.at(-1)
         const hasToolResult = last?.role === 'tool'
         if (!hasToolResult && modes.b === 'two-step-fail') {
@@ -88,7 +92,7 @@ async function createLoopRig(t, seed = baseSeed()) {
         }
         return
       }
-      const reply = `Handled ${options.messages.length}`
+      const reply = modes.reply ? await modes.reply(options) : `Handled ${options.messages.length}`
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text: reply }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
@@ -146,7 +150,13 @@ async function createLoopRig(t, seed = baseSeed()) {
     for (const listener of ctx.listeners.get('agent/inbox/discarded') ?? []) listener(payload)
   })
 
-  const rt = createRuntime(ctx, { home })
+  const constitutionGateConfigPath = join(home, 'fixture-policy.json')
+  const repositoryRoot = join(home, 'other-repository')
+  mkdirSync(repositoryRoot, { recursive: true })
+  writeFileSync(constitutionGateConfigPath, JSON.stringify({
+    version: 1, limitBytes: 10000, repositoryRoot, contractPath: join(home, 'fixture-contract'), boundBotIds: [],
+  }))
+  const rt = createRuntime(ctx, { home, constitutionGateConfigPath })
   // Exercise the in-turn steering path, not busy-foreground task spawning.
   t.mock.method(rt, 'shouldMoveForeground', () => false)
   t.after(async () => {
@@ -157,18 +167,20 @@ async function createLoopRig(t, seed = baseSeed()) {
   })
   await rt.load()
   const tool = (name, args, sessionId) => rt.teamTools.find(def => def.name === name).execute(args, { agent: agents.get(sessionId) })
-  return { home, rt, agents, tool, stepGate, modes, deliveries }
+  return { home, rt, agents, tool, stepGate, modes, deliveries, controller:ctx.sessionController }
 }
 
 async function createRestartHost(t, home, logs, services) {
-  const ctx = fakeContext({ services })
   const agents = new Map()
+  const sessions = { get: id => agents.get(id)?.session, flush: async () => true }
+  const sessionQuery = { observeSession: async id => ({ events: logs.get(id) ?? [], [Symbol.dispose]() {} }) }
+  const ctx = fakeContext({ services: { agents, sessions, sessionQuery, ...services } })
   const agentOf = (sessionId) => {
     if (!agents.has(sessionId)) {
       const calls = []
       const inbox = { nextStep: [], nextTurn: [], remove: () => false }
       agents.set(sessionId, {
-        session: { id: sessionId },
+        id: sessionId, session: { id: sessionId, snapshotEvents: () => logs.get(sessionId) ?? [] },
         calls,
         inbox,
         status: 'idle',
@@ -180,7 +192,7 @@ async function createRestartHost(t, home, logs, services) {
     return agents.get(sessionId)
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { ...ctx.llm, listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
     sessionController: {
       create: async () => ({ sessionId: 's1' }),
@@ -189,7 +201,7 @@ async function createRestartHost(t, home, logs, services) {
       inspect: async sessionId => ({ events: logs.get(sessionId) ?? [] }),
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions,
   })
   const rt = createRuntime(ctx, { home })
   let seq = 0
@@ -203,6 +215,32 @@ async function createRestartHost(t, home, logs, services) {
   const host = { ctx, rt, agentOf, emit, stop: () => ctx.dispose() }
   return host
 }
+
+test('a real receiving Agent invokes its own board tool before a peer task reaches the model', async t => {
+  const { home, rt, agents, tool, stepGate, modes } = await createLoopRig(t)
+  const received = []
+  const def = rt.teamTools.find(entry => entry.name === 'task_board')
+  const execute = def.execute
+  t.mock.method(def, 'execute', async (args, exec) => {
+    if (args.action === 'register') {
+      assert.equal(exec.agent, agents.get('b'))
+      assert.equal(modes.callCount, 0)
+      received.push(args.id)
+    }
+    return execute(args, exec)
+  })
+  await tool('message_bot', { to: 'Writer', message: 'Prepare a release note', assignment: true, request_id: 'notes' }, 'a')
+  await settle(() => modes.callCount >= 1 && rt.live.get('b')?.tool === 'wait_step')
+  const cards = JSON.parse(readFileSync(join(home, 'task-board-v1.json'), 'utf8')).cards
+  assert.equal(cards.length, 1)
+  assert.equal(cards[0].botId, 'b')
+  assert.equal(cards[0].issuerId, 'a')
+  assert.equal(cards[0].status, 'doing')
+  assert.deepEqual(received, [cards[0].id])
+  assert.equal(JSON.parse(await tool('task_board', { action: 'list' }, 'a'))[0].id, cards[0].id)
+  stepGate.resolve()
+  await settle(() => modes.callCount >= 2)
+})
 
 test('a failed turn with steered follow-ups pushes only one failure notice per request_id and settles open works', async (t) => {
   const { home, rt, agents, tool, stepGate, modes, deliveries } = await createLoopRig(t)
@@ -998,4 +1036,333 @@ test('recovery does not duplicate a request a newly started live turn already ow
   await realDelay(30)
   assert.equal(host.agentOf('b').calls.length, 0, 'a request already owned by a live turn must not be delivered again')
   await host.stop()
+})
+
+test('a Main Bot priority move preserves exactly one durable pending request until actual receipt or removal', async t => {
+  const seed = baseSeed()
+  seed.prefs.mainBotPreempt = true
+  const { home, rt, agents, tool, stepGate, modes, deliveries } = await createLoopRig(t, seed)
+  t.after(() => stepGate.resolve())
+  await tool('message_bot', { to: 'Writer', message: 'Prepare the report', assignment: true }, 'a')
+  await settle(() => modes.callCount >= 1 && rt.live.get('b')?.tool === 'wait_step')
+  const send = (exchangeId, priority) => rt.deliver({
+    fromId: 'a', toId: 'b', text: 'Please review the source ' + exchangeId,
+    role: 'request', exchangeId, priority, steer: false, independentRequest: true,
+    boardAssignment: { assignment: true },
+  })
+  const idOf = item => item?.source?.exchangeId
+  const notes = () => rt.unreadOf('b').map(args => args.exchangeId)
+  const persisted = () => (JSON.parse(readFileSync(join(home, 'inflight.json'), 'utf8')).queued.b ?? []).map(x => x.args.exchangeId)
+  const b = agents.get('b')
+  await send('ordinary', false)
+  await send('priority', true)
+  assert.deepEqual(b.inbox.nextTurn.map(idOf), ['priority', 'ordinary'])
+  assert.deepEqual(notes(), ['priority', 'ordinary'])
+  await settle(() => persisted().join(',') === 'priority,ordinary')
+  const cards = await rt.board.store.list({ user: true })
+  const urgent = cards.find(card => card.inputId === 'priority')
+  assert.equal(urgent.status, 'pending')
+  assert.equal(urgent.delivery, 'sent')
+  // 真正的撤回仍须从内存和落盘队列移除，保留同轮其他请求。
+  assert.equal(b.inbox.remove(b.inbox.nextTurn.find(m => idOf(m) === 'ordinary').id), true)
+  assert.deepEqual(notes(), ['priority'])
+  await settle(() => persisted().join(',') === 'priority')
+  await rt.board.settled()
+  const discarded = await rt.board.store.get({ user: true }, cards.find(card => card.inputId === 'ordinary').id)
+  assert.equal(discarded.status, 'ended')
+  assert.equal(discarded.delivery, 'stopped')
+  assert.ok(discarded.reason)
+  assert.equal((await rt.board.store.get({ user:true }, urgent.id)).status, 'pending')
+  modes.b = 'success'
+  stepGate.resolve()
+  await settle(() => deliveries.some(row => row.source.exchangeId === 'priority'))
+  await settle(() => !notes().includes('priority') && !persisted().includes('priority'))
+  assert.equal(deliveries.filter(row => row.source.exchangeId === 'priority').length, 1)
+  assert.equal(deliveries.some(row => row.source.exchangeId === 'ordinary'), false)
+})
+
+test('a refused formal assignment cannot be silently sent again on restart', async t => {
+  const { rt, agents, stepGate } = await createLoopRig(t)
+  t.after(() => stepGate.resolve())
+  t.mock.method(agents.get('b'), 'followup', () => { throw new Error('Declined by the receiving queue') })
+  const send = () => rt.deliver({
+    fromId:'a', toId:'b', text:'Prepare a report', role:'request', exchangeId:'refused',
+    independentRequest:true, steer:false, boardAssignment:{ assignment:true },
+  })
+  await assert.rejects(send, /Declined/)
+  const [card] = await rt.board.store.list({ user:true })
+  assert.equal(card.status,'ended')
+  assert.equal(card.delivery,'failed')
+  assert.deepEqual(rt.unreadOf('b'),[])
+  await assert.rejects(send, /closed|stopped/)
+  assert.equal(agents.get('b').followup.mock.callCount(),1)
+  assert.deepEqual(rt.unreadOf('b'),[])
+})
+
+test('a missing task parent or failed reservation never sneaks through restart recovery', async t => {
+  const { rt, agents, stepGate } = await createLoopRig(t)
+  t.after(() => stepGate.resolve())
+  t.mock.method(agents.get('b'),'followup', () => { throw new Error('Should not reach the inbox') })
+  const send = (exchangeId, parentId) => rt.deliver({
+    fromId:'a', toId:'b', text:'Prepare a report', role:'request', exchangeId,
+    independentRequest:true, steer:false, boardAssignment:{ assignment:true, parentId },
+  })
+  await assert.rejects(send('missing-parent', 'T-123456789abc'), {code:'BOARD_DELIVERY_REFUSED'})
+  assert.deepEqual(rt.unreadOf('b'), [])
+  t.mock.method(rt.board.store,'offer',async () => { throw new Error('disk unavailable') })
+  await assert.rejects(send('missing-reservation'), {code:'BOARD_DELIVERY_REFUSED'})
+  assert.equal(agents.get('b').followup.mock.callCount(), 0)
+  assert.deepEqual(rt.unreadOf('b'), [])
+  assert.equal((await rt.board.store.list({user:true})).length, 0)
+  assert.ok([...rt.board.warnings.values()].some(row => row.botId === 'b' && row.reason.includes('disk unavailable')))
+})
+
+test('separate explicit goals never replace one another in a busy recipient inbox without request IDs', async t => {
+  const { rt, tool, agents, stepGate, modes } = await createLoopRig(t)
+  t.after(() => stepGate.resolve())
+  const send = message => tool('message_bot',{ to:'Writer', when:'queue', message },'a')
+  await send('Prepare the first outline')
+  await settle(() => modes.callCount >= 1 && rt.live.get('b')?.tool === 'wait_step')
+  await send('Review the data quality')
+  await send('Write the next appendix')
+  const pending = (await rt.board.store.list({ user:true })).filter(x=>x.status==='pending')
+  assert.equal(pending.length, 2)
+  const messages = agents.get('b').inbox.nextTurn.filter(m => m.source?.role === 'request')
+  assert.equal(messages.length, 2)
+  assert.ok(messages.every(m => m.source.independentRequest === true))
+  assert.equal(new Set(messages.map(m=>m.source.exchangeId)).size, 2)
+  const remove = messages.find(m => m.source.exchangeId === pending[0].inputId)
+  assert.equal(agents.get('b').inbox.remove(remove.id), true)
+  await rt.board.settled()
+  assert.equal((await rt.board.store.get({user:true},pending[0].id)).delivery,'stopped')
+  assert.equal((await rt.board.store.get({user:true},pending[1].id)).delivery,'sent')
+  modes.b = 'success'
+  stepGate.resolve()
+})
+
+for (const afterInsert of [false, true]) test('reorder while insertion throws ' + (afterInsert ? 'after commit' : 'before commit') + ' keeps one delivery', async t => {
+  const seed = baseSeed()
+  seed.prefs.mainBotPreempt = true
+  const { rt, agents, tool, stepGate, modes } = await createLoopRig(t, seed)
+  t.after(() => stepGate.resolve())
+  await tool('message_bot', { to:'Writer', message:'Prepare the report', assignment:true }, 'a')
+  await settle(() => modes.callCount >= 1 && rt.live.get('b')?.tool === 'wait_step')
+  const send = (exchangeId, priority) => rt.deliver({
+    fromId:'a',toId:'b',text:'Please review ' + exchangeId,role:'request',exchangeId,priority,
+    steer:false,independentRequest:true,boardAssignment:{ assignment:true },
+  })
+  const inbox = agents.get('b').inbox
+  await send('ordinary',false)
+  const prepend = inbox.prepend.bind(inbox)
+  t.mock.method(inbox,'prepend', (...args) => {
+    if (afterInsert) prepend(...args)
+    throw new Error('dispatch interrupted')
+  })
+  await send('priority',true)
+  assert.equal(inbox.prepend.mock.callCount(),1)
+  const expected = afterInsert ? ['priority','ordinary'] : ['ordinary','priority']
+  assert.deepEqual(inbox.nextTurn.map(m=>m.source.exchangeId),expected)
+  assert.deepEqual(rt.unreadOf('b').map(m=>m.exchangeId),expected)
+  await rt.board.settled()
+  const pending = (await rt.board.store.list({user:true})).filter(x=>x.status==='pending')
+  assert.equal(pending.length,2)
+  assert.ok(pending.every(x=>x.delivery==='sent'))
+  modes.b = 'success'
+  stepGate.resolve()
+})
+
+test('board journey reaches the receiving agents, child acceptance and an explicit user verdict through real DSH turns', async t => {
+  const { rt, agents, tool, modes, controller } = await createLoopRig(t)
+  const cards = () => rt.board.store.list({user:true})
+  const detail = id => rt.board.store.get({user:true},id)
+  const calls = []
+  controller.prompt = async ({sessionId,requestId,content}) => {
+    calls.push({sessionId,requestId})
+    agents.get(sessionId).followup(createUserMessage({content,source:{kind:'user',rpcId:requestId}}))
+    return {accepted:true}
+  }
+  const send = async ({sessionId,requestId,text}) => {
+    await rt.sendUser({sessionId,requestId,content:[{type:'text',text}]})
+    return {ok:true}
+  }
+  const enter = []
+  const problems = []
+  const board = (seat,args) => tool('task_board',args,seat).then(JSON.parse)
+  let parent, child
+  modes.b = 'success'
+  modes.reply = async ({sessionId}) => {
+    try {
+      const mine = (await cards()).find(c=>c.botId===sessionId)
+      enter.push([sessionId,mine?.status])
+      assert.ok(mine)
+      if (sessionId === 'b') {
+        assert.equal(mine.parentId,parent.id)
+        assert.equal(mine.issuerId,'a')
+        assert.equal(mine.status,'doing')
+        const summary = 'Regression checks passed in the test fixture'
+        const submitted = await board('b',{id:mine.id,action:'submit',evidence:['message:next'],summary})
+        assert.equal(submitted.awaitingConclusion,true)
+        child = mine.id
+        return summary
+      }
+      if (!parent) {
+        assert.equal(mine.status,'doing')
+        parent = mine
+        await tool('message_bot',{to:'Writer',message:'Review the regression checks',assignment:true,when:'queue'},'a')
+        return 'Waiting for review'
+      }
+      if (mine.status==='doing' && mine.progress.done===1) {
+        const summary = 'The artifact was built and the independent review passed'
+        await board('a',{id:mine.id,action:'submit',evidence:['message:next'],summary})
+        return summary
+      }
+      return 'Acknowledged'
+    } catch (error) { problems.push(error); return 'Fixture failed' }
+  }
+  const reach = async check => {
+    for (let i=0;i<300;i++) {
+      if (problems.length) throw problems[0]
+      if (await check()) return
+      await realDelay(20)
+    }
+    assert.fail(JSON.stringify({enter,cards:(await cards()).map(x=>[x.status,x.delivery,x.reason]),warnings:[...rt.board.warnings.values()]}))
+  }
+  const input = {botId:'a',title:'Produce the reviewed build',criteria:'A second Bot must verify it',requestId:'board-one',confirmed:true}
+  const ticket = await rt.board.handle('board-dispatch',input,send)
+  await reach(async()=>child && (await detail(child)).status==='review')
+  const reviewed = await detail(child)
+  assert.equal(ticket.id,parent.id)
+  assert.match(reviewed.deliveries[0].evidence[0],/^message:(?!next$).+/)
+  assert.deepEqual((await detail(parent.id)).progress,{done:0,total:1})
+  const acceptance = {action:'accept',id:child,deliveryId:reviewed.deliveries[0].id}
+  await assert.rejects(rt.board.handle('board-action',{...acceptance,confirmed:true},send))
+  assert.equal((await board('a',acceptance)).status,'done')
+  assert.deepEqual((await detail(parent.id)).progress,{done:1,total:1})
+  await send({sessionId:'a',requestId:'board-follow',text:'继续 ' + parent.id})
+  await reach(async()=>(await detail(parent.id)).status==='review')
+  assert.equal((await cards()).length,2)
+  assert.equal((await rt.board.handle('board-dispatch',input,send)).id,parent.id)
+  assert.equal(calls.length,2)
+  await send({sessionId:'a',requestId:'board-ok',text:parent.id + ' 验收通过'})
+  await reach(async()=>(await detail(parent.id)).status==='done')
+  assert.equal((await cards()).length,2)
+  assert.equal((await detail(parent.id)).runs.length,2)
+  assert.deepEqual((await detail(parent.id)).progress,{done:1,total:1})
+  assert.equal((await detail(child)).runs.length,1)
+})
+
+test('a unified group task report returns only to its verified room, never to the private conversation', async t => {
+  const { rt, modes, deliveries } = await createLoopRig(t)
+  modes.b = 'success'
+  const room = rt.state.rooms.r = { id:'r', name:'Project', members:['a','b'], admin:'a', log:[], seq:0 }
+  const bot = rt.botOf('b')
+  bot.tasks = [{ id:'k_test', roomId:room.id, from:'b', status:'completed', endedAt:Date.now() }]
+  const routed = []
+  let owner
+  modes.reply = () => {
+    owner = rt.activeRoomOf('b')
+    return 'Group report finished'
+  }
+  t.mock.method(rt,'lateRoomReply',async (sessionId, info, text) => {
+    routed.push([sessionId,info.roomId,text])
+  })
+  await rt.deliver({ toId:'b',sessionId:'b',role:'task-report',roomId:'r',taskId:'k_test',text:'Group summary',recordExchange:false })
+  await settle(() => deliveries.length > 0 && !rt.live.get('b')?.turn)
+  const source = deliveries[0].source
+  assert.deepEqual(owner,{botId:'b',roomId:'r',unified:true})
+  assert.equal(source.unifiedBrain,true)
+  assert.deepEqual(routed,[['b','r','Group report finished']])
+  assert.ok(rt.state.exchangeTurns.b?.includes(1))
+  assert.equal(rt.activeRoomOf('b'),undefined)
+  assert.equal(rt.activeRoomOf('a',source),undefined)
+  for (const change of [{ taskId:'different' }, {roomId:'other'}, {senderSessionId:'a'}, {audience:'user'}, {role:'reply'}]) {
+    assert.equal(rt.activeRoomOf('b',{...source,...change}),undefined)
+  }
+  room.members=['a']
+  assert.equal(rt.activeRoomOf('b',source),undefined)
+  room.members=['a','b']
+  rt.botOf('a').private=true
+  assert.equal(rt.activeRoomOf('b',source),undefined)
+  delete rt.botOf('a').private
+  bot.tasks[0].roomId=undefined
+  assert.equal(rt.activeRoomOf('b',source),undefined)
+})
+
+for (const location of ['recovery notes', 'next-turn', 'next-step']) {
+  test('startup expires only unread requests before waking ' + location, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const home = mkdtempSync(join(tmpdir(), 'ds-bot-expiry-'))
+    const seed = baseSeed()
+    const expiresAt = Date.now() - 5000
+    const request = { role: 'request', fromId: 'a', toId: 'b', text: 'Draft the plan', independentRequest: true }
+    const lost = { ...request, exchangeId: 'expired', expiresAt }
+    const live = { ...request, exchangeId: 'valid', expiresAt: Date.now() + 60_000 }
+    seed.works = { expired: { from: 'a', to: 'b', open: [], results: [], at: Date.now() - 7000 } }
+    writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
+    writeFileSync(join(home, 'inflight.json'), JSON.stringify({
+      turns: {}, queued: { b: [lost, live].map(args => ({ args, at: Date.now() - 6000 })) },
+    }))
+    const host = await createRestartHost(t, home, new Map())
+    t.after(async () => {
+      await host.stop()
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
+    const { rt } = host
+    const offered = await rt.board.store.offer([lost, live].map(args => ({
+      source: 'bot', botId: 'b', issuerId: 'a', sessionId: 'b', title: args.text,
+      inputId: args.exchangeId, delivery: 'sent',
+    })))
+    const agent = host.agentOf('b')
+    const wakes = []
+    const items = location === 'recovery notes' ? [] : [lost, live].map(args => ({
+      id: 'msg-' + args.exchangeId, source: { ...args, kind: 'bot', senderSessionId: 'a' },
+    }))
+    agent.inbox = {
+      nextStep: location === 'next-step' ? items : [],
+      nextTurn: location === 'next-turn' ? items : [],
+      get hasPending() { return items.length > 0 },
+      remove(id) {
+        const index = items.findIndex(item => item.id === id)
+        if (index < 0) return false
+        items.splice(index, 1)
+        return true
+      },
+    }
+    agent.phase = { kind: 'idle' }
+    agent.wakeDriver = () => wakes.push(items.map(m => m.source.exchangeId))
+    const reconciliation = t.mock.method(rt, 'reconcileTasksAfterRestart')
+    t.mock.timers.tick(3000)
+    // 恢复会原子写入收据。模拟时钟也要推进 Windows 正在替换文件时的有限重试。
+    await settle(() => {
+      if (reconciliation.mock.callCount()) return true
+      t.mock.timers.tick(25)
+      return false
+    }, 10000)
+    await reconciliation.mock.calls[0].result
+    await rt.board.settled()
+    assert.deepEqual(agent.calls.map(row => row.source.exchangeId), location === 'recovery notes' ? ['valid'] : [])
+    assert.deepEqual(wakes, location === 'recovery notes' ? [] : [['valid']])
+    assert.equal(rt.state.works?.expired, undefined)
+    const [closed, pending] = await Promise.all(offered.map(c => rt.board.store.get({user:true}, c.id)))
+    assert.deepEqual([closed.status, closed.delivery, closed.reason], ['ended', 'stopped', 'Request expired'])
+    assert.equal(pending.status, 'pending')
+    await host.stop()
+    const snapshot = JSON.parse(readFileSync(join(home, 'inflight.json'), 'utf8'))
+    assert.deepEqual(snapshot.queued.b.map(item => item.args.exchangeId), ['valid'])
+  })
+}
+
+test('an isolated node test host has no access to the Windows account backend', async t => {
+  const { AgyAccountManager } = await import('../src/host/local-agents/agy-accounts.js')
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-test-profile-'))
+  const calls = []
+  // 验证启动时传入的依赖，不启动真实账号监听。
+  t.mock.method(AgyAccountManager.prototype, 'startWatching', function () { calls.push(this.supported()) })
+  writeFileSync(join(home, 'state.json'), JSON.stringify(baseSeed()))
+  const host = await createRestartHost(t, home, new Map())
+  t.after(async () => {
+    await host.stop()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+  assert.deepEqual(calls, [false])
 })

@@ -222,7 +222,7 @@ test('v18.45.8: trailing session/update events in live.events do NOT block isPur
     maxIdleHeavyAcp: 2,
     heavyAcpIdleCloseMs: 30,
     live: new Map(),
-    async closeLive(target, opts) {
+    async closeLive(target) {
       closed.push(target.contextKey)
       clearTimeout(target.idle)
       target.events.length = 0

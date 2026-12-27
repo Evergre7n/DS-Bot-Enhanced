@@ -17,7 +17,8 @@ import { replaceFile } from './files.js'
 // word, and where the rest is. Input that arrives meanwhile waits and moves along.
 // read_own_chat searches every part, the condensed messages included.
 import { resolveJobNotice, jobVisibility, verifiedUserReport, isAttachedToolFeedback } from './dsh-compat/job-audience.js'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { historyBudget, pageWeight } from '../shared/history-budget.js'
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs'
 import { unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -60,10 +61,30 @@ export function cardText(args) {
 // The card text and reply format live in the shared deep-view core.
 export { viewCardText, viewReply }
 
-// Direct API 长思考模型压缩摘要自适应预算与防截断回退：
-// 1) 优先取模型声明的最大输出上限（不被早期会话较小的 route.maxTokens 卡死）；
-// 2) 将 max/xhigh/high 思考强度收敛为 medium 防止思考链独占预算；
-// 3) 若首次仍命中 max-tokens 或思考吃光导致正文为空，自动去掉重度思考并附紧凑提示重试一次。
+// 只使用当前模型明确列出的推理档位，压缩、分段交接和上下文检查共用。未声明时由模型自行处理。
+function checkpointEffort(info) {
+  const levels = info?.reasoning?.efforts
+  if (!Array.isArray(levels)) return
+  const ids = levels.map(row => typeof row === 'string' ? row : row?.id).filter(id => typeof id === 'string' && id)
+  return ['off','none','minimal','low','medium','high','xhigh','max'].find(id => ids.includes(id)) ?? ids.at(0)
+}
+
+const effortRefusal = /(?:unsupported|does not support|not supported|unknown|invalid|unrecognized|not (?:an? )?allowed|not available|not permitted).{0,96}(?:reasoning[\s_-]*effort|thinking)|(?:reasoning[\s_-]*effort|thinking).{0,96}(?:unsupported|not supported|unknown|invalid|not (?:an? )?allowed|not available|not permitted|must be|expected)/i
+
+// 流式适配器可能通过结束码而非异常表示参数不支持。只对该错误去掉参数重试一次。
+async function assembleCheckpoint(run, options) {
+  const retry = error => options.reasoningEffort !== undefined && !options.signal?.aborted
+    && effortRefusal.test(String(error?.message ?? error))
+  try {
+    const result = await run(options)
+    if (result?.finish?.kind !== 'error' || !retry(result.finish?.failure)) return result
+  } catch (error) {
+    if (!retry(error)) throw error
+  }
+  const { reasoningEffort: _drop, ...rest } = options
+  return run(rest)
+}
+
 export async function executeCompactionSummaryWithFallback({
   one,
   head,
@@ -78,13 +99,10 @@ export async function executeCompactionSummaryWithFallback({
 }) {
   const modelMaxOut = info?.maxOutputTokens ?? info?.maxTokens ?? info?.defaultMaxTokens
   const limit = outputTokenBudget(modelMaxOut, modelMaxOut ?? maxTokens)
-  const cappedEffort = ['max', 'xhigh', 'high'].includes(String(one.reasoningEffort ?? '').toLowerCase())
-    ? 'medium'
-    : one.reasoningEffort
   const runCompactionCall = async (effortOverride, concisePrompt) => {
     const callOptions = {
       ...one,
-      ...(effortOverride === null ? {} : effortOverride !== undefined ? { reasoningEffort: effortOverride } : {}),
+      reasoningEffort:effortOverride,
       messages: [...head, ...tail, { role: 'user', content: [{ type: 'text', text: concisePrompt }] }],
       toolHistory: session.toolHistory(),
       ...(input?.tools ? { tools: [...input.tools] } : {}),
@@ -93,16 +111,10 @@ export async function executeCompactionSummaryWithFallback({
       purpose: 'compaction',
       signal,
     }
-    if (effortOverride === null) delete callOptions.reasoningEffort
-    return await runAssemble(callOptions)
+    if (effortOverride == null) delete callOptions.reasoningEffort
+    return assembleCheckpoint(runAssemble, callOptions)
   }
-  let assembler
-  try {
-    assembler = await runCompactionCall(cappedEffort, prompt)
-  } catch (effortErr) {
-    if (signal?.aborted || cappedEffort === one.reasoningEffort) throw effortErr
-    assembler = await runCompactionCall(one.reasoningEffort, prompt)
-  }
+  let assembler = await runCompactionCall(checkpointEffort(info), prompt)
   let finish = assembler.finish
   if (finish.kind === 'error' || finish.kind === 'aborted') throw new Error(finish.failure?.message ?? finish.kind)
   let rawOutput = assembler.blocks()
@@ -1230,36 +1242,14 @@ export function install(rt) {
   // output budget, so ask for the least the model offers — 'off' when it has one, else
   // its lowest level; a model without reasoning levels gets none. The output room is the
   // route's own cap, else the model's declared default, else the retry budget.
-  const UNSUPPORTED_EFFORT_ERROR = /reasoning[_\s-]*effort|thinking|unsupported.*effort|unknown.*parameter.*reasoning|invalid.*reasoning/i
-
   async function callCompactionLlm(callOptions) {
     const run = opts => (rt.assembleLlm ? rt.assembleLlm(opts) : assembleLlmStream(ctx, opts, { backoff: rt.config?.llmRetryBackoff }))
-    try {
-      const first = await run(callOptions)
-      if (
-        first.finish?.kind === 'error'
-        && callOptions.reasoningEffort !== undefined
-        && UNSUPPORTED_EFFORT_ERROR.test(String(first.finish?.failure?.message ?? ''))
-      ) {
-        const { reasoningEffort: _drop, ...fallbackOpts } = callOptions
-        return await run(fallbackOpts)
-      }
-      return first
-    } catch (error) {
-      if (callOptions.reasoningEffort !== undefined && UNSUPPORTED_EFFORT_ERROR.test(String(error?.message ?? error))) {
-        const { reasoningEffort: _drop, ...fallbackOpts } = callOptions
-        return await run(fallbackOpts)
-      }
-      throw error
-    }
+    return assembleCheckpoint(run,callOptions)
   }
 
   async function notePlan(route) {
     const info = await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
-    const efforts = info?.reasoning?.efforts ?? []
-    const effort = efforts.length === 0
-      ? 'low'
-      : efforts.some(entry => entry.id === 'off') ? 'off' : efforts.at(0)?.id
+    const effort = checkpointEffort(info)
     const limit = outputTokenBudget(info?.defaultMaxTokens, route.maxTokens)
     return { effort, limit }
   }
@@ -1634,10 +1624,7 @@ export function install(rt) {
     const route = own
     const info = await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
     // The decision needs no long thinking; cap reasoning effort to 'off' or 'low' so reasoning models do not exhaust maxTokens before emitting the 1-line JSON.
-    const efforts = info?.reasoning?.efforts ?? []
-    const stewardEffort = efforts.some(effort => effort.id === 'off')
-      ? 'off'
-      : (efforts.at(0)?.id ?? 'low')
+    const stewardEffort = checkpointEffort(info)
     const callOptions = {
       provider: route.provider,
       model: route.model,
@@ -2184,14 +2171,18 @@ export function install(rt) {
     heldBackRun ??= handOnHeld(options).finally(() => { heldBackRun = undefined })
     return heldBackRun
   }
-  async function coldSwitchingInboxInfo(sessionId, listedById) {
+  async function coldSwitchingInboxInfo(sessionId, listOnce, hasForwardIds) {
     try {
       if (ctx.get?.('agents')?.get?.(sessionId) !== undefined || ctx.get?.('sessions')?.get?.(sessionId) !== undefined) {
         return { cold: false }
       }
       const cache = ctx.get?.('sessionProjectionCache')
-      if (cache?.cachedSnapshot === undefined || listedById === undefined) return { cold: true, empty: undefined }
-      const record = listedById.get(sessionId)
+      if (hasForwardIds || typeof cache?.cachedSnapshot !== 'function') return { cold: true, empty: undefined }
+      const record = (await listOnce())?.get(sessionId)
+      // 等待磁盘索引期间该会话可能已被打开。此时只从活动 Agent 取实际收件箱。
+      if (ctx.get?.('agents')?.get?.(sessionId) !== undefined || ctx.get?.('sessions')?.get?.(sessionId) !== undefined) {
+        return { cold: false }
+      }
       if (record === undefined || !record.persisted || record.live) return { cold: true, empty: undefined }
       const snap = cache.cachedSnapshot(record.header, ['inbox'])
       if (snap?.values === undefined || !Object.hasOwn(snap.values, 'inbox')) return { cold: true, empty: undefined }
@@ -2208,14 +2199,25 @@ export function install(rt) {
     ensureUnrecoverableCacheLoaded()
     const switchingEntries = Object.entries(state.switching ?? {})
     if (switchingEntries.length === 0) return
-    let listedById
-    try {
-      const query = ctx.get?.('sessionQuery')
-      if (typeof query?.listSessions === 'function') {
-        listedById = new Map()
-        for (const rec of await query.listSessions()) listedById.set(rec.header.id, rec)
-      }
-    } catch { listedById = undefined }
+    // 先排除缓存命中、未换段、活动会话和须按编号交接的输入。恢复检查只在
+    // 首次需要查冷收件箱时列目录，整个批次只保留与本次交接有关的条目。
+    let listed = false, listedById
+    const listOnce = async () => {
+      if (listed) return listedById
+      listed = true
+      try {
+        const query = ctx.get?.('sessionQuery')
+        if (typeof query?.listSessions === 'function') {
+          const wanted = new Set(switchingEntries.map(([id]) => id))
+          const records = new Map()
+          for (const rec of await query.listSessions()) {
+            if (wanted.has(rec.header.id)) records.set(rec.header.id, rec)
+          }
+          listedById = records
+        }
+      } catch {}
+      return listedById
+    }
     let deferredForActivity = false
     for (const [sessionId, owner] of switchingEntries) {
       await new Promise(resolve => setImmediate(resolve))
@@ -2225,15 +2227,24 @@ export function install(rt) {
       const bot = owner?.botId !== undefined ? rt.botOf(owner.botId) : undefined
       const stateKey = JSON.stringify([owner ?? null, target ?? null, bot?.model ?? null, bot?.effort ?? null])
       if (unrecoverableHeld.get(sessionId) === stateKey) continue
+      const unchanged = () => {
+        const current = owner?.botId !== undefined ? rt.botOf(owner.botId) : undefined
+        return state.switching?.[sessionId] === owner && rt.readOnly() === undefined
+          && !rt.isLegacyGroupContext?.(sessionId)
+          && stateKey === JSON.stringify([owner ?? null, threadTargetOf(sessionId, owner) ?? null, current?.model ?? null, current?.effort ?? null])
+      }
       try {
         if (target !== sessionId) {
-          const coldInfo = await coldSwitchingInboxInfo(sessionId, listedById)
+          const hasForwardIds = (owner?.forwardIds?.length ?? 0) > 0
+          const coldInfo = await coldSwitchingInboxInfo(sessionId, listOnce, hasForwardIds)
+          if (!unchanged()) { deferredForActivity = true; continue }
           if (coldInfo.cold) {
-            const hasForwardIds = (owner?.forwardIds?.length ?? 0) > 0
             if (!hasForwardIds && coldInfo.empty === true) {
               await rt.moveSchedules?.(sessionId, target)
+              if (!unchanged()) { deferredForActivity = true; continue }
               await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
                 .catch(error => rt.warn('ds-bot: earlier part %s not archived: %s', sessionId, error))
+              if (!unchanged()) { deferredForActivity = true; continue }
               if (unrecoverableHeld.delete(sessionId)) persistUnrecoverableCache()
               delete state.switching[sessionId]
               await rt.save()
@@ -2253,9 +2264,11 @@ export function install(rt) {
           }
         }
         const agent = await rt.resolveAgent(sessionId)
+        if (!unchanged()) { deferredForActivity = true; continue }
         const held = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
         if (target !== sessionId) {
           const replay = await pendingHandoff(agent, owner.forwardIds ?? [])
+          if (!unchanged()) { deferredForActivity = true; continue }
           await forward(owner, [...held, ...replay], sessionId, agent.session, target)
           for (const message of held) agent.inbox.remove(message.id)
           // An interrupted switch may not have finished moving the tasks over; stop
@@ -2266,6 +2279,7 @@ export function install(rt) {
         } else {
           try { wake(agent) } catch (error) { rt.warn('ds-bot: part %s could not be woken for its kept input: %s', sessionId, error) }
         }
+        if (state.switching?.[sessionId] !== owner) { deferredForActivity = true; continue }
         if (unrecoverableHeld.delete(sessionId)) persistUnrecoverableCache()
         delete state.switching[sessionId]
         await rt.save()
@@ -3137,12 +3151,31 @@ export function install(rt) {
     .replace(/\n\nDo this work here\. The user does not chat directly in this task session;[\s\S]*$/, '')
     .trim()
 
-  function noteUserReport(partId, event, save = true, session) {
+  // 普通工具结果不需要整份会话。只在确有报告时取一次历史并索引同名调用。
+  // 保留全部同号调用，重复、受众、先后及附件核对仍由 verifiedUserReport 裁定。
+  function reportEvidence(session, fallback = []) {
+    let calls
+    return event => {
+      const id = event.data?.message?.toolCallId
+      if (event.data?.meta?.dsbotUserReport?.version !== 1 || typeof id !== 'string') return
+      if (!calls) {
+        calls = new Map()
+        for (const row of session?.snapshotEvents?.() ?? fallback) {
+          if (row.type !== 'tool/call' || row.data?.name !== 'report_to_user') continue
+          let found = calls.get(row.data.callId)
+          if (!found) calls.set(row.data.callId, found = [])
+          found.push(row)
+        }
+      }
+      return verifiedUserReport(calls.get(id) ?? [], event)
+    }
+  }
+  function noteUserReport(partId, event, save = true, session, evidenceFor) {
     const report = event.data?.meta?.dsbotUserReport
     if (event.type !== 'tool/result' || report?.version !== 1 || report.audience !== 'user'
       || typeof report.message !== 'string' || report.message.trim() === '' || event.data?.message?.isError === true
       || !Number.isSafeInteger(event.seq) || !(rt.chatOwners?.has(partId) || (rt.pastOwners?.get(partId)?.botId && rt.pastOwners?.get(partId)?.roomId === undefined)) || rt.groupOwners?.has(partId) || rt.taskOwners?.has(partId)) return false
-    const evidence = verifiedUserReport(session?.snapshotEvents?.() ?? [], event)
+    const evidence = evidenceFor ? evidenceFor(event) : verifiedUserReport(session?.snapshotEvents?.() ?? [], event)
     if (!evidence) return false
     const index = state.userReportsBySession ??= {}
     const rows = (Array.isArray(index[partId]) ? index[partId] : []).filter(row => row.version === 2 && row.verified === true)
@@ -3177,8 +3210,10 @@ export function install(rt) {
       const prior = reportWarmOffsets.get(session)
       const from = prior && prior.index === index && prior.offset <= seq ? prior.offset : Math.max(0, seq - 2000)
       const through = Math.min(seq, from + 2000)
+      if (from === through && prior?.index === index && prior?.offset === seq) continue
       const events = session.snapshotEvents(from, through)
-      for (const event of events) changed = noteUserReport(agent.id, event, false, session) || changed
+      const evidenceFor = reportEvidence(session)
+      for (const event of events) changed = noteUserReport(agent.id, event, false, session, evidenceFor) || changed
       const offset = events.length ? events.at(-1).seq + 1 : through
       const complete = from === 0 || (prior?.index === index && prior.complete === true)
       reportWarmOffsets.set(session, { offset, index: state.userReportsBySession, complete })
@@ -3191,7 +3226,7 @@ export function install(rt) {
   }
 
   const patrolViews = new WeakMap()
-  function patrolRanges(partId, events, session, seedTurn) {
+  function patrolRanges(partId, events, session, seedTurn, evidenceFor = reportEvidence(session)) {
     if (!rt.chatOwners?.has(partId) || rt.groupOwners?.has(partId) || rt.taskOwners?.has(partId)) {
       return { ranges: new Map(), jobHidden: new Set(state.jobAudienceBySession?.[partId]?.hiddenTurns ?? []) }
     }
@@ -3219,7 +3254,7 @@ export function install(rt) {
     }
     let reportChanged = false
     for (const event of records) {
-      reportChanged = noteUserReport(partId, event, false, session) || reportChanged
+      reportChanged = noteUserReport(partId, event, false, session, evidenceFor) || reportChanged
       if (event.type === 'turn/start') { view.turn = event.data.turn; continue }
       if (event.type !== 'user/message') continue
       const source = event.data?.source, turn = view.turn
@@ -3269,10 +3304,15 @@ export function install(rt) {
   function audienceReader(events, session, seedTurn, feedback = toolFeedbackReader(events, session, session?.id)) {
     const incremental = session?.snapshotEvents && Number.isSafeInteger(session.seq)
     let view = incremental && audienceViews.get(session)
-    if (!view || session.seq < view.offset) view = { offset: 0, turn: incremental ? undefined : seedTurn, inputs: new Map() }
+    if (!view || session.seq < view.offset) view = { offset: 0, turn: incremental ? undefined : seedTurn, inputs: new Map(), reports: new Set() }
     const records = session?.snapshotEvents ? session.snapshotEvents(incremental ? view.offset : 0) : events
     for (const event of records) {
       if (event.type === 'turn/start') { view.turn = event.data?.turn; continue }
+      if (event.type === 'tool/result' && event.data?.message?.isError === false) {
+        const rep = event.data.meta?.dsbotUserReport
+        if (rep?.version === 1 && rep.audience === 'user' && typeof rep.message === 'string' &&
+          rep.message.trim() && Number.isInteger(event.data.turn)) view.reports.add(event.data.turn)
+      }
       if (event.type !== 'user/message' || audienceContextSource(event.data?.source) || feedback(event, view.turn)) continue
       if (!Number.isSafeInteger(view.turn)) continue
       let list = view.inputs.get(view.turn)
@@ -3281,7 +3321,9 @@ export function install(rt) {
     }
     if (records.length) view.offset = records.at(-1).seq + 1
     if (incremental) audienceViews.set(session, view)
-    return turn => view.inputs.get(turn) ?? []
+    const read = turn => view.inputs.get(turn) ?? []
+    read.hasReport = turn => view.reports.has(turn)
+    return read
   }
 
   const ownApprovalPart = partId => !rt.groupOwners?.has(partId) && !rt.roomOwners?.has(partId) && !rt.taskOwners?.has(partId)
@@ -3743,7 +3785,9 @@ export function install(rt) {
     const audienceMemo = new Map()
     const turnAudience = (t, throughSeq) => sourceAudienceForTurn(t, readAudienceInputs, partId, throughSeq, undefined, audienceMemo)
     const hidden = isTaskView ? new Set() : new Set(state.exchangeTurns?.[partId] ?? [])
-    const { ranges: patrol, jobHidden } = isTaskView ? { ranges: new Map(), jobHidden: new Set() } : patrolRanges(partId, events, session, seedTurn)
+    const evidenceFor = reportEvidence(session, events)
+    const { ranges: patrol, jobHidden } = isTaskView ? { ranges: new Map(), jobHidden: new Set() }
+      : patrolRanges(partId, events, session, seedTurn, session?.snapshotEvents ? evidenceFor : undefined)
     for (const value of jobHidden) hidden.add(value)
     const patrolOnly = event => {
       const range = patrol.get(event.data?.turn ?? turn)
@@ -3776,23 +3820,6 @@ export function install(rt) {
       items.push(item)
     }
     const isOwnChatPart = !isTaskView && !unbound && ownApprovalPart(partId)
-    let turnsWithUserReportSet
-    const turnHasUserReport = (t) => {
-      if (!Number.isInteger(t)) return false
-      if (turnsWithUserReportSet === undefined) {
-        turnsWithUserReportSet = new Set()
-        const sourceEvents = session?.snapshotEvents?.() ?? events
-        for (const ev of sourceEvents) {
-          if (ev?.type === 'tool/result' && ev.data?.message?.isError === false) {
-            const rep = ev.data?.meta?.dsbotUserReport
-            if (rep?.version === 1 && rep.audience === 'user' && typeof rep.message === 'string' && rep.message.trim() !== '' && Number.isInteger(ev.data?.turn)) {
-              turnsWithUserReportSet.add(ev.data.turn)
-            }
-          }
-        }
-      }
-      return turnsWithUserReportSet.has(t)
-    }
     const classifyOwnNonUserBlock = (evTurn, rawText) => {
       if (!isOwnChatPart || typeof rawText !== 'string') return { promote: false, text: rawText }
       const trimmed = rawText.trim()
@@ -3801,7 +3828,7 @@ export function install(rt) {
       if (isPeerRequestInputsHost(tInputs)) return { promote: false, text: rawText }
       const explicit = extractExplicitUserReport(rawText)
       if (explicit !== null) return { promote: true, text: explicit }
-      if (!turnHasUserReport(evTurn)) {
+      if (!readAudienceInputs.hasReport(evTurn)) {
         if (!hidden.has(evTurn) && isOwnGroupReportInputsHost(tInputs, partId)) {
           return { promote: true, text: rawText }
         }
@@ -4064,9 +4091,9 @@ export function install(rt) {
         continue
       }
       if (event.type === 'tool/result') {
-        if (!isTaskView) {
-          const report = event.data?.meta?.dsbotUserReport
-          const evidence = verifiedUserReport(session?.snapshotEvents?.() ?? events, event)
+        if (!isTaskView && event.data?.meta?.dsbotUserReport?.version === 1) {
+          const report = event.data.meta.dsbotUserReport
+          const evidence = evidenceFor(event)
           const indexed = (state.userReportsBySession?.[partId] ?? []).some(row => row.version === 2 && row.verified === true && row.seq === event.seq && row.turn === event.data.turn && row.message === report?.message && row.evidence?.callId === event.data.message?.toolCallId)
           if (report?.version === 1 && report.audience === 'user' && typeof report.message === 'string'
             && report.message.trim() !== '' && event.data?.message?.isError === false && (evidence || indexed)
@@ -4236,8 +4263,10 @@ export function install(rt) {
     return { rows: [...rows.values()], incomplete }
   }
 
-  const archivedPageCache = new Map()
   const ARCHIVED_PAGE_CACHE_MAX = 256
+  const MAX_PAGE_WEIGHT = 2 * 1024 * 1024
+  const archivedPageCache = historyBudget(24 * 1024 * 1024).scope(ARCHIVED_PAGE_CACHE_MAX)
+  const frameBudget = historyBudget(32 * 1024 * 1024)
 
   // Fast random-access tail/frame reader for cold `session.v4.jsonl.zstd` artifacts.
   // Each V4 Zstandard frame is independently encoded, checksummed, and record-aligned,
@@ -4277,7 +4306,7 @@ export function install(rt) {
     return undefined
   }
 
-  function scanZstdFramesFromFd(fd, fileSize) {
+  function* scanZstdFramesFromFd(fd, fileSize, pause) {
     const starts = []
     const ends = []
     // 一批读取相邻帧头。跳过大块载荷，短读仍交由原有的尾帧检查处理。
@@ -4302,6 +4331,7 @@ export function install(rt) {
     }
     let offset = 0
     while (offset < fileSize) {
+      if ((starts.length & 255) === 255 && pause()) yield
       const start = offset
       if (fileSize - offset < 5) break
       if (readExact(offset, 5) < 5) break
@@ -4343,18 +4373,36 @@ export function install(rt) {
     return { starts: Float64Array.from(starts), ends: Float64Array.from(ends) }
   }
 
-  function getColdV4Index(sessionId, filePath) {
-    const st = statSync(filePath)
+  function fileStamp(filePath) {
+    const st = statSync(filePath, { bigint:true })
+    return { size:Number(st.size), version:[st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join('.') }
+  }
+  function coldPageVersion(id) {
+    try {
+      const path = resolveV4ZstdPath(id)
+      if (!path) return
+      // 记录数相同也可能换版。来源缺失、换文件、受众或报告变化均不可继续使用旧页面。
+      const meta = [path, fileStamp(path).version, state.closedCards?.[id],state.userReportsBySession?.[id],
+        state.jobAudienceBySession?.[id],state.exchangeTurns?.[id],rt.chatOwners?.get(id),rt.pastOwners?.get(id),
+        rt.taskOwners?.get(id),rt.groupOwners?.get(id),rt.roomOwners?.get(id)]
+      return createHash('sha256').update(JSON.stringify(meta)).digest('hex')
+    } catch { return undefined }
+  }
+  function getColdV4Index(sessionId, filePath, pause) {
+    const st = fileStamp(filePath)
     const hit = coldV4IndexCache.get(sessionId)
-    if (hit && hit.filePath === filePath && hit.size === st.size && hit.mtimeMs === st.mtimeMs) {
+    if (hit && hit.filePath === filePath && hit.version === st.version) {
       coldV4IndexCache.delete(sessionId)
       coldV4IndexCache.set(sessionId, hit)
       return hit
     }
+    return buildColdV4Index(sessionId, filePath, st, pause)
+  }
+  function* buildColdV4Index(sessionId, filePath, st, pause) {
     const fd = openSync(filePath, 'r')
     let starts, ends, headerText
     try {
-      ;({ starts, ends } = scanZstdFramesFromFd(fd, st.size))
+      ;({ starts, ends } = yield* scanZstdFramesFromFd(fd, st.size, pause))
       if (starts.length === 0) return null
       const firstLen = ends[0] - starts[0]
       const firstFrame = Buffer.allocUnsafe(firstLen)
@@ -4368,15 +4416,26 @@ export function install(rt) {
     } finally {
       closeSync(fd)
     }
+    if (fileStamp(filePath).version !== st.version) return null
+    const hit = coldV4IndexCache.get(sessionId)
+    if (hit?.filePath === filePath && hit.version === st.version) return hit
     const header = JSON.parse(headerText)
     if (header?.type !== 'session' || header?.version !== 4 || header?.id !== sessionId
         || header?.origin === 'subagent') {
       return null
     }
-    const entry = { filePath, size: st.size, mtimeMs: st.mtimeMs, starts, ends, frameCache: new Map() }
+    const entry = { filePath, size: st.size, version:st.version, starts, ends,
+      frameCache:frameBudget.scope(COLD_V4_DECODED_FRAMES_MAX) }
+    if (hit) {
+      hit.frameCache.clear()
+      coldV4IndexCache.delete(sessionId)
+    }
     if (coldV4IndexCache.size >= COLD_V4_INDEX_MAX) {
       const oldest = coldV4IndexCache.keys().next().value
-      if (oldest !== undefined) coldV4IndexCache.delete(oldest)
+      if (oldest !== undefined) {
+        coldV4IndexCache.get(oldest).frameCache.clear()
+        coldV4IndexCache.delete(oldest)
+      }
     }
     coldV4IndexCache.set(sessionId, entry)
     return entry
@@ -4402,6 +4461,11 @@ export function install(rt) {
       if (trimmed.length === 0) continue
       events.push(JSON.parse(trimmed))
     }
+    if (frameCache === index.frameCache) {
+      const weight = 64 + text.length * 2 + events.length * 256
+      if (weight <= MAX_PAGE_WEIGHT) frameCache.set(frameIdx,events,weight)
+      return events
+    }
     if (frameCache.size >= COLD_V4_DECODED_FRAMES_MAX) {
       const oldest = frameCache.keys().next().value
       if (oldest !== undefined) frameCache.delete(oldest)
@@ -4410,15 +4474,45 @@ export function install(rt) {
     return events
   }
 
-  function tryReadColdV4Page(sessionId, beforeSeq, maxMessages, { throughSeq, cacheFrames = true } = {}) {
+  function tryReadColdV4Page(sessionId, beforeSeq, maxMessages, options = {}) {
+    const chunks = readColdV4Chunks(sessionId, beforeSeq, maxMessages, options)
+    if (options.cooperative) return consumeColdChunks(chunks, options.signal)
+    // 保持原来的三参数同步读取接口，宿主交互请求走上面的可取消路径。
+    const step = chunks.next()
+    if (!step.done) { chunks.return(); throw new Error('Unexpected cold page suspension') }
+    return step.value
+  }
+  async function consumeColdChunks(chunks, signal) {
+    try {
+      for (;;) {
+        signal?.throwIfAborted()
+        const step = chunks.next()
+        if (step.done) return step.value
+        await new Promise(resolve => setImmediate(resolve))
+      }
+    } finally { chunks.return() }
+  }
+  function* readColdV4Chunks(sessionId, beforeSeq, maxMessages, { throughSeq, cacheFrames = true, cooperative = false }) {
     if (ctx.get?.('sessions')?.get?.(sessionId) !== undefined || ctx.get?.('agents')?.get?.(sessionId) !== undefined) {
       return undefined
     }
     const filePath = resolveV4ZstdPath(sessionId)
     if (filePath === undefined) return undefined
     try {
-      const index = getColdV4Index(sessionId, filePath)
+      const clockNow = globalThis.performance ? () => globalThis.performance.now() : Date.now
+      let until = clockNow() + 4
+      let batch = 0
+      const pause = () => {
+        if (!cooperative || (++batch < 96 && clockNow() < until)) return false
+        batch = 0
+        until = clockNow() + 4
+        return true
+      }
+      const lookup = getColdV4Index(sessionId, filePath, pause)
+      const index = lookup?.next ? yield* lookup : lookup
       if (!index) return undefined
+      const changed = () => index.version && (fileStamp(filePath).version !== index.version ||
+        ctx.get?.('sessions')?.get?.(sessionId) !== undefined || ctx.get?.('agents')?.get?.(sessionId) !== undefined)
       if (!Number.isSafeInteger(maxMessages) || maxMessages <= 0) return undefined
       const frameCount = index.starts.length
       if (frameCount <= 1) {
@@ -4445,6 +4539,7 @@ export function install(rt) {
           let hi = frameCount - 1
           let best = 0
           while (lo <= hi) {
+            if (pause()) { yield; if (changed()) return undefined }
             const mid = (lo + hi) >>> 1
             const evs = decodeColdV4Frame(fd, index, mid, frameCache)
             const firstSeq = evs[0]?.seq
@@ -4465,6 +4560,7 @@ export function install(rt) {
         let cutSeq
         let reachedStart = false
         for (let f = startFrame; f >= 1; f -= 1) {
+          if (pause()) { yield; if (changed()) return undefined }
           const evs = decodeColdV4Frame(fd, index, f, frameCache)
           for (let i = evs.length - 1; i >= 0; i -= 1) {
             const ev = evs[i]
@@ -4516,7 +4612,8 @@ export function install(rt) {
 
   async function readSessionPageFast(sessionId, { throughSeq, beforeSeq, maxMessages = EARLIER_PAGE, cacheFrames = true } = {}, signal) {
     signal?.throwIfAborted()
-    const fast = tryReadColdV4Page(sessionId, beforeSeq, maxMessages, { throughSeq, cacheFrames })
+    const fast = await tryReadColdV4Page(sessionId, beforeSeq, maxMessages, { throughSeq, cacheFrames, cooperative:true, signal })
+    signal?.throwIfAborted()
     if (fast !== undefined) return fast
     return ctx.sessionController.page({
       address: { kind: 'session', sessionId },
@@ -4535,15 +4632,13 @@ export function install(rt) {
     const liveSession = ctx.get?.('sessions')?.get?.(part.sessionId)
     const agent = ctx.get?.('agents')?.get?.(part.sessionId) ?? (liveSession ? { id: part.sessionId, session: liveSession } : undefined)
     const minSeq = Number.isInteger(options.minSeq) && options.minSeq > 0 ? options.minSeq : undefined
-    const partMetaVer = `${state.closedCards?.[part.sessionId] ? Object.keys(state.closedCards[part.sessionId]).length : 0}:${state.userReportsBySession?.[part.sessionId]?.length ?? 0}`
-    const cacheKey = agent === undefined
+    const partMetaVer = agent === undefined ? coldPageVersion(part.sessionId) : undefined
+    const cacheKey = partMetaVer !== undefined
       ? `${part.sessionId}|${parts.length}|${index}|${cursor?.beforeSeq ?? 'tail'}|${minSeq ?? 0}|${steps ? 1 : 0}|${reviewBotId ?? ''}|${options.taskView ? 1 : 0}|${options.fullBotChat ? 1 : 0}|${partMetaVer}`
       : undefined
-    if (cacheKey !== undefined && archivedPageCache.has(cacheKey)) {
+    if (cacheKey !== undefined) {
       const cached = archivedPageCache.get(cacheKey)
-      archivedPageCache.delete(cacheKey)
-      archivedPageCache.set(cacheKey, cached)
-      return structuredClone(cached)
+      if (cached !== undefined) return structuredClone(cached)
     }
     const page = await readSessionPageFast(part.sessionId, {
       ...(agent ? { throughSeq: Number(agent.session.seq) - 1 } : {}),
@@ -4649,12 +4744,9 @@ export function install(rt) {
       }
     }
     const out = { items, ...(patrolHistory === undefined ? {} : { patrolHistory }), cursor: more ? { part: index, beforeSeq: events[0].seq } : index > 0 ? { part: index - 1 } : null }
-    if (cacheKey !== undefined) {
-      if (archivedPageCache.size >= ARCHIVED_PAGE_CACHE_MAX) {
-        const oldest = archivedPageCache.keys().next().value
-        if (oldest !== undefined) archivedPageCache.delete(oldest)
-      }
-      archivedPageCache.set(cacheKey, structuredClone(out))
+    if (cacheKey !== undefined && partMetaVer === coldPageVersion(part.sessionId)) {
+      const weight = pageWeight(out, MAX_PAGE_WEIGHT)
+      if (weight <= MAX_PAGE_WEIGHT) archivedPageCache.set(cacheKey, structuredClone(out), weight)
     }
     return out
   }
@@ -4821,21 +4913,25 @@ export function install(rt) {
   }
   const fillTailNow = async sessionId => {
     // Newest page back until a row shows; chats almost always have it on page one.
+    if (tails.get(sessionId) !== null) return
     try {
       let beforeSeq
       for (let pages = 0; pages < 3; pages += 1) {
         const page = await readSessionPageFast(sessionId, {
           ...(beforeSeq !== undefined ? { beforeSeq } : {}),
           maxMessages: EARLIER_PAGE,
+          cacheFrames: false,
         }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
+        // 读取旧分页期间实时消息可能已经更新预览，冷读不能覆盖更新的一条。
+        if (tails.get(sessionId) !== null) return
         const events = page.records.map(record => record.event)
-        const last = [...displayItems(sessionId, events)].reverse().find(item => PREVIEWABLE.has(item.kind))
+        const last = displayItems(sessionId, events).findLast(item => PREVIEWABLE.has(item.kind))
         if (last !== undefined) { applyTail(sessionId, last); return }
         if (!page.hasMore || events.length === 0) break
         beforeSeq = events[0]?.seq
       }
       setEmptyTail(sessionId)
-    } catch { setEmptyTail(sessionId) }
+    } catch { if (tails.get(sessionId) === null) setEmptyTail(sessionId) }
   }
   const fillTail = sessionId => {
     tailReadQueue.push(sessionId)
@@ -4846,8 +4942,16 @@ export function install(rt) {
     if (!tails.has(sessionId)) { tails.set(sessionId, null); fillTail(sessionId); return undefined }
     return tails.get(sessionId) ?? undefined
   }
+  // 单个事件只在可能产生预览时投影。受众与任务记录保留原序列号，
+  // 由下一条候选消息从会话日志增量补齐，不在流式帧和普通工具上重建整页。
+  const previewEvents = new Set(['user/message', 'assistant/message', 'plugin:ds-bot/part-handoff-review',
+    'plugin:ds-bot/direct-checkpoint', 'plugin:ds-bot/native-tool-outcome'])
+  const mayPreview = event => previewEvents.has(event.type) ||
+    (event.type === 'tool/call' && event.data?.name === 'show_view') ||
+    (event.type === 'tool/result' && event.data?.meta?.dsbotUserReport?.version === 1) ||
+    (event.type === 'turn/end' && event.data?.reason?.kind === 'error')
   ctx.on('session/event', (session, event) => {
-    if (!tails.has(session.id)) return
+    if (!tails.has(session.id) || !mayPreview(event)) return
     try {
       for (const item of displayItems(session.id, [event], session)) if (PREVIEWABLE.has(item.kind)) applyTail(session.id, item)
     } catch { /* a tail miss must never take out the other listeners */ }

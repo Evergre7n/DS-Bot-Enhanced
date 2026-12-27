@@ -365,6 +365,7 @@ test('v18.45.42: AgyAccountManager heals retiring-worker CredMan writeback & res
   const idA = parseCredentialIdentity(mkBlob('acctA@example.com')).accountId
   const idB = parseCredentialIdentity(mkBlob('acctB@example.com')).accountId
   const idC = parseCredentialIdentity(mkBlob('acctC@example.com')).accountId
+  assert.equal(new Set([idA, idB, idC]).size, 3)
   const shared = { credBlob: mkBlob('acctA@example.com', 'a-v1'), desktop: { accountId: idA, generation: 100 }, changes: [] }
   const makeBackend = () => ({
     async readCred() { return shared.credBlob ? { blob: shared.credBlob } : null },

@@ -75,7 +75,7 @@ async function start({ services = {}, workspaces = [], llm, team: saved = TEAM, 
   }
   const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }], ...workspaces.map(workspace => [workspace.id, workspace])])
   Object.assign(ctx, {
-    llm: llm ?? { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { adapterStream: ctx.llm.adapterStream, ...(llm ?? { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) }) },
     workspaceRegistry: {
       get: id => registry.get(id),
       list: () => [...registry.values()],

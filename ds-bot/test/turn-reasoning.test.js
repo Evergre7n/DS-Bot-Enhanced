@@ -76,3 +76,23 @@ test("with the reasoning hidden, only a step's own text opens the reply", () => 
   assert.equal(opener([step(1, [{ kind: 'text', text: 'Looking' }, tool]), step(2, [think('B'), tool]), step(3, [think('C'), { kind: 'text', text: 'Done' }])]), 0)
   assert.equal(opener([step(1, [think('B'), tool])]), -1)
 })
+
+test('a tool-only snapshot indexes missing reasoning and the reply opener once', () => {
+  let reads = 0
+  const rows = Array.from({ length: 250 }, (_, i) => ({
+    step: i, turn: 2, status: 'settled',
+    get blocks() { reads++; return [tool] },
+  }))
+  for (const current of rows) {
+    assert.equal(turnReasoning(rows, current), '')
+    assert.equal(opensReply(rows, current), false)
+  }
+  assert.ok(reads < 5 * rows.length, 'block reads ' + reads)
+  const final = step(251, [think('NEW'), { kind: 'text', text: 'Done' }])
+  const updated = [...rows,final]
+  assert.equal(turnReasoning(updated,final), 'NEW')
+  assert.equal(opensReply(updated,final), true)
+  assert.equal(turnReasoning(rows, rows.at(-1)), '')
+  const corrected = step(251,[think('FIX'), { kind: 'text', text: 'Next' }])
+  assert.equal(turnReasoning([...rows,corrected], corrected), 'FIX')
+})

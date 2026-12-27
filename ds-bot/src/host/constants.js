@@ -88,7 +88,7 @@ export const TEAM_TOOLS = [
   'read_group_chat', 'read_bot_chats', 'image_attachments', 'attach_peer_reply_images', 'get_peer_reply_intent', 'report_to_user', 'bot_remember', 'bot_forget', 'bot_recall', 'read_browser', 'read_document',
   'list_capabilities', 'save_capability', 'delete_capability',
   'attach_capability', 'detach_capability', 'use_pack', 'drop_pack', 'group_goal', 'group_task', 'list_connectors', 'request_connector',
-  'task_start', 'task_send', 'task_stop', 'task_list', 'task_read',
+  'task_board', 'task_start', 'task_send', 'task_stop', 'task_list', 'task_read',
 ]
 // Consecutive automatic admin wakes with no goal progress before the goal waits
 // for the user instead of waking the admin again.

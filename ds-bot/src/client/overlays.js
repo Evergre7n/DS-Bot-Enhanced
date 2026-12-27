@@ -15,6 +15,7 @@ import { reducedMotion, useLinger } from './motion.js'
 import { OpeningCover } from './opening.js'
 import { openingModel } from './opening-state.js'
 import { OverlayBoundary } from './overlay-boundary.js'
+import { BoardWorkspace } from './team-board.js'
 
 // How long a closing dialog or menu stays for its exit (see their [data-leaving] CSS).
 const DIALOG_EXIT_MS = 160
@@ -87,6 +88,12 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
       reset: `${pane.id}:${pane.view}:${pane.tab ?? ''}:${pane.side ?? ''}:${pane.task?.botId ?? ''}:${pane.task?.taskId ?? ''}`,
       onDismiss: () => actions.closePanel?.(), actions,
     }, createPortal(h(BotPanel, { pane, leaving: shown === null, room: layout.room, overlay: layout.panel === 'overlay', roster, actions, useSessions, useSessionStatus, useActivity, useWork, useComputer, useBrowserTabs, useBrowserPages, useBrowserHolds }), document.body)) : null,
+    ui.board ? h(OverlayBoundary, {
+      name: 'task-board', reset: ui.board.token, actions, onDismiss: actions.closeBoard,
+    }, createPortal(h(BoardWorkspace, {
+      key: ui.board.token, scope: ui.board.scope, roster, actions, paneLeft: layout.column,
+      draft: ui.boardDraft, setDraft: actions.setBoardDraft,
+    }), document.body)) : null,
     ui.newChat ? h(OverlayBoundary, {
       name: 'new-chat', reset: `${ui.newChat}:${ui.newChatSection ?? ''}`,
       onDismiss: () => (actions.closeNewChat ?? actions.closeOverlay)?.(), actions,

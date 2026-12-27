@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { ArrowUpIcon, ChevronDownIcon } from './icons.js'
 import { t } from './i18n.js'
 import { reducedMotion, stepMenuFocus, useLinger } from './motion.js'
-import { isInsideInactiveDeck, queryActiveDeck, queryAllActiveDeck } from './ram-deck.js'
+import { activeDeckRoot, isInsideInactiveDeck, queryActiveDeck, queryAllActiveDeck } from './ram-deck.js'
 
 // A Bot reply taller than the chat's visible height is read by scrolling through it. Once
 // its start has scrolled away, a pill under the header takes the reader back there; when
@@ -47,9 +47,10 @@ export function sectionAt(tops, line) {
 // The band of `scroller` the reader sees: below DS Bot's floating header, which lies over
 // the scroller's top in DSH and in the desktop app alike, and above DSH's composer, which
 // sits inside the scroller (the desktop app's sits below it).
-export function readingBand(scroller) {
+const headerRects = active => queryAllActiveDeck('.bt-head, .bt-island', active).map(node => node.getBoundingClientRect())
+export function readingBand(scroller, headers = headerRects()) {
   const box = scroller.getBoundingClientRect()
-  const heads = queryAllActiveDeck('.bt-head, .bt-island').map(node => node.getBoundingClientRect())
+  const heads = headers
     .filter(rect => rect.height > 0 && rect.left < box.right && rect.right > box.left && rect.bottom > box.top && rect.bottom < box.bottom)
   const top = heads.length > 0 ? Math.max(...heads.map(rect => rect.bottom)) : box.top
   const composer = parseFloat(getComputedStyle(scroller).getPropertyValue('--dsh-composer-height')) || 0
@@ -80,16 +81,30 @@ const sized = new WeakMap()
 function watchSize(node, onSize) {
   if (typeof ResizeObserver !== 'function') return () => {}
   sizes ??= new ResizeObserver((entries) => {
-    for (const entry of entries) sized.get(entry.target)?.forEach(listener => listener())
+    // 同一批气泡和容器可同时上报。按监听器去重，测量结果只在本批共享。
+    const callbacks = new Set()
+    const bands = new Map()
+    for (const entry of entries) sized.get(entry.target)?.forEach(listener => callbacks.add(listener))
+    for (const callback of callbacks) callback(bands)
   })
   const listeners = sized.get(node) ?? new Set()
   sized.set(node, listeners)
   listeners.add(onSize)
   if (listeners.size === 1) sizes.observe(node)
   return () => {
-    listeners.delete(onSize)
+    if (!listeners.delete(onSize)) return
     if (listeners.size === 0) { sized.delete(node); sizes.unobserve(node) }
   }
+}
+
+export function watchReplySize(node, scroller, onLong) {
+  const check = bands => {
+    if (!bands.has(scroller)) bands.set(scroller, readingBand(scroller))
+    onLong(fillsBand(node.getBoundingClientRect().height, bands.get(scroller)))
+  }
+  const stopNode = watchSize(node, check)
+  const stopScroller = watchSize(scroller, check)
+  return () => { stopNode(); stopScroller() }
 }
 
 // Long replies share scroll listeners and measure their band once per frame.
@@ -97,7 +112,9 @@ const followers = new Map()
 let frame = 0
 function measureScroll() {
   frame = 0
-  const news = queryActiveDeck('.bt-news[data-direction=up]')?.getBoundingClientRect()
+  const active = activeDeckRoot()
+  const news = queryActiveDeck('.bt-news[data-direction=up]', active)?.getBoundingClientRect()
+  let headers
   for (const [scroller, listeners] of followers) {
     if (isInsideInactiveDeck(scroller)) {
       listeners.forEach(listener => {
@@ -105,7 +122,8 @@ function measureScroll() {
       })
       continue
     }
-    const band = readingBand(scroller)
+    headers ??= headerRects(active)
+    const band = readingBand(scroller, headers)
     listeners.forEach(listener => {
       try { listener(band, news) } catch (error) { reportError(error) }
     })
@@ -144,7 +162,6 @@ const glide = (scroller, by) => scroller.scrollTo({ top: Math.max(0, scroller.sc
 // The pill for the reply in `box`; `active` is false while it streams or is folded.
 export function ReplyGuide({ box, active }) {
   const [scroller, setScroller] = useState(null)
-  const [long, setLong] = useState(false)
   const [view, setView] = useState(null)
   const [menu, setMenu] = useState(false)
   const pop = useRef(null)
@@ -152,14 +169,12 @@ export function ReplyGuide({ box, active }) {
   useEffect(() => {
     const node = box.current
     const own = active && node ? node.closest('[data-conversation-scroll]') : null
-    setScroller(own)
-    if (!own) { setLong(false); return undefined }
-    const check = () => setLong(fillsBand(node.getBoundingClientRect().height, readingBand(own)))
-    const stops = [watchSize(node, check), watchSize(own, check)]
-    return () => stops.forEach(stop => stop())
+    if (!own) { setScroller(null); return undefined }
+    // 短消息无需二次渲染，也不参与滚动跟踪。
+    return watchReplySize(node, own, long => setScroller(long ? own : null))
   }, [active])
   useEffect(() => {
-    if (!long || !scroller) { setView(null); return undefined }
+    if (!scroller) { setView(null); return undefined }
     return followScroll(scroller, (band, news) => {
       const node = box.current
       if (!node || !band) { setView(null); return }
@@ -170,7 +185,7 @@ export function ReplyGuide({ box, active }) {
       const next = place && { ...place, current, maxWidth }
       setView(prev => (prev && next && Object.keys(next).every(key => prev[key] === next[key]) ? prev : next))
     })
-  }, [long, scroller])
+  }, [scroller])
   useEffect(() => { if (view === null) setMenu(false) }, [view === null])
   useEffect(() => {
     if (!menu) return undefined

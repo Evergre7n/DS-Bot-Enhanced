@@ -18,6 +18,7 @@ import { readFileSync, statSync } from 'node:fs'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, STEER_CUT } from './constants.js'
+import { expireUnread, pruneExpiredUnreadRequests, requestExpired } from './delivery.js'
 import { answerSender, cutOffText, failureLine, standalonePeerReceiptSource, turnFailure } from './turns.js'
 import { textOf } from './text.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
@@ -693,7 +694,8 @@ export function install(rt) {
         // A delivery that never reached the inbox stays noted: the next start sends
         // it again. One whose Bot is gone or whose private receipt payload is permanently
         // unrecoverable is dropped so it cannot loop across restarts.
-        if (rt.botOf(noted.toId) === undefined || error?.code === 'PEER_RECEIPT_PAYLOAD_UNVERIFIED') {
+        if (rt.botOf(noted.toId) === undefined || error?.code === 'PEER_RECEIPT_PAYLOAD_UNVERIFIED'
+            || error?.code === 'BOARD_DELIVERY_REFUSED' || noted.boardCommand === true) {
           forgetQueued(noted.exchangeId)
         }
         throw error
@@ -734,6 +736,38 @@ export function install(rt) {
   // What a Session was sent and no turn has read yet.
   rt.unreadOf = sessionId => (queued[sessionId] ?? []).map(item => item.args)
   rt.forgetDelivery = forgetQueued
+  // 已送达的优先消息在内存中换位时，DSH 会同步发出 discarded。
+  // 只忽略本次 remove 的精确消息。换位后真正的撤回仍按原流程清理。
+  const moving = new Map()
+  rt.movePendingToFront = (sessionId, inbox, message) => {
+    const exchangeId = message.source?.exchangeId
+    try {
+      moving.set(message.id, exchangeId)
+      try {
+        if (!inbox.remove(message.id)) return
+      } finally {
+        moving.delete(message.id)
+      }
+      inbox.prepend('next-turn', message)
+    } catch (error) {
+      // 插入已写入会话后，事件监听器仍可能抛错。先核对实际队列，禁止重复入队。
+      const pending = () => [inbox.nextTurn, inbox.nextStep].some(items => items?.some(row => row.id === message.id))
+      rt.warn('ds-bot: priority move interrupted: %s', error)
+      if (!pending()) {
+        if (!inbox.append) throw error
+        try { inbox.append('next-turn', message) }
+        catch (failure) { if (!pending()) throw failure }
+      }
+      if (inbox.nextTurn?.[0]?.id !== message.id) return
+    }
+    // 持久化记录按实际队首排列，不重写原始时间或新建投递。
+    const notes = queued[sessionId]
+    const at = notes?.findIndex(row => row.args?.exchangeId === exchangeId)
+    if (at > 0) {
+      queued = { ...queued, [sessionId]: [notes[at], ...notes.slice(0, at), ...notes.slice(at + 1)] }
+      persist()
+    }
+  }
   let cutoverCache = { stamp: '', sessions: null, error: false }
   const readCutoverSessions = () => {
     const fp = join(home, 'queue-cutover-v1.json')
@@ -845,100 +879,8 @@ export function install(rt) {
     if (rt.isLocalAgentRef?.(model) === true) return model
   }
 
-  // 只对内部巡检记两阶段凭据。准备记录指明本次输入，发送记录须先持久化。
-  // 仅有准备记录且整个原回合没有工具、输出或其他交接时，才能首次交给本地模型。
-  const patrolEvent = 'plugin:ds-bot/patrol-dispatch'
-  rt.planPatrolDispatch = (_options, _control) => undefined
-  const _retiredPlanPatrolDispatch = (options, control) => {
-    const { sessionId: sid, nativeDelivery: bridge, provider, model, signal } = options
-    const src = control?.source
-    const direct = src?.kind === 'schedule' && src.via === 'platform-alert-outbox' && Boolean(src.alertId)
-    const recovery = src?.kind === 'dsbot-continuation' && src.version === 1 && src.scheduleRecovery
-    if (!direct && !recovery) return
-    // 只有非目标请求才绕过门闩。保护中的原件禁止以普通请求重入。
-    const hold = { hold: true }
-    if (direct && bridge?.control?.scheduleRecovery) return hold
-    if (direct && bridge && !bridge.admittedIds?.includes(control.id)) return
-    if (direct && bridge?.admittedIds?.length > 1 && !turns[sid]?.scheduleOrigin) return
-    if (stopped || rt.readOnly() !== undefined || signal?.aborted || !bridge ||
-        bridge.admittedIds?.length !== 1 || bridge.admittedIds[0] !== control?.id ||
-        (options.schedulerLane ?? 'public') !== 'public' || options.schedulerContext !== undefined ||
-        bridge.resume || typeof provider !== 'string' || !provider.startsWith('local-') ||
-        typeof model !== 'string' || !control?.id) return hold
-    const record = turns[sid], session = ctx.get('agents')?.get(sid)?.session
-    if (!record?.scheduleOrigin || session?.id !== sid || record.turn !== bridge.turn ||
-        !Number.isSafeInteger(record.startSeq) || record.scheduleInputId !== control.id ||
-        !privateNativeModel(sid, record) || rt.chatOf(record.botId) !== sid) return hold
-    const turn = record.turn
-    const originalTurn = direct ? turn : src.previousTurn
-    const inputId = direct ? control.id : recovery.originMessageId
-    const current = session.snapshotEvents(record.startSeq)
-    if (current[0]?.type !== 'turn/start' || current[0].data.turn !== turn ||
-        current.some(e => e.type === 'turn/end')) return hold
-    // 后续工具步骤只能在已有工具或回执的路径继续，不能重新派发原件。
-    if (current.some(e => e.type === 'assistant/message' || e.type.startsWith('tool/'))) {
-      return { followup: true }
-    }
-    const currentInputs = current.filter(e => e.type === 'user/message' && e.data?.id === control.id)
-    if (currentInputs.length !== 1 || JSON.stringify(currentInputs[0].data.source) !== JSON.stringify(src)) return hold
-    const identity = { version: 1, turn: originalTurn, inputId, botId: record.botId, provider, model,
-      audience: options.schedulerAudience ?? 'public', lane: 'public' }
-    let original
-    if (direct) {
-      if (bridge.control || !src.alertId || current.some(e => e.type === patrolEvent && e.data.phase === 'sending')) return hold
-      if (!current.some(e => e.type === patrolEvent)) appendPluginRecord(session, patrolEvent, { ...identity, phase: 'preparing' })
-    } else {
-      if (recovery.version !== 1 || !inputId || recovery.previousInputMessageId !== inputId ||
-          src.sessionId !== sid || src.lane !== 'public' || src.sourceClass !== 'schedule' ||
-          src.originTurn !== originalTurn || src.routing?.patrolQuiet !== true ||
-          !Number.isSafeInteger(originalTurn) || originalTurn >= turn ||
-          control.id !== 'dsbot-yield:' + sid + ':' + originalTurn ||
-          bridge.control?.previousTurn !== originalTurn) return hold
-      const all = session.snapshotEvents()
-      const start = all.findLastIndex(e => e.type === 'turn/start' && e.data.turn === originalTurn)
-      if (start < 0 || all[0]?.seq !== 0 || all.at(-1)?.seq !== all.length - 1) return hold
-      const tail = all.slice(start)
-      // 冷启动会替换此前的系统提示。这类替换必须只指向原回合之前的同类节点。
-      const refresh = e => {
-        const op = e.surfaceOp, seq = op?.startSeq
-        return e.type === 'system/message' && e.data?.message?.source?.kind === 'system-prompt' &&
-          op?.op === 'replace' && Number.isSafeInteger(seq) && seq >= 0 && seq < start && op.endSeq === seq &&
-          e.sourceEventSeqs?.length === 1 && e.sourceEventSeqs[0] === seq &&
-          all[seq]?.type === 'system/message' && all[seq].data?.message?.source?.kind === 'system-prompt'
-      }
-      const ends = tail.filter(e => e.type === 'turn/end')
-      const stages = tail.filter(e => e.type === patrolEvent)
-      const inputs = tail.filter(e => e.type === 'user/message' &&
-        !['runtime-context', 'time-context', 'skill-catalog'].includes(e.data?.source?.kind))
-      if (tail.filter(e => e.type === 'turn/start').length !== 2 || ends.length !== 1 ||
-          ends[0].data.turn !== originalTurn || !['interrupted', 'aborted'].includes(ends[0].data.reason?.kind) ||
-          (ends[0].data.reason.kind === 'aborted' && ends[0].data.reason.reason?.kind !== 'disposed') ||
-          stages.length !== 1 || stages[0].data.phase !== 'preparing' ||
-          Object.entries(identity).some(([k,v]) => stages[0].data[k] !== v) ||
-          inputs.length !== 2 || inputs[0].data.id !== inputId || inputs[1].data.id !== control.id ||
-          !(inputs[0].seq < stages[0].seq && stages[0].seq < ends[0].seq && ends[0].seq < inputs[1].seq) ||
-          inputs[0].data.source?.kind !== 'schedule' || !inputs[0].data.source.alertId ||
-          inputs[0].data.source.via !== 'platform-alert-outbox' ||
-          tail.some(e => e.type === 'assistant/message' || e.type.startsWith('tool/') ||
-            e.type.startsWith('plugin:') && ![patrolEvent, 'plugin:ds-bot/shutdown-drain'].includes(e.type) ||
-            e.surfaceOp && e.surfaceOp !== 'append' && !refresh(e))) return hold
-      const visible = options.messages.filter(m => m.id === inputId && m.role === 'user')
-      if (visible.length !== 1 || JSON.stringify(visible[0].source) !== JSON.stringify(inputs[0].data.source) ||
-          JSON.stringify(visible[0].content) !== JSON.stringify(inputs[0].data.content)) return hold
-      original = visible[0]
-    }
-    const owns = () => turns[sid]?.turn === turn && turns[sid]?.scheduleInputId === control.id &&
-      !stopped && rt.readOnly() === undefined && !signal?.aborted && rt.chatOf(record.botId) === sid &&
-      ctx.get('agents')?.get(sid)?.session === session &&
-      !session.snapshotEvents(record.startSeq).some(e => e.type === 'turn/end' || e.type === 'turn/start' && e.data.turn !== turn)
-    return { original, commit: async () => {
-      const evidence = session.snapshotEvents(record.startSeq)
-      if (!owns() || evidence.some(e => e.type === patrolEvent && e.data.phase === 'sending' ||
-        e.type === 'assistant/message' || e.type.startsWith('tool/'))) return false
-      appendPluginRecord(session, patrolEvent, { ...identity, phase: 'sending', dispatchTurn: turn })
-      return await ctx.get('sessions').flush(session) === true && owns()
-    } }
-  }
+  // 旧巡检旁路已停用，所有调度均走标准输入与续接机制。
+  rt.planPatrolDispatch = () => undefined
 
   // An actual Cursor prompt may cause effects even if the process stops before
   // its handedId is saved. Commit the exact human claim before native dispatch.
@@ -970,13 +912,23 @@ export function install(rt) {
   // A message is done with once a turn takes it up, or once it leaves the inbox untaken
   // while DS Bot runs: the user stopped the Bot, or DS Bot moved or withdrew it.
   ctx.on('agent/inbox/discarded', ({ message } = {}) => {
+    if (message?.id && moving.has(message.id) && moving.get(message.id) === message.source?.exchangeId) return
     const recovery = message?.source?.scheduleRecovery, sid = message?.source?.sessionId
     if (recovery?.version === 1 && sid && scheduleRecoveries[sid]?.[recovery.originMessageId]) {
       delete scheduleRecoveries[sid][recovery.originMessageId]
       if (!Object.keys(scheduleRecoveries[sid]).length) delete scheduleRecoveries[sid]
       persist()
     }
-    if (message?.source?.kind === SOURCE_KIND && message.source.exchangeId) forgetQueued(message.source.exchangeId)
+    if (message?.source?.kind === SOURCE_KIND && message.source.exchangeId) {
+      const { exchangeId, role, independentRequest } = message.source
+      if (role === 'request' && independentRequest && rt.board?.withdrawn) {
+        for (const list of Object.values(queued)) {
+          const note = list.find(row => row.args?.exchangeId === exchangeId)
+          if (note?.args?.toId) { rt.board.withdrawn(note.args.toId, exchangeId); break }
+        }
+      }
+      forgetQueued(exchangeId)
+    }
   })
   // Exchanges a turn took up since this start, until the resends are done, so a resend
   // never repeats one.
@@ -1699,6 +1651,9 @@ export function install(rt) {
     const reason = event.type === 'turn/end' ? event.data?.reason : undefined
     if (reason?.kind === 'blocked' || (reason?.kind === 'aborted' && ['user', 'parent'].includes(reason.reason?.kind))) recoveryStoppedSessions.add(session?.id)
   })
+  // 队列旧条目若无法精确移除，先保留本次唤醒，等待常规清扫，避免带入过期请求。
+  const hasExpiredInput = agent => [agent.inbox?.nextStep, agent.inbox?.nextTurn]
+    .some(batch => batch?.some(m => m.source?.kind === SOURCE_KIND && requestExpired(m.source)))
   async function wakeRecoveredQueue(sessionId, agent, exchanges) {
     const ready = () => !stopped && rt.readOnly() === undefined && !recoveredQueueWakes.has(sessionId)
       && !recoveryStoppedSessions.has(sessionId) && !recoveryApprovalSessions.has(sessionId)
@@ -1707,6 +1662,8 @@ export function install(rt) {
       && [...(agent.inbox.nextStep ?? []), ...(agent.inbox.nextTurn ?? [])]
         .some(message => message.source?.kind === SOURCE_KIND && exchanges.has(message.source.exchangeId))
       && rt.state?.questions?.[sessionId] === undefined && rt.state?.views?.[sessionId] === undefined
+    if (stopped || rt.readOnly() !== undefined) return
+    await pruneExpiredUnreadRequests(rt, agent)
     if (!ready()) return
     const events = await logOf(sessionId, { latestStop: true })
     if (events === undefined) {
@@ -1717,7 +1674,9 @@ export function install(rt) {
     const ending = events.findLast(event => event.type === 'turn/end')?.data?.reason
     const cause = ending?.kind === 'aborted' ? ending.reason?.kind : undefined
     if (cause === 'user' || cause === 'parent' || ending?.kind === 'blocked') return
-    if (!ready()) return
+    if (stopped || rt.readOnly() !== undefined) return
+    await pruneExpiredUnreadRequests(rt, agent)
+    if (!ready() || hasExpiredInput(agent)) return
     recoveredQueueWakes.add(sessionId)
     agent.wakeDriver()
   }
@@ -1779,6 +1738,12 @@ export function install(rt) {
       }
       if (taken?.has(args.exchangeId) === true) {
         forgetQueued(args.exchangeId)
+        continue
+      }
+      // 已消费或仍在收件箱的投递由上面的分支负责。仅剩恢复记录时，不能先补发再等清扫。
+      if (requestExpired(args)) {
+        if (stopped || rt.readOnly() !== undefined) return active
+        await expireUnread(rt, args.toId, args.exchangeId)
         continue
       }
       if (args.role === 'resume' && args.resumed === true && dest === target) {
@@ -2452,7 +2417,9 @@ export function install(rt) {
         if (!agent.inbox.locate(message.id)) agent.inbox.append(target, message)
       }
       if (upgrade[id]?.length && !await ctx.get('sessions').flush(agent.session)) throw new Error('upgrade queue persistence unacknowledged')
-      if (!agent.inbox.hasPending || agent.status !== 'idle' || rt.state.questions?.[id] || rt.state.views?.[id] || recoveryApprovalSessions.has(id)) return
+      if (stopped || rt.readOnly() !== undefined) return
+      await pruneExpiredUnreadRequests(rt, agent)
+      if (hasExpiredInput(agent) || !agent.inbox.hasPending || agent.status !== 'idle' || rt.state.questions?.[id] || rt.state.views?.[id] || recoveryApprovalSessions.has(id)) return
       const journal = agent.session.snapshotEvents()
       const end = journal.findLast(ev => ev.type === 'turn/end')
       const reason = end?.data.reason

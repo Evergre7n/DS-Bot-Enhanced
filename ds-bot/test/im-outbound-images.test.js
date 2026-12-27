@@ -387,7 +387,7 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
     return agents.get(id)
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [] },
+    llm: { ...ctx.llm, listProviders: () => [] },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
     sessionController: {
       prompt: async (request) => { prompts.push(request); return { ok: true } },

@@ -8,7 +8,7 @@ import { t } from './i18n.js'
 import { insertComposerNewline, sendsOnEnter } from './enter-key.js'
 import { enterSteers, steerable } from './enter-steer.js'
 import { chatOfSession, keepDraft, takeDraft } from './draft-keep.js'
-import { queryActiveDeck } from './ram-deck.js'
+import { queryActiveDeck, whenDeckActive } from './ram-deck.js'
 
 // -------------------------------------------------------------------------
 // Composer: dictation mic and the voice-chat button. The shell's send
@@ -76,19 +76,21 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
   const quote = useUi(state => (state.quote?.sessionId === sessionId ? state.quote : null))
   useEffect(() => {
     if (!quote || !inputActions) return
-    actions.clearQuote(quote.token)
-    const excerpt = quote.text.replace(/\s+/g, ' ').trim()
-    const line = `> ${excerpt.length > 200 ? `${excerpt.slice(0, 200)}…` : excerpt}\n\n`
-    inputActions.insertText(line, inputActions.captureInsertion())
-    const box = composerRoot.current?.closest('[data-composer-card]')?.querySelector('[role=textbox][contenteditable=true]')
-      ?? queryActiveDeck('[class*="_centerCol"] [role=textbox][contenteditable=true]')
-      ?? queryActiveDeck('[role=textbox][contenteditable=true]')
-    if (box instanceof HTMLElement) {
-      box.focus()
-      const selection = window.getSelection()
-      selection?.selectAllChildren(box)
-      selection?.collapseToEnd()
-    }
+    return whenDeckActive(composerRoot.current, () => {
+      actions.clearQuote(quote.token)
+      const excerpt = quote.text.replace(/\s+/g, ' ').trim()
+      const line = `> ${excerpt.length > 200 ? `${excerpt.slice(0, 200)}…` : excerpt}\n\n`
+      inputActions.insertText(line, inputActions.captureInsertion())
+      const box = composerRoot.current?.closest('[data-composer-card]')?.querySelector('[role=textbox][contenteditable=true]')
+        ?? queryActiveDeck('[class*="_centerCol"] [role=textbox][contenteditable=true]')
+        ?? queryActiveDeck('[role=textbox][contenteditable=true]')
+      if (box instanceof HTMLElement) {
+        box.focus({ preventScroll: true })
+        const selection = window.getSelection()
+        selection?.selectAllChildren(box)
+        selection?.collapseToEnd()
+      }
+    })
   }, [quote?.token])
   if (sessionId === undefined) return null
   // With the Voice Input plugin on, its own microphone sits in this composer.
@@ -273,6 +275,12 @@ export function DraftKeeper({ sessionId, inputActions, useInput, useRoster, acti
   const ids = useInput?.(state => state.attachmentIds) ?? NO_IDS
   const phase = useInput?.(state => state.phase) ?? 'plain'
   const frozen = FROZEN_PHASES.has(phase)
+  const inputBusy = frozen || draft.length > 0 || ids.length > 0
+  useEffect(() => {
+    const deck = globalThis.__DS_BOT_RAM_DECK__
+    deck?.keepInput?.(sessionId, inputBusy)
+    return () => deck?.keepInput?.(sessionId, false)
+  }, [sessionId, inputBusy])
   const restored = useRef('')
   // What was just put back and has not reached the input state yet.
   const pending = useRef({ text: false, files: false })

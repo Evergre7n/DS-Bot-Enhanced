@@ -14,6 +14,7 @@ const { outputFiles } = await build({
 })
 
 const react = {
+  memo: component => component,
   createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
   useContext: ctx => ctx.value,
   useCallback: fn => fn,

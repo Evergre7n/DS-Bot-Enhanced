@@ -1,5 +1,6 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
-import { createElement as h, Fragment, memo, useCallback, useMemo, useState } from 'react'
+import { createElement as h, Fragment, memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { onDeckDeparture } from './ram-deck.js'
 import * as ui from './dsh-primitives.js'
 import { normalizeFileLinks } from './text.js'
 
@@ -25,6 +26,7 @@ const memoize = typeof memo === 'function' ? memo : fn => fn
 export const BotMarkdown = memoize(function BotMarkdown({ text, streaming, labels, variant, fileMentions, actions, sessionId }) {
   const [lightbox, setLightbox] = useState(null)
   const closeLightbox = useCallback(() => setLightbox(null), [])
+  useEffect(() => lightbox ? onDeckDeparture(closeLightbox) : undefined, [lightbox, closeLightbox])
   const normalized = useMemo(() => normalizeFileLinks(text ?? ''), [text])
 
   const openFile = useCallback((filePath, options) => {

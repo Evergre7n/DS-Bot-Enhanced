@@ -55,15 +55,16 @@ const clientModules = await (async () => {
 })()
 const { createClientModuleSystem, parseBootManifest } = clientModules
 
-test('message bodies skip offscreen content without containing overflowing tools', () => {
+test('active messages paint at their real size without containing overflowing tools', () => {
   const { window, module } = bench([])
   const style = window.document.createElement('style')
   style.textContent = module.exports.CONVERSATION_CSS
   window.document.head.appendChild(style)
   const rule = [...style.sheet.cssRules].find(rule => rule.selectorText === '.bt-bubble,.bt-ububble')
   assert.ok(rule)
-  assert.equal(rule.style.getPropertyValue('content-visibility'), 'auto')
-  assert.equal(rule.style.getPropertyValue('contain-intrinsic-size'), 'auto 160px')
+  // 固定 160px 占位在切换后会造成长时间留白和滚动跳动。
+  assert.equal(rule.style.getPropertyValue('content-visibility'), 'visible')
+  assert.equal(rule.style.getPropertyValue('contain-intrinsic-size'), '')
   const row = window.document.createElement('div')
   row.dataset.chatFlowKind = 'assistant-step'
   row.innerHTML = '<div class="bt-msg"><div class="bt-msg-line"><div class="bt-lead"></div><div class="bt-bubble"></div><div class="bt-tools"><button></button></div></div><div class="bt-reacts"></div></div>'

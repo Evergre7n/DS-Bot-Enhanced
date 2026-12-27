@@ -261,13 +261,16 @@ function decide(body) {
       case 'post_to_group':
         return [text(/^(Created|Updated|Deleted|Posted|Nothing changed)/.test(resultText) ? `办好了：${resultText}` : `没办成：${resultText}`)]
       case 'read_own_chat': {
-        const parts = /has (\d+) parts/.exec(resultText)?.[1]
+        // 历史文本在权限说明之间的 JSON 里。只读取结果，不把历史内容重新送进命令解析器。
+        const record = /^(\{\n  "source": "read_own_chat",[^]*?^\})/m.exec(resultText)
+        const transcript = record ? JSON.parse(record[1]).transcript : resultText
+        const parts = /has (\d+) parts/.exec(transcript)?.[1]
         const across = parts ? `（共 ${parts} 段）` : ''
-        if (used.input.part !== undefined) return [text(`第 ${used.input.part} 段：${resultText.split('\n').slice(0, 3).join(' / ').slice(0, 160)}${across}`)]
-        if (!resultText.includes('(oldest first)')) return [text(`私聊里没有：${resultText.split('\n')[0]}${across}`)]
-        const hits = resultText.split('\n').filter(line => line.startsWith('['))
-        if (used.input.around !== undefined) return [text(`${resultText.split('\n')[0]} 前后 ${hits.length} 条：${hits.map(line => line.slice(0, 40)).join(' | ')}`)]
-        const loose = resultText.includes('no message has all of') ? '（没有全部词都命中的，按命中词数排）' : ''
+        if (used.input.part !== undefined) return [text(`第 ${used.input.part} 段：${transcript.split('\n').slice(0, 3).join(' / ').slice(0, 160)}${across}`)]
+        if (!transcript.includes('(oldest first)')) return [text(`私聊里没有：${transcript.split('\n')[0]}${across}`)]
+        const hits = transcript.split('\n').filter(line => line.startsWith('['))
+        if (used.input.around !== undefined) return [text(`${transcript.split('\n')[0]} 前后 ${hits.length} 条：${hits.map(line => line.slice(0, 40)).join(' | ')}`)]
+        const loose = transcript.includes('no message has all of') ? '（没有全部词都命中的，按命中词数排）' : ''
         return [text(`我私聊里聊过 ${hits.length} 条${loose}：${hits.at(-1)?.slice(0, 120) ?? ''}${across}`)]
       }
       case 'read_group_chat': return [text(`群里最近：\n${resultText}`)]
@@ -291,6 +294,8 @@ function decide(body) {
   }
 
   const userText = textOf(last?.content).trim()
+  // 内部回执可以引用整段历史指令。测试模型只能确认回执，不能把引用当作新的用户命令。
+  if (userText.startsWith('[Internal peer receipt from ')) return [text('[PASS]')]
   // "撑爆": the provider rejects the request as past its window.
   if (userText.startsWith('撑爆')) return 'overflow'
   // A file in the message (a long Bot message, a file the user sent): DSH gives its saved

@@ -55,16 +55,18 @@ const seed = () => ({
 async function start(t) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-tasks-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed()))
-  const ctx = fakeContext()
+  const sessionQuery = { observeSession: async id => ({ header: { id, cwd: home }, events: [], cursor: -1, [Symbol.dispose]() {} }) }
+  const ctx = fakeContext({ services: { sessionQuery } })
   const prompts = []
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { ...ctx.llm, listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
     sessionController: {
       create: async () => ({ sessionId: 's1' }),
       resolveAgent: async sessionId => ({ agent: { session: { id: sessionId }, cancel() {}, followup() {}, steer() {} } }),
       selectModel: async () => {},
       prompt: async (request) => { prompts.push(request) },
+      events: async () => ({ records: [], cursor: -1, hasMore: false }),
     },
     sessionTitle: { rename: async () => {} },
     sessions: { flush: async () => {} },
@@ -311,4 +313,52 @@ test('a turn picked up after a restart that leaves a task untouched blocks it; o
   await host.tool({ action: 'complete', id: task('Write the draft').id, result: 'Draft delivered' }, 'gb')
   assert.equal(task('Write the draft').status, 'done')
   assert.equal(task('Write the draft').blocked, undefined)
+})
+
+test('the authenticated user board uses existing message admission and the receiving Bot alone signs the card', async t => {
+  const { call, rt, prompts } = await start(t)
+  await rt.load()
+  const denied = await rt.channelCall('board-list', {})
+  assert.equal(denied.ok, false)
+  const body = { botId: 'b', title: 'Prepare a release', criteria: 'Bundle verified', requestId: 'order-fixture-1', confirmed: true }
+  const order = await call('board-dispatch', body)
+  assert.equal(order.ok, true, order.error?.message)
+  assert.equal(order.value.status, 'pending')
+  assert.equal(order.value.delivery, 'sent')
+  assert.equal((await call('board-dispatch', body)).value.id, order.value.id)
+  assert.equal(prompts.length, 1)
+  assert.equal(prompts[0].sessionId, 'b')
+  const list = await call('board-list', { botId: 'b' })
+  assert.equal(list.value.cards.length, 1)
+  const forged = await call('board-action', { action: 'register', id: order.value.id, botId: 'b', confirmed: true })
+  assert.equal(forged.ok, false)
+})
+
+test('the signed-in renderer can request deltas, legacy readers and stale cursors get complete history', async t => {
+  const { rt, call } = await start(t)
+  rt.state.exchangeTurns = { a: [1, 4], b: [2] }
+  rt.state.userReportsBySession = { a: [{ message: 'result', turn: 1 }] }
+  const first = await call('state', { since: -1, partsKey: '' })
+  assert.equal(first.ok, true)
+  const version = first.value.parts?.key
+  assert.ok(version && first.value.bots.length)
+  assert.deepEqual(first.value.exchangeTurns.a, [1, 4])
+  rt.state.exchangeTurns.a.push(5)
+  delete rt.state.exchangeTurns.b
+  await rt.save()
+  const req = { since: first.value.revision, models: first.value.modelsKey, partsKey: version }
+  const delta = (await call('state', req)).value
+  assert.equal(delta.parts.base, version)
+  assert.equal(Object.hasOwn(delta, 'userReportsBySession'), false)
+  assert.equal(Object.hasOwn(delta, 'exchangeTurns'), false)
+  assert.notEqual(delta.parts.key, version)
+  const stale = (await call('state', { since: delta.revision, partsKey: 'lost', models: delta.modelsKey })).value
+  assert.ok(stale.bots && stale.rooms && !stale.parts.base)
+  assert.deepEqual(stale.exchangeTurns, { a: [1,4,5] })
+  const legacy = (await call('state', {})).value
+  assert.deepEqual(legacy.exchangeTurns, stale.exchangeTurns)
+  assert.equal(legacy.parts, undefined)
+  const separate = await rt.channelCall('state', req)
+  assert.equal(separate.value.parts, undefined)
+  assert.ok(separate.value.userReportsBySession)
 })

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { fakeContext } from './fake-ctx.js'
+import { fakeContext, fakeSessionEvents } from './fake-ctx.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 
 let rt
@@ -35,12 +35,13 @@ const seed = () => ({
 async function startHost(home, team, options = {}) {
   if (team !== undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(team))
   const ctx = fakeContext()
+  const { sessionOf, emit } = fakeSessionEvents(ctx)
   const agents = new Map()
   const agentOf = (sessionId) => {
     if (!agents.has(sessionId)) {
       const calls = []
       agents.set(sessionId, {
-        session: { id: sessionId, requestHeader: () => undefined },
+        session: Object.assign(sessionOf(sessionId), { requestHeader: () => undefined }),
         id: sessionId,
         calls,
         status: 'idle',
@@ -66,7 +67,7 @@ async function startHost(home, team, options = {}) {
     return agents.get(sessionId)
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { adapterStream: ctx.llm.adapterStream, listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
       get: () => undefined,
       resolveByPath: async () => undefined,
@@ -90,12 +91,6 @@ async function startHost(home, team, options = {}) {
     return register(options)
   }
   rt = createRuntime(ctx, { home })
-  let seq = 0
-  const emit = (id, type, data) => {
-    for (const listener of ctx.listeners.get('session/event') ?? []) {
-      if (listener.length >= 2) listener({ id }, { type, seq: ++seq, data })
-    }
-  }
   // Scoped Cordis events (subagent lifecycle, tool results) reach the plugin
   // through a dispatch carrier DSH keys by the agent the event is for — that
   // carrier is what `this` is in a real listener call.

@@ -177,9 +177,10 @@ await step('bootstrap: Chief waits for a model', () => api('state'), (value, cal
     ?? expect(models.length > 0, 'no models listed for the model card')
 })
 
-await step('user picks a model; Chief greets and asks in its reply', () => api('update-bot', { id: chief().id, model: models.at(-1).ref }), (_value, calls) => {
+const chosen = models.find(model => model.ref.endsWith('/deepseek-flash')) ?? models[0]
+await step('user picks a model; Chief greets and asks in its reply', () => api('update-bot', { id: chief().id, model: chosen.ref }), (_value, calls) => {
   const current = state()
-  return expect(chief().model === models.at(-1).ref, `Chief runs on ${chief().model}`)
+  return expect(chief().model === chosen.ref, `Chief runs on ${chief().model}`)
     ?? expect(chief().kickoff === undefined, 'the greeting is still held')
     ?? expect(!current.questions?.[chief().sessionId ?? chief().id], 'the greeting should not leave a question card')
     ?? expect(saidText(calls, /先让团队帮你做哪块/), 'expected Chief to ask in its reply')
@@ -298,12 +299,27 @@ await step('a Bot outside the group does not read it', async () => {
 }, (_value, calls) => expect(saidText(calls, /记忆里有：\nNothing in your memory and the team memory mentions "out"/), 'Outsider found it'))
 await step('delete Outsider', () => api('delete-bot', { id: botNamed('Outsider').id }), () => expect(botNamed('Outsider') === undefined, 'Outsider still there'))
 
+// 当前宿主优先在原会话压缩。单独通过切换工作区触发分段，验证两条路径都保留历史。
+const writerParts = () => (botNamed('Writer').segments ?? []).length
+const writerSession = () => botNamed('Writer').sessionId ?? botNamed('Writer').id
+const firstWriter = writerSession()
+const firstParts = writerParts()
+const firstMark = mockLog().length
 for (const round of [1, 2, 3]) {
   await step(`Writer writes long reply ${round}`, () => send(botNamed('Writer').id, `长文 30 第${round}篇`), round < 3 ? undefined : () => {
-    const writer = botNamed('Writer')
-    return expect((writer.segments ?? []).length >= 1 && writer.sessionId !== writer.id, 'Writer did not switch to a new part')
+    const calls = mockLog().slice(firstMark)
+    return expect(writerParts() === firstParts && writerSession() === firstWriter, 'soft pressure moved Writer to another part')
+      ?? expect(saidText(calls, /checkpoint 提示词/), 'no checkpoint was written under pressure')
+      ?? expect(!saidText(calls, /backend 提示词/), 'the backend took over a Bot summary')
   })
 }
+
+const project = realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-smoke-folder-')))
+await step('Writer archives its condensed part on a change of folder', () => api('update-bot', { id: botNamed('Writer').id, workDir: project }), () => {
+  const writer = botNamed('Writer')
+  return expect(writerParts() === firstParts + 1 && writer.segments.at(-1).sessionId === firstWriter
+    && writer.sessionId !== firstWriter && writer.workDir === project, 'the prior folder did not become an earlier part')
+})
 
 await step('Writer searches its own chat across parts', () => send(botNamed('Writer').id, '查记录 长文'), (_value, calls) => expect(saidText(calls, /共 \d+ 段/), 'read_own_chat did not span parts'))
 
@@ -319,10 +335,7 @@ await step('the big view survives the switch to an earlier part', async () => {
   } while (cursor)
 }, found => expect(found?.view?.children?.length === 4 && found.view.children.every(node => node.type === 'text' && node.text === 'x'.repeat(1900)), 'the earlier part lost the view blueprint'))
 
-// Work still under way (the mock steward reads 阶段未完 in the latest user message): the
-// part is condensed in place with DS Bot's checkpoint, not switched, and the condensed
-// messages stay searchable. Then work that reaches a stopping point switches again.
-const writerParts = () => (botNamed('Writer').segments ?? []).length
+// 活动任务继续原地压缩。真实切段由前后的工作区切换覆盖。
 const partsBeforeWork = writerParts()
 const workMark = mockLog().length
 for (const round of [1, 2, 3]) {
@@ -330,8 +343,7 @@ for (const round of [1, 2, 3]) {
 }
 await step('Writer condensed in place, not switched', () => api('state'), () => {
   const calls = mockLog().slice(workMark)
-  return expect(saidText(calls, /"action":"compact"/), 'the steward did not say compact')
-    ?? expect(saidText(calls, /checkpoint 提示词/), 'no checkpoint was written')
+  return expect(saidText(calls, /checkpoint 提示词/), 'no checkpoint was written')
     ?? expect(!saidText(calls, /backend 提示词/), 'the backend\'s own summary ran for a Bot')
     ?? expect(writerParts() === partsBeforeWork, `Writer switched (${partsBeforeWork} -> ${writerParts()} earlier parts)`)
 })
@@ -340,10 +352,14 @@ const wrapMark = mockLog().length
 for (const round of [1, 2, 3, 4]) {
   await step(`Writer wraps up ${round}`, () => send(botNamed('Writer').id, `长文 30 收尾 第${round}节`), round < 4 ? undefined : () => {
     const calls = mockLog().slice(wrapMark)
-    return expect(saidText(calls, /"action":"switch"/), 'the steward did not say switch')
-      ?? expect(writerParts() > partsBeforeWork, 'Writer did not move on after the work was done')
+    return expect(saidText(calls, /checkpoint 提示词/), 'the final long replies did not checkpoint')
+      ?? expect(writerParts() === partsBeforeWork, 'an in-place summary switched parts')
   })
 }
+await step('Writer returns to the team workspace after finishing', () => api('update-bot', { id: botNamed('Writer').id, workDir: '' }), () => {
+  return expect(writerParts() === partsBeforeWork + 1 && botNamed('Writer').workDir === undefined,
+    'Writer did not preserve the completed part on returning to the team')
+})
 
 await step('exchange log between Chief and Writer', () => api('exchange', { a: chief().id, b: botNamed('Writer').id }), entries => expect(entries.length >= 2, `got ${entries.length}`))
 
@@ -372,7 +388,6 @@ await step('update Writer', () => api('update-bot', { id: botNamed('Writer').id,
 // dsh keeps each Session under a folder named after its cwd. A change of working folder
 // moves the Bot's own chat on to a fresh part made there; the fresh part then stays put.
 // The native realpath is the one DS Bot saves; on Windows the JS one keeps 8.3 short names.
-const project = realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-smoke-folder-')))
 const folderOf = sessionId => readdirSync(join(HOME, 'sessions')).find(dir => existsSync(join(HOME, 'sessions', dir, sessionId)))
 const coderParts = () => (botNamed('Coder').segments ?? []).length
 const partsBeforeFolder = coderParts()
@@ -587,6 +602,64 @@ await step('group member runs a background task in a group chat and reports back
     `task=${JSON.stringify(task)} taskLine=${taskLine} groupReport=${groupReport} preview=${preview} page=${page?.sessionId}`,
   )
 })
+
+// 通过完整的用户通道和收件 Bot 的真实工具验证派发、投递、清单和验收。模拟模型的工具后结论固定为“好了。”。
+const sample = { title:'生成独立演练报告', criteria:'给出结论与一条依据', botId:chief().id, requestId:'smoke-board-1', confirmed:true }
+const activeCount = async () => (await api('board-list')).cards.length
+const initialCards = await activeCount()
+const ticket = await step('a dispatch registers once on the receiving Bot', () => api('board-dispatch',sample), async result => {
+  const info = await api('board-detail',{ id:result.id })
+  return expect(info.card.status === 'doing' && info.card.delivery === 'delivered', 'missing registration')
+    ?? expect(info.origin.available && info.origin.text.includes(sample.title), 'no source link')
+    ?? expect(await activeCount() === initialCards + 1, 'expected one new card')
+})
+if (ticket) {
+  const id = ticket.id
+  const detail = async () => (await api('board-detail',{ id })).card
+  const invoke = (action,args) => send(chief().id,'调用 task_board ' + JSON.stringify({ id, action, ...args }))
+  const command = (action,args) => api('board-action',{ id, action, ...args, confirmed:true })
+  const submit = () => invoke('submit',{ summary:'好了。', evidence:['message:next'] })
+  const progress = (done,total) => async () => {
+    const record = await detail()
+    return expect(record.status === 'doing' && record.progress.done === done && record.progress.total === total,'unexpected checklist progress')
+  }
+  await step('an identical dispatch cannot send twice', () => api('board-dispatch',sample), async (again,calls) =>
+    expect(again.id === id && calls.length === 0 && await activeCount() === initialCards + 1, 'duplicate delivery'))
+  await step('a question creates no card', () => send(chief().id,'你现在用的是什么模型？'),
+    async () => expect(await activeCount() === initialCards + 1,'a question became a task'))
+  await step('the owner plans steps', () => invoke('plan',{ steps:['生成演练报告','附上依据'] }),progress(0,2))
+  await step('first item completed', () => invoke('step',{ index:0, outcome:'已有演练结论' }),progress(1,2))
+  await step('an incomplete checklist prevents submission',submit,progress(1,2))
+  await step('second item completed', () => invoke('step',{ index:1, outcome:'已附上依据' }),progress(2,2))
+  const review = count => async () => {
+    const record = await detail()
+    if (record.status !== 'review' || record.deliveries.length !== count) return 'unexpected review status'
+    const versions = new Set()
+    for (const row of record.deliveries) {
+      const ref = row.evidence[0].slice('message:'.length)
+      const proof = await api('board-evidence',{ id, ref, deliveryId:row.id })
+      if (!proof.available || proof.text.trim() !== row.summary) return 'conclusion could not be read back'
+      versions.add(ref)
+    }
+    return expect(versions.size === count, 'delivery references were reused')
+  }
+  await step('the final answer is the proof of the first delivery',submit,review(1))
+  await step('ambiguous approval leaves the delivery open', () => send(chief().id,'可以了'), review(1))
+  const old = (await detail()).deliveries[0]?.id
+  await step('a return follows the original card', () => command('rework',{ deliveryId:old, reason:'补充第三条依据' }),progress(2,2))
+  await step('the owner adds a step to the same card', () => invoke('plan',{ steps:['补充依据'] }),progress(2,3))
+  await step('the returned task has an extra outcome', () => invoke('step',{ index:2, outcome:'增加了第三条依据' }),progress(3,3))
+  await step('both versions remain verifiable after resubmission',submit,review(2))
+  await step('a stale review cannot close a newer delivery', async () => {
+    try { await command('accept',{ deliveryId:old }) } catch { return true }
+    return false
+  }, rejected => expect(rejected,'accepted a stale delivery'))
+  await step('explicit approval with the card number closes the task', () => send(chief().id,id + ' 验收通过'), async () => {
+    const record = await detail()
+    return expect(record.status === 'done' && record.deliveries.length === 2 && record.deliveries[0].returnedAt && record.deliveries[1].acceptedAt, 'review history incomplete')
+      ?? expect(await activeCount() === initialCards + 1, 'a second task appeared')
+  })
+}
 
 if (outFile) writeFileSync(outFile, `${JSON.stringify(transcript, null, 2)}\n`)
 console.log(failures.length === 0 ? `\nsmoke: all ${transcript.length} steps passed` : `\nsmoke: ${failures.length} failed\n${failures.join('\n')}`)

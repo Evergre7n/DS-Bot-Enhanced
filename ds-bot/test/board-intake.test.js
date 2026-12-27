@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { decide, approval, roomAssignments, canEnforce } from '../src/host/board-intake.js'
+
+test('recognize a deliverable, treat a sequence as steps, leave questions, reports and routine work alone', () => {
+  for (const text of ['修复这个报错', '请核查日志，给出是否重启的结论', '帮我做一份对账单', '请在明天之前提交清单', 'Investigate the leak and report the cause', 'Please fix the build']) {
+    assert.equal(decide(text).kind, 'assign', text)
+  }
+  const release = decide('查原因、修复、打包、重启、验收')
+  assert.deepEqual(release.steps, ['查原因','修复','打包','重启','验收'])
+  for (const text of ['你好', '怎么修复这个报错？', '为什么会重启？', '现在进度怎么样', '收到，完成了', '不用修复，解释一下即可', '只是问一下如何部署', 'What is this?', '好的', '能不能解释一下这个问题？']) {
+    assert.equal(decide(text).kind, 'chat', text)
+  }
+  assert.equal(decide('看看这个报错').kind, 'clarify')
+  assert.equal(decide('帮我处理一下').kind, 'clarify')
+  assert.equal(decide('补充要求，还要验证升级包').kind, 'append')
+  assert.equal(decide('修复并重启', { kind: 'schedule' }).kind, 'chat')
+  assert.equal(decide('修复并重启', { kind: 'bot', role: 'reply' }).kind, 'chat')
+  assert.equal(decide('结论见附件', { kind: 'bot', role: 'request', assignment: true }).kind, 'assign')
+})
+
+test('strictly bind approvals to the latest actual delivery', () => {
+  const id = 'T-123456abcdef'
+  const row = { id, status: 'review', deliveries: [{ id: 'd1', evidence: ['message:old'] }, { id: 'd2', messageId: 'reply2', evidence: ['message:new'] }] }
+  assert.equal(approval([row], '可以了'), undefined)
+  assert.equal(approval([row], '通过', 'old'), undefined)
+  assert.equal(approval([row], '通过', 'reply2')?.deliveryId, 'd2')
+  assert.equal(approval([row], id + ' 验收通过')?.id, id)
+  assert.equal(approval([row], '同意通过 ' + id)?.id, id)
+  assert.equal(approval([row], '通' + id + '过'), undefined)
+  assert.equal(approval([row], '同意 ' + id + ' 通过')?.id, id)
+  assert.equal(approval([row], '验收 ' + id + ' 了'), undefined)
+  assert.equal(approval([row], id + '，可以了。')?.id, id)
+  assert.equal(approval([row], id + ' 通过 ' + id), undefined)
+  assert.equal(approval([row], '“' + id + ' 通过” 是他写的'), undefined)
+  assert.equal(approval([row], '如果通过 ' + id + ' 呢？'), undefined)
+  assert.equal(approval([row], id + ' 不通过'), undefined)
+  assert.equal(approval([row], '可以了', 'reply2')?.id, id)
+  assert.equal(approval([row], '通过', 'new')?.id, id)
+})
+
+test('a group uses verified mentions and explicit responsibility, never the history replay or other readers', () => {
+  const a = { id: 'a', name: 'Ray' }
+  const b = { id: 'b', name: 'Bo' }
+  const both = [a,b]
+  assert.deepEqual(roomAssignments('请修复错误', []), [])
+  assert.deepEqual(roomAssignments('@Ray 你怎么看？', [a]), [])
+  assert.equal(roomAssignments('@Ray 请修复错误', [a])[0].botId, 'a')
+  const ambiguous = roomAssignments('@Ray @Bo 请修复这个报错', both)
+  assert.ok(ambiguous.length && ambiguous.every(row => row.kind === 'clarify'))
+  const lead = roomAssignments('@Ray 牵头修复登录，@Bo 协助复核', both)
+  assert.deepEqual(lead.map(x => [x.botId, x.parentBotId]), [['a',undefined],['b','a']])
+  const split = roomAssignments('@Ray 修复登录；@Bo 编写指南', both)
+  assert.equal(split.length, 2)
+  assert.ok(split.every(row => row.kind === 'assign' && !row.parentBotId))
+  assert.equal(split[1].title, '编写指南')
+})
+
+test('verified routes are enumerated, unknown local engines cannot run explicit work', () => {
+  for (const name of ['model-api','local-codex-cli','local-antigravity','local-acp-agent-zcode1','local-acp-agent-minimax1','local-cursor-cli','local-opencode','local-acp-agent-dsh1']) {
+    assert.equal(canEnforce(name), true, name)
+  }
+  for (const name of ['',null,'local-unverified','local-acp-random','local-acp-agent-new']) assert.equal(canEnforce(name), false)
+})
+
+test('natural assignments survive preambles without converting receipt, advice, quotation or routine updates', () => {
+  for (const text of ['这条消息似乎没有发给甲。彻查并修复，稍后再重启。','看起来有回归。\n请排查性能并提供复测数据。',
+    '我希望给客户端增加一个列表', '请优化长会话的切换速度', '大量交互卡死，请在本周内解决。', '有个工单，处理完给我明确结论。',
+    '收到，请再修复导出问题', 'Please optimize the client', 'Could you investigate and deliver a report?']) {
+    assert.equal(decide(text).kind, 'assign', text)
+  }
+  for (const text of ['修复已完成，详情见附件。', '请问应该怎么修复？', '请不要重启，只说明原因', '部署状态如何？', '修复完成了吗？',
+    '收到，已完成你要求的修复。', '报告：提供的文件已收到', '发布成功', '已提交结论，等待验收。', '结论：需要你修复这一点。',
+    '例行巡检，检查无异常。','> 请修复登录\n\n收到', '请解释一下重启会有什么影响', 'T-123456abcdef 验收通过']) {
+    assert.equal(decide(text).kind, 'chat', text)
+  }
+  for (const text of ['请在此次更新中尽你所能，大幅优化前后端流畅度，重点解决会话切换卡顿。',
+    'T-123456abcdef 继续优化输入响应', '之前的任务，再补一个验收条件', '在这张卡上继续处理']) {
+    assert.equal(decide(text).kind, 'append', text)
+  }
+})
+
+test('split only explicitly independent deliverables and keep a sequential release together', () => {
+  for (const text of [
+    '两项独立任务，分别验收：\n1. 修复导出故障\n2. 编写用户手册',
+    '请分别交付：修复导出故障；编写用户手册',
+    '修复导出故障。另一个独立任务：编写用户手册',
+    'Independent tasks:\n1) Fix the export\n2) Write the user guide',
+  ]) {
+    const plan = decide(text)
+    assert.equal(plan.kind, 'assign', text)
+    assert.deepEqual(plan.goals.map(x => x.goalKey), ['primary','goal:2'])
+    assert.match(plan.goals[0].title, /修复|Fix/u)
+    assert.match(plan.goals[1].title, /编写|Write/u)
+    const [one, two] = roomAssignments('@Ray ' + text, [{ id:'a', name:'Ray' }])
+    assert.equal(one.botId, 'a')
+    assert.equal(two.goalKey, 'goal:2')
+  }
+  for (const text of ['查原因、修复、打包、重启、验收','请按顺序执行\n1. 修复登录\n2. 打包\n3. 验收','请修复登录并完成验收']) {
+    assert.equal(decide(text).goals, undefined)
+    assert.equal(decide(text).kind, 'assign', text)
+  }
+})
+
+test('a pasted transcript or code sample alone does not assign work or redirect a group', () => {
+  for (const text of ['日志如下\n~~~\n请发布新版本\n~~~','> 请修复登出\n> 请更新文档','这是什么意思？\n~~~js\n请发布新版本\n~~~']) {
+    assert.equal(decide(text).kind, 'chat', text)
+    assert.deepEqual(roomAssignments(text.replace('请', '@Ray 请'), [{ id:'a', name:'Ray' }]), [])
+  }
+  assert.equal(decide('请检查这个错误，给出复现结论\n~~~\n收到，已执行\n~~~').kind,'assign')
+  const names = [{id:'a',name:'Bot1'},{id:'b',name:'Bot10'}]
+  const assignments = roomAssignments('@Bot10 修复登录问题，@Bot1 编写测试', names)
+  assert.deepEqual(assignments.map(x => x.botId), ['b','a'])
+  assert.deepEqual(roomAssignments('@Bot10 修复登录问题', names).map(x => x.botId), ['b'])
+})
+
+test('distinguish timing, capability and impact questions from actual work, including later instructions', () => {
+  const cases = {
+    chat: ['重启需要多久？', '请问重启需要多久？', '修复这个错误会影响登录吗？', '更新到新版会丢消息吗？', '给我解释一下怎么修复', '分析完成了吗？',
+      '请不要重启', '记录里写着“请修复登录错误”，这是什么意思？', '「请帮我修复登录」是示例。', '编译的原理是什么？',
+      '可以帮我解释这段代码吗？','Is it safe to restart now?', 'Can you explain the fix?', 'What would a restart cost?'],
+    assign: ['请翻译成英文', '把这份文档翻译成法语', '请编译本地客户端', '帮我导入这批文档', '请写一份迁移说明', '压缩并归档这组图片',
+      '核实这笔订单，列明结果', '收到，帮我把结果发给项目负责人', '不要重启，先查原因并给我结论。', '查一下哪一步失败并给出结果',
+      '请问能不能帮我修复这个错误？', '检查日志后给一份分析报告', '请检查重启是否安全', 'Can you translate this into Japanese?', 'Please export the current list'],
+    append: ['给这个任务再加一条验收标准', 'T-123456abcdef，请在原任务上补充截图', '继续上次的任务，补测登录流程'],
+  }
+  const wrong = []
+  for (const [kind, list] of Object.entries(cases)) for (const text of list) {
+    const result = decide(text)
+    if (result.kind !== kind) wrong.push({ text, kind, got:result.kind })
+  }
+  assert.deepEqual(wrong, [])
+})
+
+test('group roles with named deliverables survive punctuation without calling a status question an assignment', () => {
+  const people = [{ id:'a', name:'甲' },{ id:'b', name:'乙' }]
+  const plan = roomAssignments('@甲 负责数据表，@乙 负责封面图', people)
+  assert.deepEqual(plan.map(x => [x.botId,x.kind]), [['a','assign'],['b','assign']])
+  assert.deepEqual(roomAssignments('@甲 负责数据表吗？', people), [])
+  const team = roomAssignments('完成验收报告，@甲 牵头，@乙 协助', people)
+  assert.equal(team.length, 2)
+  assert.equal(team[1].parentBotId, 'a')
+  assert.match(team[0].title, /验收报告/u)
+  assert.match(team[1].title, /验收报告/u)
+  const uncertain = roomAssignments('@甲 牵头，@乙 配合', people)
+  assert.ok(uncertain.length === 2 && uncertain.every(x => x.kind === 'clarify'))
+})
+
+test('constraints for the current job are additions and capability questions remain chat', () => {
+  for (const text of [
+    '测试时调用满足实验需求的最低档模型', '测试时只用本地服务，不要发外部消息',
+    '每次更新后都要同步更新仓库与其中安装包', '每次发布都要附上校验值',
+    '本次部署前先备份原配置', '打包时别忘了安装说明', '这次测试请用模拟接口',
+    'For this release, also update the installer', 'When testing, only use a local model',
+  ]) assert.equal(decide(text).kind, 'append', text)
+  for (const text of [
+    '测试时调用的是哪个模型？', '测试时需要多少内存？', '打包时遇到错误了吗？', '部署前要做什么？',
+    '每次更新后都要重启吗？', '测试时怎么切换模型？', 'When testing, how much RAM is needed?',
+  ]) assert.equal(decide(text).kind, 'chat', text)
+  for (const text of ['测试时区转换', '测试时间格式', '测试时钟漂移', '打包当前版本', '编写测试时需要的数据脚本']) {
+    assert.equal(decide(text).kind,'assign',text)
+  }
+})

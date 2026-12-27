@@ -549,6 +549,14 @@ test('BrowserView detects inline [role="menu"] added/removed inside [data-chat-f
     observerCb([{ type: 'childList', target: chatFlowTarget, addedNodes: [makeEl()], removedNodes: [] }])
     assert.equal(rafQueue.size, 0, 'plain chat streaming mutation must not schedule rAF')
 
+    // 没有浮层时，侧栏预览和流式消息更新无需全局扫描。
+    const sidebar = { nodeType:1, closest:() => null }
+    const changes = Array.from({length:500}, () => ({
+      type:'childList', target:sidebar, addedNodes:[makeEl()], removedNodes:[],
+    }))
+    observerCb(changes)
+    assert.equal(rafQueue.size,0, 'no overlay lookup per sidebar or transcript update')
+
     // MailApprovalMenu opens inline inside [data-chat-flow], overlapping the browser pane.
     const menuEl = makeEl({ matchesMenu: true })
     openOverlays.push(menuEl)

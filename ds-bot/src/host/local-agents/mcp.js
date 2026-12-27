@@ -16,6 +16,7 @@ const MAX_ANTIGRAVITY_TOOLS_JSON_BYTES = 19_000
 
 const COMPACT_TOP_DESCRIPTIONS = Object.freeze({
   message_bot: 'Message another Bot (when="now"|"queue"; reply_to="me"|"user"; Main Bot priority=true; request_id dedupes).',
+  task_board: 'Tasks: list/get/register/backlog/backfill/link/plan/start/step(index,outcome)/block/resume/submit(summary,evidence)/accept/rework/waive/checkpoint.',
   post_to_group: 'Post to a group chat (report_back=true returns replies; Main Bot priority=true jumps queue).',
   report_to_user: 'Publish a direct user-facing report or alert to your own chat (required from background/patrol/receipt turns).',
   show_view: 'Render interactive view card (metric/table/chart/progress/callout/sources/html/inputs/confirm/form; <8KB).',
@@ -47,6 +48,7 @@ const COMPACT_TOP_DESCRIPTIONS = Object.freeze({
 const CORE_ANTIGRAVITY_TOOL_PRIORITY = new Set([
   'list_bots',
   'message_bot',
+  'task_board',
   'post_to_group',
   'report_to_user',
   'ask_user',

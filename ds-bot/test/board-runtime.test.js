@@ -1,0 +1,884 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { fakeContext } from './fake-ctx.js'
+import { install } from '../src/host/board-runtime.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
+import { installDSBotGate } from '../src/host/gate/dsbot-host.js'
+
+const routes = ['direct-api','local-codex-cli','local-antigravity','local-acp-agent-zcode1','local-acp-agent-minimax1','local-cursor-cli','local-opencode','local-acp-agent-dsh1','local-minimax-code']
+const msg = (text, rpcId = 'rpc') => ({ role: 'user', id: 'm-' + rpcId, content: [{ type: 'text', text }], source: { kind: 'user', rpcId } })
+async function team(t, existingHome) {
+  const home = existingHome ?? await mkdtemp(join(tmpdir(), 'board-agent-'))
+  if (!existingHome) t.after(() => rm(home, { recursive: true, force: true }))
+  const agents = new Map()
+  const ctx = fakeContext({ services: { agents } })
+  const bots = { lead: { id: 'lead', name: 'A' }, peer: { id: 'peer', name: 'B' } }
+  const agent = { id: 's', session: { id: 's', snapshotEvents: () => [] }, ctx: { tools: { get: (name, scope) => scope === agent && ctx.registeredTools.get(name) } } }
+  const rt = {
+    home, ctx, teamTools: [], state: { bots, rooms: {} }, live: new Map(), readOnly: () => undefined,
+    botOf: id => bots[id], selfOf: id => id === agent.id ? 'lead' : undefined,
+    isBotSession: id => id === agent.id, chatOf: id => id === 'lead' ? 's' : 'p', roomOf: () => undefined,
+    load: async () => {}, groupOwners: new Map(), activeRoomOf: () => undefined, isPrivate: () => false,
+  }
+  agents.set('s', agent)
+  install(rt)
+  for (const tool of rt.teamTools) ctx.tools.register(tool)
+  const emit = (type, data) => { for (const listener of ctx.listeners.get('session/event') ?? []) listener(agent.session, { type, data }) }
+  const begin = (input, turn = 1) => {
+    emit('turn/start', { turn })
+    emit('user/message', input)
+  }
+  const admit = (provider, input) => rt.board.beforeModel(agent, { provider, sessionId: agent.id, messages: [input] })
+  return { rt, ctx, agent, home, begin, emit, admit }
+}
+
+for (const provider of routes) test(provider + ' calls its scoped tool and saves a card before its first model operation', async t => {
+  const { rt, ctx, home, agent, begin, admit } = await team(t)
+  const input = msg('修复并打包')
+  const tool = ctx.registeredTools.get('task_board')
+  assert.ok(tool)
+  const actual = tool.execute
+  const calls = []
+  tool.execute = async (args, exec) => {
+    assert.equal(exec.agent, agent)
+    calls.push(args.action)
+    return actual(args, exec)
+  }
+  begin(input)
+  for (const name of ['shell','write','message_bot','schedule_create','start_task','run_code']) {
+    assert.ok(ctx.guards.some(fn => fn({ name, agent })), name)
+  }
+  const receipt = await admit(provider,input)
+  assert.match(receipt, /T-[a-z0-9]+/)
+  assert.deepEqual(calls, ['register'])
+  const db = JSON.parse(await readFile(join(home,'task-board-v1.json'),'utf8'))
+  assert.equal(db.cards.length, 1)
+  assert.equal(db.cards[0].status,'doing')
+  assert.equal(db.cards[0].botId,'lead')
+  assert.equal(db.cards[0].inputId,'rpc')
+  assert.ok(ctx.guards.every(fn => !fn({ name: 'shell', agent })))
+  await admit(provider,input)
+  assert.deepEqual(calls, ['register'])
+  assert.equal((await rt.board.store.list({ user: true })).length, 1)
+})
+
+for (const provider of [...routes, 'local-unverified']) test(provider + ' blocks dispatch when a scoped registration fails', async t => {
+  const { rt, agent, ctx, begin } = await team(t)
+  const input = msg('修复登录并发布')
+  begin(input)
+  let entered = false
+  ctx.registeredTools.get('task_board').execute = async () => { throw new Error('Disk full') }
+  const options = { sessionId: 's', provider, model: 'fake', messages: [input] }
+  let stream
+  if (provider.startsWith('local-')) {
+    const adapter = new LocalAgentAdapter({ rt, record: () => undefined })
+    adapter.liveFor = async () => { entered = true; throw new Error('Engine already reached') }
+    stream = () => adapter.stream(options)
+  } else {
+    rt.isLocalAgentRoute = () => false
+    ctx.llm.adapterStream = async function* () { entered = true; yield { type: 'finish' } }
+    const configPath = join(rt.home, 'policy.json')
+    await writeFile(configPath, JSON.stringify({ version: 1, limitBytes: 9000, boundBotIds: [], repositoryRoot: rt.home, contractPath: join(rt.home,'test-contract') }))
+    installDSBotGate(rt, { createSystemMessage: text => ({ role: 'system', text }), isAgentLoopRequest: () => true, configPath })
+    stream = () => ctx.llm.adapterStream(options)
+  }
+  await assert.rejects(async () => { for await (const chunk of stream()) assert.fail('Leaked: ' + chunk.type) }, /待登记/)
+  assert.equal(entered, false)
+  const [pending] = await rt.board.store.list({ user: true })
+  assert.equal(pending.status,'pending')
+  assert.equal(pending.delivery, provider === 'local-unverified' ? 'unsupported' : 'delivered')
+  assert.ok(ctx.guards.some(fn => fn({ name: 'write', agent })))
+})
+
+test('a corrupt receipt or an unmounted tool cannot release the same input, unrelated chat works afterwards', async t => {
+  const { rt, ctx, begin, admit, emit } = await team(t)
+  const input = msg('查明原因并给出结论')
+  const tool = ctx.registeredTools.get('task_board')
+  tool.execute = async () => '{"id":"forged","status":"ready"}'
+  begin(input)
+  await assert.rejects(admit('local-antigravity',input), /收据/)
+  ctx.registeredTools.delete('task_board')
+  await assert.rejects(admit('local-antigravity',input), /不可用/)
+  emit('turn/end', { turn: 1 })
+  const plain = msg('你好','other')
+  begin(plain,2)
+  assert.equal(await admit('local-antigravity',plain), '')
+  assert.equal((await rt.board.store.list({ user: true })).length, 1)
+})
+
+test('reserving a real dispatch keeps it pending until the recipient acts and associates its own card', async t => {
+  const { rt, begin, admit } = await team(t)
+  const offer = { botId: 'lead', issuerId: 'peer', sessionId: 's', source: 'bot', role: 'request', inputId: 'w1', text: '请复核安装包' }
+  let sent = 0
+  const send = async () => { sent++; return 'queued' }
+  assert.equal(await rt.board.transmit(offer, send), 'queued')
+  const rows = () => rt.board.store.list({ botId: 'peer' })
+  const [card] = await rows()
+  assert.equal(card.status, 'pending')
+  assert.equal(card.delivery, 'sent')
+  const incoming = { ...msg('[peer] forwarded'), source: { kind: 'bot', senderSessionId: 'peer', role: 'request', exchangeId: 'w1' } }
+  begin(incoming)
+  await admit('local-codex-cli',incoming)
+  const current = await rows()
+  assert.equal(sent, 1)
+  assert.equal(current.length, 1)
+  assert.equal(current[0].id, card.id)
+  assert.equal(current[0].status, 'doing')
+  assert.equal(current[0].issuerId, 'peer')
+  await rt.board.transmit({ ...offer, inputId: 'w2', text: '收到，复核已完成', role: 'reply' }, send)
+  assert.equal((await rows()).length, 1)
+  await rt.board.transmit({ ...offer, inputId: 'w3' }, send)
+  await rt.board.stopped('lead', ['w3'], 'Stopped while queued')
+  assert.equal((await rows())[1].status, 'ended')
+  assert.equal((await rows())[0].status, 'doing')
+  assert.equal(sent, 3)
+})
+
+test('a send failure has an explicit receipt, registration failures never imply receipt or trigger another transmission', async t => {
+  const { rt } = await team(t)
+  let n = 0
+  const offer = { botId: 'lead', sessionId: 's', source: 'user', inputId: 'user-goal', text: '修复登录' }
+  await assert.rejects(rt.board.transmit(offer, async () => { n++; throw new Error('Queue closed') }))
+  const [card] = await rt.board.store.list({ user: true })
+  assert.equal(card.delivery, 'failed')
+  assert.equal(card.reason, 'Queue closed')
+  assert.equal(n, 1)
+  assert.equal(card.status, 'ended')
+})
+
+test('group delivery binds to mentioned source rows even when the assistant receives the assignment before the lead', async t => {
+  const { rt, agent, begin, admit } = await team(t)
+  const room = { id: 'r', members: ['lead','peer'] }
+  rt.roomOf = id => id === 'r' && room
+  rt.activeRoomOf = () => ({ roomId: 'r' })
+  const record = { seq: 17, who: 'User', text: '@B 牵头修复登录，@A 协助复核' }
+  const refs = await rt.board.roomInputs(room, 'lead', [{ record, mentioned: [rt.botOf('peer'), rt.botOf('lead')] }])
+  assert.equal(refs.length, 1)
+  const rows = () => rt.board.store.list({ user: true })
+  assert.equal((await rows()).length, 2)
+  const message = { ...msg('Group history and text'), source: { kind: 'bot', role: 'room', roomId: 'r', exchangeId: 'call-3', boardRefs: refs } }
+  begin(message)
+  await admit('local-antigravity', message)
+  const [parent, child] = await rows()
+  assert.equal(parent.status, 'pending')
+  assert.equal(parent.progress.total, 1)
+  assert.equal(child.status, 'doing')
+  assert.equal(child.issuerId, 'peer')
+  assert.equal(child.parentId, parent.id)
+  assert.equal(child.roomSeq, 17)
+  assert.equal(child.sessionId, agent.id)
+  assert.equal(child.messageId, message.id)
+  await rt.board.roomInputs(room, 'peer', [{ record, mentioned: [rt.botOf('peer'), rt.botOf('lead')] }])
+  assert.equal((await rows()).length, 2)
+})
+
+test('chat accepts only a unique live quote of the latest conclusion, after successful transmission', async t => {
+  const { rt, agent, ctx, emit, begin, admit } = await team(t)
+  const input = msg('调查并给出结论')
+  begin(input)
+  await admit(routes[1], input)
+  const [card] = await rt.board.store.list({ user: true })
+  const tool = ctx.registeredTools.get('task_board')
+  const execute = args => tool.execute({ ...args, id: card.id }, { agent })
+  const status = async () => (await rt.board.store.get({ user: true }, card.id)).status
+  const events = []
+  const service = { observeSession: async () => ({ events }) }
+  const get = rt.ctx.get
+  rt.ctx.get = name => name === 'sessionQuery' ? service : get(name)
+  const summary = 'No divergence found. '.repeat(14).trim()
+  const answer = (id, text) => ({ type: 'assistant/message', data: { turn: 1, message: { role: 'assistant', id, content: [{ type: 'text', text }] } } })
+  await assert.rejects(execute({ action: 'submit', summary, evidence: ['message:missing'] }), /evidence|evidenc|证据/iu)
+  const pending = JSON.parse(await execute({ action: 'submit', summary, evidence: ['message:next'] }))
+  assert.equal(pending.status, 'doing')
+  assert.equal(pending.awaitingConclusion, true)
+  const actual = answer('answer-id', summary)
+  events.push(actual)
+  emit(actual.type, actual.data)
+  emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await rt.board.settled()
+  assert.equal(await status(), 'review')
+  const send = (text, f = async () => true, id = 'r' + Math.random()) =>
+    rt.board.transmit({ source: 'user', botId: 'lead', sessionId: 's', inputId: id, text }, f)
+  const line = '> ' + summary.slice(0, 200) + '…\n\n可以了'
+  await send('可以了')
+  await send('> unrelated reply\n\n通过')
+  await send('> ' + summary.slice(0, 200) + '…\n\n如果通过呢？')
+  events.push(answer('same-prefix', summary + ' Extra'))
+  await send(line)
+  assert.equal(await status(), 'review')
+  events.pop()
+  await assert.rejects(send(line, async () => { throw new Error('offline') }))
+  assert.equal(await status(), 'review')
+  await send(line)
+  assert.equal(await status(), 'done')
+  assert.equal((await rt.board.store.list({ user: true })).length, 1)
+})
+
+test('an undelivered or stale approval and a replayed user/message never sign a newer delivery', async t => {
+  const { rt, begin, admit } = await team(t)
+  const owner = { botId: 'lead' }, human = { user: true }, board = rt.board.store
+  const { id } = await board.offer({ botId: 'lead', source: 'user', inputId: 't', sessionId: 's', title: 'Build' })
+  await board.act(owner, { id, action: 'register' })
+  await board.act(owner, { id, action: 'start' })
+  const first = await board.act(owner, { id, action: 'submit', summary: 'First', evidence: ['message:m1'] })
+  const text = id + ' 验收通过'
+  const approve = (inputId, fn) => rt.board.transmit({ source: 'user', sessionId: 's', inputId, botId: 'lead', text }, fn)
+  await approve('queued', async () => {
+    const change = await board.act(human, { id, action: 'rework', deliveryId: first.deliveries[0].id, reason: 'Rebuild' })
+    await board.complete(id, change.command.id, { inputId: 'again' })
+    await board.act(owner, { id, action: 'start' })
+    await board.act(owner, { id, action: 'submit', summary: 'Second', evidence: ['message:m2'] })
+    return true
+  })
+  const reply = msg(text, 'queued')
+  begin(reply)
+  await admit('direct-api', reply)
+  assert.equal((await board.get(human, id)).status, 'review')
+  assert.equal((await board.list(human)).length, 1)
+  await approve('new', async () => true)
+  assert.equal((await board.get(human, id)).status, 'done')
+})
+
+test('one controlled task blocks its next native request, keeps other inputs, and checks continuations', async t => {
+  const { rt, agent, ctx, begin, admit, emit } = await team(t)
+  const request = msg('修复登录故障')
+  begin(request, 31)
+  const first = await admit('local-codex-cli', request)
+  const user = { user: true }, { store } = rt.board
+  const [card] = await store.list(user)
+  const blocked = () => ctx.guards.some(fn => fn({ agent, name: 'write' }))
+  assert.equal(blocked(), false)
+  await assert.rejects(admit('local-unverified', request), /接入端/u)
+  assert.match(await admit('local-codex-cli', request), new RegExp(card.id))
+  const control = await store.act(user, { id: card.id, action: 'pause' })
+  assert.equal(blocked(), true)
+  await assert.rejects(admit('local-codex-cli', request), /暂停|确认/u)
+  assert.equal((await store.get(user, card.id)).control.id, control.control.id)
+  const tool = ctx.registeredTools.get('task_board')
+  await tool.execute({ id: card.id, action: 'checkpoint', controlId: control.control.id, reason: 'Saved local patch' }, { agent })
+  assert.equal(blocked(), true)
+  emit('turn/end', { turn: 31, reason: { kind: 'yielded' } })
+  const other = msg('撰写项目说明', 'other')
+  begin(other, 32)
+  assert.notEqual(await admit('local-antigravity', other), first)
+  assert.equal(blocked(), false)
+  emit('turn/end', { turn: 32, reason: { kind: 'completed' } })
+  const controlMessage = { ...msg('resume original', 'old'), source: { kind: 'dsbot-continuation', version: 1, originTurn: 31 } }
+  begin(controlMessage, 33)
+  await assert.rejects(rt.board.beforeLocal({ sessionId: 's', provider: 'local-codex-cli',
+    messages: [request, other, controlMessage], nativeDelivery: { admittedIds: [controlMessage.id] } }), /暂停|确认/u)
+  await store.act(user, { id: card.id, action: 'unpause' })
+  assert.match(await admit('local-codex-cli', controlMessage), new RegExp(card.id))
+  assert.equal((await store.get(user, card.id)).runs.length, 1)
+  assert.equal((await store.list(user)).length, 2)
+})
+
+test('a continuation or answer does not re-admit a historical task, even without an admittedIds array', async t => {
+  const { rt, agent, begin, admit, emit } = await team(t)
+  const input = msg('修复旧任务', 'first')
+  begin(input, 1)
+  await admit(routes[0],input)
+  emit('turn/end', { turn: 1 })
+  for (const source of [{ kind: 'dsbot-continuation', version: 1, originTurn: 15 }, { kind: 'user-question-reply' }, { kind: 'schedule' }]) {
+    const control = { ...msg('continue', 'ctl'), source }
+    begin(control, 45)
+    const receipt = await rt.board.beforeModel(agent, { sessionId: 's', provider: routes[0], messages: [input,control] })
+    assert.equal(receipt, '')
+    emit('turn/end', { turn: 45 })
+  }
+  assert.equal((await rt.board.store.list({ user: true })).length, 1)
+})
+
+test('an explicit addition without an earlier open goal still needs registration and rejoins on later additions', async t => {
+  const { rt, agent, begin, admit, emit } = await team(t)
+  const input = msg('请在这次更新中优化交互卡顿', 'p')
+  begin(input)
+  const note = await admit('local-antigravity', input)
+  assert.match(note, /T-/u)
+  emit('turn/end',{ turn: 1 })
+  const extra = msg('补充要求，也要优化输入法', 'p2')
+  begin(extra,2)
+  assert.equal(await admit('local-antigravity',extra),note)
+  const rows = await rt.board.store.list({ user: true })
+  assert.equal(rows.length,1)
+  assert.equal(rows[0].additions.length,1)
+  emit('turn/end',{ turn: 2 })
+  const ref = msg('T-ffffffffffff 继续优化', 'p3')
+  begin(ref,3)
+  await assert.rejects(rt.board.beforeModel(agent,{ provider: 'local-codex-cli', sessionId:'s',messages:[ref] }),/任务编号/u)
+})
+
+test('existing records require bot confirmation at a natural wake, stay deduplicated, and honor current membership', async t => {
+  const { rt, agent, ctx, begin, admit } = await team(t)
+  const room = { id: 'g', members: ['lead','peer'], tasks: {
+    live: { id: 'live', status: 'blocked', botId: 'lead', goal: 'Review build' },
+    other: { id: 'other', status: 'active', botId: 'peer', goal: 'Other goal' },
+    closed: { id: 'closed', status: 'done', botId: 'lead', goal: 'Already closed' },
+  }, todos: [{ id: 't1', text: 'Smoke', createdBy: 'lead' }] }
+  rt.state.rooms.g = room
+  rt.roomOf = id => id === 'g' ? room : undefined
+  rt.activeRoomOf = () => ({ roomId: 'g' })
+  rt.groupLine = async (g, seq) => g === 'g' && seq === 15 ? { who: 'User', seq, text: '@A 复核构建' } : undefined
+  const tool = ctx.registeredTools.get('task_board')
+  const exec = async args => JSON.parse(await tool.execute(args, { agent }))
+  const wake = { ...msg('Hi'), source: { kind: 'bot', role: 'room', roomId: 'g', exchangeId: 'wake' } }
+  begin(wake)
+  const note = await admit('local-antigravity', wake)
+  assert.match(note, /backlog/u)
+  assert.equal((await rt.board.store.list({ user: true })).length,0)
+  const prior = await exec({ action:'backlog' })
+  assert.ok(prior.some(x => x.id === 'live'))
+  assert.ok(prior.every(x => !['closed','other'].includes(x.id)))
+  const spec = { action:'backfill', record_kind:'group_task', record_id:'live', room_seq:15 }
+  await assert.rejects(exec(spec))
+  await assert.rejects(exec({ ...spec, confirmed:true, room_seq:17 }))
+  await assert.rejects(exec({ ...spec, confirmed:true, record_id:'other' }))
+  const receipt = await exec({ ...spec, confirmed:true })
+  assert.equal(receipt.status,'doing')
+  assert.equal((await exec({ ...spec, confirmed:true })).id,receipt.id)
+  assert.equal((await exec({ action:'backlog' })).some(x=> x.id==='live'),false)
+  const same = await exec({ action:'link', id:receipt.id, record_kind:'group_todo',record_id:'t1' })
+  assert.equal(same.id,receipt.id)
+  const detail = () => rt.board.handle('board-detail', { id:receipt.id }, () => { throw Error('no wake') })
+  const current = await detail()
+  assert.equal(current.card.links.length,2)
+  assert.equal(current.card.links[1].title,'Smoke')
+  assert.equal(current.origin.available,true)
+  assert.equal((await rt.board.store.list({ user:true })).length,1)
+  room.members=['peer']
+  await assert.rejects(exec({ action:'get',id:receipt.id }))
+  const after = await detail()
+  assert.ok(after.card.links.every(ref=>ref.available===false && !ref.title))
+  assert.equal(after.origin.available,false)
+})
+
+test('a background job can share one source with its parent, schedules link only on demand', async t => {
+  const { rt, agent, ctx, begin, admit } = await team(t)
+  const input = msg('核查发布结果')
+  begin(input)
+  await admit('local-acp-agent-zcode1',input)
+  const task = { id:'bg', title:'Verify', status:'running', sessionId:'work', from:agent.id }
+  rt.botOf('lead').tasks = [task]
+  rt.botOf('peer').tasks = [{ id:'not-mine',status:'running',title:'Private' }]
+  let reads = 0
+  rt.boardSchedule = async (id, who) => {
+    reads++
+    return who.botId === 'lead' && id === 'timer' ? { id, title:'Weekly', status:'active' } : undefined
+  }
+  const tool = ctx.registeredTools.get('task_board')
+  const exec = async args => JSON.parse(await tool.execute(args, { agent }))
+  const [row] = await exec({ action:'list' })
+  await rt.board.attach(agent.id, 'background',task.id)
+  await rt.board.attach(agent.id, 'background',task.id)
+  await assert.rejects(exec({ action:'link', id:row.id, record_kind:'background', record_id:'not-mine' }))
+  assert.equal(reads,0)
+  await exec({ action:'link', id:row.id, record_kind:'schedule', record_id:'timer' })
+  const detail = await exec({ id:row.id, action:'get' })
+  assert.deepEqual(detail.links.map(x=>x.kind),['background','schedule'])
+  assert.equal(detail.links[1].title,'Weekly')
+  await assert.rejects(exec({action:'backfill', confirmed:true, record_kind:'schedule',record_id:'timer'}))
+  assert.equal((await exec({ action:'list' })).length,1)
+})
+
+test('a queued group return and a later reminder match only the original card and issuer across restart', async t => {
+  const { rt, agent, begin, emit, admit } = await team(t)
+  const room = { id:'r', members:['lead','peer'] }
+  rt.state.rooms.r=room
+  rt.roomOf = id => id === room.id ? room : undefined
+  rt.activeRoomOf = () => ({ roomId:room.id })
+  const user = { user:true }, owner = { botId:'lead',roomId:room.id }
+  const host = rt.board
+  const lines = (text,seq,botId) => [{ record: { seq, text, who:botId?'B':'User', botId }, mentioned:[rt.botOf('lead')] }]
+  const inbox = (refs,id) => ({ ...msg('Group transcript',id), source:{kind:'bot',role:'room',roomId:room.id,boardRefs:refs,exchangeId:id} })
+  const source = lines('@A 修复登录',3)
+  host.roomLine(room,source[0].record,source[0].mentioned)
+  await host.settled()
+  const [ticket] = await host.store.list(user)
+  assert.equal(ticket.status,'pending')
+  const refs = await host.roomInputs(room,'lead',source)
+  const input = inbox(refs,'first')
+  begin(input)
+  await admit(routes[1],input)
+  emit('turn/end',{turn:1})
+  const { id } = ticket
+  const submitted = await host.store.act(owner, { id, action:'submit',summary:'Fixed',evidence:['message:5'] })
+  let sent
+  const send=async row=>{sent=row;return {ok:true}}
+  await host.handle('board-action',{action:'rework',id,confirmed:true,deliveryId:submitted.deliveries[0].id,reason:'Retry on Edge'},send)
+  assert.equal(sent.sessionId,room.id)
+  const sentText=sent.text
+  await host.handle('board-action',{action:'remind',id,confirmed:true,reason:'Follow up'},send)
+  const overtaking = sent.text
+  const next = await team(t, rt.home)
+  next.rt.roomOf=rt.roomOf
+  next.rt.activeRoomOf=rt.activeRoomOf
+  next.rt.state.rooms.r=room
+  const restored=next.rt.board
+  const replay = await restored.roomInputs(room,'lead',lines(sentText,6,'peer'))
+  assert.equal(replay.length,0)
+  const actual = await restored.roomInputs(room,'lead',lines(sentText,7))
+  assert.equal(actual.length,1)
+  const also = await restored.roomInputs(room,'lead',lines(overtaking,8))
+  const returned=inbox([...actual,...also],'second')
+  next.begin(returned,2)
+  assert.match(await next.admit(routes[1],returned),new RegExp(id))
+  next.emit('turn/end',{turn:2})
+  const after=await restored.store.get(user,id)
+  assert.equal(after.status,'doing')
+  assert.equal(after.deliveries[0].reason,'Retry on Edge')
+  await restored.handle('board-action',{action:'remind',id,confirmed:true,reason:'Progress?'},send)
+  const reminder=inbox(await restored.roomInputs(room,'lead',lines(sent.text,9)),'third')
+  next.begin(reminder,3)
+  assert.match(await next.admit(routes[1],reminder),new RegExp(id))
+  assert.equal((await restored.store.list(user)).length,1)
+  assert.equal((await restored.store.get(user,id)).runs.length,2)
+  assert.equal(agent.id,'s')
+})
+
+test('a formal peer handoff retains its background reference, and relay instructions never upgrade questions', async t => {
+  const { rt, begin, admit, emit } = await team(t)
+  const background = { id:'bt1', title:'Review', exchangeId:'q1', sessionId:'s', status:'running', origin:'bot-handoff' }
+  rt.botOf('lead').tasks = [background]
+  rt.taskOwners = new Map([['s',{ botId:'lead', taskId:'bt1' }]])
+  const base = { botId:'lead', issuerId:'peer', sessionId:'s', source:'bot',role:'request' }
+  await rt.board.transmit({ ...base, inputId:'q1', assignment:true, text:'Independent check' }, async ()=>'sent')
+  const format = (id, text) => ({ ...msg('[You must return the result.]\n'+text,id),
+    source:{ kind:'bot', role:'request', form:'relay', senderSessionId:'peer', exchangeId:id } })
+  const incoming = format('q1','Independent check')
+  begin(incoming)
+  await admit('local-codex-cli',incoming)
+  const [ticket]=await rt.board.store.list({user:true})
+  assert.deepEqual(ticket.links,[{ kind:'background', id:'bt1' }])
+  emit('turn/end',{turn:1})
+  rt.taskOwners.clear()
+  const question = format('q2','请问怎么复核这项任务？')
+  begin(question,2)
+  await admit('local-codex-cli',question)
+  assert.equal((await rt.board.store.list({user:true})).length,1)
+})
+
+test('a malformed background message cannot reuse another card as its execution authority', async t => {
+  const { rt, begin, admit } = await team(t)
+  rt.taskOwners = new Map([['s',{botId:'lead', taskId:'bg'}]])
+  rt.botOf('lead').tasks=[{id:'bg',sessionId:'s',status:'running'}]
+  const owner = { botId:'lead' }
+  const ticket = await rt.board.store.offer({ ...owner, sessionId:'s',source:'user',inputId:'m',title:'A' })
+  await rt.board.store.act(owner,{id:ticket.id,action:'register'})
+  await rt.board.store.act(owner,{id:ticket.id,action:'start'})
+  await rt.board.store.act(owner,{id:ticket.id,action:'link',ref:{kind:'background',id:'bg'}})
+  await rt.board.store.act({ user:true },{id:ticket.id,action:'pause'})
+  const task={ ...msg('Continue background work','bg-in'),source:{kind:'bot', role:'task',taskId:'bg'} }
+  begin(task)
+  await assert.rejects(admit('local-codex-cli',task),/暂停|确认/u)
+})
+
+test('one transport has an auditable pending entry per independent goal, all registered before work', async t => {
+  const { rt, agent, ctx, begin, admit } = await team(t)
+  const input = msg('两项独立任务，分别验收：\n1. 修复导出故障\n2. 编写用户手册','multi')
+  const offer = { botId:'lead', sessionId:'s', source:'user', inputId:'multi', text:input.content[0].text }
+  let sent = 0
+  await rt.board.transmit(offer, async () => { sent++; return { ok:true } })
+  const rows = () => rt.board.store.list({ user:true })
+  assert.equal(sent, 1)
+  const active = await rows()
+  assert.deepEqual(active.map(x => x.status), ['pending','pending'])
+  assert.deepEqual(active.map(x => x.goalKey), ['primary','goal:2'])
+  const tool = ctx.registeredTools.get('task_board')
+  const prior = tool.execute
+  const calls = []
+  tool.execute = async (args, actor) => {
+    assert.equal(actor.agent, agent)
+    calls.push(args.id)
+    return prior(args, actor)
+  }
+  begin(input)
+  const context = await admit('local-antigravity',input)
+  assert.deepEqual(calls, active.map(x => x.id))
+  for (const card of await rows()) {
+    assert.equal(card.runs.length, 1)
+    assert.equal(card.status,'doing')
+    assert.equal(card.messageId, input.id)
+    assert.ok(context.includes(card.id))
+  }
+  begin(input,2)
+  await assert.rejects(admit('local-codex-cli',input), /replay/)
+  assert.equal((await rows()).length,2)
+  assert.deepEqual((await rows()).map(x => x.runs.length),[1,1])
+})
+
+test('a write failure while recording a transport failure never masks refusal or queues a replay', async t => {
+  const { rt } = await team(t)
+  const offer = { botId:'lead', sessionId:'s', source:'user', inputId:'decline', text:'修复登录错误' }
+  t.mock.method(rt.board.store, 'delivery', async () => { throw new Error('read-only disk') })
+  let sends = 0
+  await assert.rejects(rt.board.transmit(offer, async () => { sends++; throw new Error('declined by receiver') }),
+    { code:'BOARD_DELIVERY_REFUSED', message:'declined by receiver' })
+  assert.equal(sends, 1)
+  const [warning] = rt.board.warnings.values()
+  assert.equal(warning?.botId, 'lead')
+  assert.equal(warning?.reason, 'read-only disk')
+  for (const value of [true, false, { ok:true }]) {
+    const sent = await rt.board.transmit({ ...offer, inputId:'again-' + sends }, async () => { sends++; return value })
+    assert.equal(sent, value)
+  }
+  assert.equal(sends, 4)
+  assert.equal(rt.board.warnings.size, 1)
+})
+
+test('negative transport acknowledgements end the pending ticket and do not resend', async t => {
+  const { rt } = await team(t)
+  const offer = { botId:'lead', sessionId:'s', source:'user', text:'修复登录错误' }
+  for (const [inputId, value] of [['no',false],['error',{ok:false,error:{message:'rejected'}}],['busy',{accepted:false}]]) {
+    let attempts = 0
+    await rt.board.transmit({ ...offer, inputId }, async () => { attempts++; return value })
+    const [ticket] = await rt.board.store.list({ user:true }, { filter:c => c.inputId === inputId })
+    assert.equal(ticket.status, 'ended')
+    assert.equal(ticket.delivery, 'failed')
+    assert.ok(ticket.reason)
+    assert.equal(attempts,1)
+  }
+})
+
+test('only a failed admitted execution is marked blocked, unrelated turns and continuations do not overwrite it', async t => {
+  const { rt,begin,emit,admit } = await team(t)
+  const rows=()=>rt.board.store.list({user:true})
+  const input=msg('修复入口', 'to-fail')
+  begin(input,1)
+  await admit('direct-api',input)
+  emit('turn/end',{turn:1,reason:{kind:'error',error:{message:'example should remain private'}}})
+  await rt.board.settled()
+  const [card]=await rows()
+  assert.equal(card.status,'blocked')
+  assert.ok(card.reason && !card.reason.includes('example'))
+  const another=msg('整理文档', 'other')
+  begin(another,2)
+  await admit('local-codex-cli',another)
+  emit('turn/end',{turn:2,reason:{kind:'yielded'}})
+  await rt.board.settled()
+  assert.deepEqual((await rows()).map(c=>c.status),['blocked','doing'])
+  begin(another,3)
+  await assert.rejects(admit('local-codex-cli',another), /replay/)
+  emit('turn/end',{turn:3,reason:{kind:'error'}})
+  await rt.board.settled()
+  assert.equal((await rows())[1].status,'doing')
+})
+
+test('file evidence rechecks its exact delivery, workspace, identity and permissions on every inspection', async t => {
+  const {rt,agent,home,ctx,begin,admit}=await team(t)
+  const input=msg('编写验收清单', 'file')
+  const tool=ctx.registeredTools.get('task_board')
+  const execute = args => tool.execute(args,{agent})
+  rt.sessionFolder = session => session?.id === 's' ? home : undefined
+  rt.allowedBoardFile = async (_file, id) => id === 'lead'
+  const file=join(home,'report.txt')
+  await writeFile(file,'first')
+  begin(input)
+  await admit('local-codex-cli',input)
+  const [card]=await rt.board.store.list({user:true})
+  const submit = path => execute({ action:'submit', id:card.id, summary:'Report ready', evidence:['file:'+path] })
+  for (const path of ['../other.txt','absent.txt','report.txt:alternate','//not-local/share.txt']) {
+    await assert.rejects(submit(path),/evidence/i)
+  }
+  const submitted=JSON.parse(await submit('report.txt'))
+  const info={id:card.id,ref:'report.txt',kind:'file',deliveryId:submitted.deliveryId}
+  const check = (delta={})=>rt.board.handle('board-evidence',{...info,...delta})
+  const original=await check()
+  assert.equal(original.available,true)
+  assert.equal(original.changed,false)
+  assert.equal(original.bytes,5)
+  assert.equal(original.path,file)
+  assert.equal(original.content,undefined)
+  await assert.rejects(check({deliveryId:'wrong'}))
+  await assert.rejects(check({ref:'unrelated.txt'}))
+  await writeFile(file,'new edition')
+  const updated=await check()
+  assert.equal(updated.changed,true)
+  assert.equal(updated.bytes,11)
+  assert.equal(updated.original.bytes,5)
+  rt.allowedBoardFile=async()=>false
+  assert.deepEqual(await check(),{available:false})
+  rt.allowedBoardFile=async()=>true
+  rt.selfOf = () => 'peer'
+  assert.deepEqual(await check(),{available:false})
+  rt.selfOf = () => 'lead'
+  await rm(file)
+  assert.deepEqual(await check(),{available:false})
+})
+
+test('a dispatching Bot receives the summary without private execution or schedule data', async t => {
+  const {rt,ctx,agent}=await team(t)
+  const peer={botId:'peer'}
+  const {store}=rt.board
+  rt.botOf('peer').tasks=[{ id:'private-job', goal:'Other work in private session' }]
+  const { id } = await store.offer({source:'bot',inputId:'secret-input',botId:'peer',issuerId:'lead',
+    sessionId:'private-session',title:'Review',links:[{kind:'background',id:'private-job'}] })
+  await store.act(peer,{action:'register',id})
+  await store.admit(peer,{id,inputId:'secret-input',runId:'internal-run',sessionId:'private-session'})
+  await store.act(peer,{ action:'submit',id,sessionId:'private-session',summary:'Approved',evidence:['file:private/results.txt'] })
+  const raw=await ctx.registeredTools.get('task_board').execute({ action:'get',id },{agent})
+  assert.match(raw,/Approved/)
+  assert.doesNotMatch(raw,/internal-run|private-session|private-job|Other work|private\/results/)
+  assert.ok(JSON.parse(raw).deliveries[0].id)
+})
+
+test('an unresolved control waits without a wake and is scoped to the next ordinary turn of its owner', async t => {
+  const {rt,agent,begin,ctx,emit,admit}=await team(t)
+  let sent = 0
+  rt.deliver = () => { sent++ }
+  const input=msg('核查延迟', 'old-control')
+  begin(input,15)
+  await admit('local-acp-agent-minimax1',input)
+  emit('turn/end',{turn:15,reason:{kind:'completed'}})
+  const { store }=rt.board
+  const [old]=await store.list({user:true})
+  const requested=await store.act({user:true},{ action:'cancel', id:old.id })
+  const other=await store.offer({source:'user',botId:'peer',inputId:'elsewhere',title:'处理文档'})
+  await store.act({botId:'peer'},{ id:other.id, action:'register' })
+  const hidden=await store.act({user:true},{id:other.id,action:'pause'})
+  assert.ok(requested.control?.id && hidden.control?.id)
+  assert.equal(sent,0)
+  const next = msg('修复登录', 'next')
+  begin(next,16)
+  const notice=await admit('local-acp-agent-minimax1',next)
+  assert.ok(notice.includes(requested.control.id) && notice.includes(old.id) && notice.includes('checkpoint'))
+  assert.ok(!notice.includes(hidden.control.id) && !notice.includes(other.id))
+  assert.ok(ctx.guards.every(fn=>!fn({name:'shell',agent})))
+  const tool=ctx.registeredTools.get('task_board')
+  await tool.execute({ action:'checkpoint', id:old.id, controlId:requested.control.id, reason:'Old work stopped' },{agent})
+  const after=await admit('local-acp-agent-minimax1',next)
+  assert.ok(!after.includes(requested.control.id))
+  assert.equal((await store.get({user:true},old.id)).status,'cancelled')
+  assert.equal(sent,0)
+})
+
+test('the host isolation policy also protects named seats that are not marked private', async t => {
+  const { rt } = await team(t)
+  const owner = { botId:'lead' }, issuer = { botId:'peer' }, store = rt.board.store
+  const prior = await store.offer({ botId:'lead', issuerId:'peer', source:'bot', sessionId:'s', inputId:'old', title:'Review' })
+  rt.isIsolatedForUnify = bot => bot?.id === 'peer'
+  assert.equal(await store.get(owner, prior.id), undefined)
+  assert.equal(await store.get(issuer, prior.id), undefined)
+  await assert.rejects(store.offer({ botId:'lead', issuerId:'peer', source:'bot', sessionId:'s', inputId:'new', title:'Review' }), /issuer/)
+  let sends = 0
+  const offer = { source:'bot', role:'request', botId:'lead', issuerId:'peer', sessionId:'s', inputId:'peer-to-lead' }
+  await rt.board.transmit({ ...offer, text: '收到，谢谢。' }, async () => ++sends)
+  assert.equal(sends,1)
+  await assert.rejects(rt.board.transmit({ ...offer, text:'Prepare a report', assignment:true }, async () => ++sends), /isolated/i)
+  assert.equal(sends,1)
+  const personal = await store.offer({ botId:'peer', source:'user', sessionId:'p', inputId:'private', title:'Write a summary' })
+  assert.equal((await store.get(issuer, personal.id)).id, personal.id)
+  assert.equal(await store.get(owner, personal.id), undefined)
+  assert.equal((await store.list({ user:true })).length,2)
+})
+
+test('a queued private return stays bound to its earlier operation when reminders overtake it', async t => {
+  const { rt, begin, emit, admit } = await team(t)
+  const { store, handle } = rt.board
+  const original = msg('修复启动异常')
+  begin(original)
+  await admit(routes[0], original)
+  emit('turn/end', { turn: 1 })
+  const [ticket] = await store.list({ user: true })
+  const { id } = ticket
+  const first = await store.act({ botId:'lead' }, { action:'submit', id, summary:'Ready', evidence:['message:1'] })
+  const sent = []
+  const post = data => handle('board-action', { ...data, id, confirmed:true }, async row => {
+    sent.push(msg(row.text, row.requestId))
+    return { ok:true }
+  })
+  await post({ action:'rework', deliveryId:first.deliveries[0].id, reason:'再检查重启' })
+  await post({ action:'remind', reason:'进展如何' })
+  await post({ action:'remind', reason:'补充进展' })
+  const next = await team(t, rt.home)
+  for (const [turn,index] of [[2,0],[3,1],[4,2]]) {
+    next.begin(sent[index],turn)
+    assert.match(await next.admit(routes[1],sent[index]),new RegExp(id))
+    next.emit('turn/end',{turn})
+  }
+  const [after,...others] = await next.rt.board.store.list({ user:true })
+  assert.equal(others.length,0)
+  assert.equal(after.status,'doing')
+  assert.deepEqual(after.runs.map(row=>row.inputId),['rpc',sent[0].source.rpcId])
+  next.begin(sent[0],5)
+  await assert.rejects(next.admit(routes[1],sent[0]), /replay/i)
+})
+
+test('reminder arriving before the original assignment cannot claim it or open the execution gate', async t => {
+  const { rt, begin, admit, emit } = await team(t)
+  const sent = []
+  const send = async row => { sent.push(msg(row.text,row.requestId)); return { ok:true } }
+  const ticket = await rt.board.handle('board-dispatch', { botId:'lead', title:'修复显示', criteria:'无闪烁', requestId:'first', confirmed:true }, send)
+  await rt.board.handle('board-action',{ id:ticket.id, action:'remind', confirmed:true },send)
+  begin(sent[1],1)
+  const response=await admit(routes[1],sent[1])
+  assert.ok(response?.clarification)
+  emit('turn/end',{turn:1})
+  assert.equal((await rt.board.store.get({user:true},ticket.id)).status,'pending')
+  begin(sent[0],2)
+  assert.match(await admit(routes[1],sent[0]),new RegExp(ticket.id))
+  assert.equal((await rt.board.store.get({user:true},ticket.id)).status,'doing')
+})
+
+test('board preview is already reserved when passed through ordinary transport, even with checklist-like criteria', async t => {
+  const { rt } = await team(t)
+  const { handle, store, transmit } = rt.board
+  const offer=store.offer
+  let reservations=0
+  store.offer=(...args)=>{reservations++;return offer(...args)}
+  const request={botId:'lead',title:'改造登录界面',criteria:'1. 使用绿色\n2. 支持回车\n另一个独立任务：该文字只是一条例子',requestId:'single',confirmed:true}
+  const ticket=await handle('board-dispatch',request,row=>transmit({source:'user',botId:'lead',sessionId:'s',inputId:row.requestId,text:row.text},async()=>({ok:true})))
+  assert.equal(ticket.delivery,'sent')
+  assert.equal(reservations,1)
+  assert.equal((await store.list({user:true})).length,1)
+})
+
+test('a send receipt write failure on the board never reports rejection or sends twice', async t => {
+  const { rt } = await team(t)
+  const { handle, store } = rt.board
+  let calls=0
+  const send=async()=>{calls++;return {ok:true}}
+  const req={botId:'lead',title:'调查异常',criteria:'包括结论',requestId:'ok',confirmed:true}
+  store.delivery=async()=>{throw new Error('disk full')}
+  const ticket=await handle('board-dispatch',req,send)
+  assert.ok(ticket.id)
+  assert.equal((await handle('board-dispatch',req,send)).id,ticket.id)
+  assert.equal(calls,1)
+  assert.equal((await handle('board-list',{})).warnings.length,1)
+  await assert.rejects(handle('board-dispatch',{...req,requestId:'bad'},async()=>({ok:false,error:{message:'refused by transport'}})),/refused by transport/)
+})
+
+for (const reverse of [true, false]) test('a reminder batched with its assignment admits exactly one original task, reminder first=' + reverse, async t => {
+  const { rt, begin, emit, agent } = await team(t)
+  const sent = []
+  const send = async row => { sent.push(msg(row.text,row.requestId)); return { ok:true } }
+  const ticket = await rt.board.handle('board-dispatch', { botId:'lead', title:'修复显示', criteria:'无闪烁', requestId:'first', confirmed:true }, send)
+  await rt.board.handle('board-action',{ id:ticket.id, action:'remind', confirmed:true },send)
+  const original = sent[0].source.rpcId
+  const messages = reverse ? [...sent].reverse() : sent
+  begin(messages[0],1)
+  emit('user/message', messages[1])
+  const result = await rt.board.beforeModel(agent, { provider: routes[1], sessionId:agent.id, messages })
+  assert.equal(result?.clarification, undefined)
+  assert.match(result,new RegExp(ticket.id))
+  const after = await rt.board.store.get({user:true},ticket.id)
+  assert.equal(after.status,'doing')
+  assert.deepEqual(after.runs.map(row => row.inputId),[original])
+})
+
+test('replaying a follow-up after restart never retargets a later job', async t => {
+  const first = await team(t)
+  const extra = msg('补充要求，补测离线运行', 'extra')
+  for (const [turn, input] of [[1,msg('修复登录问题','a')],[2,extra]]) {
+    first.begin(input, turn)
+    await first.admit(routes[1], input)
+    first.emit('turn/end', { turn })
+  }
+  const { store } = first.rt.board
+  const user = { user:true }
+  const [card] = await store.list(user)
+  const stop = await store.act(user, { id:card.id, action:'cancel' })
+  await store.act({ botId:'lead' }, { id:card.id, action:'checkpoint', controlId:stop.control.id, reason:'Stopped' })
+  const next = await team(t, first.home)
+  const fresh = msg('制作用户手册','b')
+  next.begin(fresh, 3)
+  await next.admit(routes[0],fresh)
+  next.emit('turn/end',{ turn:3 })
+  next.begin(extra, 4)
+  await assert.rejects(next.admit(routes[1],extra), /已结束|replay/)
+  const tasks = await next.rt.board.store.list(user)
+  assert.deepEqual(tasks.map(x => [x.status,x.additions.length,x.runs.length]), [['cancelled',1,2],['doing',0,1]])
+})
+
+test('a repeated group addition remains attached to the original room task', async t => {
+  const { rt } = await team(t)
+  const room = { id:'r', members:['lead','peer'] }
+  rt.state.rooms.r = room
+  rt.roomOf = id => id === room.id ? room : undefined
+  const { store, roomInputs } = rt.board
+  const line = (text,seq) => roomInputs(room, 'lead', [{ record:{ seq,text,who:'User' },mentioned:[rt.botOf('lead')] }])
+  const [id] = await line('@A 修复登录',4)
+  const [ref] = await line('@A 补充要求，导出报告',5)
+  assert.equal(ref.id,id)
+  await store.act({ user:true }, { id, action:'cancel' })
+  const [other] = await line('@A 发布公告',6)
+  const again = await line('@A 补充要求，导出报告',5)
+  assert.equal(again[0]?.id,id)
+  assert.equal((await store.get({ user:true }, other)).additions.length,0)
+  assert.equal((await store.get({ user:true }, id)).additions.length,1)
+})
+
+for (const together of [false,true]) test('a constraint cannot claim a queued job before its original message, together=' + together, async t => {
+  const { rt, begin, admit, emit, agent } = await team(t)
+  const sent = []
+  const ticket = await rt.board.handle('board-dispatch', {
+    botId:'lead', title:'验证新版本', criteria:'可以安装', requestId:'main', confirmed:true,
+  }, async row => { sent.push(msg(row.text,row.requestId)); return { ok:true } })
+  const extra = msg('测试时只用本地模型', 'extra')
+  const read = () => rt.board.store.get({user:true},ticket.id)
+  begin(extra,1)
+  if (!together) {
+    assert.ok((await admit(routes[1],extra)).clarification)
+    const before = await read()
+    assert.equal(before.status,'pending')
+    assert.equal(before.registeredAt,undefined)
+    assert.equal(before.additions.length,1)
+    assert.equal(before.runs.length,0)
+    emit('turn/end',{turn:1})
+    begin(sent[0],2)
+  } else emit('user/message',sent[0])
+  const accepted = await rt.board.beforeModel(agent, {
+    provider:routes[1], sessionId:agent.id, messages:together ? [extra,sent[0]] : [sent[0]],
+  })
+  assert.match(accepted,new RegExp(ticket.id))
+  const card = await read()
+  assert.equal(card.status,'doing')
+  assert.equal(card.messageId,sent[0].id)
+  assert.equal(card.additions[0].text,'测试时只用本地模型')
+  assert.deepEqual(card.runs.map(row => row.inputId),[sent[0].source.rpcId, 'extra'])
+  assert.equal(card.runs[0].runId,card.runs[1].runId)
+  emit('turn/end',{turn:together ? 1 : 2})
+  begin(extra,3)
+  await assert.rejects(admit(routes[1], extra), /replay/)
+})
+
+for (const reverse of [false,true]) test('a group assignment and its constraint share the first receipt, reverse=' + reverse, async t => {
+  const { rt,begin,admit } = await team(t)
+  const room = { id:'r', members:['lead','peer'] }
+  rt.state.rooms.r=room
+  rt.roomOf = id => id === room.id ? room : undefined
+  rt.activeRoomOf = () => ({ roomId:room.id })
+  const record = (text,seq) => ({ record:{ seq,text,who:'User' },mentioned:[rt.botOf('lead')] })
+  const refs = await rt.board.roomInputs(room,'lead',[record('@A 修复登录',4),record('@A 测试时只用本地模型',5)])
+  assert.equal(refs.length,2)
+  const input = { ...msg('Group transcript','group'), source:{kind:'bot',role:'room',roomId:room.id,boardRefs:reverse ? [...refs].reverse() : refs,exchangeId:'group'} }
+  begin(input)
+  await admit(routes[0],input)
+  const [task] = await rt.board.store.list({user:true})
+  assert.equal(task.status,'doing')
+  assert.deepEqual(task.runs.map(row=>row.inputId),['room:r:4','room:r:5'])
+})
+
+test('every queued group follow-up binds to its executing turn across later replays', async t => {
+  const { rt, begin, admit, emit } = await team(t)
+  const room = { id:'r', members:['lead','peer'] }
+  rt.state.rooms.r = room
+  rt.roomOf = id => id === room.id ? room : undefined
+  rt.activeRoomOf = () => ({ roomId:room.id })
+  const record = (text,seq) => ({ record:{ seq,text,who:'User' },mentioned:[rt.botOf('lead')] })
+  const accept = async (rows,turn) => {
+    const boardRefs = await rt.board.roomInputs(room,'lead',rows)
+    const input = { ...msg('Transcript','room'+turn), source:{kind:'bot',role:'room',roomId:room.id,boardRefs} }
+    begin(input,turn)
+    await admit(routes[0],input)
+    emit('turn/end',{turn})
+  }
+  await accept([record('@A 修复登录',4)],1)
+  const a=record('@A 测试时只用离线数据',5), b=record('@A 追加要求，给出报告',6)
+  await accept([a,b],2)
+  const [card] = await rt.board.store.list({user:true})
+  assert.deepEqual(card.runs.map(row=>[row.turn,row.inputId]),[[1,'room:r:4'],[2,'room:r:5'],[2,'room:r:6']])
+  await assert.rejects(accept([a],3), /replay/)
+})

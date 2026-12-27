@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createElement as h } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { TaskTile, TaskPage, BoardWorkspace, BoardButton } from '../src/client/team-board.js'
+
+const roster = { ready: true, bots: [{ id: 'a', name: 'Alpha' }], byId: { a: { id: 'a', name: 'Alpha' } }, roomsById: {}, sections: [], rooms: [] }
+const row = { botId: 'a', id: 'task-not-on-face', title: 'Verify installer', status: 'doing', notes: 'secret',
+  priority: 'urgent', progress: { done: 2, total: 4 }, dueAt: 1000, reason: 'Never on face' }
+test('both layouts render only the title, owner and progress of a card', () => {
+  for (const compact of [false,true]) {
+    const html = renderToStaticMarkup(h(TaskTile, { card: row, roster, compact }))
+    const text = html.replace(/<svg.*?<\/svg>/gs, '').replace(/<[^>]+>/g,'').trim()
+    assert.equal(text.replace(/\s/g,''), 'VerifyinstallerAlpha2/4')
+    assert.doesNotMatch(html, /Never on face|task-not-on-face|urgent|secret/)
+  }
+})
+test('the standalone board and rail entries are available without a chat, data or a DOM', () => {
+  const props = { roster, actions: {}, scope: {}, paneLeft: 260 }
+  assert.match(renderToStaticMarkup(h(BoardWorkspace,props)), /Task board/)
+  assert.match(renderToStaticMarkup(h(BoardButton,props)), /Task board/)
+})
+
+test('large task and archive columns mount a bounded first page without hiding the true total', () => {
+  const cards = Array.from({ length:3000 }, (_,i) => ({ ...row,id:'t'+i,title:'Example-' + i }))
+  for (const compact of [true,false]) {
+    const html = renderToStaticMarkup(h(TaskPage,{ cards, roster, compact }))
+    const count = (html.match(/bt-task-title/g) ?? []).length
+    assert.ok(count >= 10 && count <= 48, count)
+    assert.match(html,/Example-0</)
+    assert.match(html,/3000/)
+    assert.match(html,/Next page/)
+    assert.doesNotMatch(html,/Example-2999/)
+  }
+})

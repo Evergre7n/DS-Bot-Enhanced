@@ -92,7 +92,7 @@ test('v18.45.7: thought-only premature end_turn auto-continues cleanly without t
   liveB.events.push({ type: 'done', turnId: 1, reason: 'end_turn' })
   await assert.rejects(
     async () => {
-      for await (const _ of adpB.drain(liveB, { sessionId: 'session-dead-test' })) {}
+      for await (const chunk of adpB.drain(liveB, { sessionId: 'session-dead-test' })) { void chunk }
     },
     (err) => err?.code === 'LOCAL_AGENT_EMPTY_RESPONSE',
   )

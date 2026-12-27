@@ -2,6 +2,28 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.55] - 2026-12-28
+
+### Added
+
+- The Task board shows assignments across Bots and groups. A Bot registers a recognized assignment before starting it. Cards include checklists, linked dependencies, verifiable deliveries and a review history. The original issuer can accept a result or return it with a reason.
+- Dispatch, reminder, pause and cancellation have separate controls. Unconfirmed pauses and cancellations remain visible until the executing Bot can safely stop that card. Badges and filters are passive.
+
+### Changed
+
+- Long chats reuse stable conversation panels, defer inactive controls and release idle data. The host shares repeated history reads, bounds long-lived caches and sends only changed roster rows to compatible clients.
+
+### Fixed
+
+- Group background results reach the originating group after rechecking the task owner, membership and isolation settings.
+- Context summaries request a reasoning level supported by the current route. If a provider rejects the optional setting, the summary can retry once without it.
+- A pending return keeps its own delivery identity across later reminders. A failed receipt write after a successful send is reported without prompting another send.
+- Unread peer requests that passed their deadline are retired before a restart can wake the recipient. Work that has started keeps its original recovery path.
+- Follow-up requirements attach to the intended assignment across queued batches and restarts. A cancelled assignment cannot redirect those requirements to another card.
+- The embedded browser yields to chat menus. Settled reasoning can be quoted, and ordinary message updates skip idle overlay measurements.
+- Long handoff results stay available through a skipped shutdown save or a deferred Windows write. Cleanup checks both the committed snapshot and current references.
+- Test hosts skip native Antigravity account discovery. A local test server can select the same isolation with `DS_BOT_NO_SYSTEM_ACCOUNTS=1`.
+
 ## [18.45.54] - 2026-12-27
 
 ### Fixed

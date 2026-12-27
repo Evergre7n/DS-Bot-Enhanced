@@ -127,7 +127,7 @@ const start = (team = TEAM, services = {}, globals = [], shared = {}) => {
     return [...view.values()]
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { adapterStream: ctx.llm.adapterStream, listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
       get: id => (id === 'w1' ? { id: 'w1', path: '/team' } : undefined),
       list: () => [{ id: 'w1', path: '/team' }],

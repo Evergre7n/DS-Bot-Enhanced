@@ -1,0 +1,625 @@
+// 看板独立于聊天历史。由现有宿主锁保护，未持久化的修改不发给调用方。
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { Buffer } from 'node:buffer'
+import { randomUUID } from 'node:crypto'
+import { boardStats } from '../shared/board-stats.js'
+
+const check = (value, message) => { if (!value) throw new Error(message) }
+const required = (value, max = 2048) => {
+  check(typeof value === 'string' && value.trim() && value.length <= max, 'Expected non-empty task text, max ' + max)
+  return value.trim()
+}
+const key = () => 'T-' + randomUUID().replaceAll('-', '').slice(0, 12)
+const subject = who => who.user === true ? 'user' : required(who.botId, 200)
+const isIssuer = (card, who) => card.issuerId ? who.botId === card.issuerId : who.user === true
+const isOwner = (card, who) => !who.user && who.botId === card.botId
+// 行号索引只在新增任务时重建。状态转换复制涉及的卡，失败时直接丢弃副本。
+const indexes = new WeakMap()
+const pending = new WeakMap()
+const encodedRows = new WeakMap()
+function index(db) {
+  const existing = indexes.get(db)
+  if (existing?.length === db.cards.length) return existing
+  const byId = new Map(), children = new Map()
+  for (let i = 0; i < db.cards.length; i++) {
+    const card = db.cards[i]
+    check(!byId.has(card.id), 'Duplicate task identifier')
+    byId.set(card.id, i)
+    if (!card.parentId) continue
+    let siblings = children.get(card.parentId)
+    if (!siblings) children.set(card.parentId, siblings = [])
+    siblings.push(i)
+  }
+  const rows = { byId, children, length: db.cards.length }
+  indexes.set(db, rows)
+  return rows
+}
+const find = (db, id) => id ? db.cards[index(db).byId.get(id)] : undefined
+const deps = (db, card) => (index(db).children.get(card.id) ?? []).map(i => db.cards[i])
+function mutable(db, id) {
+  if (!id) return
+  const i = index(db).byId.get(id)
+  if (i === undefined) return
+  const dirty = pending.get(db)
+  if (!dirty.has(i)) {
+    db.cards[i] = structuredClone(db.cards[i])
+    dirty.add(i)
+  }
+  return db.cards[i]
+}
+function encodeRow(card) {
+  let line = encodedRows.get(card)
+  if (!line) {
+    line = Buffer.from(JSON.stringify(card))
+    encodedRows.set(card, line)
+  }
+  return line
+}
+const comma = Buffer.from(',')
+const end = Buffer.from(']}')
+function snapshot(db) {
+  const chunks = [Buffer.from('{"version":1,"revision":' + db.revision + ',"cards":[')]
+  for (const card of db.cards) {
+    if (chunks.length > 1) chunks.push(comma)
+    chunks.push(encodeRow(card))
+  }
+  chunks.push(end)
+  return Buffer.concat(chunks)
+}
+// 大看板保留一个基准快照和一份累计差量。每次只原子替换其中一个文件，
+// 合并快照后旧差量版本自然过期。小看板仍然只需一个文件。
+const deltaThreshold = 256
+const validRevision = value => Number.isSafeInteger(value) && value >= 0
+const validCard = c => typeof c?.id === 'string' && c.id && c.botId && c.inputId && c.title
+  && Array.isArray(c.events) && Array.isArray(c.steps) && Array.isArray(c.deliveries)
+  && Array.isArray(c.additions) && Array.isArray(c.runs) && Array.isArray(c.links)
+  && ['pending', 'ready', 'doing', 'blocked', 'paused', 'review', 'done', 'ended', 'cancelled'].includes(c.status)
+function recoverDelta(data, patch, dirty) {
+  check(patch.version === 1 && validRevision(patch.revision), 'Invalid board revision')
+  if (patch.revision <= data.revision) return
+  check(patch.base === data.revision && patch.first === data.cards[0]?.id && patch.length === data.cards.length
+    && Array.isArray(patch.rows) && patch.rows.length && validRevision(patch.size), 'Wrong board base')
+  for (const [i, row] of patch.rows) {
+    check(validRevision(i) && i <= data.cards.length && !dirty.has(i) && validCard(row) &&
+      (!data.cards[i] || data.cards[i].id === row.id), 'Invalid board change')
+    dirty.add(i)
+    data.cards[i] = row
+  }
+  check(data.cards.length === patch.size, 'Incomplete board')
+  data.revision = patch.revision
+}
+async function readJSON(file) {
+  try { return JSON.parse(await readFile(file, 'utf8')) }
+  catch (error) { if (error.code !== 'ENOENT') throw error }
+}
+const closed = card => ['done', 'cancelled', 'ended'].includes(card.status)
+const active = card => ['ready', 'doing', 'blocked'].includes(card?.status)
+function checklist(input) {
+  check(Array.isArray(input) && input.length <= 100, 'Invalid checklist')
+  return input.map(text => ({ text: required(text, 512), done: false }))
+}
+function record(card, action, by, at, detail = '', progress = true) {
+  card.events.push({ at, action, by, detail, status: card.status })
+  card.updatedAt = at
+  if (progress) card.lastProgressAt = at
+}
+
+export function createTaskBoard({
+  home, bot, now = Date.now, writable = () => true, changed = () => {},
+  inRoom = () => false, isolated = () => false, generation = () => 0, owns = writable,
+}) {
+  // 允许仅构造工具清单的客户端，没有工作目录时拒绝实际读写。
+  const file = typeof home === 'string' && home.trim() ? join(home, 'task-board-v1.json') : undefined
+  const epoch = randomUUID()
+  const deltaFile = file && file + '.delta'
+  let committed, loadedAt, loading, tail = Promise.resolve()
+  let changedRows = new Set(), baseRevision, baseLength
+  function load() {
+    const epoch = generation()
+    const writer = writable()
+    if (writer && committed && loadedAt === epoch) return committed
+    if (!writer || epoch !== loadedAt) committed = undefined
+    if (loading) return loading.then(data => !writer || data === committed && loadedAt === generation() ? data : load())
+    return loading = readBoard(writer, epoch).finally(() => { loading = undefined })
+  }
+  async function readBoard(writer, epoch) {
+    check(file, 'Task board data directory unavailable')
+    const [src, patch] = await Promise.all([readJSON(file), readJSON(deltaFile)])
+    const data = src === undefined ? { version: 1, revision: 0, cards: [] } : src
+    check(data?.version === 1 && validRevision(data.revision) && Array.isArray(data.cards)
+      && data.cards.every(validCard), 'Invalid task board')
+    const dirty = new Set()
+    baseRevision = data.revision
+    baseLength = data.cards.length
+    if (patch !== undefined) recoverDelta(data, patch, dirty)
+    index(data)
+    changedRows = dirty
+    if (writer && writable() && epoch === generation()) {
+      loadedAt = epoch
+      committed = data
+    }
+    return data
+  }
+  function command(run) {
+    const result = tail.then(async () => {
+      const base = await load()
+      const validWriter = () => base === committed && generation() === loadedAt && writable() && owns()
+      check(validWriter(), 'Task board is read-only')
+      const draft = { ...base, cards: base.cards.slice() }
+      indexes.set(draft, index(base))
+      const edits = new Set()
+      pending.set(draft, edits)
+      const selected = run(draft)
+      pending.delete(draft)
+      if (draft.cards.length === base.cards.length &&
+        [...edits].every(i => encodeRow(base.cards[i]).equals(encodeRow(draft.cards[i])))) return structuredClone(selected)
+      draft.revision++
+      await mkdir(home, { recursive: true })
+      const dirty = new Set(changedRows)
+      for (const i of edits) dirty.add(i)
+      for (let i = base.cards.length; i < draft.cards.length; i++) dirty.add(i)
+      const small = baseLength >= deltaThreshold && dirty.size <= Math.min(128, Math.floor(baseLength / 8))
+      const target = small ? deltaFile : file
+      const tmp = target + '.' + randomUUID() + '.tmp'
+      try {
+        const bytes = small ? JSON.stringify({ version: 1, revision: draft.revision, base: baseRevision, first: draft.cards[0].id,
+          length: baseLength, size: draft.cards.length, rows: [...dirty].map(i => [i, draft.cards[i]]) }) : snapshot(draft)
+        await writeFile(tmp, bytes, { flush: true, mode: 0o600, flag: 'wx' })
+        check(validWriter(), 'Task board is read-only')
+        await rename(tmp, target)
+      } catch (error) {
+        await unlink(tmp).catch(() => {})
+        throw error
+      }
+      if (small) changedRows = dirty
+      else {
+        baseRevision = draft.revision
+        baseLength = draft.cards.length
+        changedRows.clear()
+      }
+      committed = draft
+      try { changed(draft.revision) } catch { /* 刷新通知失败不撤销已提交的收据。 */ }
+      return structuredClone(selected)
+    })
+    tail = result.catch(() => {})
+    return result
+  }
+
+  // 每次访问重新验证群成员资格。跨群关联不隐含读取子卡详情的权利。
+  function visible(card, who) {
+    if (!card || (who.roomId && who.roomId !== card.roomId)) return false
+    if (who.user === true) return true
+    return Boolean(who.botId && bot(who.botId) && (isOwner(card, who) || isIssuer(card, who))
+      && (!card.roomId || inRoom(card.roomId, who.botId))
+      && (!card.issuerId || (!isolated(card.issuerId) && !isolated(card.botId))))
+  }
+  function view(db, card, who) {
+    const hidden = new Set()
+    const dependencies = deps(db, card).map(child => {
+      const detail = visible(child, who) && (!card.roomId || child.roomId === card.roomId || (who.user && !who.roomId))
+      if (!detail) hidden.add(child.id)
+      return {
+        status: child.status, required: child.required, done: child.status === 'done',
+        ...(detail ? { id: child.id, title: child.title, botId: child.botId, summary: child.deliveries.at(-1)?.summary, waiver: child.waiver } : {}),
+      }
+    })
+    const items = [...card.steps, ...dependencies.filter(row => row.required)]
+    const result = { ...card, dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
+    if (!who.user) delete result.notes
+    if (hidden.size) {
+      result.events = card.events.filter(event => !(event.action === 'dependency' || event.action.startsWith('child-')) || !hidden.has(event.detail))
+      result.deliveries = card.deliveries.map(d => ({ ...d, dependencies: (d.dependencies ?? []).filter(id => !hidden.has(id)) }))
+    }
+    if (card.parentId && !visible(find(db, card.parentId), who)) delete result.parentId
+    return result
+  }
+  function uniqueLink(db, owner, ref, id) {
+    check(ref?.id && ref.kind, 'Missing task record')
+    if (ref.kind === 'schedule') return
+    check(!db.cards.some(c => c.id !== id && c.roomId === owner.roomId &&
+      (owner.roomId || c.botId === owner.botId) && c.links.some(r => r.kind === ref.kind && r.id === ref.id)), 'Record already linked')
+  }
+  function offer(inputs) {
+    const reserve = (db, input) => {
+      check(bot(input.botId) && input.inputId && input.title, 'Invalid task assignment')
+      const { botId, source, issuerId, sessionId, roomId, parentId } = input
+      const inputId = required(input.inputId, 512)
+      const goalKey = required(input.goalKey ?? 'primary', 160)
+      const prior = db.cards.find(c => c.botId === botId && c.source === source && c.inputId === inputId
+        && c.roomId === roomId && c.goalKey === goalKey && c.issuerId === issuerId)
+      if (prior) return view(db, prior, { user: true })
+      for (const ref of input.links ?? []) uniqueLink(db, input, ref)
+      if (issuerId) check(bot(issuerId) && issuerId !== botId && !isolated(issuerId) && !isolated(botId), 'Invalid issuer')
+      if (roomId) check(inRoom(roomId, botId) && (!issuerId || inRoom(roomId, issuerId)), 'Not a room participant')
+      const parent = mutable(db, parentId)
+      if (parentId) check(parent && parent.botId === issuerId && (active(parent) || parent.status === 'pending') && !parent.control, 'Parent unavailable')
+      const at = now()
+      const card = {
+        id: key(), title: required(input.title, 200), criteria: input.criteria ? required(input.criteria, 4000) : '',
+        botId, source, issuerId, sessionId, roomId, inputId, goalKey, parentId, required: Boolean(parentId),
+        messageId: input.messageId, reason: input.reason, links: structuredClone(input.links ?? []), additions: [], runs: [],
+        ...(input.roomSeq ? { roomSeq: input.roomSeq } : {}),
+        status: 'pending', delivery: input.delivery ?? 'delivered', priority: 'normal', dueAt: null, notes: '',
+        steps: checklist(input.steps ?? []), deliveries: [], events: [], createdAt: at, updatedAt: at, lastProgressAt: at,
+      }
+      record(card, 'offer', issuerId || 'user', at)
+      db.cards.push(card)
+      if (parent) record(parent, 'dependency', issuerId, at, card.id)
+      return view(db, card, { user: true })
+    }
+    return command(db => {
+      if (!Array.isArray(inputs)) return reserve(db, inputs)
+      check(inputs.length > 0 && inputs.length <= 20, 'Invalid number of deliverables')
+      return inputs.map(input => reserve(db, input))
+    })
+  }
+  // 投递与登记可能跨越不同事件循环。迟到的发送回执不能覆盖实际接收或终止。
+  function delivery(ids, state, meta = {}) {
+    const receive = (db, id) => {
+      const card = mutable(db, id)
+      check(card && ['sent', 'delivered', 'stopped', 'failed', 'unsupported', 'unverified'].includes(state), 'Invalid delivery')
+      if (card.status !== 'pending') return view(db, card, { user: true })
+      if (state === 'sent' && card.delivery !== 'sending') return view(db, card, { user: true })
+      if (state === 'failed' && card.delivery === 'delivered') return view(db, card, { user: true })
+      if (meta.sessionId) card.sessionId = meta.sessionId
+      if (meta.messageId) card.messageId = meta.messageId
+      if (state === 'stopped' || state === 'failed') card.status = 'ended'
+      if (state !== card.delivery || meta.reason !== card.reason) {
+        card.delivery = state
+        card.reason = meta.reason
+        record(card, state, 'host', now(), meta.reason)
+      }
+      return view(db, card, { user: true })
+    }
+    return command(db => Array.isArray(ids) ? ids.map(id => receive(db, id)) : receive(db, ids))
+  }
+  function extend(who, args) {
+    return command(db => {
+      const inputId = required(args.inputId, 512)
+      let id = args.id
+      if (!id) {
+        // 先找已经落盘的补充消息。新卡不能接管旧消息，即使原卡已经取消或结案。
+        let exact, candidate, ambiguous = false
+        for (const row of db.cards) {
+          if (row.botId !== who.botId || row.roomId !== who.roomId || row.issuerId !== args.issuerId) continue
+          if (row.inputId === inputId || row.additions.some(item => item.inputId === inputId)) {
+            if (exact || !visible(row, who)) return { ambiguous:true }
+            exact = row
+          }
+          if (closed(row) || (args.reference && args.reference.toLowerCase() !== row.id.toLowerCase())) continue
+          if (candidate) ambiguous = true
+          candidate = row
+        }
+        if (exact) return view(db, exact, who)
+        if (ambiguous) return { ambiguous:true }
+        if (!candidate) return
+        id = candidate.id
+      }
+      const card = mutable(db, id)
+      check(visible(card, who) && isOwner(card, who) && !closed(card) && !card.command && !card.control, 'Task unavailable')
+      if (card.inputId !== inputId && !card.additions.some(row => row.inputId === inputId)) {
+        const at = now()
+        const text = required(args.text, 6000)
+        delete card.proposal
+        card.additions.push({ inputId, text, at, sessionId: args.sessionId, messageId: args.messageId,
+          ...(card.status === 'pending' ? { awaitingOriginal:true } : {}) })
+        if (card.status === 'review') {
+          Object.assign(card.deliveries.at(-1), { reason: text, returnedAt: at, inputId })
+          card.status = 'ready'
+        }
+        record(card, 'append', card.issuerId || 'user', at, inputId, false)
+      }
+      return view(db, card, who)
+    })
+  }
+  // 一个入口可能同时领取多条消息。整批绑定同一执行轮次，避免其中一条失败却消耗其余授权。
+  function admit(who, args) {
+    return command(db => {
+      const batch = Array.isArray(args) ? args : [args]
+      const result = batch.map(row => {
+        const card = mutable(db, row.id)
+        check(visible(card, who) && isOwner(card, who) && !card.control && active(card)
+          && card.registeredAt !== undefined && card.delivery === 'delivered', 'A registration receipt is required')
+        const runId = required(row.runId, 200)
+        const inputId = required(row.inputId, 512)
+        check(card.inputId === inputId || card.additions.some(item => item.inputId === inputId)
+          || card.deliveries.some(item => item.inputId === inputId) || card.lastCommand?.inputId === inputId, 'Wrong task input')
+        const prior = card.runs.find(item => item.inputId === inputId)
+        check(!prior || prior.runId === runId, 'Task replay prevented')
+        if (!prior) {
+          const at = now()
+          card.runs.push({ inputId, runId, at, sessionId: row.sessionId, messageId: row.messageId, turn: row.turn })
+          // 先到的补充只在原消息获准时一起生效。重投不能单独再启动一次。
+          if (card.inputId === inputId) for (const item of card.additions) {
+            if (!item.awaitingOriginal) continue
+            card.runs.push({ inputId:item.inputId, runId, at, sessionId:row.sessionId, messageId:item.messageId, turn:row.turn })
+            delete item.awaitingOriginal
+          }
+          if (card.status === 'ready') {
+            card.status = 'doing'
+            record(card, 'start', who.botId, at)
+          }
+        }
+        return view(db, card, who)
+      })
+      return Array.isArray(args) ? result : result[0]
+    })
+  }
+  // 仅记录本轮刚获准执行、仍处于进行中的卡。旧轮迟到的结束事件不能覆盖续接和手动操作。
+  function interrupted(runId, ids, kind) {
+    return command(db => {
+      for (const id of ids) {
+        const previous = find(db, id)
+        if (previous?.status !== 'doing' || previous.control || previous.command || previous.runs.at(-1)?.runId !== runId) continue
+        const card = mutable(db, id)
+        card.status = 'blocked'
+        card.reason = kind === 'aborted' ? '执行回合中断，请核对已完成的步骤。' : '执行回合异常结束，请核对失败原因和已完成的步骤。'
+        record(card, 'block', 'host', now(), card.reason)
+      }
+    })
+  }
+  function act(who, args) {
+    return command(db => {
+      const card = mutable(db, args.id)
+      check(visible(card, who), 'Task unavailable')
+      const owner = isOwner(card, who), issuer = isIssuer(card, who)
+      const at = now(), by = subject(who)
+      check(!card.control || ['edit', 'unpause', 'checkpoint'].includes(args.action), 'Waiting for a task checkpoint')
+      let detail = ''
+      switch (args.action) {
+        case 'edit':
+          check(who.user && !closed(card), 'Only the user can edit an open task')
+          if (args.priority !== undefined) {
+            check(['low', 'normal', 'high', 'urgent'].includes(args.priority), 'Invalid priority')
+            card.priority = args.priority
+          }
+          if (args.dueAt !== undefined) {
+            check(args.dueAt === null || (Number.isSafeInteger(args.dueAt) && args.dueAt > 0 && args.dueAt <= 8640000000000000), 'Invalid due date')
+            card.dueAt = args.dueAt
+          }
+          if (args.notes !== undefined) card.notes = args.notes === '' ? '' : required(args.notes, 4000)
+          break
+        case 'link': {
+          check(owner && !closed(card) && card.roomId === who.roomId, 'Task unavailable')
+          const { kind, id } = args.ref ?? {}
+          uniqueLink(db, card, { kind, id }, card.id)
+          if (card.links.some(r => r.kind === kind && r.id === id)) return view(db, card, who)
+          check(card.links.length < 100, 'Too many linked records')
+          card.links.push({ kind, id })
+          detail = kind
+          break
+        }
+        case 'plan': {
+          check(owner && active(card), 'Not an active task')
+          const incoming = checklist(args.steps)
+          const items = new Set(card.steps.map(step => step.text))
+          for (const item of incoming) if (!items.has(item.text)) {
+            card.steps.push(item)
+            items.add(item.text)
+          }
+          check(card.steps.length <= 100, 'Too many checklist items')
+          break
+        }
+        case 'cancel':
+        case 'pause':
+          check(who.user && !card.command && !closed(card) && (args.action === 'cancel' || card.status !== 'paused'), 'Control unavailable')
+          if (['pending', 'paused', 'review'].includes(card.status)) {
+            if (args.action === 'cancel') {
+              card.status = card.status === 'pending' ? 'ended' : 'cancelled'
+              detail = card.reason = args.reason ? required(args.reason) : 'Cancelled by user'
+            } else {
+              card.previous = card.status
+              card.status = 'paused'
+            }
+          } else {
+            card.control = { id: randomUUID(), type: args.action, by, at }
+          }
+          break
+        case 'checkpoint':
+          check(owner && card.control?.id && card.control.id === args.controlId, 'No matching control')
+          detail = required(args.reason)
+          card.checkpoint = { ...card.control, detail, savedAt: at }
+          card.previous = card.status
+          card.status = card.control.type === 'pause' ? 'paused' : 'cancelled'
+          delete card.control
+          break
+        case 'unpause':
+          check(who.user && (card.status === 'paused' || card.control?.type === 'pause'), 'Not paused')
+          if (card.control) delete card.control
+          else {
+            card.status = card.previous
+            delete card.previous
+          }
+          break
+        case 'decline':
+          check(owner && card.status === 'pending' && card.delivery === 'delivered', 'No pending assignment')
+          card.status = 'ended'
+          detail = card.reason = required(args.reason)
+          break
+        case 'register': {
+          check(owner, 'Only the receiving bot can register')
+          if (card.registeredAt !== undefined) return view(db, card, who)
+          check(card.status === 'pending' && card.delivery === 'delivered', 'Assignment has not been delivered')
+          if (args.steps?.length || !card.steps.length) card.steps = checklist(args.steps ?? [])
+          card.registeredAt = at
+          card.status = 'ready'
+          break
+        }
+        case 'start':
+          check(owner && card.status === 'ready', 'A registration receipt is required')
+          card.status = 'doing'
+          break
+        case 'block':
+          check(owner && active(card), 'Not an active task')
+          detail = required(args.reason)
+          if (card.status === 'blocked' && detail === card.reason) return view(db, card, who)
+          card.status = 'blocked'
+          card.reason = detail
+          break
+        case 'resume':
+          check(owner && card.status === 'blocked', 'Not a blocked task')
+          card.status = 'doing'
+          delete card.reason
+          break
+        case 'waive':
+          check(issuer && card.parentId && card.required && active(find(db, card.parentId)), 'Only the issuer can change an open dependency')
+          detail = required(args.reason)
+          card.required = false
+          card.waiver = detail
+          break
+        case 'step': {
+          const item = card.steps[args.index]
+          check(owner && card.status === 'doing' && Number.isInteger(args.index) && item, 'Invalid task step')
+          const outcome = required(args.outcome)
+          if (item.done && item.outcome === outcome) return view(db, card, who)
+          item.outcome = outcome
+          item.done = true
+          detail = String(args.index + 1) + ' · ' + outcome
+          break
+        }
+        case 'submit': {
+          check(owner && card.status === 'doing' && (!args.pendingId || args.pendingId === card.proposal?.id), 'Only the working bot can submit')
+          check(card.steps.every(item => item.done), 'Checklist incomplete')
+          const requiredChildren = deps(db, card).filter(c => c.required)
+          check(requiredChildren.every(c => c.status === 'done'), 'A required dependency is still open')
+          check(Array.isArray(args.evidence) && args.evidence.length > 0 && args.evidence.length <= 32, 'Evidence is required')
+          const evidence = args.evidence.map(value => {
+            const ref = required(value)
+            check(!ref.includes('\0') && /^(?:message:\S+|file:[^\r\n]+|https?:\/\/\S+)$/iu.test(ref), 'Expected message, file or URL evidence')
+            return ref
+          })
+          const summary = required(args.summary, 6000)
+          const files = args.pendingId ? card.proposal.files : args.files
+          const proof = files?.length ? { files:structuredClone(files) } : {}
+          if (evidence.includes('message:next')) {
+            const sessionId = required(args.sessionId, 512)
+            card.proposal = { sessionId, summary, evidence, id: randomUUID(), at, ...proof }
+            record(card, 'awaiting-conclusion', by, at)
+            return view(db, card, who)
+          }
+          const delivery = { id: randomUUID(), at, sessionId: args.sessionId, summary, evidence, ...proof,
+            steps: structuredClone(card.steps), dependencies: requiredChildren.map(c => c.id) }
+          card.deliveries.push(delivery)
+          card.status = 'review'
+          detail = delivery.id
+          break
+        }
+        case 'remind':
+          check(who.user && !closed(card) && !card.command && card.status !== 'paused', 'Reminder unavailable')
+          detail = args.reason ? required(args.reason, 500) : ''
+          card.command = { id: randomUUID(), type: args.action, by, at, reason: detail }
+          break
+        case 'rework':
+        case 'accept': {
+          const submission = card.deliveries.at(-1)
+          check(issuer && !card.command && card.status === 'review' && submission?.id === args.deliveryId, 'Only the issuer may review this submission')
+          if (args.action === 'rework') {
+            detail = required(args.reason)
+            card.command = { id: randomUUID(), type: args.action, reason: detail, by, at, deliveryId: submission.id }
+            break
+          }
+          submission.acceptedAt = at
+          card.status = 'done'
+          detail = submission.id
+          break
+        }
+        default: throw new Error('Unknown task action')
+      }
+      const progress = !['edit', 'link', 'pause', 'cancel', 'unpause', 'remind'].includes(args.action)
+      if (card.proposal && (progress || card.status !== 'doing')) delete card.proposal
+      record(card, args.action, by, at, detail, progress)
+      const parent = mutable(db, card.parentId)
+      if (progress && parent && !closed(parent)) record(parent, 'child-' + args.action, by, at, card.id)
+      return view(db, card, who)
+    })
+  }
+  // 只在传输层确认排队后改变返工状态。进程中断留下操作编号，以便核对；不会自动重发。
+  function complete(id, op, result) {
+    return command(db => {
+      const card = mutable(db, id)
+      if (card?.lastCommand?.id === op && op) return view(db, card, { user: true })
+      const cmd = card?.command
+      check(cmd && cmd.id === op, 'No matching dispatch')
+      const at = now()
+      if (result.error) {
+        cmd.error = required(result.error)
+        record(card, cmd.type + '-failed', cmd.by, at, cmd.error, false)
+      } else {
+        cmd.inputId = required(result.inputId, 512)
+        if (cmd.type === 'rework') {
+          const submission = card.deliveries.at(-1)
+          check(submission.id === cmd.deliveryId && card.status === 'review', 'Submission changed')
+          Object.assign(submission, { reason: cmd.reason, returnedAt: at, inputId: cmd.inputId })
+          card.status = 'ready'
+        }
+        record(card, cmd.type + '-sent', cmd.by, at, cmd.inputId, cmd.type === 'rework')
+        // 群发言可能排在后续操作之后才读到，用原文和发起人一起核对这次投递。
+        if (card.roomId && cmd.reason) card.events.at(-1).reason = cmd.reason
+      }
+      card.lastCommand = cmd
+      delete card.command
+      return view(db, card, { user: true })
+    })
+  }
+  function summary(db, card, who) {
+    const { id, botId, issuerId, status, title, priority, dueAt, delivery, lastProgressAt, roomId,
+      updatedAt, createdAt, reason, parentId, messageId, inputId, source, control } = card
+    let done = 0, total = card.steps.length
+    for (const item of card.steps) if (item.done) done++
+    for (const child of deps(db, card)) if (child.required) {
+      total++
+      if (child.status === 'done') done++
+    }
+    return { id, botId, issuerId, status, title, priority, dueAt, delivery, lastProgressAt, roomId, updatedAt,
+      createdAt, reason, messageId, inputId, source, progress: { done, total }, control: control && { ...control },
+      parentId: parentId && visible(find(db, parentId), who) ? parentId : undefined,
+      command: card.command && { type: card.command.type }, lastCommand: card.lastCommand && { error: card.lastCommand.error } }
+  }
+  // 侧栏不取明细。版本同时绑定本次进程、持久化序号和可见范围，不能跨窗口范围复用。
+  async function workspace(who, { botId, since, countsOnly }) {
+    check(who.user === true, 'User view required')
+    await tail
+    const db = await load()
+    const include = card => visible(card, who) && (!botId || card.botId === botId || card.issuerId === botId)
+    if (countsOnly === true) return { stats: boardStats(db.cards, now(), include) }
+    const version = JSON.stringify([epoch, db.revision, who.roomId || '', botId || ''])
+    if (version === since) return { version, unchanged:true }
+    const cards = []
+    for (const card of db.cards) if (include(card)) {
+      const { id, botId, issuerId, title, status, priority, dueAt, progress, delivery, control,
+        lastProgressAt, updatedAt, createdAt, roomId, reason, command, parentId, lastCommand } = summary(db, card, who)
+      cards.push({ id, botId, issuerId, title, status, priority, dueAt, progress, delivery, lastProgressAt, roomId,
+        updatedAt, createdAt, parentId, reason, pendingControl:control?.type, pendingDispatch:command?.type,
+        failed:lastCommand?.error, archived:closed(card) })
+    }
+    return { version, cards }
+  }
+  async function list(who, { compact = false, filter } = {}) {
+    await tail
+    const db = await load()
+    const rows = db.cards.filter(c => (!filter || filter(c)) && visible(c, who))
+    return compact ? rows.map(card => summary(db, card, who)) : rows.map(card => structuredClone(view(db, card, who)))
+  }
+  async function get(who, id) {
+    await tail
+    const db = await load(), card = find(db, id)
+    return visible(card, who) ? structuredClone(view(db, card, who)) : undefined
+  }
+  async function linked(who) {
+    await tail
+    const db = await load()
+    const used = new Set()
+    for (const c of db.cards) if (c.botId === who.botId && c.roomId === who.roomId && visible(c, who)) {
+      used.add('assignment:' + c.inputId)
+      for (const item of c.additions) used.add('assignment:' + item.inputId)
+      for (const ref of c.links) used.add(ref.kind + ':' + ref.id)
+    }
+    return used
+  }
+  function controlState(id) {
+    const card = committed && find(committed, id)
+    return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
+  }
+  return { offer, delivery, extend, admit, interrupted, act, complete, list, get, controlState, linked, workspace }
+}

@@ -10,9 +10,12 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import * as dshLlm from '@deepseek-ai/dsh-llm'
 import { createSystemMessage, isAgentLoopRequest, markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import { installDSBotGate } from './gate/dsbot-host.js'
+import { install as installBoard } from './board-runtime.js'
+import { decide as decideTask } from './board-intake.js'
 import { evaluateWindowsHeadlessCommandPolicy } from './headless-window-policy.js'
 import { readAvatar } from './avatar.js'
 import { COLORS, EXTRA_COLORS, MESSAGE_INLINE_MAX, REPLY_KIND, ROOM_MODES, SOURCE_KIND, TEXT_KEPT } from './constants.js'
+import { pruneExpiredUnreadRequests } from './delivery.js'
 import { within } from './folders.js'
 import { isProtectedBot } from './privacy.js'
 import { missingFileRefs } from './claims.js'
@@ -131,6 +134,7 @@ export function imageAttachmentCatalogue(scope, session) {
 export function install(rt) {
   installDSBotGate(rt, { createSystemMessage, isAgentLoopRequest, ...(typeof rt.config?.constitutionGateConfigPath === 'string' ? { configPath: rt.config.constitutionGateConfigPath } : {}) })
   const { ctx, state } = rt
+  installBoard(rt)
   installBuiltinPacks(rt)
 
   const callerBot = (exec) => rt.botOf(rt.selfOf(exec.agent?.id))
@@ -344,22 +348,6 @@ export function install(rt) {
     }
     return undefined
   }
-  const pruneExpiredUnreadRequests = (agent, nowMs = Date.now()) => {
-    let expiredCount = 0
-    for (const message of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
-      const source = message?.source
-      if (source?.kind !== SOURCE_KIND || source.role !== 'request' || source.deferred || source.resumed) continue
-      if (!Number.isFinite(source.expiresAt) || nowMs < source.expiresAt) continue
-      if (agent.inbox?.remove?.(message.id) === true) {
-        expiredCount += 1
-        if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
-          rt.forgetDelivery?.(source.exchangeId)
-          ;(rt.expireWork ?? rt.dropWork)?.(source.exchangeId)
-        }
-      }
-    }
-    return expiredCount
-  }
   const supersedeUnreadRequests = (agent, senderId, toUser, fromPart) => {
     let supersededCount = 0
     for (const message of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
@@ -372,6 +360,7 @@ export function install(rt) {
         if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
           rt.forgetDelivery?.(source.exchangeId)
           rt.dropWork?.(source.exchangeId)
+          void rt.board?.stopped(rt.selfOf(agent.id), [source.exchangeId], 'Superseded by issuer').catch(error => rt.warn('Task board: %s', error))
         }
       }
     }
@@ -502,6 +491,8 @@ export function install(rt) {
         type: 'boolean',
         description: 'Main Bot only (when queue-jump is enabled in Settings): true jumps ahead of ordinary Bot messages and scheduled tasks, right after user messages; omit/false keeps normal order.',
       },
+      assignment: { type: 'boolean', description: 'An explicit deliverable for this Bot. Exclude questions and receipts.' },
+      task_parent: { type: 'string', description: 'Your current task_board id when delegating a child.' },
       supersede: {
         type: 'boolean',
         description: 'Set true to cancel and remove your unread queued request(s) in the recipient inbox before delivering this updated order.',
@@ -535,6 +526,7 @@ export function install(rt) {
       const { images, scope } = resolveImages(args, exec)
       if (images.length && scope.route.lane !== 'public' && (args.reply_to === 'user' || scope.route.info?.senderSessionId !== target.id)) refuse('Private images stay with the original colleague audience. No image was sent.')
       const text = absoluteLinks(String(args.message), rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
+      const boardAssignment = { text, senderSessionId:exec.agent.id, assignment:args.assignment === true || Boolean(args.task_parent), parentId:args.task_parent }
       const taskRoomId = rt.taskOwners?.get(exec.agent?.id)?.roomId
       if (taskRoomId !== undefined) {
         refuse('Background tasks in a group chat cannot call message_bot directly. Finish your work and mention @Name in your final reply so it goes to the group.')
@@ -574,6 +566,7 @@ export function install(rt) {
           when: args.when === 'queue' ? 'queue' : 'now',
           ...(requestedPriority ? { priority: true } : {}),
           ...(requestedSupersede ? { supersede: true } : {}),
+          ...(boardAssignment.assignment ? { assignment:true, task_parent:args.task_parent } : {}),
           ...(explicitTtlMin !== undefined ? { ttl_minutes: Math.round(explicitTtlMin) } : {}),
           ...(typeof args.requires_reply === 'boolean' ? { requires_reply: args.requires_reply } : {}),
           ...(images.length ? { images: images.map(image => image.attachmentId) } : {}),
@@ -640,6 +633,7 @@ export function install(rt) {
           await rt.deliver({ fromId: sender.id, toId: target.id, ...(fromPart ? { fromPart } : {}), text: long.text, files: long.files, images,
             length: long.length, role: requiresReply ? 'request' : 'reply', parentExchangeId,
             ...(requiresReply && effectivePriority ? { priority: true } : {}),
+            boardAssignment,
             ...(requiresReply && effectiveExpiresAt !== undefined ? { expiresAt: effectiveExpiresAt } : {}),
             ...(requiresReply ? { fromSessionId: exec.agent.id, peerRequest: true, replyOptional: args.requires_reply !== true } : {}),
             steer: args.when !== 'queue' && args.reply_to !== 'user' })
@@ -659,14 +653,16 @@ export function install(rt) {
         const fromPart = callerPart(exec).fromPart
         const chat = rt.chatOf(target.id)
         const agent = await rt.resolveAgent(chat)
-        pruneExpiredUnreadRequests(agent)
+        void pruneExpiredUnreadRequests(rt, agent)
         const supersededCount = requestedSupersede ? supersedeUnreadRequests(agent, sender.id, toUser, fromPart) : 0
         const status = rt.statusOf(target.id)
         // A request it has not read yet, sent for the same work, takes this one in, so
         // messages to a Bot that cannot read them do not pile up. Two parts of the
         // sender's own chat are two conversations, though: one answer could come back to
         // only one of them, so their requests are sent and answered apart.
-        const earlier = request === undefined ? unreadRequest(agent, sender.id, toUser) : undefined
+        // 即使派单方没有提供请求号，两个独立目标也须分别保留投递和验收身份。
+        const independentGoal = boardAssignment.assignment || Boolean(rt.board && decideTask(text, { kind:'bot', role:'request' }).kind === 'assign')
+        const earlier = request === undefined && !independentGoal ? unreadRequest(agent, sender.id, toUser) : undefined
         const joinable = earlier !== undefined
           && earlier.message.source.independentRequest !== true
           && (toUser || ((earlier.message.source.senderPart ?? undefined) === fromPart && rt.sameWork(earlier.message.source.exchangeId, work)))
@@ -707,6 +703,7 @@ export function install(rt) {
         if (spawnInBackground) {
           await rt.spawnBotHandoffTask(target, chat, {
             fromBot: sender,
+            boardAssignment,
             fromPart,
             parentWork: work,
             text: long.text,
@@ -726,12 +723,12 @@ export function install(rt) {
         else if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, ...(fromPart ? { fromPart } : {}), peerOrigin: capturePeerOrigin(rt, exec, sender.id), summary: text })
         const mergedPriority = effectivePriority || Boolean(joins && earlier?.message?.source?.mainBotPriority === true && isSenderMain && switchOn)
         try {
-          await rt.deliver({ fromId: sender.id, toId: target.id, ...(fromPart ? { fromPart } : {}), text: long.text, images: [...new Map([...(joins ? before.images : []), ...images].map(image => [image.attachmentId, image])).values()], files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', steer, ...(mergedPriority && !toUser ? { priority: true } : {}), ...(effectiveExpiresAt !== undefined ? { expiresAt: effectiveExpiresAt } : {}), exchangeId, independentRequest: request !== undefined, ...(request !== undefined && !toUser ? { fromSessionId: exec.agent.id } : {}), ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
+          await rt.deliver({ fromId: sender.id, toId: target.id, ...(fromPart ? { fromPart } : {}), text: long.text, images: [...new Map([...(joins ? before.images : []), ...images].map(image => [image.attachmentId, image])).values()], files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', steer, ...(mergedPriority && !toUser ? { priority: true } : {}), ...(effectiveExpiresAt !== undefined ? { expiresAt: effectiveExpiresAt } : {}), exchangeId, boardAssignment, independentRequest: request !== undefined || independentGoal, ...(request !== undefined && !toUser ? { fromSessionId: exec.agent.id } : {}), ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
         } catch (error) {
           // The delivery stays noted for the next start while its Bot exists
           // (resume.js), and the resent request still answers up the tree, so the
           // work it opened stays too. Only a target that is gone drops the work.
-          if (!joins && rt.botOf(target.id) === undefined) rt.dropWork(exchangeId)
+          if (!joins && (rt.botOf(target.id) === undefined || error?.code === 'BOARD_DELIVERY_REFUSED')) rt.dropWork(exchangeId)
           throw error
         }
         const mainPreemptActive = mergedPriority && !toUser
@@ -797,7 +794,10 @@ export function install(rt) {
       }
       for (const sessionId of nonTaskRunning) {
         const agent = await rt.resolveAgent(sessionId)
+        const queued = [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]
         agent.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })
+        await rt.board?.stopped(target.id, queued.map(m => m.source?.rpcId ?? m.source?.exchangeId ?? m.id),
+          String(args.reason ?? '').trim() || 'Stopped before registration')
       }
       const why = String(args.reason ?? '').trim() || 'Stop what you are doing; the previous turn was ended on purpose. Acknowledge briefly.'
       await rt.deliver({ fromId: sender.id, toId: target.id, ...callerPart(exec), text: why, role: 'stopped', ...callerRoom(exec) })
@@ -1153,6 +1153,7 @@ export function install(rt) {
       try {
         if (action === 'add') {
           const item = await rt.addRoomTodo(room.id, args.text, self)
+          await rt.board?.attach?.(exec.agent.id, 'group_todo', item.id)
           const { open } = todoCount(room)
           return `Added "${item.text}" to the shared to-do list of "${room.name}" (${open} open, todo ${item.id.slice(0, 8)}).`
         }

@@ -1,0 +1,322 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { createTaskBoard } from '../src/host/task-board.js'
+
+const human = { user: true }
+const owner = { botId: 'lead' }
+const reviewer = { botId: 'review' }
+const assignment = { botId: 'lead', source: 'user', inputId: 'in-1', sessionId: 's-1', title: 'Prepare release' }
+
+async function bench(t) {
+  const home = await mkdtemp(join(tmpdir(), 'task-board-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const open = () => createTaskBoard({ home, bot: id => ['lead','review','third'].includes(id) ? { id, name: id } : undefined })
+  return { board: open(), open, home }
+}
+
+test('a bot must register a delivered assignment before starting, including concurrent retries and restart', async t => {
+  const { board, open } = await bench(t)
+  const ticket = await board.offer(assignment)
+  assert.equal(ticket.status, 'pending')
+  assert.equal((await board.list(human)).length, 1)
+  await assert.rejects(board.act(reviewer, { action: 'register', id: ticket.id }))
+  await assert.rejects(board.act(owner, { action: 'start', id: ticket.id }))
+  const args = { action: 'register', id: ticket.id, steps: ['Prepare','Verify'] }
+  const [a,b] = await Promise.all([board.act(owner, args), board.act(owner, args)])
+  assert.equal(a.id, b.id)
+  assert.equal(a.status, 'ready')
+  const reopened = open()
+  const same = await reopened.offer({ ...assignment, sessionId: 's-2' })
+  assert.equal(same.id, a.id)
+  assert.equal((await reopened.list(human)).length, 1)
+  assert.equal((await reopened.act(owner, { action: 'start', id: a.id })).status, 'doing')
+})
+
+async function started(board, input = assignment, steps = []) {
+  const id = (await board.offer(input)).id
+  const who = { botId: input.botId }
+  await board.act(who, { id, action: 'register', steps })
+  await board.act(who, { id, action: 'start' })
+  return id
+}
+
+test('a parent waits for the issuing bot to accept each required result, then for its own issuer', async t => {
+  const { board } = await bench(t)
+  const id = await started(board, assignment, ['Build'])
+  const sub = await started(board, { botId: 'review', issuerId: 'lead', source: 'bot', inputId: 'via-1', title: 'Inspect', parentId: id })
+  const main = () => board.list(human).then(cards => cards.find(c => c.id === id))
+  const submit = { action: 'submit', id, summary: 'Packaged', evidence: ['file:dist/package.zip'] }
+  assert.deepEqual((await main()).progress, { done: 0, total: 2 })
+  await board.act(owner, { id, action: 'step', index: 0, outcome: 'Built' })
+  await assert.rejects(board.act(owner, { id, action: 'step', index: 1, outcome: 'fake' }))
+  await assert.rejects(board.act(owner, submit), /dependency/i)
+  await assert.rejects(board.act(reviewer, { action: 'submit', id: sub, summary: 'Looks good' }))
+  const first = await board.act(reviewer, { action: 'submit', id: sub, summary: 'Checked', evidence: ['message:r1'] })
+  assert.equal(first.status, 'review')
+  const accept = { action: 'accept', id: sub, deliveryId: first.deliveries[0].id }
+  await assert.rejects(board.act(reviewer, accept))
+  await assert.rejects(board.act(human, accept))
+  await assert.rejects(board.act(owner, submit), /dependency/i)
+  assert.equal((await board.act(owner, accept)).status, 'done')
+  const parent = await main()
+  assert.deepEqual(parent.progress, { done: 2, total: 2 })
+  assert.equal(parent.dependencies[0].summary, 'Checked')
+  assert.equal(parent.status, 'doing')
+  const final = await board.act(owner, submit)
+  assert.equal(final.status, 'review')
+  assert.equal((await board.act(human, { action: 'accept', id, deliveryId: final.deliveries[0].id })).status, 'done')
+  await assert.rejects(board.act(owner, { id, action: 'start' }))
+  assert.equal((await board.list({ botId: 'third' })).length, 0)
+  assert.equal((await board.list(reviewer)).length, 1)
+})
+
+test('a return needs a reason and a confirmed send, stale approvals cannot accept a newer delivery', async t => {
+  const { board, open } = await bench(t)
+  const id = await started(board)
+  const submit = { action: 'submit', id, summary: 'First', evidence: ['message:answer1'] }
+  const first = await board.act(owner, submit)
+  const deliveryId = first.deliveries[0].id
+  const request = { action: 'rework', id, deliveryId }
+  await assert.rejects(board.act(human, request))
+  const pending = await board.act(human, { ...request, reason: 'Missing tests' })
+  assert.equal(pending.status, 'review')
+  const op = pending.command.id
+  await assert.rejects(board.act(human, { id, action: 'accept', deliveryId }))
+  await assert.rejects(board.complete(id, 'wrong-operation', { inputId: 'send-1' }))
+  const next = await board.complete(id, op, { inputId: 'send-1' })
+  assert.equal(next.status, 'ready')
+  assert.equal(next.deliveries[0].reason, 'Missing tests')
+  await board.act(owner, { action: 'start', id })
+  const second = await board.act(owner, { ...submit, summary: 'Retested', evidence: ['message:answer2'] })
+  const after = open()
+  assert.equal((await after.list(human))[0].deliveries.length, 2)
+  await assert.rejects(after.act(human, { action: 'accept', id, deliveryId }))
+  await after.act(human, { action: 'accept', id, deliveryId: second.deliveries[1].id })
+})
+
+test('required children can be waived only with a recorded reason from their issuer', async t => {
+  const { board } = await bench(t)
+  const id = await started(board)
+  const sub = await started(board, { botId: 'review', issuerId: 'lead', source: 'bot', inputId: 'via-2', title: 'Optional proof', parentId: id })
+  await board.act(reviewer, { action: 'block', id: sub, reason: 'No data' })
+  const waive = { id: sub, action: 'waive', reason: 'Optional metric only' }
+  await assert.rejects(board.act(reviewer, waive))
+  await assert.rejects(board.act(owner, { ...waive, reason: ' ' }))
+  await board.act(owner, waive)
+  const main = await board.act(owner, { action: 'submit', id, summary: 'Done', evidence: ['message:m'] })
+  assert.equal(main.progress.total, 0)
+  assert.equal(main.dependencies[0].waiver, waive.reason)
+  assert.equal(main.dependencies[0].status, 'blocked')
+})
+
+test('only a confirmed per-task checkpoint pauses work, no other owner queue is touched', async t => {
+  const { board, open } = await bench(t)
+  const id = await started(board, assignment, ['Build'])
+  const second = await started(board, { ...assignment, inputId: 'in-2' })
+  await board.act(owner, { id, action: 'step', index: 0, outcome: 'Saved' })
+  const pending = await board.act(human, { id, action: 'pause' })
+  assert.equal(pending.status, 'doing')
+  assert.equal(pending.control.type, 'pause')
+  await assert.rejects(board.act(owner, { id, action: 'checkpoint', controlId: 'stale' }))
+  await assert.rejects(board.act(owner, { id, action: 'submit', summary: 'Saved', evidence: ['message:x'] }))
+  const saved = await board.act(owner, { id, action: 'checkpoint', controlId: pending.control.id, reason: 'Saved at step 1' })
+  assert.equal(saved.status, 'paused')
+  assert.equal(saved.progress.done, 1)
+  assert.equal((await board.list(human)).find(c => c.id === second).status, 'doing')
+  const next = open()
+  const back = await next.act(human, { id, action: 'unpause' })
+  assert.equal(back.status, 'doing')
+  assert.equal(back.steps[0].outcome, 'Saved')
+  const cancel = await next.act(human, { id, action: 'cancel' })
+  assert.equal(cancel.status, 'doing')
+  const cancelled = await next.act(owner, { id, action: 'checkpoint', controlId: cancel.control.id, reason: 'Stopped' })
+  assert.equal(cancelled.status, 'cancelled')
+  assert.equal((await next.list(human)).find(c => c.id === second).status, 'doing')
+})
+
+test('edits do not signal progress, incomplete items block review, failed writes grant nothing', async t => {
+  const { board, home, open } = await bench(t)
+  const id = await started(board)
+  const plan = await board.act(owner, { id, action: 'plan', steps: ['Inspect', 'Test'] })
+  const edit = { id, action: 'edit', priority: 'urgent', notes: 'For me', dueAt: Date.now() + 3600000 }
+  await assert.rejects(board.act(owner, edit))
+  const edited = await board.act(human, edit)
+  assert.equal(edited.priority, 'urgent')
+  assert.equal(edited.lastProgressAt, plan.lastProgressAt)
+  assert.equal(edited.progress.total, 2)
+  await assert.rejects(board.act(owner, { action: 'submit', id, summary: 'OK', evidence: ['message:answer'] }))
+  const ticket = await board.offer({ ...assignment, inputId: 'in-3' })
+  const locked = createTaskBoard({ home, bot: () => true, writable: () => false })
+  await assert.rejects(locked.act(owner, { id: ticket.id, action: 'register' }), /read-only/i)
+  assert.equal((await open().list(human)).find(c => c.id === ticket.id).status, 'pending')
+})
+
+test('scope follows current membership, unrelated rooms and isolated bots cannot read delegated work', async t => {
+  const { home } = await bench(t)
+  const members = new Set(['lead','review','third'])
+  const board = createTaskBoard({ home, bot: id => ({ id }), inRoom: (_,id) => members.has(id), isolated: id => id === 'guest' })
+  const id = await started(board, { ...assignment, roomId: 'room-a' })
+  const sub = await started(board, { botId: 'review', issuerId: 'lead', parentId: id, inputId: 'secret', title: 'Private proof', source: 'bot' })
+  await board.act(reviewer, { id: sub, action: 'submit', summary: 'Private proof', evidence: ['message:dm'] })
+  assert.equal((await board.list({ ...owner, roomId: 'room-a' })).length, 1)
+  assert.doesNotMatch(JSON.stringify(await board.list({ user: true, roomId: 'room-a' })), /Private proof|secret|message:dm/)
+  assert.equal((await board.list({ user: true, roomId: 'room-b' })).length, 0)
+  assert.equal((await board.list({ botId: 'third', roomId: 'room-a' })).length, 0)
+  await assert.rejects(board.offer({ ...assignment, botId: 'guest', issuerId: 'lead', parentId: id }))
+  assert.equal((await board.list({ botId: 'guest' })).length, 0)
+  members.delete('lead')
+  await assert.rejects(board.act(owner, { id, action: 'plan', steps: ['New'] }))
+  assert.equal((await board.list({ ...owner, roomId: 'room-a' })).length, 0)
+  assert.equal((await board.list(human)).length, 2)
+})
+
+test('pending offers distinguish send from receipt, rejection and termination survive restarts without resends', async t => {
+  const { board, open } = await bench(t)
+  const pending = await board.offer({ ...assignment, delivery: 'sending' })
+  const { id } = pending
+  const register = { action: 'register', id }
+  await assert.rejects(board.act(owner, register))
+  await board.delivery(id, 'sent', { sessionId: 'actual' })
+  await assert.rejects(board.act(owner, register))
+  await board.delivery(id, 'delivered', { messageId: 'message-42' })
+  await board.delivery(id, 'sent')
+  const refused = await board.act(owner, { id, action: 'decline', reason: 'Wrong owner' })
+  assert.equal(refused.status, 'ended')
+  assert.equal(refused.messageId, 'message-42')
+  assert.equal(refused.reason, 'Wrong owner')
+  const stopped = await board.offer({ ...assignment, inputId: 'stop-me', delivery: 'sent' })
+  await board.delivery(stopped.id, 'stopped', { reason: 'Removed from inbox' })
+  const other = await board.offer({ ...assignment, inputId: 'wait', delivery: 'unsupported' })
+  await assert.rejects(board.act(owner, { action: 'register', id: other.id }))
+  const after = open()
+  await assert.rejects(after.act(owner, register))
+  assert.equal((await after.offer(assignment)).status, 'ended')
+  assert.equal((await after.list(human)).find(c => c.id === stopped.id).status, 'ended')
+  assert.equal((await after.list(human)).find(c => c.id === other.id).status, 'pending')
+})
+
+test('the same source and target grant a single execution, even if a fresh host retries after a crash', async t => {
+  const { board, open } = await bench(t)
+  const id = (await board.offer(assignment)).id
+  const input = { id, inputId: assignment.inputId, runId: 'run-1' }
+  await assert.rejects(board.admit(owner, input))
+  await board.act(owner, { action: 'register', id })
+  await assert.rejects(board.admit(reviewer, input))
+  const ready = await board.admit(owner, input)
+  assert.equal(ready.status, 'doing')
+  assert.equal((await board.admit(owner, input)).events.length, ready.events.length)
+  await assert.rejects(open().admit(owner, { ...input, runId: 'run-2' }), /replay/i)
+  await assert.rejects(board.admit(owner, { ...input, inputId: 'wrong' }))
+  const update = { ...input, inputId: 'in2', runId: 'run-2', text: 'Also check the installer', sessionId: 'part2', messageId: 'real2' }
+  await board.extend(owner, update)
+  await board.extend(owner, update)
+  const next = await board.admit(owner, update)
+  assert.equal(next.additions.length, 1)
+  assert.equal(next.additions[0].text, update.text)
+  const independent = await board.offer({ ...assignment, goalKey: 'second', title: 'Follow up report' })
+  assert.notEqual(independent.id, id)
+  assert.equal((await board.list(human)).length, 2)
+})
+
+test('summary and exact-id reads preserve dependencies and never fetch private notes or past results into a list', async t => {
+  const { board,open } = await bench(t)
+  const { id } = await board.offer(assignment)
+  await board.act(owner,{ action:'register', id, steps:['publish'] })
+  await board.act(human,{ action:'edit', id, notes:'private delivery notes' })
+  const child = await board.offer({ ...assignment, botId:'review', issuerId:'lead', source:'bot', inputId:'r', parentId:id })
+  const loaded = open()
+  const [summary, detail, first] = await Promise.all([
+    loaded.list(human,{compact:true}),loaded.get(human,id),loaded.get(owner,id),
+  ])
+  assert.equal(summary.length,2)
+  assert.equal(summary[0].progress.total,2)
+  assert.equal(Object.hasOwn(summary[0],'notes'),false)
+  assert.equal(Object.hasOwn(summary[0],'events'),false)
+  assert.equal(Object.hasOwn(summary[0],'deliveries'),false)
+  assert.equal(detail.notes,'private delivery notes')
+  assert.equal(detail.dependencies[0].id,child.id)
+  assert.equal(Object.hasOwn(first,'notes'),false)
+  assert.equal(await loaded.get(reviewer,id),undefined)
+  detail.steps[0].text = 'external change'
+  assert.equal((await loaded.get(owner,id)).steps[0].text, 'publish')
+  await assert.rejects(loaded.act(reviewer,{ action:'accept',id,deliveryId:'no' }))
+  assert.deepEqual(await loaded.get(owner,id),first)
+})
+
+test('large boards commit only touched rows, recover exact receipts and reject partial changes', async t => {
+  const { board, home, open } = await bench(t)
+  await started(board)
+  const file = join(home, 'task-board-v1.json')
+  const src = JSON.parse(await readFile(file, 'utf8'))
+  const sample = src.cards[0]
+  src.cards = Array.from({ length: 1024 }, (_, i) => ({
+    ...sample, id: 'item-' + i, inputId: 'message-' + i, notes: 'x'.repeat(1400),
+  }))
+  const base = JSON.stringify(src)
+  await writeFile(file, base)
+  const live = open()
+  const p = await live.offer({ ...assignment, inputId: 'late-1' })
+  await live.act(owner, { id: p.id, action: 'register' })
+  await live.admit(owner, { id: p.id, inputId: 'late-1', runId: 'r-1' })
+  await live.act(human, { id: 'item-2', action: 'edit', notes: 'replaced' })
+  assert.equal((await readFile(file, 'utf8')) === base, true)
+  const delta = await readFile(file + '.delta', 'utf8')
+  assert.ok(delta.length < base.length / 100)
+  const after = open()
+  assert.equal((await after.get(human, 'item-2')).notes, 'replaced')
+  assert.equal((await after.get(owner, p.id)).status, 'doing')
+  await assert.rejects(after.admit(owner, { id: p.id, inputId: 'late-1', runId: 'r-2' }), /replay/i)
+  await after.act(human, { id: 'item-3', action: 'edit', notes: 'additional' })
+  assert.equal((await open().get(human, 'item-2')).notes, 'replaced')
+  await writeFile(file + '.delta', delta.slice(0,-3))
+  await assert.rejects(open().list(human))
+  const wrong = JSON.parse(delta)
+  wrong.base++
+  await writeFile(file + '.delta', JSON.stringify(wrong))
+  await assert.rejects(open().list(human))
+})
+test('a scoped child does not leak ids, history or authors to the other room', async t => {
+  const { home } = await bench(t)
+  const board = createTaskBoard({ home, bot: id => ({ id }), inRoom: () => true })
+  const id = await started(board, { ...assignment, source: 'room', roomId: 'parent-room' })
+  const child = await started(board, { title: 'Restricted', source: 'room', inputId: 'other',
+    roomId: 'separate', botId: 'review', issuerId: 'lead', parentId: id })
+  const submitted = await board.act(reviewer, { id: child, action: 'submit', summary: 'Confidential', evidence: ['message:reply'] })
+  await board.act(owner, { id: child, action: 'accept', deliveryId: submitted.deliveries[0].id })
+  await board.act(owner, { id, action: 'submit', summary: 'Public', evidence: ['message:public'] })
+  const row = await board.get({ ...human, roomId: 'parent-room' }, id)
+  assert.equal(row.progress.done, 1)
+  assert.equal(JSON.stringify(row).includes(child), false)
+  assert.equal(row.events.some(e => e.by === 'review'), false)
+  assert.equal((await board.get(human,id)).deliveries[0].dependencies[0], child)
+})
+
+test('a secondary host refreshes after another writer and cannot overwrite a newer board on takeover', async t => {
+  const { board, open, home } = await bench(t)
+  let locked = true, epoch = 1
+  const reader = createTaskBoard({ home, bot: id => ({ id }), writable: () => !locked, generation: () => epoch })
+  const first = await board.offer(assignment)
+  assert.equal((await reader.list(human)).length, 1)
+  await board.act(owner, { action:'register', id:first.id })
+  assert.equal((await reader.get(human, first.id)).status, 'ready')
+  const second = await board.offer({ ...assignment, inputId:'in-2' })
+  locked = false
+  await reader.act(owner, { action:'start', id:first.id })
+  assert.equal((await open().get(human, second.id)).status, 'pending')
+  const writer = open()
+  const third = await writer.offer({ ...assignment, inputId:'in-3' })
+  // 另一宿主在两次读取之间完整持有并释放了锁。
+  epoch++
+  await reader.act(owner, { action:'register', id:second.id })
+  assert.equal((await open().get(human, third.id)).status, 'pending')
+  assert.equal((await open().list(human)).length, 3)
+})
+
+test('a tool catalog can load without storage but cannot read or write an implicit board', async () => {
+  const service = createTaskBoard({ bot: () => true })
+  await assert.rejects(service.list(human), /directory unavailable/)
+  await assert.rejects(service.offer(assignment), /directory unavailable/)
+})

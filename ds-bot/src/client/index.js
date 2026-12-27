@@ -1,5 +1,6 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { call } from './api.js'
+import { restoreRoster } from '../shared/roster-delta.js'
 import { isHex, inkText, paintCss } from './inks.js'
 import { DEFAULT_MASK, SHAPES, markupCache, maskOf } from './characters.js'
 import { createSource, EMPTY_ROSTER, indexRoster, isAgentSession } from './sources.js'
@@ -61,6 +62,7 @@ import { ErrorToast, FEEDBACK_CSS } from './feedback.js'
 import { ABOUT_CSS } from './about.js'
 import { MEMBER_CSS, MemberDock } from './member-status.js'
 import { TASK_CSS } from './task-board.js'
+import { BOARD_CSS } from './board-style.js'
 import { IM_CSS } from './im-page.js'
 import { GOAL_CSS } from './goal.js'
 import { TASKS_CSS } from './bot-tasks.js'
@@ -167,6 +169,7 @@ export function apply(ctx) {
   // The version of the live fields this window last got; while it still names the
   // host's answer, the poll leaves those fields out.
   let liveKey
+  let rosterSnapshot
   // Per Session, what its transcript has in flight (running tools, a streaming reply).
   const live = createSource({})
   // Computer use: leases, per-Bot control, pending app cards and holds.
@@ -235,9 +238,21 @@ export function apply(ctx) {
   const pull = async () => {
     const order = ++pulls
     const known = roster.getSnapshot()
-    const value = await call('state', { since: known.revision, models: known.modelsKey ?? '', live: liveKey, locale: language() })
+    const base = rosterSnapshot
+    const reply = await call('state', { since: known.revision, models: known.modelsKey ?? '', live: liveKey,
+      locale: language(), partsKey: base?.key ?? '' })
     if (order < applied) return
     applied = order
+    let packet
+    try { packet = restoreRoster(reply, base) }
+    catch (error) { rosterSnapshot = undefined; throw error }
+    const { value } = packet
+    const reset = reply.parts?.key && !reply.parts.base
+    const current = roster.getSnapshot()
+    // 过时的回包也不能覆盖活动状态和后面增量请求依赖的游标。
+    if (!reset && typeof value.revision === 'number' && typeof current.revision === 'number' && value.revision < current.revision) {
+      return false
+    }
     const prevLiveKey = liveKey
     if (value.liveKey !== undefined) liveKey = value.liveKey
     if (value.activity !== undefined) {
@@ -253,7 +268,6 @@ export function apply(ctx) {
       if (nextComputer !== computerKey) { computerKey = nextComputer; computer.set(value.computerLive) }
     }
     if (value.memoryNews !== undefined) noteMemoryNews(value.memoryNews)
-    const current = roster.getSnapshot()
     // Connector, capability, phone and MCP states change without a new revision.
     const live = {}
     if (value.secretStore !== undefined && JSON.stringify(value.secretStore) !== JSON.stringify(current.secretStore ?? {})) live.secretStore = value.secretStore
@@ -271,16 +285,13 @@ export function apply(ctx) {
     // The read-only notice goes once this host takes the team over from a dsh that
     // closed, without a reload: the window holds the answer's live fields until then.
     if (value.readOnly !== undefined && (value.readOnly ?? null) !== (current.readOnly ?? null)) live.readOnly = value.readOnly
-    if (Object.keys(live).length > 0 && current.ready) roster.set({ ...current, ...live })
-    if (typeof value.revision === 'number' && typeof current.revision === 'number' && value.revision < current.revision) {
-      return false
-    }
-    if (value.unchanged || (value.revision === current.revision && value.modelsKey === current.modelsKey)) {
+    if (value.unchanged || (!reply.parts && value.revision === current.revision && value.modelsKey === current.modelsKey)) {
+      if (Object.keys(live).length > 0 && current.ready) roster.set({ ...current, ...live })
       return value.liveKey !== undefined && value.liveKey !== prevLiveKey
     }
     // On a browser with no visit record yet, everything already there counts as seen.
     if (Object.keys(seenAt).length === 0) leaveVisits([...value.bots, ...value.rooms].map(entry => entry.id))
-    const nextIndexed = indexRoster(value)
+    const nextIndexed = indexRoster(value, current)
     if (confirmedBotUpdates.size > 0) {
       let patchedBots = nextIndexed.bots
       let patchedById = null
@@ -300,8 +311,9 @@ export function apply(ctx) {
         nextIndexed.byId = patchedById
       }
     }
+    rosterSnapshot = packet.snapshot
     roster.set(nextIndexed)
-    try {
+    if (current.agents !== value.agents) try {
       const ids = (value.agents ?? []).flatMap(agent => agent.sessions ?? [])
       localStorage.setItem(STORAGE.agentSessions, JSON.stringify(ids))
       agentSessionCache = new Set(ids)
@@ -703,7 +715,7 @@ export function apply(ctx) {
     openSession: (id) => {
       // A DSH Agent Session id lands on the plain surface, not the Bot skin.
       if (isAgentSessionId(id)) return actions.openAgentSession(id)
-      ui.set(state => (state.newChat || state.exchange || state.menu || state.palette || state.groupSearch ? { ...state, newChat: null, exchange: null, palette: null, menu: null, groupSearch: null } : state))
+      ui.set(state => (state.board || state.newChat || state.exchange || state.menu || state.palette || state.groupSearch ? { ...state, board: null, newChat: null, exchange: null, palette: null, menu: null, groupSearch: null } : state))
       setPlain(false)
       const target = partFor(id)
       ensureProjectionsRefreshed(target)
@@ -714,7 +726,7 @@ export function apply(ctx) {
     // The conversation replacements withdraw for a plain Session; set the surface
     // before the navigation so the Bot skin never flashes.
     openAgentSession: (sessionId) => {
-      ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
+      ui.set(state => ({ ...state, board: null, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
       setPlain(true)
       ensureProjectionsRefreshed(sessionId)
       show(sessionId)
@@ -1475,6 +1487,7 @@ export function apply(ctx) {
     [ABOUT_CSS, 'about'],
     [MEMBER_CSS, 'members'],
     [TASK_CSS, 'tasks'],
+    [BOARD_CSS, 'team-board'],
     [PASTE_CSS, 'paste'],
     [OPENING_CSS, 'opening'],
     [IM_CSS, 'im'],

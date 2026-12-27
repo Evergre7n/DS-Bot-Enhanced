@@ -1,0 +1,583 @@
+// 接单在 Bot 本身的工具作用域内完成。登记前不把业务输入交给本地引擎或 API。
+import { randomUUID } from 'node:crypto'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createTaskBoard } from './task-board.js'
+import { createBoardApi, commandText } from './board-api.js'
+import { createTaskLinks, resolveLinks } from './board-links.js'
+import { boardFile } from './board-files.js'
+import { matchesConclusion, pinReview, reviewIntent, submission } from './board-evidence.js'
+import { boardIsolated, canEnforce, decide, requestText, taskReference, roomAssignments } from './board-intake.js'
+
+const strings = { type: 'array', items: { type: 'string' } }
+const user = { user: true }
+const textOf = message => (message?.content ?? []).filter(p => p.type === 'text').map(p => p.text).join('\n').trim()
+const inputOf = m => m.source?.rpcId || m.source?.exchangeId || m.id
+const business = m => m?.source?.kind === 'user' || (m?.source?.kind === 'bot' && ['request', 'room'].includes(m.source.role))
+const isOpen = card => !['done','ended','cancelled'].includes(card.status)
+const refused = error => Object.assign(new Error(String(error?.message ?? error), { cause:error }), { code:'BOARD_DELIVERY_REFUSED' })
+const rejected = value => value === false || value?.ok === false || value?.accepted === false
+const hold = reason => { throw new Error('Task board · 待登记，未执行。' + reason) }
+class Clarify extends Error {}
+
+// 同一张卡可以连续催办。最近一条操作只能加速常见路径，较早的操作仍以已落盘的发送事件为准。
+function operation(card, matches) {
+  if (!card) return
+  for (const cmd of [card.command, card.lastCommand]) {
+    if (cmd && !cmd.error && matches(cmd)) return cmd
+  }
+  for (let i = card.events.length - 1; i >= 0; i--) {
+    const event = card.events[i]
+    if (event.action !== 'rework-sent' && event.action !== 'remind-sent') continue
+    const cmd = { id:event.detail, type:event.action.slice(0,-5), by:event.by, reason:event.reason }
+    if (matches(cmd)) return cmd
+  }
+}
+function reminder(run, card, waiting) {
+  if (card.status === 'pending') {
+    waiting.add(card.id)
+    return
+  }
+  if (!isOpen(card)) throw new Clarify('原任务已结束，无需再次执行。')
+  run.cards.add(card.id)
+}
+// 只把固定的澄清问题交回原会话。不给原生引擎发起业务请求，也不把普通问答登记成任务。
+function question(text) {
+  return { clarification: [
+    { type:'block-start', index:0, blockType:'text' },
+    { type:'text-delta', index:0, text },
+    { type:'block-end', index:0, block:{ type:'text', text } },
+    { type:'finish', reason:{ kind:'stop' } },
+  ] }
+}
+
+export function install(rt) {
+  const { ctx } = rt
+  const runs = new Map()
+  const warnings = new Map()
+  const store = createTaskBoard({
+    home: rt.home, bot: id => rt.botOf(id),
+    inRoom: (roomId, id) => rt.roomOf(roomId)?.members?.includes(id),
+    isolated: id => boardIsolated(rt, id),
+    writable: () => rt.readOnly() === undefined,
+    generation: rt.boardGeneration, owns: rt.ownsBoardStorage,
+    changed: () => rt.changed?.(),
+  })
+  const api = createBoardApi(rt, store, warnings)
+  const links = createTaskLinks(rt, store)
+  const notified = new Set()
+  const conclusions = new Map()
+  const ongoing = new Set()
+  const warn = (key, botId, error) => {
+    const reason = String(error?.message ?? error)
+    warnings.set(key, { botId, at: Date.now(), reason })
+    rt.warn?.('ds-bot: task board: %s', reason)
+  }
+  const trackWrite = (key, botId, task) => {
+    const job = task.catch(error => warn(key, botId, error)).finally(() => ongoing.delete(job))
+    ongoing.add(job)
+  }
+  const settled = async () => { await Promise.all(ongoing) }
+  const keyOf = (who, id) => who.roomId ? JSON.stringify([who.roomId, who.botId]) : id
+  function remember(who, card, sessionId) {
+    const key = keyOf(who, sessionId)
+    const rows = conclusions.get(key) ?? new Map()
+    rows.set(card.id, { who, id: card.id, proposal: card.proposal })
+    conclusions.set(key, rows)
+  }
+  async function conclude(key, text, messageId) {
+    const rows = conclusions.get(key)
+    if (!rows || !messageId || !text) return
+    const matching = [...rows.values()].filter(row => matchesConclusion(row.proposal, text))
+    if (matching.length !== 1) return
+    const { who, id, proposal } = matching[0]
+    rows.delete(id)
+    if (!rows.size) conclusions.delete(key)
+    const evidence = proposal.evidence.map(ref => ref === 'message:next' ? 'message:' + messageId : ref)
+    await store.act(who, { action: 'submit', id, evidence, pendingId: proposal.id,
+      summary: proposal.summary, sessionId: proposal.sessionId })
+  }
+  const principal = agent => {
+    const id = agent?.id
+    const botId = rt.selfOf?.(id)
+    if (!id || id !== agent.session?.id || !botId || !rt.botOf(botId)) throw new Error('Task scope unavailable')
+    const roomId = rt.activeRoomOf?.(id)?.roomId ?? rt.groupOwners?.get(id)?.roomId ?? rt.taskOwners?.get(id)?.roomId
+    return { botId, ...(roomId ? { roomId } : {}) }
+  }
+  const scoped = (agent, roomId) => {
+    const who = principal(agent)
+    if (who.roomId && roomId !== who.roomId) throw new Error('Task scope changed')
+    return roomId ? { ...who, roomId } : who
+  }
+  const internal = Symbol('agent intake')
+  async function botDetail(card, who, agent) {
+    if (card.botId === who.botId) return resolveLinks(rt, card)
+    // 派单席只接收约定目标、进度和交付。执行席的私聊、后台工作与定时任务不随卡传出。
+    const { id, botId, issuerId, roomId, title, criteria, status, priority, dueAt, steps, dependencies,
+      progress, lastProgressAt, parentId, required, reason, delivery, waiver } = card
+    const deliveries = []
+    for (const row of card.deliveries) {
+      const evidence = []
+      for (const [index, ref] of row.evidence.entries()) {
+        if (ref.startsWith('file:')) {
+          const stamp = row.files?.find(entry => entry.index === index)
+          if (!stamp || !rt.allowedBoardFile) continue
+          const shared = await boardFile(rt, who, agent.session, ref.slice(5))
+          if (shared && shared.meta.location === stamp.location && shared.meta.stamp === stamp.stamp) evidence.push(ref)
+        } else if (roomId || !ref.startsWith('message:')) evidence.push(ref)
+      }
+      deliveries.push({ id:row.id, at:row.at, summary:row.summary, steps:row.steps, evidence,
+        restricted:row.evidence.length - evidence.length, reason:row.reason, returnedAt:row.returnedAt, acceptedAt:row.acceptedAt })
+    }
+    const links = roomId ? card.links.filter(ref => ['group_todo','group_task'].includes(ref.kind)) : []
+    return resolveLinks(rt, { id, botId, issuerId, roomId, title, criteria, status, priority, dueAt, steps, dependencies,
+      progress, lastProgressAt, parentId, required, reason, delivery, waiver, links, deliveries })
+  }
+  const barrier = run => {
+    if (run?.cards.size !== 1) return
+    const [id] = run.cards
+    const state = store.controlState(id)
+    if (state?.type) return id + ' 正等待' + (state.type === 'pause' ? '暂停' : '取消') + '确认。请用 task_board checkpoint 保存进度。'
+    if (!state || ['paused','ended','cancelled'].includes(state.status)) return id + ' 已暂停或结束。'
+  }
+  const definition = defineTool({
+    name: 'task_board',
+    description: 'Use your own task board for explicit assignments. list/get, register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan (steps), start, step (zero-based index and outcome), block (reason), resume, submit (summary + evidence: message:next then repeat summary in the final answer, message:<id>, file:<path> or https URL), accept/rework (deliveryId, reason for rework), waive, decline or checkpoint (controlId, reason).',
+    parameters: {
+      action: { type: 'string', required: true },
+      id: { type: 'string' }, steps: strings, index: { type: 'number' }, outcome: { type: 'string' },
+      summary: { type: 'string' }, evidence: strings, reason: { type: 'string' },
+      deliveryId: { type: 'string' }, controlId: { type: 'string' },
+      record_kind: { type:'string' }, record_id: { type:'string' }, confirmed: { type:'boolean' },
+      room_seq: { type:'number' }, message_id: { type:'string' },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+    async execute(args, exec) {
+      const who = exec[internal] ? scoped(exec.agent, exec[internal].roomId) : principal(exec.agent)
+      const run = runs.get(exec.agent.id)
+      if (!exec[internal] && run?.closed && run.pending.size && !['list','get','register','decline'].includes(args.action)) hold('未取得登记收据。')
+      if (!exec[internal] && !['list','get','checkpoint'].includes(args.action) && barrier(run)) hold(barrier(run))
+      if (args.action === 'backlog') return JSON.stringify(await links.backlog(who))
+      if (args.action === 'backfill') {
+        if (!canEnforce(run?.provider)) hold('接入端尚未通过登记验证。')
+        let card = await links.backfill(who, exec.agent, args)
+        if (!isOpen(card)) throw new Error('Task already closed')
+        if (card.status === 'pending') card = await store.act(who, { action:'register', id:card.id, steps:args.steps })
+        if (card.status === 'ready' && !card.runs.length) card = await store.admit(who, {
+          id:card.id, inputId:card.inputId, messageId:card.messageId, sessionId:exec.agent.id, runId:run.id, turn:run.turn,
+        })
+        if (card.runs?.some(item => item.runId === run.id)) run.cards.add(card.id)
+        return JSON.stringify({ id:card.id, status:card.status })
+      }
+      if (args.action === 'link') {
+        const card = await links.link(who, args)
+        return JSON.stringify({ id:card.id, status:card.status })
+      }
+      if (args.action === 'list' || args.action === 'get') {
+        if (args.action === 'list') {
+          const rows = await store.list(who, { compact: true, filter: isOpen })
+          return JSON.stringify(rows.map(({ id, title, status, progress, control }) => ({ id, title, status, progress, control })))
+        }
+        const card = await store.get(who, args.id)
+        if (!card) throw new Error('Task unavailable')
+        return JSON.stringify(await botDetail(card, who, exec.agent))
+      }
+      const action = args.action === 'submit' ? await submission(rt, store, who, exec.agent, args) : args
+      let result = await store.act(who, action)
+      if (result.proposal && args.action === 'submit') remember(who, result, exec.agent.id)
+      if (args.action === 'rework') result = await api.issue(result, undefined, who.botId)
+      return JSON.stringify({ id: result.id, status: result.status, progress: result.progress, deliveryId: result.status === 'review' ? result.deliveries.at(-1)?.id : undefined,
+        ...(result.proposal ? { awaitingConclusion: true, next: 'Repeat the exact summary in the final answer.' } : {}) })
+    },
+  })
+  rt.teamTools.push(definition)
+
+  function newRun(id, turn) {
+    const run = { turn, id: randomUUID(), pending: new Map(), consumed: new Set(), cards: new Set(), binding: new Map(), closed: true }
+    runs.set(id, run)
+    return run
+  }
+  const track = (run, message) => {
+    if (!business(message) || run.consumed.has(message.id)) return
+    run.pending.set(message.id, message)
+    run.closed = true
+  }
+  ctx.on('session/event', (session, event) => {
+    const id = session?.id
+    if (!id || !rt.isBotSession?.(id) || !rt.selfOf?.(id)) return
+    if (event.type === 'turn/start') newRun(id, event.data?.turn)
+    if (event.type === 'user/message') track(runs.get(id) ?? newRun(id), event.data)
+    if (event.type === 'assistant/message' && conclusions.has(id)) {
+      const data = event.data
+      const run = runs.get(id)
+      if (run && !data.interrupted && !data.message?.content?.some(p => p.type === 'tool-call')) {
+        run.answer = { text: textOf(data.message), messageId: data.message?.id ?? data.id, turn: data.turn }
+      }
+    }
+    if (event.type === 'turn/end') {
+      const run = runs.get(id)
+      if (run?.turn != null && event.data?.turn != null && run.turn !== event.data.turn) return
+      const answer = run?.answer
+      const kind = event.data?.reason?.kind
+      if (run?.cards.size && ['aborted','error'].includes(kind)) {
+        trackWrite('interrupted:' + id, rt.selfOf(id), store.interrupted(run.id, [...run.cards], kind))
+      }
+      if (answer && answer.turn === event.data?.turn && event.data?.reason?.kind === 'completed') {
+        trackWrite('conclusion:' + id, rt.selfOf(id), conclude(id, answer.text, answer.messageId))
+      }
+      conclusions.delete(id)
+      runs.delete(id)
+    }
+  })
+  const dispose = ctx.tools.guard(exec => {
+    const run = runs.get(exec.agent?.id)
+    if (!run || exec.name === 'task_board') return
+    if (run.closed && run.pending.size) return 'Task intake pending · 任务尚未登记，执行已拦截。'
+    if (run.unsupported) return '接入端尚未通过登记验证。'
+    return barrier(run)
+  })
+  ctx.effect(() => () => { dispose?.(); runs.clear(); conclusions.clear() }, 'ds-bot: task intake')
+
+  async function receive(agent, run, message, provider, waiting) {
+    const source = message.source
+    const inputId = inputOf(message)
+    const roomId = source.roomId
+    const who = scoped(agent, roomId)
+    const { botId } = who
+    const issuerId = source.kind === 'bot' ? source.senderSessionId : undefined
+    const raw = textOf(message)
+    // 私聊转发首行是宿主的路由和回执提示，不能用来推断业务目标。
+    const text = source.kind === 'bot' && source.form === 'relay' && source.role === 'request'
+      ? raw.slice(raw.indexOf('\n') + 1).trim() : raw
+    const origin = { botId, sessionId: agent.id, inputId, messageId: message.id, source: source.kind, roomId, issuerId }
+    const groupInput = source.kind === 'bot' && source.role === 'room'
+    const refs = Array.isArray(source.boardRefs) ? source.boardRefs : []
+    if (groupInput && refs.includes('clarify')) throw new Clarify('请明确这项任务由谁牵头、各自负责什么，或提供要补充的任务编号。')
+    if (groupInput && refs.includes('unassigned')) throw new Clarify('[PASS]')
+    if (groupInput && !refs.length) return []
+    const refMap = new Map()
+    for (const ref of refs) {
+      const [id, entry] = typeof ref === 'string' ? [ref, {}] : [ref?.id, ref]
+      // 同卡可能有多个未读补充。保留所有编号，催办不占用原派单的执行资格。
+      if (!refMap.has(id)) refMap.set(id, [])
+      refMap.get(id).push(entry)
+    }
+    const plan = groupInput ? { kind: 'chat' } : decide(text, source)
+    const named = !groupInput && taskReference(text.split('\n',1)[0])
+    const mine = await store.list(who, { filter: c => c.botId === botId && c.roomId === roomId &&
+      (groupInput ? refMap.has(c.id) : c.inputId === inputId || c.command?.id === inputId
+        || c.lastCommand?.inputId === inputId || named === c.id) })
+    let follow, cmd
+    if (!groupInput) for (const card of mine) {
+      if (card.id !== named && card.command?.id !== inputId && card.lastCommand?.inputId !== inputId) continue
+      cmd = operation(card, op => (op.inputId ?? op.id) === inputId)
+      if (cmd) { follow = card; break }
+    }
+    if (follow && (cmd.by !== (issuerId ?? 'user') || (issuerId && follow.issuerId !== issuerId))) hold('派单身份不符。')
+    if (follow?.command?.id === inputId) follow = await store.complete(follow.id, inputId, { inputId })
+    if (cmd?.type === 'remind') {
+      reminder(run, follow, waiting)
+      return []
+    }
+    const known = groupInput
+      ? mine.filter(c => c.source === 'room' && refMap.has(c.id))
+      : follow ? [follow] : mine.filter(c => c.inputId === inputId && c.issuerId === issuerId)
+    if (groupInput && (!roomId || !known.length)) {
+      if (refs.length) hold('未找到本群派发记录。')
+      return []
+    }
+    if (!known.length && plan.kind === 'chat') return []
+    if (!known.length && plan.kind === 'clarify') throw new Clarify(/[一-鿿]/u.test(text)
+      ? '你希望我解释一下现象、调查后给出结论，还是直接修复并验证？请明确期望的交付结果。'
+      : 'Would you like an explanation, an investigation with findings, or a fix with verification?')
+    if (!known.length && plan.kind === 'append') {
+      const ref = taskReference(requestText(text))?.toLowerCase()
+      const card = await store.extend(who, { ...origin, reference: ref, text })
+      if (card?.id) known.push(card)
+      else if (ref) hold('请明确补充要求对应的任务编号。')
+      else if (card?.ambiguous || !plan.deliverable) throw new Clarify('你希望继续哪项任务？请提供任务编号或明确的交付目标。')
+    }
+    if (!known.length) known.push(...await store.offer((plan.goals ?? [plan]).map(goal => ({
+      ...origin, title:goal.title, steps:goal.steps, goalKey:goal.goalKey,
+    }))))
+    if (!canEnforce(provider)) {
+      await store.delivery(known.map(card => card.id), 'unsupported', { reason:'接入端尚未通过登记验证' })
+      hold('接入端尚未通过登记验证。')
+    }
+    const batch = []
+    for (let card of known) {
+      const actions = groupInput && refMap.get(card.id).filter(entry => !entry.remind)
+      if (groupInput && !actions.length) {
+        reminder(run, card, waiting)
+        continue
+      }
+      if (!isOpen(card)) hold('任务已结束，未重复执行。')
+      const inputs = groupInput ? new Set(actions.map(entry => entry.inputId ?? card.inputId)) : new Set([origin.inputId])
+      if (card.status === 'pending' && !inputs.has(card.inputId)) {
+        waiting.add(card.id)
+        continue
+      }
+      if (card.status === 'pending') {
+        await store.delivery(card.id, 'delivered', origin)
+        const tool = agent.ctx?.tools?.get?.('task_board', agent)
+        if (!tool || tool !== definition) hold('当前 Bot 的看板工具不可用。')
+        const steps = card.steps.length ? card.steps.map(step => step.text)
+          : groupInput ? [] : plan.goals?.find(g => g.goalKey === card.goalKey)?.steps ?? plan.steps ?? []
+        const raw = await tool.execute({ action: 'register', id: card.id, steps },
+          { agent, [internal]: origin })
+        const receipt = JSON.parse(raw)
+        if (receipt.id !== card.id || receipt.status !== 'ready') hold('未收到持久化登记收据。')
+      }
+      const bind = inputId => batch.push({ ...origin, id:card.id, inputId, runId:run.id, turn:run.turn })
+      if (inputs.delete(card.inputId)) bind(card.inputId)
+      for (const id of inputs) bind(id)
+    }
+    return batch
+  }
+
+  function context(run) {
+    let notice = run?.notice ?? ''
+    // 只在接单席原本就要收到消息时带上暂停或取消请求。卡片状态变化后旧编号立即失效。
+    const waiting = []
+    for (const id of new Set([...(run?.controls ?? []), ...(run?.cards ?? [])])) {
+      const control = store.controlState(id)
+      if (control?.type) waiting.push([id, control.type, control.controlId].join(' '))
+    }
+    if (waiting.length) notice += '[task_board checkpoint] ' + waiting.slice(0,12).join('; ')
+      + '. Save progress and confirm via task_board checkpoint(id,controlId,reason) only once the named work is safely stopped. Leave all other tasks and queues alone. Use list for more.\n'
+    if (!run?.cards.size) return notice
+    return notice + '[DS Bot task_board · ' + [...run.cards].join(', ') + '] Your Bot registered these tasks. Read task_board get for criteria and additions before working. Use plan(steps), step(index from 0, outcome), block(reason), resume and submit(summary, evidence: message:next and include the exact summary in your final reply, message:<id>, file:<path> or https URL). Only the original issuer accepts. Do not repeat completed work.'
+  }
+  function allowed(run, provider) {
+    run.unsupported = run.cards.size > 0 && !canEnforce(provider)
+    if (run.unsupported) hold('接入端尚未通过登记验证。')
+    const reason = barrier(run)
+    if (reason) hold(reason)
+    return context(run)
+  }
+  async function beforeModel(agent, options) {
+    const id = options.sessionId
+    if (!rt.isBotSession?.(id) || !rt.selfOf?.(id)) return ''
+    if (!agent || agent.id !== id || agent.session?.id !== id) hold('无法核实当前接单 Bot。')
+    const run = runs.get(id) ?? newRun(id)
+    run.provider = options.provider
+    const task = rt.taskOwners?.get(id)
+    if (task && !run.boundTask) {
+      const who = principal(agent)
+      const owners = await store.list(who, { compact: true, filter: card => card.botId === task.botId && card.roomId === task.roomId
+        && card.links.some(ref => ref.kind === 'background' && ref.id === task.taskId) })
+      if (owners.length > 1) hold('后台任务对应多张卡，请核对。')
+      if (owners.length && owners[0].status !== 'pending') run.cards.add(owners[0].id)
+      run.boundTask = true
+    }
+    const messages = options.messages ?? []
+    const ids = options.nativeDelivery?.admittedIds
+    const admitted = Array.isArray(ids) && ids.length ? new Set(ids) : undefined
+    const last = messages.findLast(m => (!admitted || admitted.has(m.id)) && (m.role === 'assistant' ||
+      ['user','bot','schedule','user-question-reply','dsbot-continuation'].includes(m.source?.kind)))
+    if (admitted) {
+      const found = []
+      for (let n = messages.length - 1; n >= 0 && admitted.size; n--) {
+        if (admitted.delete(messages[n].id)) found.push(messages[n])
+      }
+      for (const item of found.reverse()) track(run, item)
+    } else if (!run.pending.size && !run.consumed.size && business(last)) track(run, last)
+    if (last?.source?.kind === 'dsbot-continuation' && last.source.version === 1 &&
+        Number.isSafeInteger(last.source.originTurn) && !run.consumed.has(last.id)) {
+      const who = principal(agent)
+      const rows = await store.list(who, { compact: true, filter: card => card.botId === who.botId &&
+        card.runs.some(item => item.sessionId === id && item.turn === last.source.originTurn) })
+      for (const card of rows) run.cards.add(card.id)
+      run.consumed.add(last.id)
+    }
+    if (!run.pending.size) return allowed(run, options.provider)
+    if (run.preparing) return run.preparing
+    run.preparing = (async () => {
+      try {
+        const batch = []
+        const inputs = [...run.pending.values()]
+        // 催办可能先于原派单进入同一批次。只有当接单工具已为对应卡写入收据，才放行原派单一次。
+        const waiting = new Set()
+        for (const message of inputs) batch.push(...await receive(agent, run, message, options.provider, waiting))
+        for (const item of batch) waiting.delete(item.id)
+        if (waiting.size) throw new Clarify('原任务尚未登记。已记录操作，等原派单到达后再执行。')
+        if (runs.get(id) !== run || options.signal?.aborted) hold('接单轮次已变更。')
+        const cards = batch.length ? await store.admit(principal(agent), batch) : []
+        for (const card of cards) run.cards.add(card.id)
+        for (const message of inputs) {
+          run.consumed.add(message.id)
+          run.pending.delete(message.id)
+        }
+        if (canEnforce(options.provider)) {
+          const who = principal(agent)
+          const key = JSON.stringify([who.botId, who.roomId])
+          if (!rt.taskOwners?.has(id) && (who.roomId || rt.chatOf(who.botId) === id)) {
+            const pending = await store.list(who, { compact:true, filter:card =>
+              Boolean(card.control) && card.botId === who.botId && card.roomId === who.roomId })
+            run.controls = pending.map(card => card.id)
+          }
+          if (!notified.has(key)) {
+            const rows = await links.backlog(who)
+            if (rows.length) run.notice = '[task_board backlog] Check your existing records. Only backfill confirmed, still-open explicit work (confirmed=true, record_kind, record_id, original room_seq or message_id). Link matching cards. Do not restart work.\n'
+            notified.add(key)
+          }
+        }
+        warnings.delete(id)
+        run.closed = run.pending.size > 0
+        if (run.closed || runs.get(id) !== run) hold('接单轮次已变更。')
+        return allowed(run, options.provider)
+      } catch (error) {
+        if (error instanceof Clarify) return question(error.message)
+        const reason = String(error?.message ?? error)
+        warnings.set(id, { botId: rt.selfOf(id), at: Date.now(), reason })
+        if (reason.startsWith('Task board')) throw error
+        hold('登记失败。' + reason)
+      } finally { delete run.preparing }
+    })()
+    return run.preparing
+  }
+  // 传输仍由原通道完成。此处只为目标保留待接单记录，不发重试，不冒充收件人登记。
+  async function transmit(input, send) {
+    const { source, role, botId, issuerId, sessionId, inputId, criteria } = input
+    const sending = api.active.get(inputId)
+    if (sending && sending.botId === botId && sending.issuerId === issuerId) return send()
+    const intent = !input.assignment && reviewIntent(input.text)
+    if (intent) {
+      const key = 'approval:' + sessionId
+      const choice = await pinReview(rt, store, input, intent).catch(error => { warn(key, botId, error) })
+      const value = await send()
+      if (choice && !rejected(value)) await choice().catch(error => warn(key, botId, error))
+      return value
+    }
+    const plan = decide(input.text, { kind: source, role, assignment: input.assignment })
+    if (!botId || !inputId || plan.kind !== 'assign' || (issuerId && (!rt.botOf(issuerId) || issuerId === botId))) return send()
+    if (issuerId && (boardIsolated(rt, issuerId) || boardIsolated(rt, botId))) {
+      if (input.assignment || input.parentId) throw refused('Cannot link an assignment across isolated seats')
+      return send()
+    }
+    const current = runs.get(input.senderSessionId)
+    const parentId = input.parentId ?? (issuerId && current?.cards.size === 1 ? [...current.cards][0] : undefined)
+    const owner = rt.taskOwners?.get(sessionId)
+    const background = owner && owner.botId === botId && rt.botOf(botId)?.tasks?.find(t =>
+      t.id === owner.taskId && t.exchangeId === inputId && t.sessionId === sessionId && !t.roomId)
+    const reservation = 'reserve:' + sessionId
+    const offers = (plan.goals ?? [plan]).map((goal, i) => ({
+      botId, issuerId, sessionId, inputId, source, parentId, criteria,
+      ...(background && !i ? { links:[{ kind:'background', id:background.id }] } : {}),
+      title: !i && input.title || goal.title, steps:goal.steps, goalKey:goal.goalKey,
+      delivery: 'sending', messageId: input.messageId,
+    }))
+    let cards
+    try {
+      cards = await store.offer(offers)
+      warnings.delete(reservation)
+    } catch (error) {
+      // 在入队前失败时清理恢复记录，重启不得绕过登记重放这封派单。
+      warn(reservation, botId, '任务尚未登记，未投递。' + String(error?.message ?? error))
+      throw refused(error)
+    }
+    if (cards.some(card => !isOpen(card))) throw refused('Task already stopped or closed')
+    const ids = cards.map(card => card.id)
+    // 一旦发送已发生，记录故障只能提示。保留传输层的原始结果，不能让上游误判并重发。
+    const receipt = async (state, meta) => {
+      try { await store.delivery(ids, state, meta) }
+      catch (failure) { warn('delivery:' + sessionId, botId, failure) }
+    }
+    let value
+    try { value = await send() }
+    catch (error) {
+      await receipt('failed', { reason: String(error?.message ?? error).slice(0, 500) })
+      throw refused(error)
+    }
+    if (rejected(value)) await receipt('failed', { reason: String(value?.error?.message || '投递被拒绝').slice(0, 500) })
+    else await receipt('sent')
+    return value
+  }
+  function withdrawn(botId, inputId) {
+    // 先让明确停止、超时等路径记录具体原因，再兜底处理队列单条撤回。
+    const after = new Promise(resolve => setImmediate(resolve))
+    trackWrite('withdraw:' + inputId, botId, after.then(() => stopped(botId, [inputId], 'Withdrawn before registration')))
+  }
+  async function stopped(botId, inputIds, reason) {
+    const keys = new Set(inputIds.filter(Boolean))
+    if (!keys.size) return
+    for (const card of await store.list(user, { compact: true, filter: c => c.botId === botId && c.status === 'pending' })) {
+      if (card.botId === botId && card.status === 'pending' && (keys.has(card.inputId) || keys.has(card.messageId))) {
+        await store.delivery(card.id, 'stopped', { reason })
+      }
+    }
+  }
+  // 群分工只看该轮未读的原始发言，不用随提示重放的上下文创建卡。
+  async function roomInputs(room, recipient, lines) {
+    const refs = []
+    for (const { record, mentioned } of lines) {
+      if (record.kind || (!record.botId && record.who !== 'User') || !record.seq) continue
+      const targets = mentioned.filter(member => member.id !== record.botId && room.members.includes(member.id))
+      if (recipient && !targets.some(m => m.id === recipient)) continue
+      const text = record.displayText ?? record.text
+      const head = text.split('\n',1)[0]
+      const actionRef = / · #[a-f0-9-]{12}(?:\s|$)/u.test(head) && taskReference(head)
+      if (actionRef) {
+        if (!recipient) continue
+        const card = await store.get({ user:true, roomId:room.id }, actionRef)
+        if (card?.botId !== recipient) continue
+        const cmd = operation(card, op => op.by === (record.botId ?? 'user') &&
+          text.trim() === '@' + rt.botOf(recipient).name + ' ' + commandText(card,op))
+        if (!cmd) continue
+        if (card.command?.id === cmd.id) await store.complete(card.id,cmd.id,{ inputId:cmd.id })
+        refs.push({ id: card.id, inputId: cmd.id, remind: cmd.type === 'remind' })
+        continue
+      }
+      const refId = taskReference(requestText(text))
+      const assignments = roomAssignments(text, targets)
+      let main
+      for (const item of assignments) {
+        if (item.kind === 'clarify') {
+          if (item.botId === recipient) refs.push(item === assignments[0] ? 'clarify' : 'unassigned')
+          continue
+        }
+        if (item.kind === 'append' && item.botId === recipient) {
+          const who = { botId:recipient, roomId:room.id }
+          const inputId = 'room:' + room.id + ':' + record.seq
+          const card = await store.extend(who, { reference:refId, issuerId:record.botId, text, inputId })
+          if (!card?.id) { refs.push('clarify'); continue }
+          refs.push({ id:card.id, inputId })
+          continue
+        }
+        if (item.kind !== 'assign') continue
+        const card = await store.offer({
+          botId: item.botId, issuerId: item.parentBotId ?? record.botId, source: 'room',
+          inputId: 'room:' + room.id + ':' + record.seq, roomId: room.id, roomSeq: record.seq,
+          goalKey: item.goalKey, steps:item.steps,
+          title: item.title.slice(0, 120), parentId: item.parentBotId ? main : undefined, delivery: 'sent',
+        })
+        if (!item.parentBotId) main = card.id
+        if (item.botId === recipient) refs.push(card.id)
+      }
+    }
+    return refs
+  }
+  async function attach(sessionId, kind, recordId) {
+    const run = runs.get(sessionId)
+    if (run?.cards.size !== 1) return
+    const [id] = run.cards
+    const botId = rt.selfOf(sessionId)
+    const roomId = rt.activeRoomOf?.(sessionId)?.roomId ?? rt.groupOwners?.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId
+    try {
+      await links.link({ botId, roomId }, { id, record_kind:kind, record_id:recordId })
+    } catch (error) { warn('link:' + id, botId, error) }
+  }
+  function roomLine(room, record, mentioned = []) {
+    if (record.kind || record.via || (!record.botId && record.who !== 'User')) return
+    const key = keyOf({ roomId: room.id, botId: record.botId })
+    if (mentioned.length) trackWrite(key, record.botId, roomInputs(room, undefined, [{ record, mentioned }]))
+    if (conclusions.has(key)) trackWrite(key, record.botId, conclude(key, record.text, record.seq))
+    const intent = reviewIntent(record.text)
+    if (intent) trackWrite(key, record.botId,
+      pinReview(rt, store, { roomId: room.id, issuerId: record.botId }, intent).then(commit => commit?.()))
+  }
+  const beforeLocal = options => {
+    const agents = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents
+    return beforeModel(agents?.get?.(options.sessionId), options)
+  }
+  rt.board = { store, beforeModel, beforeLocal, warnings, transmit, stopped, withdrawn, roomInputs, roomLine, settled, attach, handle: api.handle }
+}

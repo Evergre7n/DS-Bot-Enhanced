@@ -201,3 +201,48 @@ test('pageThinkingMs answers complete turns on a page and omits boundary-cut tur
   const tip = pageThinkingMs(page, { atTip: true })
   assert.equal(tip.get(7), 800)
 })
+
+test('thinkingOf streams a long turn without retaining old result pages or re-reading every concurrent request', async () => {
+  let reads = 0
+  let expiry = 0
+  const rt = {
+    async *eventsBackwards() {
+      reads++
+      for (let step = 240; step > 0; step--) {
+        const generation = ++expiry
+        yield { type:'assistant/message', data:{ turn:3,step,
+          get stream() {
+            assert.equal(expiry,generation,'read the elapsed time before releasing each page')
+            return [reasoningRun(step,[3],['a','b'])]
+          },
+        } }
+        expiry++
+      }
+    },
+  }
+  installThinking(rt)
+  const times = await Promise.all(Array.from({length:40}, () => rt.thinkingOf('same',3)))
+  assert.deepEqual(times,Array(40).fill(720))
+  assert.equal(reads,1)
+  assert.equal(await rt.thinkingOf('same',3),720)
+  assert.equal(reads,2)
+})
+
+test('thinkingOf shares a failed concurrent read without caching the failure or partial history', async () => {
+  let reads = 0
+  const rt = {
+    async *eventsBackwards() {
+      reads++
+      yield { type:'turn/end', data:{turn:9} }
+      if (reads===1) throw new Error('history not ready')
+      yield message(9,1,[reasoningRun(1,[5,7],['a','b','c'])])
+    },
+  }
+  installThinking(rt)
+  const responses = await Promise.allSettled([rt.thinkingOf('a',9),rt.thinkingOf('a',9)])
+  assert.ok(responses.every(response=>response.status==='rejected'))
+  assert.equal(reads,1)
+  assert.equal(await rt.thinkingOf('a',9),12)
+  assert.equal(await rt.thinkingOf('a',9),12)
+  assert.equal(reads,2)
+})

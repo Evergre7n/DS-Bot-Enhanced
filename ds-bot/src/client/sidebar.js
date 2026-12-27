@@ -10,6 +10,7 @@ import { lookOf, MAIN_LOOK } from './characters.js'
 import { botState, BotMark, BotAvatar, RoomAvatar } from './mark.js'
 import { AgentBadge } from './agent-badge.js'
 import { SidebarTaskPill, taskCountsOf } from './bot-tasks.js'
+import { BoardButton } from './team-board.js'
 import { reducedMotion } from './activity-row.js'
 import { Shimmer, workPhrase } from './cells.js'
 import { SPRING_GLIDE, SPRING_POP, SPRING_SHAPE, SPRING_TAP, stepMenuFocus, useLinger, useViewport, viewBottom } from './motion.js'
@@ -153,12 +154,16 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useSess
   const openTasks = () => { actions.openSession(id); actions.openTaskDeck?.(id) }
   const label = [bot.name, main ? t('Main Bot') : '', pinned ? t('Pinned') : '', running || away ? t('Working') : '', taskCounts.active > 0 ? t('{count} background tasks running', { count: taskCounts.active }) : '', waitsFor, waitLine || deferredWaitLine || '', unread ? t('Unread activity') : ''].filter(Boolean).join(', ')
   const onHoverPrewarm = () => { globalThis.__DS_BOT_RAM_DECK__?.hoverPrewarm?.(part) }
-  const onDownPrewarm = () => { globalThis.__DS_BOT_RAM_DECK__?.prewarmImmediate?.(part) }
+  const cancelHoverPrewarm = () => globalThis.__DS_BOT_RAM_DECK__?.cancelHover?.(part)
+  const onDownPrewarm = event => {
+    cancelHoverPrewarm()
+    if (!event?.button) globalThis.__DS_BOT_RAM_DECK__?.prewarmImmediate?.(part)
+  }
   if (tile && wide) {
     return h('div', { className: 'bt-tile-wrap' }, h('button', {
       type: 'button', className: 'bt-tile', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
       'data-bot-id': id, title: waitLine || deferredWaitLine || preview || bot.name,
-      onPointerEnter: onHoverPrewarm, onMouseDown: onDownPrewarm, onClick: () => actions.openSession(id), onContextMenu,
+      onPointerEnter: onHoverPrewarm, onPointerLeave: cancelHoverPrewarm, onPointerCancel: cancelHoverPrewarm, onMouseDown: onDownPrewarm, onClick: () => actions.openSession(id), onContextMenu,
     },
     h(BotAvatar, { bot, size: 60, state, main: true }),
     h('span', { className: 'bt-tile-name' }, bot.name),
@@ -170,7 +175,7 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useSess
     'data-bot-id': id, title: wide ? undefined : bot.name,
     draggable: wide && !tile && onDragStart ? true : undefined,
     onDragStart: wide && !tile && onDragStart ? event => onDragStart(event, id) : undefined,
-    onPointerEnter: onHoverPrewarm, onMouseDown: onDownPrewarm,
+    onPointerEnter: onHoverPrewarm, onPointerLeave: cancelHoverPrewarm, onPointerCancel: cancelHoverPrewarm, onMouseDown: onDownPrewarm,
     onMouseEnter: wide ? nameIfCut : undefined, onClick: () => actions.openSession(id), onContextMenu,
   },
   h(BotAvatar, { bot, size: wide ? 36 : 44, state, main }),
@@ -207,13 +212,17 @@ const RoomRow = memo(function RoomRow({ room, roster, actions, useSessions, useS
   const openTasks = () => { actions.openSession(id); actions.openTaskDeck?.(id) }
   const label = [room.name, pinned ? t('Pinned') : '', members.length > 0 ? t('Working') : '', taskCounts.active > 0 ? t('{count} background tasks running', { count: taskCounts.active }) : '', approval ? t('Waiting for your approval') : ''].filter(Boolean).join(', ')
   const onHoverRoom = () => { globalThis.__DS_BOT_RAM_DECK__?.hoverPrewarm?.(sessionId) }
-  const onDownRoom = () => { globalThis.__DS_BOT_RAM_DECK__?.prewarmImmediate?.(sessionId) }
+  const cancelHoverRoom = () => globalThis.__DS_BOT_RAM_DECK__?.cancelHover?.(sessionId)
+  const onDownRoom = event => {
+    cancelHoverRoom()
+    if (!event?.button) globalThis.__DS_BOT_RAM_DECK__?.prewarmImmediate?.(sessionId)
+  }
   return h('button', {
     type: 'button', className: 'bt-row', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
     'data-room-id': id, title: wide ? undefined : room.name,
     draggable: wide && onDragStart ? true : undefined,
     onDragStart: wide && onDragStart ? event => onDragStart(event, id) : undefined,
-    onPointerEnter: onHoverRoom, onMouseDown: onDownRoom,
+    onPointerEnter: onHoverRoom, onPointerLeave: cancelHoverRoom, onPointerCancel: cancelHoverRoom, onMouseDown: onDownRoom,
     onMouseEnter: wide ? nameIfCut : undefined, onClick: () => actions.openSession(id),
     onContextMenu: (event) => { event.preventDefault(); actions.openMenu({ kind: 'room', id, x: event.clientX, y: event.clientY }) },
   },
@@ -626,6 +635,7 @@ export function TeamSidebar(props) {
     return entries.sort((a, b) => Number(Boolean(b.item.pinned)) - Number(Boolean(a.item.pinned)) || b.at - a.at)
   }, [roster, updated])
   const sections = roster.sections ?? []
+  const boardSelected = props.useUi(state => Boolean(state.board))
   const sectionSet = useMemo(() => new Set(sections.map(sec => sec.id)), [sections])
   const ungrouped = useMemo(
     () => order.filter(entry => !entry.item.sectionId || !sectionSet.has(entry.item.sectionId)),
@@ -927,6 +937,7 @@ export function TeamSidebar(props) {
         h(PluginsButton, { actions }))
   const content = h('div', { className: wideContent ? 'bt-side' : 'bt-side bt-rail', onKeyDown: typeToSearch },
     top,
+    roster.ready && actions.openBoard ? h(BoardButton, { actions, rail: !wideContent, selected: boardSelected }) : null,
     wideContent && roster.readOnly ? h('div', { className: 'bt-hint bt-read-only', role: 'status' }, hostText(roster.readOnly)) : null,
     h('div', {
       ref: listRef, className: 'bt-list', role: 'region', 'aria-label': t('Bot list'),

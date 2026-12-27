@@ -1,0 +1,283 @@
+import { createElement as h, useEffect, useRef, useState } from 'react'
+import { call } from './api.js'
+import { t } from './i18n.js'
+import { bucket, dateLabel, dateTimeLocal, deliveryNames, duration, phase, phaseNames, priorityNames, progressText, staleAfter } from './board-view.js'
+
+const events = {
+  offer: 'Assigned', register: 'Registered', start: 'Started', step: 'Checklist updated', submit: 'Submitted',
+  rework: 'Return for revision', accept: 'Accepted', block: 'Blocked', resume: 'Resumed', waive: 'Optional',
+  checkpoint: 'Checkpoint', plan: 'Checklist', decline: 'Declined', append: 'Added requirement',
+  dependency: 'Dependency', edit: 'Details updated', pause: 'Pause task', unpause: 'Resume task', cancel: 'Cancel task',
+  delivered: 'Delivered', sent: 'Sent', failed: 'Send failed', stopped: 'Stopped', unsupported: 'Unsupported',
+  'rework-sent': 'Revision requested', 'remind-sent': 'Reminder sent', remind: 'Send reminder',
+  'remind-failed': 'Send failed', 'rework-failed': 'Send failed', link: 'Linked records',
+  'awaiting-conclusion': 'Waiting for the final message', unverified: 'Unconfirmed',
+}
+const recordNames = {
+  background:'Linked background job', group_todo:'Group checklist item', group_task:'Linked group task',
+  schedule:'Linked schedule', message:'Original message', assignment:'Assigned work',
+}
+const commands = {
+  accept: 'Accept delivery', rework: 'Return for revision', remind: 'Send reminder', pause: 'Pause task',
+  cancel: 'Cancel task', unpause: 'Resume task',
+}
+const commandHelp = {
+  accept: 'Accept the latest delivery and close this task?',
+  rework: 'Send the reason to the owner and reopen this task?',
+  remind: 'Send a reminder to the owner of this task?',
+  pause: 'Request a checkpoint for this task only?',
+  unpause: 'Allow this task to continue at the next opportunity?',
+  cancel: 'Request cancellation of this task only?',
+}
+const cssButton = (text, onClick, cls = '', disabled = false) =>
+  h('button', { type: 'button', className: cls, disabled, onClick }, text)
+const item = (name, value) => h('div', { className: 'bt-board-kv' }, h('dt', null, t(name)), h('dd', null, value))
+const section = (title, ...body) => h('section', { className: 'bt-board-part' }, h('h4', null, t(title)), ...body)
+const botName = (roster, id) => id === 'user' || !id ? t('You') : id === 'host' ? 'DS Bot' : (roster.byId[id]?.name || t('Former Bot'))
+const field = (title, control) => h('label', { className: 'bt-board-field' }, h('span', null, t(title)), control)
+const option = (id, text) => h('option', { key: id, value: id }, text)
+const idFor = () => 'board-' + crypto.randomUUID()
+
+function NewTask({ roster, scope, draft, setDraft, perform, busy, choose, close }) {
+  const [preview, show] = useState(false)
+  const value = draft ?? { title: '', criteria: '', botId: scope.botId ?? '' }
+  const change = (key, content) => setDraft({ ...value, [key]: content, requestId: idFor() })
+  const target = roster.byId[value.botId]
+  const complete = value.title.trim() && value.criteria.trim() && target
+  const dispatch = () => perform('board-dispatch', { ...value, confirmed: true }, card => {
+    setDraft(null)
+    choose(card.id)
+  })
+  return h('div', { className: 'bt-board-form' },
+    h('p', { className: 'bt-board-sub' }, preview ? t('Dispatch sends this task in a private chat.') : t('Nothing is sent until you preview and dispatch.')),
+    preview
+      ? h('div', { className: 'bt-board-preview' },
+          h('span', null, t('Owner'), ' · ', target?.name), h('h3', null, value.title),
+          section('Acceptance criteria', h('p', null, value.criteria)))
+      : h('div', { className: 'bt-board-form' },
+          field('Owner', h('select', { value: value.botId, onChange: e => change('botId',e.target.value) },
+            option('', t('Select a Bot')), ...roster.bots.map(b => option(b.id,b.name)))),
+          field('Delivery goal', h('textarea', { value: value.title, maxLength: 200, rows: 3, onChange: e => change('title',e.target.value), required: true })),
+          field('Acceptance criteria', h('textarea', { value: value.criteria, maxLength: 4000, rows: 6, onChange: e => change('criteria',e.target.value), required: true }))),
+    h('div', { className: 'bt-board-controls' },
+      preview ? cssButton(t('Back'), () => show(false), '', busy) : cssButton(t('Keep draft'), close),
+      preview ? cssButton(t('Dispatch'), dispatch, 'bt-board-primary', !complete || busy)
+        : cssButton(t('Preview'), () => show(true), 'bt-board-primary', !complete || busy)),
+    !preview && draft ? cssButton(t('Discard draft'), () => setDraft(null), 'bt-board-quiet', busy) : null)
+}
+
+function EditMeta({ card, act, busy }) {
+  const [priority, prioritySet] = useState(card.priority)
+  const [due, dueSet] = useState(dateTimeLocal(card.dueAt))
+  const [notes, notesSet] = useState(card.notes ?? '')
+  const dirty = priority !== card.priority || due !== dateTimeLocal(card.dueAt) || notes !== card.notes
+  const save = () => act('edit', { priority, notes, dueAt: due ? new Date(due).getTime() : null })
+  return h('div', { className: 'bt-board-meta' },
+    h('div', { className: 'bt-board-pair' },
+      field('Priority', h('select', { value: priority, onChange: e => prioritySet(e.target.value) },
+        ...Object.entries(priorityNames).map(([id,name]) => option(id,t(name))))),
+      field('Due date', h('input', { type: 'datetime-local', value: due, onChange: e => dueSet(e.target.value) }))),
+    field('Private notes', h('textarea', { rows: 2, value: notes, maxLength: 4000, onChange: e => notesSet(e.target.value) })),
+    dirty ? cssButton(t('Save changes'), save, 'bt-board-soft', busy) : null)
+}
+
+function Execution({ card, busy, act, roster }) {
+  const [confirmation, set] = useState(null)
+  const [reason, explain] = useState('')
+  const submit = () => act(confirmation.action, { reason, confirmed: true, deliveryId: confirmation.deliveryId },
+    () => { set(null); explain('') })
+  const ask = action => {
+    explain('')
+    set({ action, deliveryId: card.deliveries.at(-1)?.id })
+  }
+  if (card.command) return h('p', { role: 'status' }, t('Awaiting delivery confirmation'))
+  const revision = card.deliveries.at(-1)?.id
+  if (confirmation) {
+    const { action, deliveryId } = confirmation
+    return h('div', { className: 'bt-board-confirm' },
+      h('b', null, t(commandHelp[action])),
+      ['rework','remind'].includes(action) ? h('small', null, botName(roster,card.botId),
+        card.roomId ? ' · ' + (roster.roomsById[card.roomId]?.name || t('Group chat')) : '') : null,
+      action === 'rework' ? field('Reason', h('textarea', { value: reason, rows: 4, required: true, maxLength: 2048, onChange: e => explain(e.target.value) })) : null,
+      revision !== deliveryId ? h('span', { role: 'alert' }, t('The delivery has changed. Review it again.')) : null,
+      h('div', { className: 'bt-board-controls' },
+        cssButton(t('Back'), () => set(null), '', busy),
+        cssButton(t(commands[action]), submit, action === 'cancel' ? 'bt-board-destructive' : 'bt-board-primary',
+          busy || revision !== deliveryId || (action === 'rework' && !reason.trim()))))
+  }
+  const button = (action, cls) => cssButton(t(commands[action]), () => ask(action), cls, busy)
+  return h('div', { className: 'bt-board-controls' },
+    card.status === 'review' && !card.issuerId && !card.control ? button('accept','bt-board-primary') : null,
+    card.status === 'review' && !card.issuerId && !card.control ? button('rework') : null,
+    card.status !== 'paused' && !card.control ? button('remind') : null,
+    card.status === 'paused' || card.control?.type === 'pause' ? button('unpause') : !card.control ? button('pause') : null,
+    !card.control ? button('cancel','bt-board-danger') : null)
+}
+
+function EvidenceDetail({ proof }) {
+  if (proof.pending) return h('small', { role:'status' }, t('Loading…'))
+  if (!proof.available) return h('small', { role:'status' }, t('Evidence unavailable'))
+  if (proof.kind !== 'file') return h('p', { className:'bt-board-origin' }, proof.text)
+  const attrs = f => Number(f.bytes).toLocaleString() + ' B · ' + dateLabel(f.mtimeMs)
+  return h('div', { className:'bt-board-file',role:'status' },
+    h('strong', { className:proof.changed ? 'bt-board-alert' : '' }, t(proof.changed ? 'File metadata changed' : 'File metadata matches')),
+    h('code', null, proof.path),
+    h('span', null, t('Current file'), ' · ', attrs(proof)),
+    proof.changed ? h('span', null, t('At submission'), ' · ', attrs(proof.original)) : null)
+}
+function Evidence({ delivery, inspect, proof }) {
+  return h('article', { className: 'bt-board-delivery' },
+    h('small', null, dateLabel(delivery.at), delivery.acceptedAt ? ' · ' + t('Accepted') : null),
+    h('p', null, delivery.summary),
+    ...delivery.steps.map((step, i) => h('div', { className: 'bt-board-outcome', key: i }, step.text, ' · ', step.outcome)),
+    ...delivery.evidence.map((value,i) => h('div',{ key: 'e' + i, className: 'bt-board-proof' },
+      /^https?:\/\//iu.test(value) ? h('a', { href: value, target: '_blank', rel: 'noopener noreferrer', referrerPolicy: 'no-referrer' }, value)
+        : value.startsWith('message:') ? cssButton(t('View conclusion'),() => inspect(delivery.id, value),'bt-board-link')
+          : cssButton(value.slice(5),() => inspect(delivery.id, value),'bt-board-link'),
+      proof?.deliveryId === delivery.id && proof.value === value ? h(EvidenceDetail, { proof }) : null)),
+    delivery.reason ? h('div', { className: 'bt-board-alert' }, t('Revision requested'), ' · ', delivery.reason) : null)
+}
+function CardBody({ data, roster, actions, choose, now, canChange, act, busy, inspect, proof }) {
+  const { origin, card } = data
+  const live = bucket(card) !== 'archive'
+  const parent = card.parentId
+  const reviewer = botName(roster,card.issuerId)
+  const due = card.dueAt && card.dueAt < now && live
+  const ordinary = card.steps.length
+  const assigned = card.dependencies.length
+  return h('div', { className: 'bt-board-detail' },
+    h('small', { className: 'bt-board-id' }, card.id, ' · ', phase(card)),
+    h('h3', null, card.title),
+    h('dl', null, item('Owner',botName(roster,card.botId)), item('Reviewer',reviewer),
+      card.roomId ? item('Group chat', roster.roomsById[card.roomId]?.name || t('Unavailable')) : null,
+      item('Progress', progressText(card)),
+      item('Delivery status', t(deliveryNames[card.delivery] ?? 'Unconfirmed')),
+      item('Last progress', dateLabel(card.lastProgressAt)),
+      parent ? item('Parent task', cssButton(parent, () => choose(parent), 'bt-board-link')) : null),
+    live && now - card.lastProgressAt >= staleAfter ? h('p', { className: 'bt-board-alert' }, t('No progress in 24 hr'), ' · ', duration(now - card.lastProgressAt)) : null,
+    due ? h('p', { className: 'bt-board-alert' }, t('Overdue'), ' · ', duration(now - card.dueAt)) : null,
+    card.reason ? h('p', { className: 'bt-board-alert' }, card.reason) : null,
+    card.control ? h('p', { className: 'bt-board-alert' }, t(commands[card.control.type]), ' · ', t('Awaiting confirmation')) : null,
+    card.checkpoint ? h('p', { className: 'bt-board-sub' }, t('Checkpoint'), ' · ', card.checkpoint.detail) : null,
+    card.lastCommand?.error ? h('p', { className: 'bt-board-alert' }, t('Send failed'), ' · ', card.lastCommand.error) : null,
+    card.proposal ? h('p', { className:'bt-board-sub' }, t('Waiting for the final message')) : null,
+    card.criteria ? section('Acceptance criteria',h('p',null,card.criteria)) : null,
+    card.additions.length ? section('Added requirement', ...card.additions.map(row => h('p', { key: row.inputId }, row.text))) : null,
+    ordinary || assigned ? section('Checklist',
+      ...card.steps.map((step,i) => h('div', { key: i, className: 'bt-board-step' },
+        h('input', { type: 'checkbox', checked: Boolean(step.done), disabled: true, 'aria-label': step.text }),
+        h('div', null, step.text, step.outcome ? h('small',null,step.outcome) : null))),
+      ...card.dependencies.map((child,i) => h('div', { className: 'bt-board-step', key: 'sub' + i },
+        child.required ? h('input', { type: 'checkbox', checked: child.done, disabled: true, 'aria-label': t('Required task') }) : null,
+        h('div', null, child.id
+          ? cssButton(child.title, () => choose(child.id), 'bt-board-link') : t('Linked task'),
+        h('small', null, t(child.required ? 'Required task' : 'Optional'), ' · ', t(phaseNames[child.status])),
+        child.summary ? h('p', null, child.summary) : null, child.waiver ? h('small',null,child.waiver) : null)))) : null,
+    card.deliveries.length ? section('Deliveries', ...card.deliveries.slice().reverse().map(d =>
+      h(Evidence,{ key: d.id, delivery: d, inspect, proof }))) : null,
+    live && canChange ? section('Task actions', h(Execution, { card, busy, act, roster })) : null,
+    live && canChange ? h(EditMeta, { card, busy, act }) : h('dl',null,
+      item('Priority',t(priorityNames[card.priority])), item('Due date',dateLabel(card.dueAt)),
+      card.notes ? item('Private notes',card.notes) : null),
+    section('Source', origin.available ? h('details',null,
+      h('summary', null, t('Original message')),
+      h('p', { className: 'bt-board-origin' }, origin.text),
+      origin.roomId || origin.sessionId ? cssButton(t('Open chat'), () => actions.openSession(origin.roomId || origin.sessionId), 'bt-board-link') : null)
+      : h('span', { className: 'bt-board-sub' }, t('Source unavailable')),
+    h('small', { className: 'bt-board-id' }, card.inputId)),
+    card.links?.length ? section('Linked records', ...card.links.map((link, i) =>
+      h('p', { key: i }, link.title || link.id, ' · ', link.available === false ? t('Unavailable') : t(recordNames[link.kind] ?? 'Linked records')))) : null,
+    section('Timeline', ...card.events.slice().reverse().map((entry, i) =>
+      h('div', { key: i, className: 'bt-board-event' },
+        h('small', null, dateLabel(entry.at), ' · ',botName(roster,entry.by)),
+        h('div',null, entry.action.startsWith('child-') ? t('Dependency') + ' · ' : null,
+          t(events[entry.action.replace(/^child-/u,'')] ?? entry.action)),
+        entry.detail && !['submit','accept','append','remind-sent','rework-sent'].includes(entry.action) ? h('p',null,entry.detail) : null))))
+}
+
+export function BoardSheet({ sheet, scope, revision, choose, roster, actions, canChange, draft, setDraft, close, changed, icon, now }) {
+  const panel = useRef(null)
+  const inFlight = useRef(false)
+  const [busy, setBusy] = useState(false)
+  const [data, setData] = useState(null)
+  const [proof, setProof] = useState(null)
+  const checking = useRef(null)
+  const [error,setError] = useState('')
+  const [refresh, setRefresh] = useState(0)
+  useEffect(() => {
+    const original = document.activeElement
+    panel.current?.focus()
+    const onKey = e => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.stopPropagation()
+        e.preventDefault()
+        if (!inFlight.current) close()
+      }
+      if (e.key !== 'Tab') return
+      const controls = panel.current.querySelectorAll('button:not(:disabled),select:not(:disabled),input:not(:disabled),textarea:not(:disabled),a[href],summary')
+      const first = controls[0], last = controls[controls.length-1]
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === panel.current)) {
+        e.preventDefault()
+        last?.focus()
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault()
+        first?.focus()
+      }
+    }
+    window.addEventListener('keydown',onKey,true)
+    return () => {
+      window.removeEventListener('keydown',onKey,true)
+      if (original?.isConnected) original.focus()
+    }
+  }, [])
+  useEffect(() => {
+    if (sheet.create) return
+    setProof(null)
+    const controller = new AbortController()
+    void call('board-detail', { ...scope, id: sheet.id }, controller.signal).then(result => {
+      if (!controller.signal.aborted) setData(result)
+    }, e => { if (!controller.signal.aborted) setError(e.message) })
+    return () => {
+      controller.abort()
+      checking.current?.abort()
+    }
+  }, [sheet.id, refresh, revision])
+  const perform = async (endpoint, args, done) => {
+    if (inFlight.current || !canChange) return
+    inFlight.current = true
+    setError('')
+    setBusy(true)
+    try {
+      const value = await call(endpoint, args)
+      done?.(value)
+    } catch (e) { setError(e.message) }
+    finally {
+      inFlight.current = false
+      setBusy(false)
+      changed()
+      setRefresh(v => v + 1)
+    }
+  }
+  const act = (action, args, done) => perform('board-action', { ...scope, ...args, action, id: sheet.id }, done)
+  const inspect = (deliveryId, value) => {
+    checking.current?.abort()
+    const controller = checking.current = new AbortController()
+    const index = value.indexOf(':')
+    const kind = value.slice(0,index), ref = value.slice(index + 1)
+    setProof({ pending:true, deliveryId, value })
+    void call('board-evidence', { ...scope, id:sheet.id, deliveryId, kind, ref }, controller.signal).then(result => {
+      if (!controller.signal.aborted) setProof({ ...result, deliveryId, value })
+    }, e => {
+      if (!controller.signal.aborted) { setProof(null); setError(e.message) }
+    })
+  }
+  const title = sheet.create ? t('New task') : t('Task details')
+  return h('div', { className: 'bt-board-shade', onMouseDown: e => { if (e.target === e.currentTarget && !busy) close() } },
+    h('aside', { className: 'bt-board-sheet', ref: panel, role: 'dialog', 'aria-modal': true, 'aria-label': title, tabIndex: -1 },
+      h('header', null, h('strong',null,title),
+        h('button', { type: 'button', disabled: busy, onClick: close, title: t('Close'), 'aria-label': t('Close') }, icon('close', 18))),
+      error ? h('div', { role: 'alert', className: 'bt-board-alert' }, error) : null,
+      h('div', { className: 'bt-board-scroll' },
+        sheet.create ? h(NewTask,{ roster, scope, draft, setDraft, perform, busy, choose, close }) :
+          data ? h(CardBody, { data, roster, actions, choose, now, canChange, act, busy, inspect, proof }) : !error ? t('Loading…') : null)))
+}

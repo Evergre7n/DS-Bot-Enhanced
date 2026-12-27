@@ -25,9 +25,15 @@ const react = {
 const module = { exports: {} }
 const frames = new Map()
 const reported = []
-let frameId = 0
+let frameId = 0, onSizes
+const watched = new Set()
+class ResizeObserver {
+  constructor(fn) { onSizes = nodes => fn(nodes.map(target => ({ target }))) }
+  observe(node) { watched.add(node) }
+  unobserve(node) { watched.delete(node) }
+}
 runInNewContext(outputFiles[0].text, {
-  module, exports: module.exports, document, window: dom.window, getComputedStyle: node => dom.window.getComputedStyle(node),
+  module, exports: module.exports, document, ResizeObserver, window: dom.window, getComputedStyle: node => dom.window.getComputedStyle(node),
   requestAnimationFrame: callback => { frames.set(++frameId, callback); return frameId },
   cancelAnimationFrame: id => frames.delete(id),
   reportError: error => reported.push(error),
@@ -138,8 +144,7 @@ test('scroll followers share listeners, frames and measurements until the last c
   assert.deepEqual(adds.map(add => add.mock.callCount()), [1, 1])
   assert.equal(adds[0].mock.calls[0].arguments[0], 'scroll')
   assert.equal(adds[0].mock.calls[0].arguments[2].passive, true)
-  assert.equal(resizeAdd.mock.callCount(), 1)
-  assert.equal(resizeAdd.mock.calls[0].arguments[0], 'resize')
+  assert.deepEqual(resizeAdd.mock.calls.map(call => call.arguments[0]), ['resize', 'dsbot-deck-switch'])
   assert.equal(frames.size, 1)
   const flush = () => {
     const pending = [...frames.values()]
@@ -178,7 +183,8 @@ test('scroll followers share listeners, frames and measurements until the last c
   assert.equal(frames.size, 1)
   for (let index = 1; index < stops.length; index += 2) stops[index]()
   assert.equal(removes[1].mock.callCount(), 1)
-  assert.equal(resizeRemove.mock.callCount(), 1)
+  assert.deepEqual(resizeRemove.mock.calls.map(call => call.arguments[0]), ['resize', 'dsbot-deck-switch'])
+  for (const [i, call] of resizeRemove.mock.calls.entries()) assert.equal(call.arguments[1], resizeAdd.mock.calls[i].arguments[1])
   assert.equal(frames.size, 0)
   dom.window.dispatchEvent(new dom.window.Event('resize'))
   scrollers[1].dispatchEvent(new dom.window.Event('scroll'))
@@ -187,6 +193,35 @@ test('scroll followers share listeners, frames and measurements until the last c
   assert.equal(frames.size, 1)
   stop()
   assert.equal(frames.size, 0)
+})
+
+test('one resize batch measures each reading band once, without retaining removed replies', (t) => {
+  const { watchReplySize } = module.exports
+  const scroller = document.createElement('div')
+  let height = 600
+  const measure = t.mock.method(scroller, 'getBoundingClientRect', () => ({ top: 0, bottom: height, left: 0, right: 600 }))
+  const boxes = Array.from({ length: 400 }, (_, i) => {
+    const node = document.createElement('div')
+    scroller.append(node)
+    t.mock.method(node, 'getBoundingClientRect', () => ({ height: i % 2 ? 500 : 300 }))
+    return node
+  })
+  const states = []
+  const stops = boxes.map((node, i) => watchReplySize(node, scroller, long => { states[i] = long }))
+  t.after(() => { stops.forEach(stop => stop()); t.mock.restoreAll() })
+  assert.equal(watched.size, 401)
+  onSizes([...boxes, scroller])
+  assert.equal(measure.mock.callCount(), 1)
+  assert.equal(states.filter(Boolean).length, 200)
+  assert.ok(boxes.every(box => box.getBoundingClientRect.mock.callCount() === 1))
+  height = 970
+  onSizes([scroller])
+  assert.equal(measure.mock.callCount(), 2)
+  assert.equal(states.filter(Boolean).length, 0)
+  stops.forEach(stop => stop())
+  assert.equal(watched.size, 0)
+  onSizes([...boxes, scroller])
+  assert.equal(measure.mock.callCount(), 2)
 })
 
 test('a failed scroll follower reports its error without stopping the next follower', (t) => {

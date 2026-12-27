@@ -1,5 +1,6 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { peerReplyIntent } from './dsh-compat/peer-reply-intent.js'
+import { createRosterDelta } from '../shared/roster-delta.js'
 // Client channel: the team view the browser renders, and the POST /api/bot endpoints.
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
@@ -215,7 +216,6 @@ export function renderPatrolReminderPayload(entries) {
   const critTotal = criticalItems.reduce((acc, it) => acc + it.count, 0)
   const latestHeadline = (criticalItems.at(-1) ?? unique.at(-1))?.headline ?? '后台巡检接警'
   const headPrefix = `【实时接警自动合并 · 共 ${totalRawCount} 条（${unique.length} 类${critTotal > 0 ? `，高优 ${critTotal} 条` : ''}）】`
-  const remainChars = Math.max(12, 120 - headPrefix.length - 1)
   const summaryTitle = truncateChars(`${headPrefix} ${latestHeadline}`, 120)
 
   const lines = [
@@ -599,6 +599,7 @@ export function install(rt) {
   // a per-run prefix: a window can outlive the host, and a counter that restarts
   // at 1 would let its stale key name a different answer.
   const liveRun = randomUUID()
+  const rosterDelta = createRosterDelta(liveRun)
   let liveSeq = 0
   let liveCache = null
   let liveCacheAt = 0
@@ -614,7 +615,7 @@ export function install(rt) {
   }
   // What a host that only reads the team may still answer.
   // Updates change the dsh profile, not the team, so a reading host may run them too.
-  const READS = new Set(['secret-store', 'secret-unlock', 'state', 'constitution-status', 'interrupted-approval', 'direct-empty-reply-notice', 'schedule-history', 'local-agent-minimax-readback', 'models', 'refresh-all-models', 'efforts', 'providers', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize'])
+  const READS = new Set(['board-list', 'board-detail', 'board-evidence', 'secret-store', 'secret-unlock', 'state', 'constitution-status', 'interrupted-approval', 'direct-empty-reply-notice', 'schedule-history', 'local-agent-minimax-readback', 'models', 'refresh-all-models', 'efforts', 'providers', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize'])
 
   async function setPrefs(body) {
     if (body.theme !== undefined) {
@@ -695,9 +696,9 @@ export function install(rt) {
     if (body.defaultBotModel !== undefined) await rt.syncRoomSessions?.()
   }
 
-  const handle = async (endpoint, payload, signal, localSettings = false) => {
+  const handle = async (endpoint, payload, signal, localSettings = false, userChannel = false) => {
     try {
-      if (endpoint !== 'state' || !payload?.since) {
+      if (endpoint !== 'board-list' && (endpoint !== 'state' || !payload?.since)) {
         const now = Date.now()
         rt.lastInteractiveClientAt = now
         globalThis.__dsbotLastInteractiveAt = now
@@ -708,6 +709,16 @@ export function install(rt) {
       const readOnly = rt.readOnly()
       if (readOnly !== undefined && !READS.has(endpoint)) return fail(readOnly, 'bot/read-only')
       switch (endpoint) {
+        case 'board-list':
+        case 'board-detail':
+        case 'board-evidence':
+        case 'board-dispatch':
+        case 'board-action': {
+          if (!userChannel) return fail('Task board requires the authenticated user channel.', 'bot/refused')
+          await rt.load()
+          try { return ok(await rt.board.handle(endpoint, body, clientPrompt)) }
+          catch (error) { return fail(String(error?.message || 'Task board unavailable'), 'bot/refused') }
+        }
         case 'state': {
           const nowMs = Date.now()
           if (process.env.DS_BOT_APP !== '1' || nowMs - lastReportRefreshAt >= 8_000) {
@@ -725,12 +736,15 @@ export function install(rt) {
           } else await rt.catalog()
           await rt.loadSecrets()
           const answer = liveAnswer()
-          if (body.since === state.revision && (body.models === undefined || body.models === modelsKey())) {
+          const incremental = userChannel && typeof body.partsKey === 'string' && body.avatars !== 'ref'
+          if ((!incremental || rosterDelta.matches(body.partsKey)) && body.since === state.revision
+            && (body.models === undefined || body.models === modelsKey())) {
             if (body.live === answer.key) return ok({ revision: state.revision, unchanged: true, liveKey: answer.key })
             return ok({ revision: state.revision, unchanged: true, liveKey: answer.key, ...answer.value })
           }
           // A phone asks for photos by reference and fetches each once (`avatar`).
           const out = { ...view(), liveKey: answer.key, ...answer.value }
+          if (incremental) return ok(rosterDelta.encode(out, body.partsKey))
           return ok(body.avatars === 'ref' ? rt.slimAvatars(out) : out)
         }
         case 'models':
@@ -1729,7 +1743,13 @@ export function install(rt) {
         target, nativeContent: request.content, mode: request.mode,
         clientTimeZone: request.clientTimeZone, peerReplyIntent: request.peerReplyIntent,
       }),
-      admit: intentIdentity => next({ ...request, [PROMPT_INTENT_METADATA]: intentIdentity }),
+      admit: intentIdentity => {
+        const forward = () => next({ ...request, [PROMPT_INTENT_METADATA]: intentIdentity })
+        const botId = rt.chatOwners.get(ref)
+        if (!rt.board || !botId || rt.groupOwners.has(ref) || rt.taskOwners?.has(ref)) return forward()
+        return rt.board.transmit({ source: 'user', inputId: request.requestId, botId, sessionId: ref,
+          text: request.content.filter(block => block.type === 'text').map(block => block.text).join('\n') }, forward)
+      },
     })
   })
 
@@ -1845,7 +1865,7 @@ export function install(rt) {
       }
     }
     await rt.ensureCapabilities(sessionId)
-    await ctx.sessionController.prompt({
+    const enqueue = () => ctx.sessionController.prompt({
       requestId,
       [DS_BOT_INTERNAL_PROMPT]: true,
       ...(replyIntent === undefined ? {} : { peerReplyIntent: replyIntent }),
@@ -1854,6 +1874,10 @@ export function install(rt) {
       mode: 'queue',
       content,
     }, AbortSignal.timeout(30_000))
+    if (rt.board && ownerBotId && !rt.groupOwners.has(sessionId) && !rt.taskOwners?.has(sessionId)) {
+      await rt.board.transmit({ source: 'user', inputId: requestId, botId: ownerBotId, sessionId,
+        text: content.filter(block => block.type === 'text').map(block => block.text).join('\n') }, enqueue)
+    } else await enqueue()
     return sessionId
   }
 
@@ -1957,7 +1981,7 @@ export function install(rt) {
       let body
       try { body = await request.json() } catch { body = {} }
       const localSettings = body?.payload?.settings === true && isLocalAccountSettings(request)
-      const result = await handle(String(body?.endpoint ?? ''), body?.payload, request.signal, localSettings)
+      const result = await handle(String(body?.endpoint ?? ''), body?.payload, request.signal, localSettings, true)
       return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } })
     },
   }), 'ds-bot: api route')

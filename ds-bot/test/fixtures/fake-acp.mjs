@@ -47,7 +47,8 @@ const noImage = process.argv.includes('--no-image')
 const listsCompact = !process.argv.includes('--no-compact')
 const reportsUsage = !process.argv.includes('--no-usage')
 const WINDOW = 262_000
-const MODES = agyModes ? ['default', 'accept-edits', 'auto', 'plan'] : cursorModes ? ['agent', 'plan', 'ask'] : ['ask', 'accept-edits', 'bypass']
+const boardHarness = process.argv.includes('--board-proof') && process.argv.includes('--managed-acp')
+const MODES = boardHarness ? ['default','edit','plan'] : agyModes ? ['default', 'accept-edits', 'auto', 'plan'] : cursorModes ? ['agent', 'plan', 'ask'] : ['ask', 'accept-edits', 'bypass']
 let refusedModes = 0
 const sessions = new Map()
 let nextId = 0
@@ -77,7 +78,7 @@ async function stdioMcpCall(server, name, args) {
   if (!Array.isArray(server.env)) throw new Error('McpServerStdio must include env array')
   const env = { ...process.env }
   for (const item of server.env) env[item.name] = item.value
-  const child = spawn(server.command, server.args ?? [], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = spawn(server.command, server.args ?? [], { env, windowsHide:true, stdio: ['pipe', 'pipe', 'pipe'] })
   const pending = new Map()
   let stderr = ''
   child.stderr.on('data', chunk => { stderr += chunk })
@@ -103,6 +104,7 @@ async function stdioMcpCall(server, name, args) {
   try {
     await rpc(1, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fake-acp-stdio', version: '1' } })
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`)
+    if (!name) return await rpc(2, 'tools/list', {})
     const [callRes] = await Promise.all([
       rpc(2, 'tools/call', { name, arguments: args }),
       rpc(3, 'tools/list', {}),
@@ -150,6 +152,10 @@ async function runPrompt(session, prompt, requestId) {
     update(sessionId, { sessionUpdate: 'usage_update', used: session.used, size: WINDOW, _meta: meta })
     update(sessionId, { sessionUpdate: 'usage_update', used: session.used, size: WINDOW, _meta: { ...meta, 'cognition.ai/subagent_context': { parentAgentId: 'root' } } })
     reply(requestId, { stopReason: 'end_turn', usage: { totalTokens: session.used, inputTokens: session.used - 30, outputTokens: 30, cachedReadTokens: 9_000 } })
+  }
+  if (process.argv.includes('--board-proof') && text.includes('DSBOT-BOARD-PROBE')) {
+    const { nativeProof } = await import('./board-proof.mjs')
+    return finish(await nativeProof(text, () => mcpCall(session.mcp, 'task_board', { action:'list' })))
   }
   if (text.trim() === '/compact') {
     reply(requestId, { stopReason: 'end_turn' })
@@ -318,6 +324,12 @@ process.stdin.on('data', (chunk) => {
           loadSession: true,
           promptCapabilities: { image: !noImage, audio: false, embeddedContext: false },
           sessionCapabilities: { close: {} },
+          ...(boardHarness && params._meta?.dsbotNativeProject?.purpose === 'session' ? {
+            _meta: { dsbotZcodeSafety:1, dsbotProjectScope:1, dsbotMiniMaxProjectScope:1,
+              dsbotMiniMaxProjectPurpose:'session',
+              dsbotMiniMaxHostSessionId:params._meta.dsbotNativeProject.hostSessionId,
+              dsbotMiniMaxContextKey:params._meta.dsbotNativeProject.contextKey },
+          } : {}),
         }
         reply(id, { protocolVersion: 1, agentCapabilities, authMethods: [] })
         break
@@ -327,7 +339,8 @@ process.stdin.on('data', (chunk) => {
         const servers = params.mcpServers ?? []
         if (rejectMcp && servers.length > 0) { fail(id, 'Invalid params: mcpServers unsupported'); break }
         if (rejectHttpMcp && servers.some(entry => entry.type === 'http')) { fail(id, 'Invalid params: http mcp unsupported'); break }
-        const server = servers.find(entry => entry.name === 'dsbot')
+        const server = servers.find(entry => entry.name === 'dsbot' ||
+          (process.argv.includes('--board-proof') && /^dsbot_[0-9a-f]{8}$/i.test(entry.name)))
         if (server?.command !== undefined && (server.type !== undefined || !Array.isArray(server.env))) {
           fail(id, 'Invalid params: McpServerStdio malformed'); break
         }
@@ -361,6 +374,24 @@ process.stdin.on('data', (chunk) => {
             { modelId: 'fake-small', name: 'Fake Small' },
           ],
         } : undefined
+        if (process.argv.includes('--board-proof') && session.mcp?.command) {
+          void stdioMcpCall(session.mcp).then(result => {
+            if (!result?.tools?.some(tool => tool.name === 'task_board')) return fail(id,'Expected local task_board')
+            reply(id, { sessionId:session.id, configOptions })
+          }).catch(error => fail(id,error.message))
+          break
+        }
+        if (boardHarness || process.argv.includes('--board-proof') && agyModes) {
+          const url = new URL(session.mcp.url)
+          if (url.hostname !== '127.0.0.1' || url.protocol !== 'http:') throw new Error('expected local catalogue')
+          void fetch(url, { method:'POST', redirect:'error', headers:{ 'content-type':'application/json', authorization:'Bearer ' + session.mcp.token },
+            body:JSON.stringify({ jsonrpc:'2.0', id:411, method:'tools/list', params:{} }) })
+            .then(response => response.text()).then(text => {
+              if (!text.includes('task_board')) return fail(id,'Expected task_board in the session catalogue')
+              reply(id,{ sessionId:session.id, configOptions })
+            }).catch(error => fail(id,error.message))
+          break
+        }
         reply(id, { sessionId: session.id, ...(models ? { models } : {}), configOptions })
         break
       }
@@ -407,7 +438,10 @@ process.stdin.on('data', (chunk) => {
           if (params.configId === 'mode') sessions.get(params.sessionId).mode = params.value
           if (params.configId === 'thought_level') sessions.get(params.sessionId).thoughtLevel = params.value
           saveSaved()
-          reply(id, {})
+          if (boardHarness && params.configId === 'mode') {
+            reply(id, { configOptions:[{ id:'mode', category:'mode', name:'Mode', currentValue:sessions.get(params.sessionId).mode,
+              options:MODES.map(value => ({ value, name:value })) }] })
+          } else reply(id, {})
         }
         break
       case 'session/set_mode':

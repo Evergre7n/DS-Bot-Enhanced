@@ -265,15 +265,16 @@ const isElementNode = node => node !== null && typeof node === 'object' && node.
 function hasOverlayNode(nodes) {
   if (!nodes) return false
   for (const node of nodes) {
-    if (isElementNode(node) && (node.matches?.(OVERLAY_SELECTOR) || node.querySelector?.(OVERLAY_SELECTOR) != null)) {
+    if (isElementNode(node) && (node.matches?.(OVERLAY_SELECTOR) || (node.childElementCount !== 0 && node.querySelector?.(OVERLAY_SELECTOR) != null))) {
       return true
     }
   }
   return false
 }
-export function shouldCheckBrowserCover(records) {
+export function shouldCheckBrowserCover(records, overlays = true) {
   return records.some((record) => {
-    if (record.type === 'attributes') return true
+    if (record.type === 'attributes') return overlays || record.attributeName === 'role' && record.target.matches?.(OVERLAY_SELECTOR)
+    if (!overlays) return hasOverlayNode(record.addedNodes)
     if (!isElementNode(record.target) || !record.target.closest?.('[data-chat-flow]')) return true
     if (record.target.closest?.(OVERLAY_SELECTOR)) return true
     return hasOverlayNode(record.addedNodes) || hasOverlayNode(record.removedNodes)
@@ -319,18 +320,19 @@ export function BrowserView({ bot, tabId, leaving, landed, actions, useBrowserPa
   const showGuest = landed && !leaving && !covered && Boolean(page.url) && !page.error && flow === null
 
   useEffect(() => {
-    let raf = 0
+    let raf = 0, overlays = false
     const update = () => {
       raf = 0
-      const panel = frame.current?.getBoundingClientRect()
-      const overlaps = panel && [...document.querySelectorAll(OVERLAY_SELECTOR)]
-        .some(element => rectsOverlap(panel, element.getBoundingClientRect()))
+      const nodes = document.querySelectorAll(OVERLAY_SELECTOR)
+      overlays = nodes.length > 0
+      const panel = overlays && frame.current?.getBoundingClientRect()
+      const overlaps = panel && [...nodes].some(element => rectsOverlap(panel, element.getBoundingClientRect()))
       setCovered(Boolean(overlaps))
     }
     const schedule = () => { if (!raf) raf = requestAnimationFrame(update) }
     const observer = new MutationObserver((records) => {
-      const external = records.filter(rec => !(rec.target instanceof Element && rec.target.closest('[data-chat-flow]')))
-      if (external.length > 0 && shouldCheckBrowserCover(external)) schedule()
+      // 新菜单可以出现在聊天流内。其余帧仅检查本次新增节点，避免每次流式更新都测量页面。
+      if (!raf && shouldCheckBrowserCover(records, overlays)) schedule()
     })
     observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['role', 'data-leaving'] })
     window.addEventListener('resize', schedule)

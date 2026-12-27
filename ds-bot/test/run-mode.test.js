@@ -97,6 +97,7 @@ async function start(t, { saved = team() } = {}) {
 
   const llm = fakeLlm()
   const ctx = fakeContext({})
+  llm.adapterStream = ctx.llm.adapterStream
   const created = []
   const archived = []
   const selected = []

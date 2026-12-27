@@ -39,7 +39,7 @@ const MAX_ANTIGRAVITY_WITH_CAPS_MCP_TOOLS = 64
 const MAIN_BOT_ONLY_TOOLS = new Set(['create_bot', 'create_group', 'delete_group', 'delete_capability', 'request_connector'])
 const ROOM_ADMIN_ONLY_TOOLS = new Set(['update_group', 'group_goal'])
 const PRIORITY_TEAM_TOOLS = [
-  'list_bots', 'message_bot', 'post_to_group', 'report_to_user',
+  'list_bots', 'message_bot', 'task_board', 'post_to_group', 'report_to_user',
   'read_own_chat', 'read_bot_chats', 'read_group_chat', 'get_peer_reply_intent',
   'schedule_list', 'schedule_view', 'schedule_create', 'schedule_edit',
   'bot_recall', 'bot_remember', 'bot_forget',
@@ -237,6 +237,8 @@ export function install(rt) {
   let lastQueuePruneAt = 0
   const mcpSecret = loadOrCreateMcpSecret(hostHome)
   const agyAccounts = new AgyAccountManager({
+    // Windows 凭据管理器按登录用户共享。临时 HOME 无法隔离系统账号，测试进程必须显式禁用。
+    backend: process.env.NODE_TEST_CONTEXT || process.env.DS_BOT_NO_SYSTEM_ACCOUNTS === '1' ? null : undefined,
     // v18.45.53: the account follows only the Settings choice and quota failover, never Antigravity Desktop.
     followDesktop: false,
     loginRunner: () => {

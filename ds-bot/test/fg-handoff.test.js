@@ -115,7 +115,7 @@ async function startEnv({ team = makeTeam(), forkImpl } = {}) {
   for (const bot of Object.values(team.bots)) makeAgent(bot.sessionId ?? bot.id)
 
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { adapterStream: ctx.llm.adapterStream, listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
       get: () => ({ id: 'w1', path: workDir }),
       list: () => [{ id: 'w1', path: workDir }],

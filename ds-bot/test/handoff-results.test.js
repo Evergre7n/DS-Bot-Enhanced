@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { fakeContext } from './fake-ctx.js'
+import { fakeContext, fakeSessionEvents } from './fake-ctx.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
 import { install as installHandoffs } from '../src/host/handoffs.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
@@ -37,12 +37,13 @@ const seed = () => ({
 async function startHost(home, team) {
   if (team !== undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(team))
   const ctx = fakeContext()
+  const { sessionOf, emit } = fakeSessionEvents(ctx)
   const agents = new Map()
   const agentOf = (sessionId) => {
     if (!agents.has(sessionId)) {
       const calls = []
       agents.set(sessionId, {
-        session: { id: sessionId, requestHeader: () => undefined },
+        session: Object.assign(sessionOf(sessionId), { requestHeader: () => undefined }),
         id: sessionId,
         calls,
         status: 'idle',
@@ -68,7 +69,7 @@ async function startHost(home, team) {
     return agents.get(sessionId)
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { adapterStream: ctx.llm.adapterStream, listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
       get: () => undefined,
       resolveByPath: async () => undefined,
@@ -91,12 +92,6 @@ async function startHost(home, team) {
     return register(options)
   }
   rt = createRuntime(ctx, { home })
-  let seq = 0
-  const emit = (id, type, data) => {
-    for (const listener of ctx.listeners.get('session/event') ?? []) {
-      if (listener.length >= 2) listener({ id }, { type, seq: ++seq, data })
-    }
-  }
   // Scoped Cordis events (subagent lifecycle, tool results) reach the plugin
   // through a dispatch carrier DSH keys by the agent the event is for — that
   // carrier is what `this` is in a real listener call.
@@ -339,7 +334,9 @@ test('closing or dropping work retains result files until its state save succeed
   installHandoffs(restarted)
   assert.ok(restarted.answerText('parent', 'done', 'Writer').includes(LONG))
   let finishSave
-  restarted.save = () => new Promise(resolve => { finishSave = resolve })
+  restarted.save = ({ afterHandoffSave }) => new Promise(resolve => {
+    finishSave = () => { afterHandoffSave(new Set()); resolve() }
+  })
   restarted.dropWork('parent')
   assert.deepEqual(keptIn(home), ['child.txt'])
   writeFileSync(join(home, 'state.json'), JSON.stringify(restarted.state))
@@ -451,7 +448,7 @@ test('a subagent that ends after its wait was given up still hands over its clos
   await settled(() => callsOf(agents, 'b').length === before + 2)
   const late = callsOf(agents, 'b').at(-1)[1]
   const body = textOf(late.content)
-  assert.match(body, /^\[Reply from subagent deep review\]\n\[Late answer: the user had already given up waiting for this work/)
+  assert.match(body, /^\[Reply from subagent deep review\] \[Host note: Plain text in this turn stays in background notes[^\n]*\]\n\[Late answer: the user had already given up waiting for this work/)
   assert.match(body, /reviewed: three findings/)
   assert.equal(late.source.work, undefined)
   // It settles nothing twice: the one given-up result stays, and no wait is back.

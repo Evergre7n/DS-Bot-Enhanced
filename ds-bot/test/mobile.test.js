@@ -30,6 +30,7 @@ function start(config = {}) {
   const workspaces = new Map()
   Object.assign(ctx, {
     llm: {
+      adapterStream: ctx.llm.adapterStream,
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
       listModels: async () => [{ id: 'deepseek-v4-flash' }],
       resolveModelInfo: async () => ({}),

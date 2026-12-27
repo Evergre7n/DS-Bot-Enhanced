@@ -177,9 +177,13 @@ export function installDSBotGate(rt, { createSystemMessage, isAgentLoopRequest, 
   const wrapped = async function* (options, prepared) {
     if (!isAgentLoopRequest(options)) return yield* original.call(this, options, prepared);
     const agent = liveAgent(options.sessionId);
-    if (!owner(agent, options.provider)) return yield* original.call(this, options, prepared);
+    if (rt.isLocalAgentRoute?.(options.provider)) return yield* original.call(this, options, prepared);
     const route = { provider: options.provider, model: options.model };
-    const record = refresh(agent, route);
+    const record = owner(agent, options.provider) ? refresh(agent, route) : undefined;
+    // 先核实原门闩，再检查本轮登记。原生请求在其适配器真正打开引擎前单独核对。
+    const board = await rt.board?.beforeModel(agent, options);
+    if (board?.clarification) return yield* board.clarification;
+    if (board) options = Object.freeze({ ...options, messages: Object.freeze([createSystemMessage(board), ...options.messages]) });
     if (!record) return yield* original.call(this, options, prepared);
     if (!current(agent, route) || !Array.isArray(options.messages)) deny();
     const attempt = ++record.attempt;

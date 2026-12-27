@@ -70,17 +70,21 @@ export function install(rt) {
     }
   }
 
-  // The copy of a result that is not needed any more: the answer it went into has it.
-  const dropResult = file => {
-    const name = keptName(file)
-    if (name === undefined || !writes()) return
-    try {
-      const inMemoryWorks = rt.state?.works
-      if (inMemoryWorks !== undefined) {
-        if (Object.values(inMemoryWorks).some(work => records(work).some(result => result.file === name))) return
+  // 只有对应状态文件已成功替换，且该快照和当前内存都不再引用的全文，才可以清理。
+  const retireResults = files => {
+    const names = new Set(files.map(keptName).filter(Boolean))
+    if (!names.size) return save()
+    void rt.save({ afterHandoffSave: referenced => {
+      if (!writes()) return
+      for (const work of Object.values(rt.state?.works ?? {})) {
+        for (const item of records(work)) names.delete(item.file)
       }
-      rmSync(resultPath(name), { force: true })
-    } catch {}
+      for (const name of names) {
+        if (referenced.has(name)) continue
+        try { rmSync(resultPath(name), { force: true }) }
+        catch (error) { rt.warn('ds-bot: could not remove a retired handoff result: %s', error) }
+      }
+    } }).catch(() => {})
   }
 
   // What came back for a work: the whole result if it is still to be found, else the
@@ -135,9 +139,7 @@ export function install(rt) {
     for (const result of records(work)) whole.delete(result.id)
     // Old state can still name these files until the replacement state lands.
     // A failed save must leave them available to the next host.
-    void rt.save().then(() => {
-      for (const result of records(work)) dropResult(result.file)
-    }).catch(() => {})
+    retireResults(records(work).map(result => result.file))
     return above === undefined ? undefined : work.parent
   }
   // The subagent run a settlement notice names. The notice carries only the
@@ -202,9 +204,7 @@ export function install(rt) {
     const above = works()[parent]
     if (above !== undefined) above.open = above.open.filter(other => other !== id)
     for (const result of records(work)) whole.delete(result.id)
-    void rt.save().then(() => {
-      for (const result of records(work)) dropResult(result.file)
-    }).catch(() => {})
+    retireResults(records(work).map(result => result.file))
   }
 
   function taken(workId, id) {
@@ -683,11 +683,7 @@ export function install(rt) {
       }
     }
 
-    if (dirty) {
-      void rt.save().then(() => {
-        for (const file of droppedResultFiles) dropResult(file)
-      }).catch(() => {})
-    }
+    if (dirty) retireResults(droppedResultFiles)
     return pruned
   }
   // A host without a context (the narrow tests) has no startup to reconcile. The sweep

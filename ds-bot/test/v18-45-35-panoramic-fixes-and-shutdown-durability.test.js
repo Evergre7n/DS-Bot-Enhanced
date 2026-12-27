@@ -220,7 +220,7 @@ test('v18.45.34: drain() finally fallback stopTurn, steeredPreempt error queue r
     next: async () => live3.events.shift(),
   }
   await assert.rejects(async () => {
-    for await (const _ of adapter.drain(live3, { signal: new AbortController().signal })) {}
+    for await (const chunk of adapter.drain(live3, { signal: new AbortController().signal })) { void chunk }
   }, err => err?.code === 'ACP_SESSION_BUSY')
   assert.deepEqual(recycledOpts, { idle: true })
 

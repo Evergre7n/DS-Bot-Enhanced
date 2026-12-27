@@ -4,7 +4,7 @@
 
 **Production-grade multi-agent desktop orchestration for 20+ persistent Bots across heterogeneous model APIs and native local CLI harnesses.**
 
-[**Windows x64 · Download v18.45.54**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.54/DS-Bot-Enhanced-18.45.54-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.54/SHA256SUMS.txt) · [Files-only upgrade for strict Defender ASR devices](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
+[**Windows x64 · Download v18.45.55**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.55/DS-Bot-Enhanced-18.45.55-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.55/SHA256SUMS.txt) · [Files-only upgrade for strict Defender ASR devices](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
 
 English | [中文](README.zh.md) · [Modifications Ledger](MODIFICATIONS.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md)
 
@@ -30,6 +30,12 @@ While upstream DS Bot provides a clean foundation for lightweight chat bots, rea
   - `WeakMap`-cached roster equality selectors, single shared rAF-coalesced `MutationObserver` per chat flow, zero-noop theme/caption guards (eliminating 1.5s GPU readback and Electron `AXTree` IPC storms), `FreezeGate` slot lifecycle fixes that prevent blank panes when switching Bots rapidly, and **smart coalesced work-step folding** across background turns and `RamDeck` switches.
   - **Rich File Link Capsules**: Right-click context menus on inline file and line-range pills (*Reveal in File Explorer*, *Open with Default App*, *Copy Normalized Path*) plus direct workerless file upload and clipboard screenshot pasting.
 - **Focus-Safe Headless Computer Use & Multi-Chief Preemption** — Supports Main Bot preemption, live mid-turn steering, and non-disruptive `/side` queries. On Windows, `background`-level computer-use (`cua-driver`) strictly blocks foreground focus-stealing actions, defaults `launch_app` to minimized/headless execution, and normalizes drive/slash paths so approved apps never re-prompt or interrupt your active desktop window.
+
+## Task board
+
+Open **Task board** in the sidebar for the whole team or use the task shortcut in a chat. Choose a Bot, enter the goal and acceptance criteria, then preview and dispatch. Check a card's details for its source, required subtasks, evidence and previous deliveries. Completion requires the original issuer's approval. A pending control means the Bot still needs to save a safe checkpoint. Reminders never run on a timer.
+
+See [how Bots register work and submit evidence](docs/plans/bot-task-board.md) for the tool contract and scope rules.
 
 ## How one Bot keeps context
 

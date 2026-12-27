@@ -42,6 +42,7 @@ async function startHost(t, { listDelayMs }) {
   root.provide('systemPrompt', fake.systemPrompt)
   root.provide('connection', fake.connection)
   root.provide('llm', {
+    adapterStream: fake.llm.adapterStream,
     listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
     listModels: async () => { await tick(listDelayMs); return [{ id: 'deepseek-v4-flash' }] },
     resolveModelInfo: async () => ({}),

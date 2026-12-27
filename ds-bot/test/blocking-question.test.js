@@ -71,6 +71,7 @@ async function setup({ served = ['read', 'ask_user', QUESTION], goals, throwOn }
   ctx.tools.schemas = () => served.map(name => ({ name }))
   Object.assign(ctx, {
     llm: {
+      ...ctx.llm,
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
       listModels: async () => [{ id: 'deepseek-v4-flash' }],
       resolveModelInfo: async () => ({}),

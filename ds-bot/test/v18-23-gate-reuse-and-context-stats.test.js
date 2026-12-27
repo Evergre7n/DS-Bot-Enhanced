@@ -199,7 +199,7 @@ test('v18.24: executeCompactionSummaryWithFallback caps max reasoningEffort, ign
     tail: [],
     prompt: 'Summarize session history.',
     maxTokens: 4096, // stale small session maxTokens
-    info: { maxOutputTokens: 32768, defaultMaxTokens: 8192 },
+    info: { maxOutputTokens: 32768, defaultMaxTokens: 8192, reasoning: { efforts: ['medium', 'max'] } },
     session: { id: 'session-opsbot2', toolHistory: () => [] },
     input: {},
     signal: undefined,

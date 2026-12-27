@@ -21,6 +21,9 @@ const { outputFiles } = await build({
 })
 
 let effects = []
+// 标准树展开顺序下保留一轮状态，模拟指针或键盘唤起按需挂载的工具栏。
+let slots = []
+let cursor = 0
 const Fragment = Symbol('Fragment')
 const h = (type, props, ...children) => ({ type, props: { ...props, children } })
 const react = {
@@ -32,7 +35,11 @@ const react = {
   useEffect: effect => { effects.push(effect) },
   useLayoutEffect: effect => { effects.push(effect) },
   useMemo: make => make(),
-  useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+  useState: initial => {
+    const i = cursor++
+    if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial
+    return [slots[i], next => { slots[i] = typeof next === 'function' ? next(slots[i]) : next }]
+  },
   useRef: current => ({ current }),
   useId: () => 'quote-id',
 }
@@ -62,10 +69,18 @@ function expand(node, out) {
 }
 
 // The elements a component draws, with its effects run once the expansion is done.
-function render(component, props) {
+function render(component, props, keep = false) {
   effects = []
+  if (!keep) slots = []
+  cursor = 0
   const out = []
   expand(component(props), out)
+  // 模拟 React 提交阶段写入当前会话的按钮引用，挂载完成后再运行副作用。
+  for (const el of out) {
+    if (el.props?.className === 'bt-voice' && el.props.ref) {
+      el.props.ref.current = { isConnected: true, closest: () => null }
+    }
+  }
   for (const effect of effects) effect()
   return out
 }
@@ -88,14 +103,25 @@ function rosterWith(room, sessionId) {
 }
 
 // What the composer set receives: the Session the group chat on screen draws into.
-function quotedFrom(room, sessionId) {
+function quotedFrom(room, sessionId, input = 'pointer') {
   const quoted = []
   const actions = { quote: (id, text) => quoted.push({ id, text }), openSession() {}, fileText: async () => '' }
   const roster = rosterWith(room, sessionId)
-  const elements = render(ChatRows, {
+  const props = {
     items: [{ kind: 'post', botId: 'writer', text: 'the plan is ready', texts: ['the plan is ready'], time: Date.UTC(2026, 0, 1, 9), seq: 7 }],
     sessionId, roster, actions, useUi: select => select({ reactions: {} }),
-  })
+  }
+  const first = render(ChatRows, props)
+  const row = first.find(node => node.props?.className === 'bt-msg')
+  assert.ok(row)
+  assert.equal(replyButton(first), undefined)
+  if (input === 'keyboard') {
+    assert.equal(row.props.tabIndex, 0, 'keyboard can enter a row without links')
+    row.props.onFocusCapture()
+  } else {
+    row.props.onPointerEnter({ pointerType: 'mouse' })
+  }
+  const elements = render(ChatRows, props, true)
   const button = replyButton(elements)
   assert.ok(button, 'the reply tool is on the row')
   button.props.onClick()
@@ -126,6 +152,10 @@ test('a reply in a group that split its chat quotes into the Session on screen',
 
 test('a reply in a group that never split quotes into its Session as before', () => {
   assert.deepEqual(quotedFrom(INTACT, 'group-a'), { id: 'group-a', text: 'the plan is ready' })
+})
+
+test('keyboard focus on a plain message opens the actions in its current Session', () => {
+  assert.deepEqual(quotedFrom(SPLIT, 'group-b-part2', 'keyboard'), { id: 'group-b-part2', text: 'the plan is ready' })
 })
 
 test('the quote reaches the composer of the chat it came from, in both groups', () => {
