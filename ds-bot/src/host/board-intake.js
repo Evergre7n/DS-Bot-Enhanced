@@ -15,7 +15,7 @@ const RESULT = /(?:给(?:我|出)|提交|交付|产出|形成|提供|汇报|回�
 const QUESTION = /^(?:请问|想知道|告诉我|是否|什么|有无|你知道|怎么|谁|为何|为什么|在哪|如何|解释|讲解|你觉得|现在进度|进展如何|这个.*(?:是什么意思|是什么|怎么|为什么)|(?:what|who|how|when|where|why|is|are|does|do you know)\b)/iu
 const ACK = /^(?:收到|已(?:收到|完成|处理|签收|通过|转发|提交|修复|关闭|更新|验收|记录|落地|同步|部署|确认|交付|发给|检查|核实|回复|登记|知悉)|回执|进度汇报|结论[：:]|完毕|谢谢|了解|noted\b|acknowledged\b|done\b|thanks?\b)/iu
 // 引用中的命令和 @点名不能替用户派单。保留字符偏移，以便引用原文作标题。
-const maskQuotes = text => text.replace(/“[^“”\n]*”|「[^「」\n]*」|『[^『』\n]*』|"[^"\n]*"|\x60[^\x60\n]*\x60/gu, part => ' '.repeat(part.length))
+const maskQuotes = (text, keepSubject = false) => text.replace(/“[^“”\n]*”|「[^「」\n]*」|『[^『』\n]*』|"[^"\n]*"|\x60[^\x60\n]*\x60/gu, part => (keepSubject ? part[0] : '').padEnd(part.length))
 const asksAbout = /(?:要多久|多长时间|耗时多久|(?:需要|要|花)多少(?:时间|钱)|有(?:什么)?风险吗|(?:是否|会不会).{0,40}(?:安全|影响|风险)|会.{0,32}吗|的原理是什么|在哪[里儿]?|怎么样|[了过]吗)[？?。！!]*$/u
 // 引文、粘贴的代码块和文件内指令都不属于当前派单。逐行过滤，避免长文本回溯。
 export function requestText(value) {
@@ -64,6 +64,32 @@ function independentGoals(text, source) {
   if (goals.every(Boolean)) return goals
 }
 
+// 派单可能把目标放在首行标题里。编号、箭头或独立请求号本身都不能代表派单。
+// 只在当前正文取有界标题，绝不从标题提取身份、验收人或路由。
+function headingIntent(signal, explicitLater) {
+  const match = signal.slice(0, 386).match(/^(?:【([^】\n]{1,380})】|\[([^\]\n]{1,380})\])/u)
+  if (!match) return
+  const heading = (match[1] ?? match[2]).trim()
+  const body = signal.slice(match[0].length).trim()
+  const next = explicitLater || (/^(?:请(?!问|勿|不要|解释)|麻烦|帮我|please\b)/iu.test(body) && ACTION.test(strip(body)))
+  const closed = /(?:请勿执行|禁止执行|不得执行|作废|撤回|取消派单|仅供参考|流程示例|转发备查)/u
+  if (closed.test(heading) || /^(?:仅转发|仅供参考|不用执行|无需执行|不要执行|请勿执行|此单作废)/u.test(body)) return 'chat'
+  const statusBody = /^(?:只想问|仅同步|仅通知|仅抄送|(?:续单|派单|任务|指令)(?:样例|示例)|(?:补充说明[，,：: ]*)?(?:(?:我|我方|本次|本单|任务|原单|更新|审核|终审|复核|检查|执行|修复)?已(?:经|按|完成|提交|收到|通过|签收)|(?:检查|验证|分析|审计|复核|修复|部署|执行|提交|更新)(?:完毕|通过|完成|结果|成功|失败|无异常)))/u
+  if (!next && (QUESTION.test(body) || ACK.test(body) || statusBody.test(body) ||
+      (/^[^。\n]{1,90}[？?]$/u.test(body) && !/^(?:请|麻烦|帮我|能否|可以|can you|could you)/iu.test(body)))) return 'chat'
+  const status = heading.replace(/(?:无须|无需|不用|免|不必|不需)(?:单独)?回执/gu, '')
+  if (/(?:回执|结案|抄送|例行巡检|进度汇报|工作小结|验收结果|(?:复核|审计|审核|终审|检查|核查)(?:结果|已完成|完成情况|进度)|已(?:通过|完成|签收|收到|验收)|同步$)/u.test(status)
+    && !next && !/(?:继续验证|转交|接手新|正式.{0,8}令|新派单)/u.test(heading)) return 'chat'
+  if (/[?？]$/u.test(heading) || /(?:请解释|请问|是什么意思|如何操作)/u.test(heading)) return next ? 'assign' : 'chat'
+  const order = /(?:正式(?:派发|派单|交办|任务|[^，,。；;：:]{0,12}令(?!牌))|执行令|审计续单|独立(?:终审|复核|审计)|请(?:你|立即|优先|尽快|先)?(?:快审|终审|核查|复核|接手)|排队(?:接续|衔接)|(?:接手|接棒|启动)\s*#\d)/u
+  const work = /(?:终审|快审|复核|审计|核查|独审|联审|验证|接手|接棒|接力|启动|执行|衔接)/u
+  const directive = /(?:排队|紧急|审计续|轮换|交付|(?:目标|回报|要求)\s*[：:]|第.{1,8}轮|#\d+|请.{0,8}(?:审|查|接手|执行))/u
+  if (order.test(heading) || (work.test(heading) && directive.test(heading + '\n' + body.slice(0,256)))) return 'assign'
+  // 消息主题或团队标签不影响跟在后面的直接指令。
+  if (body && !QUESTION.test(body) && !asksAbout.test(body) && !ACK.test(body) &&
+      !/^(?:请勿|请不要|不要|不用|禁止|无需)/u.test(body) && ACTION.test(strip(body))) return 'assign'
+}
+
 export function decide(raw, source = { kind: 'user' }, single = false) {
   const chat = { kind: 'chat' }
   if (source.kind !== 'user' && !(source.kind === 'bot' && ['request', 'room'].includes(source.role))) return chat
@@ -79,13 +105,16 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
   }
   if (!source.assignment) {
     const named = taskReference(withoutQuotes)
-    const signal = maskQuotes(text).trim().replace(/^请问(?:能否|可否|可以|能不能)(?=帮我|帮忙|请你)/u, '')
+    // 标题后保留引号占位，避免把「其他人」已完成误当作本单回执。引文内容仍全部屏蔽。
+    const signal = maskQuotes(text, /^(?:【|\[)/u.test(text)).trim().replace(/^请问(?:能否|可否|可以|能不能)(?=帮我|帮忙|请你)/u, '')
     const pieces = signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)
     const request = /^(?:请(?!问|不要|不用|勿|解释)|麻烦|帮我|帮忙|先|还要|需要你|下一步请|请你|务必|must\b|please\b)/iu
     const report = /^(?:结论|报告|验收结果|回执|巡检结果|例行巡检|进度汇报|status|report)[：:\s，,]/iu
     const question = /^(?:(?:请|麻烦你?)?(?:不要|不用|无需|勿|不必|不需要|暂不|别|只想问|只是问|仅咨询|仅供参考|解释|说明一下)|请问|do not\b|don.t\b|for information\b)/iu
     const completed = /^(?:修复|验证|优化|检查|测试|调查|部署|接单|发布|更新|打包|重启|合并|同步|回滚|安装|复核|任务)(?:工作)?(?:已|未|正在|成功|失败|完毕|完成|结果|进度|状态)/u
     const explicitLater = pieces.slice(1).some(p => request.test(p) && !question.test(p) && (ACTION.test(strip(p)) || RESULT.test(p)))
+    const heading = headingIntent(signal, explicitLater)
+    if (heading === 'chat') return chat
     if (!explicitLater && (question.test(signal) || report.test(signal) || ACK.test(signal) || completed.test(signal))) return chat
     if (!explicitLater && asksAbout.test(signal) && !RESULT.test(signal)) return chat
     const constraint = jobConstraint(signal)
@@ -95,7 +124,7 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     if (/^(?:(?:请)?在(?:此次|这次|本次|这张|原有|原)(?:更新|修复|升级|任务|卡|单)|之前的任务|给(?:这|原来那)个任务再|继续(?:做|处理)?(?:上次|刚才|上一轮)的(?:任务|工作)|补充(?:要求|说明)?|追加(?:要求|条件)?|还有一点|同时还要|顺便|沿用原卡|接着做|继续(?:做|处理|上次|刚才)?[。！!]?($|，)|返工|also\b|in addition\b|continue\b)/iu.test(text)) {
       return { kind: 'append', title, deliverable: RESULT.test(signal) || pieces.some(p => ACTION.test(strip(p))) }
     }
-    const outcome = explicitLater || RESULT.test(signal) || pieces.slice(1).some(p => !completed.test(p)
+    const outcome = heading === 'assign' || explicitLater || RESULT.test(signal) || pieces.slice(1).some(p => !completed.test(p)
       && !QUESTION.test(p) && !question.test(p) && !/[?？]$/u.test(p) && ACTION.test(strip(p)))
     if (!outcome && (QUESTION.test(signal) || ACK.test(signal))) return chat
     if (!outcome && /^(?:看一下|看看|瞅瞅|处理一下|看下|再看看|take a look\b|look into this\b)/iu.test(strip(signal))) return { kind: 'clarify' }

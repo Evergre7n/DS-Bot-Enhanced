@@ -882,3 +882,40 @@ test('every queued group follow-up binds to its executing turn across later repl
   assert.deepEqual(card.runs.map(row=>[row.turn,row.inputId]),[[1,'room:r:4'],[2,'room:r:5'],[2,'room:r:6']])
   await assert.rejects(accept([a],3), /replay/)
 })
+
+for (const queued of [false, true]) test('a numbered handoff keeps its owner when delivered ' +
+  (queued ? 'from the previous inbox' : 'after preview and restart'), async t => {
+  const { home, rt } = await team(t)
+  const text = '【#42 终审（排队接当前工作） 部门甲→部门乙：组件 A】\n范围在附件。'
+  const request = { botId:'lead', issuerId:'peer', sessionId:'s', source:'bot', role:'request', inputId:'x-42', text }
+  const view = api => api.board.store.list({ botId:'peer' })
+  let calls = 0
+  if (!queued) {
+    await rt.board.transmit(request, async () => { calls++; return 'queued' })
+    const rows = await view(rt)
+    assert.equal(rows.length,1)
+    assert.equal(rows[0].status,'pending')
+    assert.equal(rows[0].delivery,'sent')
+    await rt.board.transmit({ ...request, inputId:'x-43', text:'【#42 终审回执】提交结果见上一条。' }, async () => 'queued')
+    assert.equal((await view(rt)).length,1)
+  }
+  const live = await team(t,home)
+  const incoming = {
+    ...msg('[Private notice]\n' + text),
+    source:{ kind:'bot', role:'request', form:'relay', senderSessionId:'peer', exchangeId:'x-42', independentRequest:true },
+  }
+  live.begin(incoming)
+  const denied = () => live.ctx.guards.some(fn => fn({ name:'write', agent:live.agent }))
+  assert.ok(denied())
+  for (let i = 0; i < 2; i++) await live.admit('local-acp-agent-zcode1', incoming)
+  assert.ok(!denied())
+  const rows = await view(live.rt)
+  assert.equal(rows.length,1)
+  assert.equal(rows[0].status,'doing')
+  assert.equal(rows[0].botId,'lead')
+  assert.equal(rows[0].issuerId,'peer')
+  assert.equal(rows[0].inputId,'x-42')
+  assert.equal(rows[0].events.filter(e => e.action === 'register' && e.by === 'lead').length,1)
+  assert.equal(rows[0].runs.length,1)
+  assert.equal(calls,queued ? 0 : 1)
+})

@@ -161,3 +161,79 @@ test('constraints for the current job are additions and capability questions rem
     assert.equal(decide(text).kind,'assign',text)
   }
 })
+
+test('recognize structured handoffs and numbered orders without treating the route as authority', () => {
+  const peer = { kind:'bot', role:'request' }
+  const wrong = []
+  for (const text of [
+    '【#32 终审（排队接当前工作，不打断前一任务） 甲→乙：组件 A】\n条件如下。',
+    '【第一批第二轮复核（排队接 #7 后） 甲→乙：#8 组件 A】\n材料在附件。',
+    '【审计续单（交叉检查） 甲→乙：启动 #28】\n仅对照原件。',
+    '【甲→乙 正式执行令 DEP-12：启动 #18】\n范围见附件。',
+    '【甲→乙 独立终审：包 A】\n期限明晚。',
+    '【甲→乙：接手 #19 包 B】\n按已有条件。',
+    '【甲→乙：接棒 #20】\n目标：对照两个版本。\n回报：附结论。',
+    '【甲→乙：请优先快审补丁】\n说明附后。',
+    '【甲→乙 第三轮复核（排队接 #5 后）】同事丙已完成第三版，材料见附件。',
+    '【独立终审 甲→乙：#48】开发已完成第一轮。验收项见下。',
+    '【甲→乙：接棒 #22】原负责人已完成第一阶段。',
+    '【甲→乙 独立终审】前置任务已完成。',
+    '【甲→乙 独立终审】`开发人员` 已完成初稿。',
+    '【甲→乙 独立终审】“设计组”已完成 #13。',
+    '【发布团队】请验证附件的版本号',
+    '【任务 #12】核查缺少的图标',
+    '[QA #8] Review the latest patch',
+    '【回执】已收到。\n请修复另一处错误。',
+  ]) {
+    const result = decide(text, peer)
+    if (result.kind !== 'assign') wrong.push([text,result.kind])
+  }
+  assert.deepEqual(wrong, [])
+})
+
+test('a receipt, instruction excerpt, routine check or pending approval is not a new numbered assignment', () => {
+  const peer = { kind:'bot', role:'request', independentRequest:true }
+  const wrong = []
+  for (const text of [
+    '【#31 复核】为什么没有执行？',
+    '【甲→乙 独立终审】现在进度如何？',
+    '【甲→乙 正式执行令】这个命令是谁发的？',
+    '【甲→乙 #31 终审】回执，审核通过。',
+    '【甲→乙 #31 终审】已按要求执行，检查无异常。',
+    '【#31 复核】请问更新后会丢失记录吗？',
+    '【#31 复核】补充说明，任务已完成。',
+    '【#31 复核】续单样例，供讨论。',
+    '【甲→乙 #31 终审】仅同步旧版结果，不需要你执行。',
+    '【甲→乙 #9 审计进度】新版本已有改动。',
+    '【甲→乙 #9 复核】\n~~~\n请发布新版本\n~~~\n只想问一下这句话的意思。',
+    '【部署检查 #8】更新已完成。',
+    '【发送通知】执行成功，检查通过。',
+    '【甲→乙 #9 复核】已收到。',
+    '【甲→乙】收到，谢谢。',
+    '【甲→乙 回执】终审已通过，提交结果见上一条。',
+    '【交付回执 #8】已按要求执行，检查通过。',
+    '【审计续单 #27 已完成】审核通过，无需回复。',
+    '【甲→乙 结案通知】复核已完成。归档成功。',
+    '【甲→乙 同步】终审完成，等下一轮。',
+    '【甲→乙 例行巡检】检查无异常。',
+    '【甲→乙 独立终审结果】已完成。',
+    '【甲→乙 正式执行令 #42 作废】不要执行。',
+    '【甲→乙 请勿执行】核查任务已经撤回。',
+    '【甲→乙】终审需要多久？',
+    '【甲→乙：独立终审完成了吗？】',
+    '【甲→乙：已通过独立终审】仅供参考。',
+    '【#10 终审】仅转发备查，不用执行。',
+    '【甲→乙：接手 #18 的回执】收到，已完成。',
+    '【甲→乙：请解释一下什么是终审】',
+    '【甲→乙：启动流程示例】仅供参考。',
+    '【甲→乙：收到】\n> 【正式执行令 #12】请修复登录',
+    '“【正式执行令 #12】请修复登录”是什么？',
+  ]) {
+    const result = decide(text,peer)
+    if (result.kind !== 'chat') wrong.push([text,result.kind])
+  }
+  assert.deepEqual(wrong, [])
+  for (const source of [{kind:'schedule'}, {kind:'bot',role:'reply'}, {...peer,workAlert:true}, {...peer,handoff:true}]) {
+    assert.equal(decide('【正式执行令 #12】请修复登录',source).kind,'chat')
+  }
+})
