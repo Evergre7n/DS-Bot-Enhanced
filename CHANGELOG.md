@@ -15,6 +15,7 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 
 ### Fixed
 
+- Native ACP and Antigravity waits now respect the existing upper limit. Background probes cannot reset the last progress time solely because a child process is present, or restore a waiting indicator after a turn ends.
 - Group background results reach the originating group after rechecking the task owner, membership and isolation settings.
 - Context summaries request a reasoning level supported by the current route. If a provider rejects the optional setting, the summary can retry once without it.
 - A pending return keeps its own delivery identity across later reminders. A failed receipt write after a successful send is reported without prompting another send.

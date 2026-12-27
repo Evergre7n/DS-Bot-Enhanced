@@ -1051,6 +1051,7 @@ export class AntigravityEngine {
       const attemptSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
       const startedAt = performance.now()
       let lastProgress = startedAt
+      let lastProbeActivity = startedAt
       let lastRealActivity = startedAt
       let lastMeaningfulWallAt = Date.now()
       let lastMeaningfulNote = ''
@@ -1121,19 +1122,15 @@ export class AntigravityEngine {
           transcriptPath,
           prevSample: lastLivenessSample,
         })).then((sample) => {
-          if (attemptSignal.aborted || !sample) return
+          if (attemptSignal.aborted || session.agyPromptWatch !== watch || !sample) return
           lastLivenessSample = sample
           if (sample.verdict === 'normal_wait') {
             consecutiveStalledProbes = 0
             livenessVerdict = 'normal_wait'
             activeChildren = Array.isArray(sample.activeChildNames) ? sample.activeChildNames.slice(0, 4) : []
-            lastProgress = performance.now()
-            if (sample.cpuDeltaSec > 0.02 || sample.transcriptAdvanced || sample.childCount > 0) {
-              lastMeaningfulWallAt = Date.now()
-              if (activeChildren.length > 0 && !lastMeaningfulNote) {
-                lastMeaningfulNote = activeChildren.join(', ')
-              }
-            }
+            // 进程存在或 CPU 活动只能延长软等待，不能证明任务有新产出。
+            lastProbeActivity = performance.now()
+            if (sample.transcriptAdvanced === true) lastMeaningfulWallAt = Date.now()
             pushBgStatus(true)
           } else if (sample.verdict === 'stalled_suspect') {
             consecutiveStalledProbes += 1
@@ -1150,6 +1147,7 @@ export class AntigravityEngine {
       const timer = setInterval(() => {
         if (attemptSignal.aborted) return
         const now = performance.now()
+        const withinProbeBudget = now - startedAt < verifiedHardCapMs
         if (watch.approvals.size > 0 || acpHostBusy?.()) {
           watch.progress()
           return
@@ -1211,8 +1209,8 @@ export class AntigravityEngine {
           if (probeAfterMs > 0 && silentMs >= probeAfterMs && (lastLivenessProbeAt === 0 || now - lastLivenessProbeAt >= probeIntervalMs)) {
             runLivenessCheck()
           }
-          const verifiedNormalWait = livenessVerdict === 'normal_wait' && (now - startedAt) < verifiedHardCapMs
-          if (activeToolTimeoutMs <= 0 || silentMs < activeToolTimeoutMs || verifiedNormalWait || probeInFlight) return
+          const verifiedNormalWait = withinProbeBudget && (livenessVerdict === 'normal_wait' || probeInFlight)
+          if (activeToolTimeoutMs <= 0 || silentMs < activeToolTimeoutMs || verifiedNormalWait) return
           const error = Object.assign(
             new Error(consecutiveStalledProbes >= 2
               ? `Antigravity native tool stalled past limit (${Math.round(silentMs / 1000)}s) with 0 active child processes.`
@@ -1239,12 +1237,13 @@ export class AntigravityEngine {
           ))
           return
         }
-        const idleSilentMs = now - lastProgress
+        // 到硬上限后只使用宿主记录的信号，保留最近的真实进展和审批宽限。
+        const idleSilentMs = now - (withinProbeBudget ? Math.max(lastProgress, lastProbeActivity) : lastProgress)
         if (probeAfterMs > 0 && idleSilentMs >= probeAfterMs && (lastLivenessProbeAt === 0 || now - lastLivenessProbeAt >= probeIntervalMs)) {
           runLivenessCheck()
         }
-        if (idleSilentMs < timeoutMs || probeInFlight) return
-        if (livenessVerdict === 'normal_wait' && activeChildren.length > 0 && (now - startedAt) < verifiedHardCapMs) {
+        if (idleSilentMs < timeoutMs || (withinProbeBudget && probeInFlight)) return
+        if (withinProbeBudget && livenessVerdict === 'normal_wait' && activeChildren.length > 0) {
           pushBgStatus(false)
           return
         }
