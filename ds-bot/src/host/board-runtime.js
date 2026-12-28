@@ -176,7 +176,7 @@ export function install(rt) {
   }
   const definition = defineTool({
     name: 'task_board',
-    description: 'Use your own task board for explicit assignments. list, get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan (steps), start, step (zero-based index and outcome), block (reason), resume, submit (summary + evidence: message:next then repeat summary in the final answer, message:<id>, file:<path> or https URL), issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission, waive, decline or checkpoint (controlId, reason).',
+    description: 'Use your own task board for explicit assignments. list, get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next then repeat summary in the final answer, message:<id>, file:<path> or https URL), issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission, waive, decline or checkpoint (controlId, reason).',
     parameters: {
       action: { type: 'string', required: true },
       id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: strings, index: { type: 'number' }, outcome: { type: 'string' },
@@ -401,7 +401,15 @@ export function install(rt) {
     if (waiting.length) notice += '[task_board checkpoint] ' + waiting.slice(0,12).join('; ')
       + '. Save progress and confirm via task_board checkpoint(id,controlId,reason) only once the named work is safely stopped. Leave all other tasks and queues alone. Use list for more.\n'
     if (!run?.cards.size) return notice
-    return notice + '[DS Bot task_board · ' + [...run.cards].join(', ') + '] Your Bot registered these tasks. Read task_board get for criteria and additions before working. Use plan(steps), step(index from 0, outcome), block(reason), resume and submit(summary, evidence: message:next and include the exact summary in your final reply, message:<id>, file:<path> or https URL). Only the original issuer accepts. Do not repeat completed work.'
+    // 每张卡给出可直接调用的真实参数，避免执行席把控制编号当作卡号，或只在聊天里提交。
+    const reads = [...run.cards].map(id => JSON.stringify({ action:'get', id }))
+    return notice + '[DS Bot task_board] Your Bot registered these tasks. ' +
+      'Call task_board for each card before working. Read criteria and additions with ' + reads.join(' and ') + '. ' +
+      'Keep that id in each call. Use plan(id, steps) for missing steps and step(id, index, outcome) as each finishes (index starts at 0). ' +
+      'If blocked, use block(id, reason), then resume(id) on recovery. ' +
+      'Before reporting completion, call submit(id, summary, evidence) with an array of file:<path>, https URL or message:<id> references. ' +
+      'For a text answer use ["message:next"] and repeat the exact summary in the final reply. ' +
+      'Only the original issuer accepts. Do not repeat completed work.'
   }
   function allowed(run, provider) {
     run.unsupported = run.cards.size > 0 && !canEnforce(provider)
