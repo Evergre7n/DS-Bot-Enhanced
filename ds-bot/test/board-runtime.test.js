@@ -36,6 +36,71 @@ async function team(t, existingHome) {
   return { rt, ctx, agent, home, begin, emit, admit }
 }
 
+// 旧队列可早于看板启用。投递有效期仅作为收件来源证据，不能推断任务截止时间。
+function oldRequest(expiresAt) {
+  return { ...msg('[peer] forwarded\n请复核安装包'), source: {
+    kind:'bot', senderSessionId:'peer', form:'relay', role:'request', exchangeId:'original', expiresAt,
+  } }
+}
+async function onlySaved(home) {
+  const { cards } = JSON.parse(await readFile(join(home,'task-board-v1.json'),'utf8'))
+  assert.equal(cards.length, 1)
+  return cards[0]
+}
+for (const provider of routes) test('legacy expiry: ' + provider + ' preserves the source deadline on a late registration', async t => {
+  const { home, begin, admit } = await team(t)
+  const input = oldRequest(Date.now() + 60000)
+  begin(input)
+  await admit(provider, input)
+  await admit(provider, input)
+  const card = await onlySaved(home)
+  assert.equal(card.expiresAt, input.source.expiresAt)
+  assert.equal(card.dueAt, null)
+  assert.equal(card.status, 'doing')
+  assert.equal(card.inputId, 'original')
+  assert.equal(card.issuerId, 'peer')
+  assert.equal(card.runs.length, 1)
+})
+
+test('legacy expiry: existing issuer receipts keep their original deadline when the incoming value changes', async t => {
+  const { rt, home, begin, admit } = await team(t)
+  const due = Date.now() + 60000
+  let sent = 0
+  await rt.board.transmit({ botId:'lead', issuerId:'peer', sessionId:'s', source:'bot',
+    role:'request', inputId:'original', text:'请复核安装包', expiresAt:due }, async () => { sent++; return 'queued' })
+  const input = oldRequest(due + 90000)
+  begin(input)
+  await admit('direct-api', input)
+  assert.equal(sent, 1)
+  const card = await onlySaved(home)
+  assert.equal(card.expiresAt, due)
+  assert.equal(card.dueAt, null)
+  assert.equal(card.runs.length, 1)
+})
+
+test('legacy expiry: invalid or nonsensical fields never become a deadline', async t => {
+  for (const bad of [undefined, null, '12345', -1, 0, 10.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const { home, begin, admit } = await team(t)
+    const input = oldRequest(bad)
+    begin(input)
+    await admit('direct-api', input)
+    const card = await onlySaved(home)
+    assert.equal(card.expiresAt, undefined)
+    assert.equal(card.dueAt, null)
+  }
+})
+
+test('legacy expiry: a user instruction cannot inherit a relay deadline', async t => {
+  const { home, begin, admit } = await team(t)
+  const input = msg('请复核安装包')
+  input.source.expiresAt = Date.now() + 60000
+  begin(input)
+  await admit('direct-api', input)
+  const card = await onlySaved(home)
+  assert.equal(card.expiresAt, undefined)
+  assert.equal(card.dueAt, null)
+})
+
 for (const provider of routes) test(provider + ' calls its scoped tool and saves a card before its first model operation', async t => {
   const { rt, ctx, home, agent, begin, admit } = await team(t)
   const input = msg('修复并打包')

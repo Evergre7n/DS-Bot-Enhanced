@@ -578,6 +578,9 @@ export function install(rt) {
     }
     if (!known.length) known.push(...await store.offer((plan.goals ?? [plan]).map(goal => ({
       ...origin, title:goal.title, steps:goal.steps, goalKey:goal.goalKey,
+      // 旧队列首次在收件端补卡时，保留原请求的投递期限。任务截止日另行设置。
+      expiresAt: source.kind === 'bot' && source.role === 'request' && !roomId &&
+        !source.resumed && !source.deferred ? source.expiresAt : undefined,
     }))))
     if (!canEnforce(provider)) {
       await store.delivery(known.map(card => card.id), 'unsupported', { reason:'接入端尚未通过登记验证' })

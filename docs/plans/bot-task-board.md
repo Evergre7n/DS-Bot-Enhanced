@@ -19,6 +19,8 @@ For example, a user asks the lead to fix an import failure. The lead assigns a s
 
 ### Shared queues and restarts
 
+A private request may already be in the inbox when the board first starts. If its first normal admission creates a card, the card keeps the original delivery expiry for reference. This date limits delivery only. It cannot set a task due date, extend the original delivery period, or override an existing card.
+
 A Bot with a busy private conversation can receive a group assignment in the same session. The group waits for that member until the relevant call is consumed and the work settles, or the member withdraws. Only the same room and recipient count. A different call queued in the same room cannot replace an explicitly requested report.
 
 A continuation may reuse the original exchange ID. Its earlier interrupted turn does not acknowledge the pending continuation. Preserve the unread reference while the verified message is in the receiving session. Older installations can lack this reference, so the status check can match the original recovery record against the current inbox without scheduling a replay. Taking the message clears the unread count and continues on the same card.
