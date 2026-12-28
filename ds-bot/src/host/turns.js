@@ -2466,6 +2466,9 @@ export function install(rt) {
           }).catch(error => rt.warn('ds-bot: handing back a result failed: %s', error))
         }
         const reason = event.data?.reason
+        // resume.js 会在宿主退出后继续原回合。此时发送停止回执会提前关闭派单，
+        // 收件人会同时看到“已停止”和恢复后的答案，或误以为需要另派一次。
+        const disposed = reason?.kind === 'aborted' && reason.reason?.kind === 'disposed'
         const failure = reason?.kind === 'error' && !switched ? turnFailure(reason.error) : undefined
         if (failure !== undefined) noteTurnFailure(id, failure)
         // A route that is not a model endpoint refuses every generation; the failed
@@ -2565,7 +2568,7 @@ export function install(rt) {
               void rt.save().catch(() => {})
             }
           }
-        } else if (reason?.kind === 'aborted') {
+        } else if (reason?.kind === 'aborted' && !disposed) {
           if (primaryBotChat) {
             const selfBot = rt.botOf(owner)
             if (selfBot?.upstreamRetry !== undefined) {
@@ -2792,7 +2795,7 @@ export function install(rt) {
           const inRound = failure !== undefined && info === undefined && rt.failRoomTurn?.(id, failure) === true
           if (failure !== undefined) { if (!inRound) void rt.lateRoomFailure?.(id, info ?? {}, failure) }
           else if (reason?.kind !== 'aborted') void rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount })
-        } else if (!(retry && !peerReceiptQuiet) && info !== undefined) {
+        } else if (!disposed && !(retry && !peerReceiptQuiet) && info !== undefined) {
           const final = watched && !wroteCall && !nativePeerReply && completedIndependentPeerText(
             session, event, info, originTurn, texts, text => absoluteLinks(text, rt.sessionFolder?.(session)))
           finish(info, typeof final === 'string' ? final : replyText())
@@ -2808,9 +2811,9 @@ export function install(rt) {
             if (asker !== undefined) coveredExchangeIds.add(asker.exchangeId)
           }
           if (request.info.role === 'room' && stoppedRoomTurns.delete(request.info.exchangeId)) continue
-          // A failed or stopped turn closes the request like any other; a finished
-          // one hands it back to the Bot to answer next.
-          if (failure !== undefined || reason?.kind === 'aborted') {
+          // 中途加入的私聊请求不是原回合的恢复触发器，交给已有的持久化延后队列。
+          // 群轮次仍由群的恢复流程接管。用户停止和真正的错误照常通知派单方。
+          if (failure !== undefined || (reason?.kind === 'aborted' && (!disposed || request.info.role === 'room'))) {
             if (request.info.role === 'room') {
               if (failure !== undefined) void rt.lateRoomFailure?.(id, request.info, failure)
             } else answer(request.info, '')

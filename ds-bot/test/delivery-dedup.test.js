@@ -163,6 +163,9 @@ async function createLoopRig(t, seed = baseSeed()) {
     stepGate.resolve()
     await ctx.dispose()
     await root.fiber.dispose()
+    // 最后一轮投递可在测试宿主收尾时才写入回执。等账本排空后再回收临时目录。
+    await rt.board.settled()
+    await rt.ledger.flush()
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
   await rt.load()
@@ -282,13 +285,15 @@ test('a failed turn with steered follow-ups pushes only one failure notice per r
 test('answerSender is idempotent per exchangeId and per failure requestId while preserving late replies after abandonWork', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-dedup-answer-'))
   const seed = baseSeed()
+  // 这些请求仍在交接，使用真实的近期时间，避免启动清理将其当作过期孤项。
+  const at = Date.now() - 10
   seed.works = {
-    'ex-1': { from: 'a', to: 'b', open: [], results: [], at: 1 },
-    'ex-parent': { from: 'a', to: 'b', open: ['ex-child-1', 'ex-child-2'], results: [], at: 1 },
-    'ex-child-1': { from: 'a', to: 'b', parent: 'ex-parent', open: [], results: [], at: 2 },
-    'ex-child-2': { from: 'a', to: 'b', parent: 'ex-parent', open: [], results: [], at: 3 },
-    'ex-abandoned-parent': { from: 'a', to: 'a', open: ['ex-late'], results: [], at: 1 },
-    'ex-late': { from: 'a', to: 'b', parent: 'ex-abandoned-parent', open: [], results: [], at: 2 },
+    'ex-1': { from: 'a', to: 'b', open: [], results: [], at: at + 1 },
+    'ex-parent': { from: 'a', to: 'b', open: ['ex-child-1', 'ex-child-2'], results: [], at: at + 1 },
+    'ex-child-1': { from: 'a', to: 'b', parent: 'ex-parent', open: [], results: [], at: at + 2 },
+    'ex-child-2': { from: 'a', to: 'b', parent: 'ex-parent', open: [], results: [], at: at + 3 },
+    'ex-abandoned-parent': { from: 'a', to: 'a', open: ['ex-late'], results: [], at: at + 1 },
+    'ex-late': { from: 'a', to: 'b', parent: 'ex-abandoned-parent', open: [], results: [], at: at + 2 },
   }
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
   const host = await createRestartHost(t, home, new Map())
@@ -423,15 +428,97 @@ test('resumeAll settles already-ended turns from disk without re-running or dupl
   await second.stop()
 })
 
+test('a saved peer request recovers by its original id and emits a single answer across two boots', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-disposed-'))
+  const seed = baseSeed()
+  const key = 'ex-persisted'
+  seed.works = { [key]: { from: 'a', to: 'b', open: [], results: [], at: 1 } }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
+  const logs = new Map([['a', []], ['b', []]])
+  let active
+  t.after(async () => {
+    await active?.stop()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+  const trigger = { kind: 'bot', form: 'relay', role: 'request', exchangeId: key, senderName: 'Chief', senderSessionId: 'a' }
+  const push = (type, data) => {
+    const events = logs.get('b')
+    const event = { type, seq: events.length + 1, time: Date.now(), data }
+    events.push(event)
+    const session = active.agentOf('b').session
+    for (const listener of active.ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener(session, event)
+    }
+  }
+  const notes = () => {
+    try { return JSON.parse(readFileSync(join(home, 'inflight.json'), 'utf8')) } catch { return {} }
+  }
+  active = await createRestartHost(t, home, logs)
+  const open = async input => {
+    const agent = active.agentOf('b')
+    agent.ctx = { tools: { get: name => active.rt.teamTools.find(tool => tool.name === name) } }
+    push('user/message', input)
+    return active.rt.board.beforeModel(agent, { provider: 'direct-api', sessionId: agent.id, messages: [input] })
+  }
+  const rows = () => active.rt.board.store.list({ user: true })
+  const outgoing = []
+  t.mock.method(active.rt, 'deliver', async msg => { outgoing.push(msg); return msg.exchangeId ?? 'reply-1' })
+  push('turn/start', { turn: 1 })
+  await open({ role: 'user', id: 'input-1', source: trigger, content: [{ type: 'text', text: 'Prepare a release report and send it to me.' }] })
+  const [ticket] = await rows()
+  assert.equal(ticket.status, 'doing')
+  const owner = { botId: 'b' }
+  await active.rt.board.store.act(owner, { id:ticket.id, action:'plan', steps:['Check files','Write report'] })
+  await active.rt.board.store.act(owner, { id:ticket.id, action:'step', index:0, outcome:'Verified' })
+  push('assistant/message', { message: { content: [{ type: 'text', text: 'Incomplete' }] } })
+  await settle(() => notes().turns?.b?.trigger?.exchangeId === key)
+  push('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'disposed' } } })
+  await active.rt.board.settled()
+  await active.rt.save()
+  await active.stop()
+  assert.equal(notes().turns.b.trigger.exchangeId, key)
+  assert.deepEqual(outgoing, [])
+  assert.ok(JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).works[key])
+  active = await createRestartHost(t, home, logs)
+  t.mock.method(active.rt, 'deliver', async msg => { outgoing.push(msg); return msg.exchangeId ?? 'reply-2' })
+  await settle(() => outgoing.length > 0, 10000)
+  assert.deepEqual(outgoing.map(v => [v.role, v.exchangeId, v.resumed, v.fromId, v.toId]), [['request', key, true, 'a', 'b']])
+  push('turn/start', { turn: 2 })
+  const notice = await open({ role:'user', id:'input-2', source:{ ...trigger, resumed:outgoing[0].resumed }, content:[{ type:'text', text:outgoing[0].text }] })
+  assert.ok(notice.includes(ticket.id))
+  const [current, extra] = await rows()
+  assert.equal(extra, undefined)
+  assert.equal(current.id, ticket.id)
+  assert.equal(current.status, 'doing')
+  assert.equal(current.progress.done, 1)
+  assert.equal(current.events.filter(event => event.action === 'register').length, 1)
+  assert.equal(current.runs.length, 1)
+  await active.rt.board.store.act(owner, { id:ticket.id, action:'step', index:1, outcome:'Done' })
+  await active.rt.board.store.act(owner, { id:ticket.id, action:'submit', summary:'Verified conclusion', evidence:['message:result'] })
+  push('assistant/message', { message: { content: [{ type: 'text', text: 'Verified conclusion' }] } })
+  push('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await settle(() => outgoing.length >= 2)
+  await active.rt.save()
+  await active.stop()
+  active = undefined
+  assert.equal(outgoing.length, 2)
+  assert.deepEqual([outgoing[1].role, outgoing[1].replyTo, outgoing[1].text], ['reply', key, 'Verified conclusion'])
+  assert.equal(notes().turns?.b, undefined)
+  assert.equal(notes().recoveryTurns?.some(r => r.record.trigger?.exchangeId === key), false)
+})
+
 async function checkAttachmentRecovery(t, prefix) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-dedup-attachment-'))
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
   const services = { attachments: fakeAttachments() }
   const seed = baseSeed()
+  // 这些请求仍在交接，使用真实的近期时间，避免启动清理将其当作过期孤项。
+  const at = Date.now() - 10
   seed.works = {
-    parent: { from: 'user', to: 'a', open: ['child'], results: [], at: 1 },
-    child: { from: 'a', to: 'b', parent: 'parent', open: [], results: [], at: 1 },
+    // 用户发起的根任务没有发件 Bot。
+    parent: { to: 'a', open: ['child'], results: [], at: at + 1 },
+    child: { from: 'a', to: 'b', parent: 'parent', open: [], results: [], at: at + 1 },
   }
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
   const logs = new Map()
@@ -544,15 +631,17 @@ test('answerSender keeps separate continuations for distinct parent works sharin
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-dedup-parents-'))
   const seed = baseSeed()
   seed.bots.c = { id: 'c', name: 'Lead', role: 'Lead', sessionId: 'c', createdAt: 3 }
+  // 这些请求仍在交接，使用真实的近期时间，避免启动清理将其当作过期孤项。
+  const at = Date.now() - 10
   seed.works = {
-    'ex-no-parent': { from: 'a', to: 'b', open: [], results: [], at: 1 },
-    'parent-1': { from: 'c', to: 'a', open: ['child-p1'], results: [], at: 1 },
-    'child-p1': { from: 'a', to: 'b', parent: 'parent-1', open: [], results: [], at: 2 },
-    'parent-2': { from: 'c', to: 'a', open: ['child-p2'], results: [], at: 1 },
-    'child-p2': { from: 'a', to: 'b', parent: 'parent-2', open: [], results: [], at: 3 },
-    'parent-consumed': { from: 'c', to: 'a', open: ['child-c1', 'child-c2'], results: [], at: 1 },
-    'child-c1': { from: 'a', to: 'b', parent: 'parent-consumed', open: [], results: [], at: 2 },
-    'child-c2': { from: 'a', to: 'b', parent: 'parent-consumed', open: [], results: [], at: 3 },
+    'ex-no-parent': { from: 'a', to: 'b', open: [], results: [], at: at + 1 },
+    'parent-1': { from: 'c', to: 'a', open: ['child-p1'], results: [], at: at + 1 },
+    'child-p1': { from: 'a', to: 'b', parent: 'parent-1', open: [], results: [], at: at + 2 },
+    'parent-2': { from: 'c', to: 'a', open: ['child-p2'], results: [], at: at + 1 },
+    'child-p2': { from: 'a', to: 'b', parent: 'parent-2', open: [], results: [], at: at + 3 },
+    'parent-consumed': { from: 'c', to: 'a', open: ['child-c1', 'child-c2'], results: [], at: at + 1 },
+    'child-c1': { from: 'a', to: 'b', parent: 'parent-consumed', open: [], results: [], at: at + 2 },
+    'child-c2': { from: 'a', to: 'b', parent: 'parent-consumed', open: [], results: [], at: at + 3 },
   }
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
   const host = await createRestartHost(t, home, new Map())
@@ -598,8 +687,10 @@ test('resumeAll checks the upstream work and asker for role=reply continuation t
 
   const seed = baseSeed()
   seed.bots.c = { id: 'c', name: 'Lead', role: 'Lead', sessionId: 'c', createdAt: 3 }
+  // 这些请求仍在交接，使用真实的近期时间，避免启动清理将其当作过期孤项。
+  const at = Date.now() - 10
   seed.works = {
-    'up-work': { from: 'c', to: 'a', open: [], results: [{ id: 'sub-req', from: 'Writer', text: 'sub done' }], at: 1 },
+    'up-work': { from: 'c', to: 'a', open: [], results: [{ id: 'sub-req', from: 'Writer', text: 'sub done' }], at: at + 1 },
   }
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
   const logs = new Map([['a', []], ['b', []], ['c', []]])
@@ -612,13 +703,20 @@ test('resumeAll checks the upstream work and asker for role=reply continuation t
     fromId: 'b', toId: 'a', sessionId: 'a', text: 'sub done',
     role: 'reply', replyTo: 'sub-req', exchangeId: 'sub-reply', work: 'up-work',
   })
+  // 用收件席实际接到的回复建立中断记录。恢复必须能在日志里核实原始轮次。
+  const input = seedHost.agentOf('a').calls[0]
+  logs.set('a', [
+    { type:'turn/start', seq:1, time:at + 1, data:{turn:1} },
+    { type:'user/message', seq:2, time:at + 2, data:input },
+    { type:'turn/end', seq:3, time:at + 3, data:{ turn:1, reason:{ kind:'aborted', reason:{ kind:'disposed' } } } },
+  ])
   await seedHost.stop()
 
   writeFileSync(join(home, 'inflight.json'), JSON.stringify({
     turns: {
       a: {
         botId: 'a',
-        since: 1,
+        turn: 1, since: at + 1,
         trigger: { role: 'reply', exchangeId: 'sub-reply', work: 'up-work', senderSessionId: 'b' },
       },
     },
@@ -628,6 +726,9 @@ test('resumeAll checks the upstream work and asker for role=reply continuation t
   t.mock.timers.tick(3000)
   await settle(() => first.agentOf('a').calls.length >= 1)
   assert.equal(first.agentOf('a').calls[0].source.role, 'resume')
+  assert.equal(first.agentOf('a').calls[0].source.exchangeId, 'resume:a:1')
+  assert.equal(first.agentOf('a').calls[0].source.senderSessionId, undefined)
+  assert.equal(first.agentOf('b').calls.length, 0)
   assert.equal(first.agentOf('a').calls[0].source.work, 'up-work', 'unanswered upstream work must resume')
 
   // Now Chief delivers the upstream answer to Lead (`up-work`), then crashes before inflight clears.
@@ -641,7 +742,7 @@ test('resumeAll checks the upstream work and asker for role=reply continuation t
     turns: {
       a: {
         botId: 'a',
-        since: 2,
+        turn: 1, since: at + 1,
         trigger: { role: 'reply', exchangeId: 'sub-reply', work: 'up-work', senderSessionId: 'b' },
       },
     },
@@ -656,6 +757,39 @@ test('resumeAll checks the upstream work and asker for role=reply continuation t
   assert.equal(second.rt.state.works['up-work'], undefined, 'upstream work is closed once confirmed delivered')
   await second.stop()
 })
+
+for (const mismatch of ['wrong-work', 'wrong-recipient', 'missing-history']) {
+  test('restart retains an unverified work receipt for review: ' + mismatch, async t => {
+    t.mock.timers.enable({ apis:['setTimeout'] })
+    const home = mkdtempSync(join(tmpdir(), 'ds-bot-receipt-'))
+    const seed = baseSeed()
+    seed.bots.c = { id:'c', name:'Lead', role:'Lead', sessionId:'c', createdAt:3 }
+    const at = Date.now() - 10
+    seed.works = { parent:{ from:'c', to:mismatch === 'wrong-recipient' ? 'b' : 'a', open:[], results:[], at } }
+    // 即使同一收件席持有另一个有效任务，缺失 replyTo 时也不能把中断记录转移给它。
+    seed.works.other = { from:'c', to:'a', open:[], results:[], at }
+    const trigger = { role:'reply', exchangeId:'reply', work:'parent', senderSessionId:'b' }
+    const original = { kind:'bot', ...trigger, replyTo:'request', work:mismatch === 'wrong-work' ? 'other' : 'parent' }
+    const events = mismatch === 'missing-history' ? [] : [
+      { type:'turn/start', seq:1, time:at, data:{turn:1} },
+      { type:'user/message', seq:2, time:at + 1, data:{id:'receipt', source:original} },
+      { type:'turn/end', seq:3, time:at + 2, data:{turn:1, reason:{kind:'aborted', reason:{kind:'disposed'}}} },
+    ]
+    writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
+    writeFileSync(join(home, 'inflight.json'), JSON.stringify({ queued:{}, turns:{ a:{botId:'a', turn:1, since:at, trigger} } }))
+    const host = await createRestartHost(t, home, new Map([['a',events],['b',[]],['c',[]]]))
+    t.after(async () => {
+      await host.stop()
+      rmSync(home, { recursive:true, force:true, maxRetries:5, retryDelay:20 })
+    })
+    const seen = []
+    t.mock.method(host.rt,'noteFailure', note => seen.push(note.code))
+    t.mock.timers.tick(3000)
+    await settle(() => seen.includes(mismatch === 'missing-history' ? 'QUEUE_TURN_HISTORY_UNKNOWN' : 'PEER_WORK_RECOVERY_REVIEW'))
+    for (const key of ['a','b','c']) assert.equal(host.agentOf(key).calls.length,0)
+    assert.equal(host.rt.state.works.parent.from,'c')
+  })
+}
 
 test('reconcileEnded settles distinct parent works that steered into the same failed turn', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -765,11 +899,12 @@ test('a request already deferred before the crash is not handed back twice', asy
 
   const seed = baseSeed()
   seed.bots.c = { id: 'c', name: 'Lead', role: 'Lead', sessionId: 'c', createdAt: 3 }
+  const at = Date.now() - 10
   seed.works = {
-    p1: { from: 'c', to: 'a', open: ['req-1'], results: [], at: 1 },
-    p2: { from: 'c', to: 'a', open: ['req-2'], results: [], at: 1 },
-    'req-1': { from: 'a', to: 'b', parent: 'p1', open: [], results: [], at: 2 },
-    'req-2': { from: 'a', to: 'b', parent: 'p2', open: [], results: [], at: 3 },
+    p1: { from: 'c', to: 'a', open: ['req-1'], results: [], at: at + 1 },
+    p2: { from: 'c', to: 'a', open: ['req-2'], results: [], at: at + 1 },
+    'req-1': { from: 'a', to: 'b', parent: 'p1', open: [], results: [], at: at + 2 },
+    'req-2': { from: 'a', to: 'b', parent: 'p2', open: [], results: [], at: at + 3 },
   }
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
   const req1 = { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'req-1', senderName: 'Chief', senderSessionId: 'a' }
@@ -885,10 +1020,13 @@ test('recovery does not hand a request back again when the normal path delivered
 test('a deferred delivery that failed is sent again on retry in the same run', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-dedup-retry-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+  let host
+  t.after(async () => {
+    await host?.stop()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   writeFileSync(join(home, 'state.json'), JSON.stringify(baseSeed()))
-  const host = await createRestartHost(t, home, new Map())
-  t.after(() => host.stop())
+  host = await createRestartHost(t, home, new Map())
   const agent = host.agentOf('b')
   const followup = agent.followup
   let follows = 0
@@ -907,10 +1045,13 @@ test('a deferred delivery that failed is sent again on retry in the same run', a
 test('a concurrent duplicate waits for the delivery already going and shares its failure', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-dedup-concurrent-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+  let host
+  t.after(async () => {
+    await host?.stop()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   writeFileSync(join(home, 'state.json'), JSON.stringify(baseSeed()))
-  const host = await createRestartHost(t, home, new Map())
-  t.after(() => host.stop())
+  host = await createRestartHost(t, home, new Map())
   const agent = host.agentOf('b')
   const followup = agent.followup
   let follows = 0

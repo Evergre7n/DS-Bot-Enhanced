@@ -4,6 +4,14 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.56 · Recover assignments and review individual deliveries
+
+- Keep peer work open and suppress the terminal stop reply when the host disposes a running turn for recovery.
+- Retain held upstream requests and defer additional private inputs by their original exchange IDs. User stops keep their existing notification behavior.
+- Reconnect a verified restart to the original card and its checklist. Recover the outstanding parent work after an interrupted child reply and retain conflicting work or sender records for review.
+- Show the current delivery ID to the issuing Bot. Distinguish a missing ID, a changed submission and a permission error without accepting unreviewed deliveries.
+- Add two-boot and event tests. Use current work timestamps, real recipient events and a valid user-owned root in the handoff fixtures so orphan cleanup and missing-history protections stay active.
+
 ## v18.45.55 · Task board and long-running sessions
 
 ### Added

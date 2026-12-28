@@ -14,6 +14,9 @@ const key = () => 'T-' + randomUUID().replaceAll('-', '').slice(0, 12)
 const subject = who => who.user === true ? 'user' : required(who.botId, 200)
 const isIssuer = (card, who) => card.issuerId ? who.botId === card.issuerId : who.user === true
 const isOwner = (card, who) => !who.user && who.botId === card.botId
+// 只向派单席标明当前可验收的交付。验收仍须在写入时比对版本，禁止用最新交付替代缺失的编号。
+const reviewId = (card, who) => card.status === 'review' && !card.command && !card.control && isIssuer(card, who)
+  ? card.deliveries.at(-1)?.id : undefined
 // 行号索引只在新增任务时重建。状态转换复制涉及的卡，失败时直接丢弃副本。
 const indexes = new WeakMap()
 const pending = new WeakMap()
@@ -205,7 +208,7 @@ export function createTaskBoard({
       }
     })
     const items = [...card.steps, ...dependencies.filter(row => row.required)]
-    const result = { ...card, dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
+    const result = { ...card, deliveryId: reviewId(card, who), dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
     if (!who.user) delete result.notes
     if (hidden.size) {
       result.events = card.events.filter(event => !(event.action === 'dependency' || event.action.startsWith('child-')) || !hidden.has(event.detail))
@@ -326,7 +329,26 @@ export function createTaskBoard({
         check(card.inputId === inputId || card.additions.some(item => item.inputId === inputId)
           || card.deliveries.some(item => item.inputId === inputId) || card.lastCommand?.inputId === inputId, 'Wrong task input')
         const prior = card.runs.find(item => item.inputId === inputId)
-        check(!prior || prior.runId === runId, 'Task replay prevented')
+        if (prior && prior.runId !== runId) {
+          // 恢复只接续原消息最近的一次执行。事务内重验，避免抢先到达的重投、暂停或返工被覆盖。
+          const last = card.runs.at(-1)
+          check(row.recoveryOf === prior.runId && last?.runId === prior.runId && !card.command &&
+            prior.sessionId === row.sessionId && Number.isSafeInteger(prior.turn) &&
+            Number.isSafeInteger(row.turn) && row.turn > prior.turn, 'Task replay prevented')
+          if (last.recovery) {
+            check(last.recovery.runId === runId, 'Task replay prevented')
+            return view(db, card, who)
+          }
+          const block = card.events.findLast(event => event.action === 'block')
+          check(card.status === 'doing' || (card.status === 'blocked' && block?.by === 'host' &&
+            block.detail === card.reason && block.at >= last.at), 'Task replay prevented')
+          const at = now()
+          last.recovery = { runId, at, turn:row.turn, messageId:row.messageId }
+          card.status = 'doing'
+          delete card.reason
+          delete card.proposal
+          record(card, 'resume', who.botId, at)
+        }
         if (!prior) {
           const at = now()
           card.runs.push({ inputId, runId, at, sessionId: row.sessionId, messageId: row.messageId, turn: row.turn })
@@ -351,7 +373,9 @@ export function createTaskBoard({
     return command(db => {
       for (const id of ids) {
         const previous = find(db, id)
-        if (previous?.status !== 'doing' || previous.control || previous.command || previous.runs.at(-1)?.runId !== runId) continue
+        const latest = previous?.runs.at(-1)
+        if (previous?.status !== 'doing' || previous.control || previous.command ||
+            (latest?.recovery?.runId ?? latest?.runId) !== runId) continue
         const card = mutable(db, id)
         card.status = 'blocked'
         card.reason = kind === 'aborted' ? '执行回合中断，请核对已完成的步骤。' : '执行回合异常结束，请核对失败原因和已完成的步骤。'
@@ -513,7 +537,11 @@ export function createTaskBoard({
         case 'rework':
         case 'accept': {
           const submission = card.deliveries.at(-1)
-          check(issuer && !card.command && card.status === 'review' && submission?.id === args.deliveryId, 'Only the issuer may review this submission')
+          check(issuer, 'Only the issuer may review this submission')
+          check(!card.command, 'A task command is already in progress. Check the task before reviewing.')
+          check(card.status === 'review' && submission?.id, 'Task is not awaiting review')
+          check(typeof args.deliveryId === 'string' && args.deliveryId.trim(), 'Missing deliveryId. Use get(id), review the evidence and pass that deliveryId with the task id.')
+          check(submission.id === args.deliveryId, 'Submission changed. Use get(id) and review the new delivery before deciding.')
           if (args.action === 'rework') {
             detail = required(args.reason)
             card.command = { id: randomUUID(), type: args.action, reason: detail, by, at, deliveryId: submission.id }
@@ -571,7 +599,7 @@ export function createTaskBoard({
       total++
       if (child.status === 'done') done++
     }
-    return { id, botId, issuerId, status, title, priority, dueAt, delivery, lastProgressAt, roomId, updatedAt,
+    return { id, botId, issuerId, status, title, priority, dueAt, delivery, deliveryId: reviewId(card, who), lastProgressAt, roomId, updatedAt,
       createdAt, reason, messageId, inputId, source, progress: { done, total }, control: control && { ...control },
       parentId: parentId && visible(find(db, parentId), who) ? parentId : undefined,
       command: card.command && { type: card.command.type }, lastCommand: card.lastCommand && { error: card.lastCommand.error } }

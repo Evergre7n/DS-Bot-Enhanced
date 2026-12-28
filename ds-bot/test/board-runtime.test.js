@@ -608,6 +608,154 @@ test('file evidence rechecks its exact delivery, workspace, identity and permiss
   assert.deepEqual(await check(),{available:false})
 })
 
+async function interruptedCard(t, kind, reason, options = {}) {
+  const { rt, agent, begin, admit, emit } = await team(t)
+  const who = { user: true }
+  const { store } = rt.board
+  const original = msg('修复入口并提供核验结果', 'old')
+  let id
+  if (kind === 'peer') {
+    original.source = { kind:'bot', form:'relay', role:'request', senderSessionId:'peer', exchangeId:'old' }
+  } else if (kind === 'room') {
+    rt.roomOf = roomId => ({ roomId, members:['lead','peer'] })
+    rt.activeRoomOf = () => ({ roomId:'room' })
+    const sent = await store.offer({ source:'room', botId:'lead', issuerId:'peer', roomId:'room', title:'Fix',
+      inputId:'line-1', sessionId:'s' })
+    id = sent.id
+    original.source = { kind:'bot', form:'relay', role:'room', roomId:'room', boardRefs:[id], exchangeId:'room-1' }
+  }
+  begin(original, 7)
+  await admit(routes[0], original)
+  const [card] = await store.list(who)
+  assert.ok(card?.registeredAt)
+  assert.equal(card.runs.length, 1)
+  if (options.block) await store.act({ botId:'lead' }, { id:card.id, action:'block', reason:'Awaiting the user' })
+  if (options.pause) await store.act(who, { id:card.id, action:'pause' })
+  if (options.submit) await store.act({ botId:'lead' }, { id:card.id, action:'submit', summary:'Done', evidence:['message:file'] })
+  emit('turn/end', { turn:7, reason })
+  await rt.board.settled()
+  const log = [
+    { type:'turn/start', data:{ turn:7 } },
+    { type:'user/message', data:original },
+    { type:'turn/end', data:{ turn:7, reason } },
+    { type:'turn/start', data:{ turn:8 } },
+  ]
+  agent.session.snapshotEvents = () => log
+  const next = { ...msg('Resume', 'restart'), source:kind === 'human'
+    ? { kind:'bot', form:'relay', role:'resume', resumed:true, exchangeId:'resume:s:7', audience:'user' }
+    : { ...original.source, resumed:true, ...(kind === 'room' ? { exchangeId:'room-2' } : {}) } }
+  const accept = (input = next, turn = 8) => {
+    begin(input, turn)
+    return admit('direct-api', input)
+  }
+  return { card, next, original, accept, log, rt, emit, admit, read:() => store.get(who,card.id) }
+}
+
+const disposal = { kind:'aborted', reason:{ kind:'disposed' } }
+for (const kind of ['peer','human','room']) test('board restart: one verified ' + kind + ' recovery keeps registration, control and failure tracking', async t => {
+  const { card, next, accept, rt, emit, read, admit } = await interruptedCard(t,kind,disposal)
+  assert.equal((await read()).status, 'blocked')
+  assert.ok((await accept()).includes(card.id))
+  const resumed = await read()
+  assert.equal(resumed.status,'doing')
+  assert.equal(resumed.runs.length,1)
+  assert.equal(resumed.events.filter(e => e.action === 'register').length,1)
+  assert.equal(resumed.runs[0].recovery.turn,8)
+  assert.ok((await admit('direct-api',next)).includes(card.id))
+  emit('turn/end',{ turn:8, reason:{ kind:'error' } })
+  await rt.board.settled()
+  assert.equal((await read()).status, 'blocked')
+  await assert.rejects(accept({ ...next, id:'duplicate' }, 9), /replay|已恢复/i)
+  assert.equal((await read()).runs[0].recovery.turn,8)
+})
+
+for (const variant of ['ordinary','manual-stop','error','unverified','wrong-message','wrong-sender','prior-block','pause','submitted']) {
+  test('board restart: no automatic replay for ' + variant, async t => {
+    const reason = variant === 'manual-stop' ? { kind:'aborted', reason:{ kind:'user' } } : variant === 'error' ? { kind:'error' } : disposal
+    const { next, accept, read, log, rt } = await interruptedCard(t, 'peer', reason,
+      { block:variant === 'prior-block', pause:variant === 'pause', submit:variant === 'submitted' })
+    if (variant === 'ordinary') delete next.source.resumed
+    if (variant === 'unverified') log.splice(2,1)
+    if (variant === 'wrong-message') log[1].data = { ...log[1].data, id:'other' }
+    if (variant === 'wrong-sender') next.source.senderSessionId = 'unknown'
+    const previous = await read()
+    await assert.rejects(accept(), /Task board/)
+    assert.deepEqual(await read(), previous)
+    assert.equal((await rt.board.store.list({user:true})).length,1)
+  })
+}
+
+async function issuedReview(t) {
+  const { rt, ctx, agent } = await team(t)
+  const { store } = rt.board
+  const owner = { botId: 'peer' }, issuer = { botId: 'lead' }
+  const tool = ctx.registeredTools.get('task_board')
+  const exec = async args => JSON.parse(await tool.execute(args, { agent }))
+  const { id } = await store.offer({ source:'bot', inputId:'private-message', botId:owner.botId,
+    issuerId:issuer.botId, sessionId:'private-session', title:'Review one result' })
+  await store.act(owner, { action:'register', id })
+  await store.admit(owner, { id, inputId:'private-message', runId:'private-run', sessionId:'private-session' })
+  const submit = { action:'submit', id, sessionId:'private-session', summary:'Complete', evidence:['message:secret'] }
+  const card = await store.act(owner, submit)
+  return { rt, store, exec, id, owner, issuer, submit, deliveryId:card.deliveries[0].id }
+}
+
+test('review contract: list and get identify the exact submission for its issuer without carrying private evidence', async t => {
+  const { exec, store, id, owner, deliveryId, rt } = await issuedReview(t)
+  const rows = await exec({ action:'list' })
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].deliveryId, deliveryId)
+  const detail = await exec({ action:'get', id })
+  assert.equal(detail.deliveryId, deliveryId)
+  assert.equal(detail.deliveries.at(-1).id, deliveryId)
+  assert.doesNotMatch(JSON.stringify([rows, detail]), /private-message|private-run|private-session|message:secret/)
+  assert.equal((await store.list(owner, { compact:true }))[0].deliveryId, undefined)
+  rt.activeRoomOf = () => ({ roomId:'another-room' })
+  assert.deepEqual(await exec({ action:'list' }), [])
+  await assert.rejects(exec({ action:'get', id }), /unavailable/i)
+})
+
+test('review contract: missing and stale delivery IDs never impersonate permission failures or approve by default', async t => {
+  const { exec, store, id, owner, issuer, deliveryId } = await issuedReview(t)
+  for (const action of ['accept','rework']) {
+    await assert.rejects(exec({ action, id, summary:'Looks good', reason:'Try again' }), /deliveryId.*get/i)
+    await assert.rejects(exec({ action, id, deliveryId:'stale', reason:'Try again' }), /changed.*get/i)
+    await assert.rejects(store.act(owner, { action, id, deliveryId }), /Only the issuer/)
+  }
+  const unchanged = await store.get(issuer, id)
+  assert.equal(unchanged.status,'review')
+  assert.equal(unchanged.command, undefined)
+  assert.ok(!unchanged.deliveries[0].acceptedAt)
+  assert.equal((await exec({ action:'accept', id, deliveryId })).status, 'done')
+  assert.equal((await exec({ action:'get', id })).deliveryId, undefined)
+  await assert.rejects(exec({ action:'accept', id, deliveryId }), /not awaiting review/i)
+})
+
+test('review contract: a pending return hides the shortcut and a new delivery invalidates the old review', async t => {
+  const { store, exec, id, owner, issuer, submit, deliveryId } = await issuedReview(t)
+  const pending = await store.act(issuer, { id, action:'rework', deliveryId, reason:'Check the new files' })
+  assert.equal((await exec({ action:'list' }))[0].deliveryId, undefined)
+  assert.equal((await exec({ action:'get', id })).deliveryId, undefined)
+  await assert.rejects(exec({ action:'accept', id, deliveryId }), /in progress/i)
+  await store.complete(id, pending.command.id, { inputId:'return' })
+  await store.act(owner, { action:'start', id })
+  const next = await store.act(owner, { ...submit, summary:'New files checked', evidence:['message:new'] })
+  const current = (await exec({ action:'list' }))[0].deliveryId
+  assert.equal(current, next.deliveries[1].id)
+  assert.notEqual(current, deliveryId)
+  await assert.rejects(exec({ action:'accept', id, deliveryId }), /changed.*get/i)
+  assert.equal((await exec({ action:'accept', id, deliveryId:current })).status, 'done')
+})
+
+test('review contract: an absent task id names the missing field without guessing from the current run or control id', async t => {
+  const { exec, id, deliveryId } = await issuedReview(t)
+  for (const action of ['get','submit','step','link','accept','checkpoint']) {
+    await assert.rejects(exec({ action, controlId:id, deliveryId }), /task id.*list/i)
+    await assert.rejects(exec({ action, id:'  ', deliveryId }), /task id.*list/i)
+  }
+  assert.equal((await exec({ action:'get', id })).status, 'review')
+})
+
 test('a dispatching Bot receives the summary without private execution or schedule data', async t => {
   const {rt,ctx,agent}=await team(t)
   const peer={botId:'peer'}

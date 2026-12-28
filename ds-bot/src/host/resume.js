@@ -1572,7 +1572,10 @@ export function install(rt) {
       const unified = rt.canUnifyGroupSession?.(room, bot) === true
       const targetSid = unified ? rt.chatOf(bot.id) : (room.sessions?.[bot.id] ?? sessionId)
       const askedBy = record.trigger?.askedBy ?? segmentRoomSource?.askedBy
-      await rt.deliver({ toId: bot.id, sessionId: targetSid, role: 'room', roomId: room.id, note: 'picking up after a restart', resumed: true, ...(unified ? { unifiedBrain: true } : {}), text, ...(askedBy ? { askedBy } : {}) })
+      await rt.deliver({ toId: bot.id, sessionId: targetSid, role: 'room', roomId: room.id, note: 'picking up after a restart', resumed: true,
+        ...(targetSid === sessionId && segmentRoomSource?.roomId === room.id && segmentRoomSource.boardRefs?.length
+          ? { boardRefs:segmentRoomSource.boardRefs } : {}),
+        ...(unified ? { unifiedBrain: true } : {}), text, ...(askedBy ? { askedBy } : {}) })
       return true
     }
     if (record.resumed) return false
@@ -1582,7 +1585,22 @@ export function install(rt) {
       const evs = await logOf(sessionId, { exchangeId: trigger.exchangeId })
       const source = evs?.findLast(event => event.type === 'user/message'
         && event.data?.source?.exchangeId === trigger.exchangeId && event.data.source.role === 'reply')?.data.source
+      // 从日志补齐旧版记录缺失的字段，不能改变已经持久化的负责人或上游任务。
+      if (source && ((trigger.work && source.work !== trigger.work) ||
+          (trigger.senderSessionId && source.senderSessionId !== trigger.senderSessionId))) {
+        rt.noteFailure?.({ level:'warn', source:'turn', code:'PEER_WORK_RECOVERY_REVIEW', sessionId,
+          text:'The original reply conflicts with the saved work or sender. Recovery retained for review.' })
+        return false
+      }
       if (source) trigger = { ...trigger, ...triggerOf(source) }
+    }
+    const resumeWork = async () => {
+      const recoveryId = 'resume:' + sessionId + ':' + (record.turn ?? record.since)
+      const matches = source => source?.role === 'resume' && source.exchangeId === recoveryId
+      if (agent.session.snapshotEvents().some(ev => ev.type === 'user/message' && matches(ev.data.source)) ||
+          [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(msg => matches(msg.source))) return true
+      await rt.deliver({ toId: bot.id, ...ownPart, sessionId: ownPart.sessionId ?? sessionId, exchangeId: recoveryId, role: 'resume', resumed: true, text, ...(trigger?.work ? { work: trigger.work } : {}) })
+      return true
     }
     if (trigger?.role === 'reply' && trigger.exchangeId && trigger.audience !== 'user'
       && !trigger.abandoned && !trigger.senderRoomId && rt.botOf(trigger.senderSessionId)) {
@@ -1601,6 +1619,17 @@ export function install(rt) {
       const ended = receiptTurn.reason
       if (ended !== undefined && ended.kind !== 'interrupted'
         && !(ended.kind === 'aborted' && ended.reason?.kind === 'disposed')) return true
+      if (trigger.work && !trigger.workAlert) {
+        // 子回复已经入轮，当前欠的是上游任务。只复用本会话已核实的工作，不能再制造一条同事回复。
+        const original = receiptTurn.took.some(src => src.role === 'reply' && src.exchangeId === trigger.exchangeId &&
+          src.work === trigger.work && src.senderSessionId === trigger.senderSessionId && src.replyTo === trigger.replyTo)
+        if (!original || receiptTurn.turn !== events[start].data.turn || !rt.ownsWork(bot.id, trigger.work)) {
+          rt.noteFailure?.({ level:'warn', source:'turn', code:'PEER_WORK_RECOVERY_REVIEW', sessionId,
+            text:'The upstream work or original reply could not be verified. Recovery retained for review.' })
+          return false
+        }
+        return resumeWork()
+      }
       const receiptOnly = await closedStandaloneReceipt(sessionId, agent, record, trigger, evs)
       try {
         await rt.deliver({ fromId: trigger.senderSessionId, toId: bot.id, sessionId, role: 'reply',
@@ -1636,12 +1665,7 @@ export function install(rt) {
       })
       return false
     }
-    const recoveryId = 'resume:' + sessionId + ':' + (record.turn ?? record.since)
-    const matches = source => source?.role === 'resume' && source.exchangeId === recoveryId
-    if (agent.session.snapshotEvents().some(ev => ev.type === 'user/message' && matches(ev.data.source)) ||
-        [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(msg => matches(msg.source))) return true
-    await rt.deliver({ toId: bot.id, ...ownPart, sessionId: ownPart.sessionId ?? sessionId, exchangeId: recoveryId, role: 'resume', resumed: true, text, ...(trigger?.work ? { work: trigger.work } : {}) })
-    return true
+    return resumeWork()
   }
 
   const recoveredQueueWakes = new Set()
