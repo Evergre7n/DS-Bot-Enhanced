@@ -223,7 +223,7 @@ export function createTaskBoard({
           length: baseLength, size: draft.cards.length, rows: [...dirty].map(i => [i, draft.cards[i]]) }) : snapshot(draft)
         await writeFile(tmp, bytes, { flush: true, mode: 0o600, flag: 'wx' })
         check(validWriter(), 'Task board is read-only')
-        // Windows 读取者可暂时阻止替换。仅重试已落盘的同一份草稿，每次重验写权限，限制串行队列等待。
+        // Windows 读取者可暂时阻止替换。仅重试已落盘的同一份临时文件，每次重验写权限，限制串行队列等待。
         const deadline = performance.now() + 900
         await replaceFile(tmp, target, () => {
           check(validWriter(), 'Task board is read-only')
