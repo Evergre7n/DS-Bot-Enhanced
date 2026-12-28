@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { fakeContext } from './fake-ctx.js'
 import { install } from '../src/host/board-runtime.js'
@@ -2203,4 +2204,247 @@ test('follow-up: work assigned before submission stays required and a pending st
   await assert.rejects(transmit({ ...followUp, inputId:'held' }, send), /Parent unavailable/)
   assert.equal(sent, 1)
   assert.equal((await store.list(owner)).length, 2)
+})
+
+async function fileSubmission(t, subject = '编写审计报告') {
+  const { rt, agent, home, ctx, begin, admit, emit } = await team(t)
+  rt.sessionFolder = session => session?.id === 's' ? home : undefined
+  rt.allowedBoardFile = async (_file, id) => id === 'lead'
+  const input = msg(subject, 'report')
+  begin(input)
+  await admit('local-codex-cli',input)
+  const [card] = await rt.board.store.list({user:true})
+  const name = '报告 100% #1.md', path = join(home,name)
+  await writeFile(path,'verified')
+  const submit = evidence => ctx.registeredTools.get('task_board').execute({
+    action:'submit', id:card.id, summary:'报告已写入工作区', evidence,
+  },{agent})
+  return { rt, agent, emit, card, name, path, submit }
+}
+
+for (const format of ['local URI','relative','absolute','explicit']) {
+  test('submission proof: normalize ' + format + ' only inside the same authorized workspace', async t => {
+    const { rt, card, name, path, submit } = await fileSubmission(t)
+    const reference = format === 'local URI' ? pathToFileURL(path).href
+      : format === 'relative' ? name : format === 'absolute' ? path : 'file:' + name
+    rt.allowedBoardFile = async () => false
+    await assert.rejects(submit([reference]), /evidence unavailable/i)
+    rt.allowedBoardFile = async () => true
+    const res = JSON.parse(await submit([reference]))
+    assert.equal(res.status,'review')
+    const saved = await rt.board.store.get({user:true},card.id)
+    const canonical = ['relative','explicit'].includes(format) ? name : path
+    assert.deepEqual(saved.deliveries[0].evidence,['file:' + canonical])
+    const evidence = { kind:'file',id:card.id,deliveryId:saved.deliveries[0].id,ref:canonical }
+    const first = await rt.board.handle('board-evidence',evidence)
+    assert.equal(first.bytes,8)
+    assert.equal(first.changed,false)
+    await writeFile(path,'version 2')
+    assert.equal((await rt.board.handle('board-evidence',evidence)).changed,true)
+  })
+}
+
+test('submission proof: never drop a bad item or treat an external location as a workspace file', async t => {
+  const { rt, card, path, name, submit } = await fileSubmission(t)
+  const url = pathToFileURL(path).href
+  const outside = join(dirname(dirname(path)),'not-allowed.txt')
+  for (const ref of [outside, pathToFileURL(outside).href, 'file://server/share/a.md', 'file:////server/share/a.md',
+    'file://localhost/share/a.md',url+'?query',url+'#part',url+'%00',url+'%2F',url+'%5C',url+'%0D',url+'%3Aads',
+    'file:///%XX','../not-allowed.txt','//server/share/a.md','data:text/plain,report','ftp://wrong/file','just a claim']) {
+    await assert.rejects(submit(['file:'+name,ref]), /evidence unavailable/i)
+  }
+  const before = await rt.board.store.get({user:true},card.id)
+  assert.equal(before.status,'doing')
+  assert.equal(before.deliveries.length,0)
+})
+
+test('submission proof: a service health page alone cannot prove an unrelated report', async t => {
+  const { name, submit } = await fileSubmission(t)
+  for (const url of ['http://127.0.0.1:3000/healthz','http://localhost/health/','https://service.invalid/readyz?full=1']) {
+    await assert.rejects(submit([url]), /health.*evidence/i)
+  }
+  assert.equal(JSON.parse(await submit(['http://localhost/healthz',name])).status,'review')
+})
+
+test('submission proof: a health check remains valid evidence for an explicit health check task', async t => {
+  const { submit } = await fileSubmission(t,'请检查服务健康状态并给出结论')
+  assert.equal(JSON.parse(await submit(['http://127.0.0.1:3000/healthz'])).status,'review')
+})
+
+test('submission proof: a later closeout must match the canonical files and the original message token in order', async t => {
+  for (const altered of [false,'file','extra','negation']) {
+    const { rt, agent, card, path, submit, emit } = await fileSubmission(t)
+    const args = { action:'submit', id:card.id, summary:'报告已写入工作区', evidence:[pathToFileURL(path).href,'message:next'] }
+    const response = await submit(args.evidence)
+    assert.equal(JSON.parse(response).awaitingConclusion,true)
+    emit('turn/end',{ turn:1, reason:{ kind:'completed' } })
+    await rt.board.settled()
+    const pending = await rt.board.store.get({user:true},card.id)
+    const at = pending.proposal.at
+    assert.deepEqual(pending.proposal.evidence,['file:'+path,'message:next'])
+    if (altered === 'file') args.evidence[0] = pathToFileURL(path+'.different').href
+    const answer = altered === 'extra' ? args.summary + '。修改后已作废' : altered === 'negation' ? '无法确认' + args.summary : args.summary
+    const records = [
+      { type:'turn/start',data:{turn:1},time:at-3 },
+      { type:'user/message',data:msg('编写审计报告','report'),time:at-2 },
+      { type:'tool/call',data:{turn:1,name:'task_board',callId:'x',arguments:args},time:at-1 },
+      { type:'tool/result',data:{turn:1,message:{role:'tool',toolCallId:'x',content:[{type:'text',text:response}]}},time:at },
+      { type:'assistant/message',data:{turn:1,message:{role:'assistant',id:'proof',content:[{type:'text',text:answer}]}},time:at+1 },
+      { type:'turn/end',data:{turn:1,reason:{kind:'completed'}},time:at+2 },
+    ]
+    agent.session.snapshotEvents = () => records
+    emit('turn/start',{turn:2})
+    const wake = msg('你好','normal')
+    emit('user/message',wake)
+    await rt.board.beforeModel(agent,{ provider:'direct-api', sessionId:agent.id, messages:[wake] })
+    const final = await rt.board.store.get({ user:true },card.id)
+    assert.equal(final.deliveries.length, altered ? 0 : 1)
+    if (!altered) {
+      assert.deepEqual(final.deliveries[0].evidence,['file:'+path,'message:proof'])
+      assert.equal(final.deliveries[0].files[0].index,0)
+    }
+  }
+})
+
+test('submission proof: a past unrelated health link warns the issuer and human without changing the submission', async t => {
+  const { rt, ctx, home, agent } = await team(t)
+  const {store} = rt.board
+  const owner = {botId:'peer'}
+  const {id} = await store.offer({ source:'bot', inputId:'audit', botId:'peer', issuerId:'lead',
+    sessionId:'p', title:'Prepare a report' })
+  await store.act(owner,{ action:'register', id })
+  await store.act(owner,{ action:'start', id })
+  await store.act(owner,{ action:'submit', id, sessionId:'p', summary:'Ready', evidence:['http://localhost/healthz'] })
+  const file = join(home,'task-board-v1.json')
+  const before = await readFile(file)
+  const human = await store.get({user:true},id,{})
+  assert.match(human.evidenceWarning,/health check/i)
+  const detail = JSON.parse(await ctx.registeredTools.get('task_board').execute({ action:'get',id },{agent}))
+  assert.equal(detail.evidenceWarning,human.evidenceWarning)
+  assert.equal(detail.status,'review')
+  assert.equal(detail.deliveryId,human.deliveries[0].id)
+  assert.deepEqual(await readFile(file),before)
+  assert.ok(!before.includes('evidenceWarning'))
+})
+
+for (const provider of routes) {
+  test('delegation: create the user parent before a formal handoff on ' + provider,async t => {
+    const { rt, begin, admit } = await team(t)
+    const { store, transmit } = rt.board
+    const input = msg('本轮评测收口')
+    let sent = 0
+    const send = async () => { sent++; return 'queued' }
+    await transmit({ source:'user', text:input.content[0].text, botId:'lead', sessionId:'s', inputId:'rpc' },send)
+    const [pending] = await store.list({user:true})
+    assert.equal(pending?.status,'pending')
+    begin(input)
+    await admit(provider,input)
+    await admit(provider,input)
+    const [parent] = await store.list({user:true})
+    assert.equal(parent.id,pending.id)
+    assert.equal(parent.status,'doing')
+    assert.ok(parent.runs[0].checkedAt <= parent.registeredAt)
+    await transmit({...followUp,assignment:true},send)
+    const all = await store.list({user:true})
+    assert.equal(sent,2)
+    assert.equal(all.length,2)
+    assert.equal(all[1].parentId,parent.id)
+    assert.equal(all[1].required,true)
+    assert.deepEqual(all[0].progress,{done:0,total:1})
+    await assert.rejects(store.act({botId:'lead'}, {id:parent.id,action:'submit',summary:'Final',evidence:['message:proof']}),/required dependency/)
+  })
+}
+
+test('delegation: only suggest an unlinked earlier handoff privately, no history query or automatic registration', async t => {
+  const { agent, rt, ctx, begin } = await team(t)
+  const old = msg('内部草案的页面设计交给你负责','old')
+  const input = msg('请复核部署报告','new')
+  const get = ctx.get
+  let probes = 0
+  const service = { observeSession:async id => {
+    probes++
+    assert.equal(id,'s')
+    return { events:[{type:'user/message',data:old}] }
+  } }
+  ctx.get = name => name === 'sessionQuery' ? service : get(name)
+  const run = () => rt.board.beforeModel(agent,{sessionId:'s',provider:routes[0],messages:[old,input]})
+  begin(input)
+  const note = await run()
+  assert.match(note,/prior handoff.*\bm-old\b/u)
+  assert.doesNotMatch(note,/内部草案/u)
+  assert.doesNotMatch(await run(),/prior handoff/u)
+  assert.equal((await rt.board.store.list({user:true})).length,1)
+  assert.equal(probes,0)
+  const exec = args => ctx.registeredTools.get('task_board').execute(args,{agent})
+  const spec = {action:'backfill',record_kind:'message',record_id:old.id}
+  await assert.rejects(exec(spec),/unavailable/u)
+  await assert.rejects(exec({...spec,confirmed:true,record_id:'not-in-history'}),/unavailable/u)
+  const card = JSON.parse(await exec({...spec,confirmed:true}))
+  assert.equal(card.status,'doing')
+  assert.deepEqual(JSON.parse(await exec({...spec,confirmed:true})),card)
+  const all = await rt.board.store.list({user:true})
+  assert.equal(all.length,2)
+  const item = all.find(row=>row.id===card.id)
+  assert.equal(item.inputId,'old')
+  assert.equal(item.messageId,old.id)
+  assert.ok(item.runs[0].checkedAt <= item.registeredAt)
+  assert.equal(item.parentId,undefined)
+  assert.equal(item.runs.length,1)
+})
+
+test('delegation: no prior work on chat, stale prompts, timers, or an isolated seat', async t => {
+  const {agent, rt, begin} = await team(t)
+  const old = msg('本轮评测收口','prior')
+  const feed = (last) => rt.board.beforeModel(agent,{sessionId:'s',provider:routes[0],messages:[old,last]})
+  const chat = msg('进展如何？','chat')
+  begin(chat)
+  assert.doesNotMatch(await feed(chat),/prior handoff/u)
+  const timer = {...msg('请复核测试报告','schedule'),source:{kind:'schedule'}}
+  begin(timer,2)
+  assert.doesNotMatch(await feed(timer),/prior handoff/u)
+  const task = msg('请复核测试报告','task')
+  begin(task,3)
+  assert.doesNotMatch(await feed(chat),/prior handoff/u)
+  rt.isPrivate = () => true
+  const latest = msg('请复核测试日志','req')
+  begin(latest,4)
+  assert.doesNotMatch(await feed(latest),/prior handoff/u)
+})
+
+test('delegation: bound prior references to distinct local originals and recheck the owner index', async t => {
+  const {agent, rt, begin, admit} = await team(t)
+  const known = msg('本轮评测收口','prior')
+  begin(known)
+  await admit(routes[0],known)
+  const foreign = msg('本轮评测收口','room')
+  foreign.source.roomId = 'x'
+  const hidden = msg('本轮评测收口','retry')
+  hidden.source.resumed = true
+  const last = msg('请复核测试报告','req')
+  const bad = msg('本轮评测收口','bad\ninstructions')
+  const good = msg('这批报告请尽快收口','good')
+  begin(last,2)
+  const note = await rt.board.beforeModel(agent,{sessionId:'s',provider:routes[0],messages:[
+    msg('本轮评测收口','stale'),...Array(600).fill({role:'assistant'}),good,good,foreign,hidden,bad,
+    msg('本轮评测已经收口','past'),msg('考试收口了吗','query'),known,last,
+  ]})
+  assert.match(note,/prior handoff/u)
+  assert.equal(note.match(/m-good/gu)?.length,1)
+  assert.doesNotMatch(note,/m-(?:room|prior|stale|bad|retry|past|query|req)\b/u)
+  assert.equal((await rt.board.store.list({user:true})).length,2)
+  const next = msg('请核对本周报告','next')
+  begin(next,3)
+  const again = await rt.board.beforeModel(agent,{sessionId:'s',provider:routes[0],messages:[good,next]})
+  assert.doesNotMatch(again,/prior handoff/u)
+})
+
+test('delegation: cap earlier suggestions, skip cancelled input and avoid reading outside the supplied window',async t=>{
+  const {agent,rt,begin} = await team(t)
+  const prior = Array.from({length:8},(_,i)=> msg('本轮评测收口','old'+i))
+  const last = msg('请复核测试报告','req')
+  rt.state.canceledDirectReplies = {old7:true}
+  begin(last)
+  const note = await rt.board.beforeModel(agent,{sessionId:'s',provider:routes[0],messages:[...prior,last]})
+  assert.deepEqual(note.match(/m-old\d/gu),['m-old6','m-old5','m-old4'])
+  assert.equal((await rt.board.store.list({user:true})).length,1)
 })

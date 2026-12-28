@@ -310,3 +310,29 @@ test('intake intent: a report may contain a direct new repair instruction', () =
     '【复核结论】已完成。请修补这个问题。', '【复核结论】已完成，修一下这个报错。',
   ]) assert.equal(decide(s,{kind:'bot',role:'request'}).kind,'assign',s)
 })
+
+test('delegation: short closeout orders, direct handoffs, approved starts and named outputs are assignments', () => {
+  for (const text of ['三组联测收口。','本轮评测收口','把这轮验收收口','这批报告请尽快收口',
+    '报告要按维度改成图表。你自行安排下去','图表重新制作，交由你分派下去','按你的来，自行派发下去开工吧',
+    '按刚才的方案，直接分派下去开工','新栏目有三个部分，页面设计就交给你了','入口需整合。发布内容交给你负责',
+    '请同事逐项比对，给我明确选择路径选项','我们要留档，给我一份完整的核对表']) {
+    assert.equal(decide(text).kind,'assign',text)
+  }
+  assert.equal(decide('标题示意\n这两轮评测请收口').title,'这两轮评测请收口')
+})
+
+test('delegation: preserve questions, commentary, status, quotes, refusals, and non-business input', () => {
+  for (const text of ['几轮评测做得如何了','考试收口了吗','什么时候可以收口','三路考试能否收口？','报告是否已经收口',
+    '发布工作尚未收口','这周报告已收口','这次评测不再收口','不用给我明确的选择路径','无需分派下去',
+    '按你的来','可以了','通过','这两个图你觉得如何？','学术编辑风，极简','我要确认一下负责人',
+    '这项任务你自行安排下去了吗','这个方案还未交给你负责','其他人说的“报告交给你了”是什么意思？',
+    '他说：三路考试收口','已收到，给我明确选项的同事已下班','我把资料交给你了','示例：下一版发布请收口',
+    '通知：我已经自行派发下去开工了','> 三路考试收口','“三路考试收口”','不要派发，陈述思路即可',
+    '议题是按你的来，分派下去开工吗？','如果通过就自行派发下去开工','手工测试结果已给出，未交给你负责']) {
+    assert.equal(decide(text).kind,'chat',text)
+  }
+  for (const source of [{kind:'schedule'},{kind:'bot',role:'reply'},{kind:'bot',role:'continue'},{kind:'bot',role:'request',handoff:true}]) {
+    assert.equal(decide('本次评测收口',source).kind,'chat')
+  }
+  assert.equal(decide('补充要求，报告内容交给你负责').kind,'append')
+})

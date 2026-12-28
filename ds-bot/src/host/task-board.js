@@ -129,6 +129,16 @@ function needsCloseout(card) {
   return !card.events.some(e => e.at >= run.at && e.by === card.botId &&
     ['step','progress','block','resume','submit'].includes(e.action))
 }
+const healthGoal = /(?:健康(?:状态|检查|检测|探测|接口|探针|监测)|(?:健康|存活|就绪|可用性)探针|健康度|探活|\/(?:ready|live)\b|\b(?:healthz?|readyz|livez|readiness|liveness)\b)/iu
+// 只判断引用类型，不访问网址。验收时对旧版仅附健康探针的交付提示原派单方核对。
+export function healthCheckOnly(card, refs) {
+  if (!refs?.length || !refs.every(ref => {
+    if (!/^https?:\/\//iu.test(ref)) return false
+    try { return /^\/(?:healthz?|readyz?|livez?|readiness|liveness)\/?$/iu.test(new URL(ref).pathname) }
+    catch { return false }
+  })) return false
+  return ![card.title, card.criteria, ...card.steps.map(s => s.text)].some(t => t && healthGoal.test(t))
+}
 function checklist(input) {
   check(Array.isArray(input) && input.length <= 100, 'Invalid checklist')
   return input.map(text => ({ text: required(text, 512), done: false }))
@@ -298,6 +308,9 @@ export function createTaskBoard({
     const result = { ...card, deliveryId: reviewId(card, who), dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
     if (!who.user) delete result.notes
     else if (needsCloseout(card)) result.needsCloseout = true
+    if (card.status === 'review' && healthCheckOnly(card,card.deliveries.at(-1)?.evidence)) {
+      result.evidenceWarning = 'Health check only. Verify the actual result before accepting.'
+    }
     if (hidden.size) {
       result.events = card.events.filter(event => !(event.action === 'dependency' || event.action.startsWith('child-')) || !hidden.has(event.detail))
       result.deliveries = card.deliveries.map(d => ({ ...d, dependencies: (d.dependencies ?? []).filter(id => !hidden.has(id)) }))

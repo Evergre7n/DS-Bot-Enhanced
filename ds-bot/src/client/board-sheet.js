@@ -176,6 +176,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       parent ? item('Parent task', cssButton(parent, () => choose(parent), 'bt-board-link')) : null),
     live && now - card.lastProgressAt >= staleAfter ? h('p', { className: 'bt-board-alert' }, t('No progress in 24 hr'), ' · ', duration(now - card.lastProgressAt)) : null,
     due ? h('p', { className: 'bt-board-alert' }, t('Overdue'), ' · ', duration(now - card.dueAt)) : null,
+    card.evidenceWarning ? h('p',{ className:'bt-board-alert' },t(card.evidenceWarning)) : null,
     card.needsCloseout && !card.control && !report && card.status === 'doing' ? h('p',{ className:'bt-board-alert' },
       t('No closeout record for this older turn. The owner can verify it on the next normal turn.')) : null,
     report ? h('p',{ className:'bt-board-alert', 'data-report':report },

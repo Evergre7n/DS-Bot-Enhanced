@@ -1,5 +1,6 @@
 // 看板文案依次为英文键、简体中文、日、韩、西、法、德。繁体中文沿用客户端转换。
 const rows = [
+  ["Health check only. Verify the actual result before accepting.","仅附服务健康检查链接。请核对实际交付内容后再验收。","正常性確認用リンクのみです。実際の成果を確認してから承認してください。","상태 확인 링크만 있습니다. 승인 전에 실제 결과를 확인하세요.","Solo se adjunta un enlace de estado. Compruebe el resultado antes de aceptarlo.","Seul un lien de contrôle du service est fourni. Vérifiez le résultat avant de valider.","Nur ein Link zum Dienststatus. Bitte vor der Abnahme das tatsächliche Ergebnis prüfen."],
   ["Closeout unverified","收尾待核","終了記録の確認待ち","종료 기록 확인 필요","Cierre sin verificar","Clôture à vérifier","Abschluss ungeprüft"],
   ["No closeout record for this older turn. The owner can verify it on the next normal turn.","旧回合缺少收尾记录，无法确认是否仍在执行。负责人下次正常接收消息时可核对。","以前の実行の終了記録がありません。担当者が次の通常実行で確認できます。","이전 실행의 종료 기록이 없습니다. 담당자가 다음 정상 실행에서 확인할 수 있습니다.","Falta el registro de cierre del turno anterior. El responsable podrá comprobarlo en su próximo turno normal.","La clôture de cet ancien tour reste à vérifier. Le responsable pourra la vérifier au prochain tour normal.","Für diesen früheren Durchlauf fehlt der Abschluss. Die zuständige Person kann ihn im nächsten regulären Durchlauf prüfen."],
   ["Report needed","待补报","報告待ち","보고 필요","Informe pendiente","Rapport attendu","Bericht fehlt"],

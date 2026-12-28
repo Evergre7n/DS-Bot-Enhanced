@@ -1,6 +1,7 @@
 // 证据引用只在当前聊天和工作区内核验。既不代用户访问网址，也不把文件内容带出工作区。
+import { fileURLToPath } from 'node:url'
 import { boardFile } from './board-files.js'
-import { checkWorkState } from './task-board.js'
+import { checkWorkState, healthCheckOnly } from './task-board.js'
 import { message } from './board-api.js'
 import { approval, verdictText } from './board-intake.js'
 
@@ -8,6 +9,18 @@ const flat = s => String(s ?? '').replace(/\s+/gu, ' ').trim()
 const quote = s => {
   const excerpt = flat(s)
   return excerpt.length > 200 ? excerpt.slice(0, 200) + '…' : excerpt
+}
+
+// 只统一引用写法。目录边界、真实路径、文件归属及元数据仍由 boardFile 逐项复核。
+function canonicalEvidence(raw) {
+  if (typeof raw !== 'string' || !raw || raw !== raw.trim() || raw.length > 2048 || raw.includes('\0') || /[\r\n]/u.test(raw)) return
+  if (raw.startsWith('file://')) {
+    if (!/^file:\/\/\/[^/]/u.test(raw) || /[\\?#]/u.test(raw)) return
+    try { return 'file:' + fileURLToPath(raw) } catch { return }
+  }
+  if (/^(?:file:|message:|https?:\/\/)/iu.test(raw)) return raw
+  if (/^[a-z][\w+.-]*:/iu.test(raw) && !/^[a-z]:[\\/]/iu.test(raw)) return
+  if (/[\\/]/u.test(raw) || /\.[^.\s]+$/u.test(raw)) return 'file:' + raw
 }
 
 export async function submission(rt, store, who, agent, args) {
@@ -22,8 +35,9 @@ export async function submission(rt, store, who, agent, args) {
   const invalid = () => { throw new Error('Task evidence unavailable · 请引用本会话的结论消息、工作区文件或有效网址。') }
   if (!Array.isArray(args.evidence) || !args.evidence.length || args.evidence.length > 32) invalid()
   const evidence = [], files = []
-  for (const ref of args.evidence) {
-    if (typeof ref !== 'string' || ref.length > 2048 || ref !== ref.trim() || !ref.length) invalid()
+  for (const raw of args.evidence) {
+    const ref = canonicalEvidence(raw)
+    if (!ref || ref.length > 2048) invalid()
     if (ref === 'message:next') {
       if (evidence.includes(ref) || card.roomId !== who.roomId) invalid()
     } else if (ref.startsWith('message:')) {
@@ -41,6 +55,9 @@ export async function submission(rt, store, who, agent, args) {
       if (!target.hostname || target.username || target.password) invalid()
     } else invalid()
     evidence.push(ref)
+  }
+  if (healthCheckOnly(card,evidence)) {
+    throw new Error('A health endpoint alone is insufficient evidence for this task. Use file:<workspace-relative path> or message:next with the actual conclusion.')
   }
   return { action: 'submit', id: card.id, summary: args.summary, evidence, files, sessionId }
 }
@@ -148,12 +165,16 @@ function originalAnswer(events, start, end, row) {
       const result = parse(textOf(data.message))
       if (!(time >= proposal.at) || result?.id !== id || result.awaitingConclusion !== true ||
           args.id !== id || typeof args.summary !== 'string' || args.summary.trim() !== proposal.summary ||
-          JSON.stringify(args.evidence) !== JSON.stringify(proposal.evidence)) return
+          !Array.isArray(args.evidence) || args.evidence.length !== proposal.evidence.length ||
+          proposal.evidence.some((ref,i) => canonicalEvidence(args.evidence[i]) !== ref)) return
       receipt = true
     } else if (type === 'assistant/message' && receipt) {
       const m = data.message
       if (answer || data.turn !== turn || data.interrupted || m?.role !== 'assistant' ||
-          m.content?.some(p => p.type === 'tool-call') || !boldHeading(proposal.summary, textOf(m))) return
+          m.content?.some(p => p.type === 'tool-call')) return
+      // 回放时只认原样结论或完整加粗标题。引用、否定和另加结语均不能替原轮提交。
+      const actual = textOf(m).trim().replace(/\r\n/gu,'\n')
+      if (actual !== proposal.summary.trim().replace(/\r\n/gu,'\n') && !boldHeading(proposal.summary,actual)) return
       answer = m.id ?? data.id
       if (typeof answer !== 'string' || !/^\S{1,512}$/u.test(answer) || answer === 'next') return
     }

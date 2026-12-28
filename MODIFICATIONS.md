@@ -4,9 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
-## v18.45.61 · Preserve follow-up requests and flag unverified turns
+## v18.45.61 · Track direct assignments and verify follow-up work
+
+- Recognize short user instructions to wrap up a deliverable or start delegated work. On a fresh private assignment, the receiving Bot can confirm an earlier missed handoff from its own context. No automatic replay or historical card edits.
 
 - Recheck an inferred parent inside the serialized task reservation. A new request sent after submission or acceptance can be delivered independently without changing that submission. Keep explicit parent, ownership and stop checks.
+- Normalize local evidence paths, keep the workspace and permission checks on every file, and flag unrelated health endpoints used as the sole proof. Reconcile an exact conclusion on the next normal turn only if the corresponding input, call and successful receipt match.
 - Show older tasks missing both a check-in and a closeout under Awaiting confirmation. Keep their original state until the owner reports on the task. The view does not write task history or generate a wake-up.
 
 ## v18.45.60 · Distinguish task stages and protect drafts

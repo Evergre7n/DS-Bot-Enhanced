@@ -6,7 +6,7 @@ import { createBoardApi, commandText } from './board-api.js'
 import { createTaskLinks, resolveLinks } from './board-links.js'
 import { boardFile } from './board-files.js'
 import { matchesConclusion, pinReview, reviewIntent, submission, verifiedHeadings } from './board-evidence.js'
-import { boardIsolated, canEnforce, decide, requestText, taskReference, roomAssignments } from './board-intake.js'
+import { boardIsolated, canEnforce, decide, priorHandoff, requestText, taskReference, roomAssignments } from './board-intake.js'
 
 const strings = { type: 'array', items: { type: 'string' } }
 const user = { user: true }
@@ -206,6 +206,7 @@ export function install(rt) {
     const links = roomId ? card.links.filter(ref => ['group_todo','group_task'].includes(ref.kind)) : []
     return resolveLinks(rt, { id, botId, issuerId, roomId, title, criteria, status, priority, dueAt, steps, dependencies,
       progress, lastProgressAt, parentId, required, reason, delivery, deliveryId:card.deliveryId, waiver, links, deliveries,
+      ...(card.evidenceWarning ? { evidenceWarning:card.evidenceWarning } : {}),
       ...(status === 'pending' && card.expiresAt ? { expiresAt:card.expiresAt } : {}) })
   }
   const barrier = run => {
@@ -223,7 +224,7 @@ export function install(rt) {
       after: { type:'string', description:'For list, copy next.after from the last item to continue.' },
       id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: strings, index: { type: 'number' }, outcome: { type: 'string' },
       summary: { type: 'string', description: 'Brief conclusion, up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
-      evidence: strings, reason: { type: 'string' },
+      evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. For a text conclusion use message:next and repeat the summary in your final reply.' }, reason: { type: 'string' },
       deliveryId: { type: 'string', description: 'Required for accept and rework. Copy the deliveryId reviewed with get(id).' },
       controlId: { type: 'string', description: 'Checkpoint only. Keep the task id in id.' },
       record_kind: { type:'string' }, record_id: { type:'string' }, confirmed: { type:'boolean' },
@@ -677,6 +678,7 @@ export function install(rt) {
       'Keep that id in each call. Use plan(id, steps) for missing steps and step(id, index, outcome) as each finishes (index starts at 0). ' +
       'If progress is outside the checklist use progress(id, outcome). If blocked, use block(id, reason), then resume(id) on recovery. ' +
       'Before reporting completion, call submit(id, summary, evidence) with an array of file:<path>, https URL or message:<id> references. ' +
+      'Use paths inside your workspace, e.g. file:reports/result.md. Every entry must support this result. ' +
       'Keep the summary brief (max ' + SUMMARY_LIMIT + ' UTF-16 units). For a text answer use ["message:next"] and include the exact short summary in the final reply. Details may follow. ' +
       'Only the original issuer accepts. Do not repeat completed work.'
   }
@@ -735,6 +737,44 @@ export function install(rt) {
       '. Prioritize the current task. Only if safe in this turn, use task_board get(id) to verify the specific assignment, criteria and latest evidence. ' +
       'Use accept(id,deliveryId) only after independent verification of that exact delivery. Never infer approval from a receipt, age or a similar task. ' +
       'If uncertain leave it open. Do not send messages, rerun work or mention these cards in unrelated replies.\n'
+  }
+  // 仅利用本次送给原席的私聊上下文，不回扫会话、不写旧卡、不增加唤醒。
+  async function earlierOrders(run, agent, who, messages, last) {
+    const key = 'handoff:' + who.botId
+    const direct = m => m?.role === 'user' && m.source?.kind === 'user' && m.source.rpcId &&
+      !m.source.roomId && !m.source.senderRoomId && !m.source.handoff && !m.source.workAlert &&
+      !m.source.resumed && !m.source.deferred && !m.source.retried && !m.source.abandoned
+    const eligible = () => !notified.has(key) && !who.roomId && !boardIsolated(rt,who.botId) &&
+      rt.chatOf(who.botId) === agent.id && rt.selfOf(agent.id) === who.botId &&
+      !rt.taskOwners?.has(agent.id) && !rt.groupOwners?.has(agent.id) && !rt.pastOwners?.has(agent.id) &&
+      runs.get(agent.id) === run && generations.get(agent.session) === run.id && run.fresh === last.id
+    if (!direct(last) || !run.binding.size || !eligible() ||
+        ![...run.binding.values()].some(v => !v.roomId && v.messageId === last.id)) return ''
+    const found = new Map()
+    let count = 0
+    const end = messages.lastIndexOf(last)
+    for (let i = end - 1; i >= Math.max(0,end - 512) && count < 16; i--) {
+      const m = messages[i]
+      if (!direct(m)) continue
+      count++
+      if (m.id === last.id || typeof m.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/u.test(m.id) ||
+          run.consumed.has(m.id) || !Array.isArray(m.content) || m.content.length > 32) continue
+      const text = textOf(m)
+      if (text.length <= 1200 && priorHandoff(text,m.source)) found.set(m.source.rpcId,m.id)
+    }
+    if (!found.size) return ''
+    const used = await store.linked(who)
+    if (!eligible()) return ''
+    const ids = new Set()
+    for (const [rpc,id] of found) {
+      if (!used.has('assignment:' + rpc) && !used.has('assignment:' + id) && !rt.state.canceledDirectReplies?.[rpc]) ids.add(id)
+      if (ids.size === 3) break
+    }
+    if (!ids.size) return ''
+    if (notified.size >= 512) notified.delete(notified.keys().next().value)
+    notified.add(key)
+    return '[task_board prior handoff] Earlier user message ids: ' + [...ids].join(', ') +
+      '. After handling the current assignment, check the original context. Only for a distinct, confirmed still-open task without a card, use task_board backfill (confirmed=true, record_kind=message, record_id=original message id). Skip finished, superseded, cancelled or uncertain work. Do not repeat work, send or wake anyone.\n'
   }
   function allowed(run, provider, agent, last) {
     run.unsupported = run.cards.size > 0 && !canEnforce(provider)
@@ -816,6 +856,7 @@ export function install(rt) {
           run.consumed.add(message.id)
           run.pending.delete(message.id)
         }
+        let prior = ''
         if (canEnforce(options.provider)) {
           const who = principal(agent)
           await checkReports(agent,run,last?.source?.roomId).catch(e => warn('closeout:' + id,who.botId,e))
@@ -831,11 +872,14 @@ export function install(rt) {
             if (notified.size >= 512) notified.delete(notified.keys().next().value)
             notified.add(key)
           }
+          if (inputs.length === 1 && inputs[0].id === last?.id && !options.signal?.aborted) {
+            try { prior = await earlierOrders(run,agent,who,messages,last) } catch (e) { warn('handoff:' + id,who.botId,e) }
+          }
         }
         warnings.delete(id)
         run.closed = run.pending.size > 0
         if (run.closed || runs.get(id) !== run) hold('接单轮次已变更。')
-        return allowed(run, options.provider, agent, last)
+        return allowed(run, options.provider, agent, last) + prior
       } catch (error) {
         if (error instanceof Clarify) return question(error.message)
         const reason = String(error?.message ?? error)

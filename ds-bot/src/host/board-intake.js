@@ -106,6 +106,30 @@ function informational(signal) {
   })
 }
 
+// 目标在前、动作在末尾的短令。单独确认、引用、条件、进度和建议都不构成开工。
+function handoffOrder(piece, context) {
+  const s = piece.trim()
+  if (!s || s.length > 160 || /[?？:：]|^(?:如果|假如|等到|比如|例如|示例|转述|建议|通知|他说|你说|有人说|听说|不用|不要|无需|请勿|我将|我已|我会)/u.test(s)) return false
+  if (/^(?:请你?|麻烦你?)?给我(?:一份|一套|一个)?(?:明确|具体|完整|详细|可执行)的?(?:选择|操作|处理|执行|核查|核对|验收|实施|排查|整改|修复|解决)?(?:路径|选项|清单|步骤|方案|表)(?:选项)?$/u.test(s)) return true
+  if (/^(?:请你?|你|由你|交由你)?(?:自行|直接|马上|尽快|立即)?(?:安排|分派|分配|派发)下去(?:开工|执行|落实|开工执行)吧?$/u.test(s)) return true
+  if (context && /^(?:你|请你|交由你|由你|你来)(?:自行|直接|马上|尽快|立即)?(?:安排|分派|分配|派发)下去吧?$/u.test(s)) return true
+  if (/(?:已|未|不|没|勿|别|禁止|无需|是否|如何|怎么|为何|能否|能不能|可以|正在|打算|应该|希望能|待定|暂缓|刚刚|可能|什么时候|如果|进度|建议|计划要|预计)/u.test(s)) return false
+  return /^.{0,96}(?:工作|事项|任务|项目|测试|联测|评测|考试|报告|验收|复核|调查|检查|版本|发布|部署|审计|评审|结果)(?:请你?|由你|你来)?(?:现在|尽快|立即|直接|统一|集中|全部)?收口吧?$/u.test(s)
+    || /^.{0,96}(?:工作|事项|任务|项目|报告|内容|发布|交付|验收|设计|复核|审核|收尾|维护|页面|部署)(?:就|都|全部|全权)?交给你(?:负责|处理|跟进|完成|落实|安排)?了?$/u.test(s)
+}
+
+function hasHandoff(signal, pieces) {
+  return !/^(?:如果|假如|等到|例如|比如|示例|仅供参考|转述|以下是|有人说|听说)/u.test(signal) &&
+    pieces.some(piece => handoffOrder(piece, pieces.length > 1))
+}
+
+// 只提示本次新增识别的交办句式，历史消息本身不能授权开工。
+export function priorHandoff(raw, source) {
+  const signal = maskQuotes(clean(requestText(raw))).trim()
+  return hasHandoff(signal, signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)) &&
+    decide(raw, source).kind === 'assign'
+}
+
 function taskTitle(text, source) {
   const lines = text.split(/\r?\n/u)
   const first = lines[0].slice(0,120)
@@ -114,7 +138,7 @@ function taskTitle(text, source) {
   for (const line of lines.slice(1)) {
     const s = maskQuotes(line).trim()
     if (!s || ACK.test(s) || QUESTION.test(s) || asksAbout.test(s)) continue
-    if (actionOf(strip(s)) || (requestPrefix.test(s) && RESULT.test(s))) return line.trim().slice(0,120)
+    if (actionOf(strip(s)) || handoffOrder(s,true) || (requestPrefix.test(s) && RESULT.test(s))) return line.trim().slice(0,120)
   }
   return first
 }
@@ -183,7 +207,10 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
       return { kind: 'append', title, deliverable: RESULT.test(signal) || pieces.some(p => ACTION.test(strip(p))) }
     }
     if (pieces.length === 1 && briefFix.test(strip(pieces[0])) && !/[?？]/u.test(signal)) return { kind:'clarify' }
-    const outcome = repair || heading === 'assign' || explicitLater || RESULT.test(signal) || pieces.slice(1).some(p => !completed.test(p)
+    const delegated = hasHandoff(signal, pieces)
+    if (!delegated && !explicitLater && !followUp &&
+        /^(?:通知[：:]\s*(?:我|我们|本席)?已|(?:发布|验收|测试|部署)工作(?:尚未|已经?|正在)收口)/u.test(signal)) return chat
+    const outcome = repair || delegated || heading === 'assign' || explicitLater || RESULT.test(signal) || pieces.slice(1).some(p => !completed.test(p)
       && !QUESTION.test(p) && !question.test(p) && !/[?？]$/u.test(p) && actionOf(strip(p)))
     if (!outcome && (QUESTION.test(signal) || ACK.test(signal))) return chat
     if (!outcome && /^(?:看一下|看看|瞅瞅|处理一下|看下|再看看|take a look\b|look into this\b)/iu.test(strip(signal))) return { kind: 'clarify' }
