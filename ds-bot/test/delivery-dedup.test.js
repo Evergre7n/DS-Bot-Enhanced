@@ -1468,15 +1468,24 @@ test('board journey reaches the receiving agents, child acceptance and an explic
 })
 
 test('a unified group task report returns only to its verified room, never to the private conversation', async t => {
-  const { rt, modes, deliveries } = await createLoopRig(t)
+  const { home, rt, modes, deliveries, tool } = await createLoopRig(t)
   modes.b = 'success'
   const room = rt.state.rooms.r = { id:'r', name:'Project', members:['a','b'], admin:'a', log:[], seq:0 }
   const bot = rt.botOf('b')
-  bot.tasks = [{ id:'k_test', roomId:room.id, from:'b', status:'completed', endedAt:Date.now() }]
+  const full = 'Example review. '.repeat(260) + 'End of report.'
+  mkdirSync(join(home, 'task-reports'), { recursive: true })
+  writeFileSync(join(home, 'task-reports', 'k_test.txt'), full)
+  bot.tasks = [
+    { id:'k_test', roomId:room.id, from:'b', title:'Review', status:'completed', reportFile:'k_test.txt', endedAt:Date.now() },
+    { id:'k_other', roomId:'other', from:'b', status:'completed', endedAt:Date.now() },
+  ]
   const routed = []
-  let owner
-  modes.reply = () => {
+  let owner, report, unrelated, board
+  modes.reply = async () => {
     owner = rt.activeRoomOf('b')
+    report = await tool('task_read', { task: deliveries[0].source.taskId }, 'b')
+    unrelated = await tool('task_read', { task: 'k_other' }, 'b')
+    board = await tool('group_task', { action: 'show' }, 'b')
     return 'Group report finished'
   }
   t.mock.method(rt,'lateRoomReply',async (sessionId, info, text) => {
@@ -1486,6 +1495,10 @@ test('a unified group task report returns only to its verified room, never to th
   await settle(() => deliveries.length > 0 && !rt.live.get('b')?.turn)
   const source = deliveries[0].source
   assert.deepEqual(owner,{botId:'b',roomId:'r',unified:true})
+  assert.equal(report, 'k_test · Review · completed\n\n' + full)
+  assert.match(unrelated, /No such task of yours/)
+  assert.match(await tool('task_read', { task: 'k_test' }, 'b'), /No such task of yours/)
+  assert.match(board, /^Tasks in "Project"/)
   assert.equal(source.unifiedBrain,true)
   assert.deepEqual(routed,[['b','r','Group report finished']])
   assert.ok(rt.state.exchangeTurns.b?.includes(1))
