@@ -145,6 +145,8 @@ export function install(rt) {
   const capabilitySave = async (body, options = {}) => {
     await rt.load()
     writeCheck()
+    // A queued approval may have gone stale while load() yielded.
+    options.checkCurrent?.()
     const item = itemInput(body ?? {}, options)
     await rt.save()
     return item

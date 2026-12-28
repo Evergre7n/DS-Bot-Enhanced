@@ -662,7 +662,7 @@ export function install(rt) {
   }, 'ds-bot: learning')
 
   // The user's answer to a card.
-  async function answer({ id, approve }) {
+  async function answer({ id, approve }, userChannel) {
     const store = data()
     const proposal = Object.hasOwn(store.proposals, id) ? store.proposals[id] : undefined
     if (proposal === undefined) throw Object.assign(new Error('This proposal is no longer open'), { code: 'bot/stale' })
@@ -684,7 +684,7 @@ export function install(rt) {
     }
     // A failed approval keeps the card, so the user can still decline it.
     if (proposal.kind === 'agents') await applyAgents(proposal)
-    else await applySkill(proposal)
+    else await applySkill(proposal, userChannel)
     settle('approved')
     await persist()
     return { applied: true }
@@ -730,7 +730,7 @@ export function install(rt) {
     }
   }
 
-  async function applySkill(proposal) {
+  async function applySkill(proposal, userChannel) {
     const bot = rt.botOf(proposal.botId)
     if (bot === undefined) throw new Error('The Bot that learned this skill is gone')
     const current = skillsOf()[proposal.name]
@@ -750,17 +750,36 @@ export function install(rt) {
         await persist()
       }
     } else if (proposal.action === 'update') {
-      if (current === undefined || hashOf(`${current.description}\n${current.content}`) !== proposal.base) throw new Error(`${proposal.name} changed since this was proposed`)
-      const item = await rt.capabilitySave({ name: proposal.name, kind: 'skill', description: proposal.description, content: proposal.content }, { botId: bot.id, ui: false })
-      store.learned[bot.id] = [...new Set([...(store.learned[bot.id] ?? []), item.name])]
-      await persist()
+      const changed = () => new Error(`${proposal.name} changed since this was proposed`)
+      const checkCurrent = () => {
+        if (!current || store.proposals[proposal.id] !== proposal || rt.botOf(bot.id) !== bot
+          || skillsOf()[proposal.name] !== current || !learnedOf(bot).includes(proposal.name)) throw changed()
+      }
+      checkCurrent()
+      // The user may already have applied exactly this update in Shared capabilities.
+      if (userChannel && current.description === proposal.description && current.content === proposal.content) return
+      if (hashOf(`${current.description}\n${current.content}`) !== proposal.base) throw changed()
+      // Only the authenticated card answer can approve the creator's shared skill.
+      // Take both fields from the stored proposal, never from the answer payload.
+      await rt.capabilitySave({
+        name: proposal.name, kind: 'skill', description: proposal.description, content: proposal.content,
+      }, { botId: bot.id, ui: userChannel && current.createdBy === bot.id, checkCurrent })
+      return
     }
     if (!(bot.capabilities ?? []).includes(proposal.name)) await rt.capabilityEndpoint('bot-capability', { botId: bot.id, name: proposal.name, attached: true })
   }
 
-  async function learningEndpoint(endpoint, body) {
-    if (endpoint === 'learning-answer') return answer({ id: String(body.id ?? ''), approve: body.approve === true })
-    throw new Error(`Unknown endpoint ${endpoint}`)
+  const answering = new Set()
+  async function learningEndpoint(endpoint, body, userChannel = false) {
+    if (endpoint !== 'learning-answer') throw new Error(`Unknown endpoint ${endpoint}`)
+    const id = String(body.id ?? '')
+    if (answering.has(id)) throw Object.assign(new Error('This proposal is being answered'), { code: 'bot/request-conflict' })
+    answering.add(id)
+    try {
+      return await answer({ id, approve: body.approve === true }, userChannel === true)
+    } finally {
+      answering.delete(id)
+    }
   }
 
   async function removeLearned(name) {

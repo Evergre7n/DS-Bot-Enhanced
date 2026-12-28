@@ -1219,7 +1219,7 @@ export function install(rt) {
           return ok(await rt.memoryEndpoint(endpoint, body))
         case 'learning-answer':
           await rt.load()
-          return ok(await rt.learningEndpoint(endpoint, body))
+          return ok(await rt.learningEndpoint(endpoint, body, userChannel))
         // The mobile API (mobile.js).
         case 'hello':
         case 'notices':
