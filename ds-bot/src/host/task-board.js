@@ -459,10 +459,20 @@ export function createTaskBoard({
       && (!card.roomId || inRoom(card.roomId, who.botId))
       && (!card.issuerId || (!isolated(card.issuerId) && !isolated(card.botId))))
   }
+  function dependencyVisible(card, child, who) {
+    return visible(child, who) && (!card.roomId || child.roomId === card.roomId || (who.user && !who.roomId))
+  }
+  // 终止不等于豁免。只有可见的必需子任务才向派单席指出需复核，不能据此代签。
+  function stoppedRequired(card, child, who) {
+    return child.required && (child.status === 'ended' || child.status === 'cancelled') &&
+      active(card) && !card.control && (who.user || isIssuer(child,who)) && dependencyVisible(card,child,who)
+  }
   function view(db, card, who) {
     const hidden = new Set()
+    let stopped = 0
     const dependencies = deps(db, card).map(child => {
-      const detail = visible(child, who) && (!card.roomId || child.roomId === card.roomId || (who.user && !who.roomId))
+      const detail = dependencyVisible(card,child,who)
+      if (stoppedRequired(card,child,who)) stopped++
       if (!detail) hidden.add(child.id)
       return {
         status: child.status, required: child.required, done: child.status === 'done',
@@ -471,6 +481,7 @@ export function createTaskBoard({
     })
     const items = [...card.steps, ...dependencies.filter(row => row.required)]
     const result = { ...card, dueAt:deadline(card), deliveryId: reviewId(card, who), dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
+    if (stopped) result.stoppedRequired = stopped
     if (!who.user) delete result.notes
     else if (recoveryPending(card)) result.recoveryPending = true
     else if (needsCloseout(card,bootAt)) result.needsCloseout = true
@@ -1092,15 +1103,17 @@ export function createTaskBoard({
   function summary(db, card, who) {
     const { id, botId, issuerId, status, title, priority, delivery, lastProgressAt, roomId,
       updatedAt, createdAt, reason, parentId, messageId, inputId, source, control } = card
-    let done = 0, total = card.steps.length
+    let done = 0, total = card.steps.length, stopped = 0
     for (const item of card.steps) if (item.done) done++
     for (const child of deps(db, card)) if (child.required) {
       total++
       if (child.status === 'done') done++
+      else if (!who.user && stoppedRequired(card,child,who)) stopped++
     }
     return { id, botId, issuerId, status, title, priority, dueAt:deadline(card), delivery, deliveryId: reviewId(card, who), lastProgressAt, roomId, updatedAt,
       reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
       ...(card.status === 'pending' && card.expiresAt ? { expiresAt:card.expiresAt } : {}),
+      ...(stopped ? { stoppedRequired:stopped } : {}),
       createdAt, reason, messageId, inputId, source, progress: { done, total }, control: control && { ...control },
       parentId: parentId && visible(find(db, parentId), who) ? parentId : undefined,
       command: card.command && { type: card.command.type }, lastCommand: card.lastCommand && { error: card.lastCommand.error } }

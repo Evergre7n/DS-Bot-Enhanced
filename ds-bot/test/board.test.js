@@ -390,6 +390,64 @@ test('large boards commit only touched rows, recover exact receipts and reject p
   await writeFile(file + '.delta', JSON.stringify(wrong))
   await assert.rejects(open().list(human))
 })
+test('issuer actions: a closed requirement in a separate room leaks no identity or waiver prompt',async t => {
+  const { home } = await bench(t)
+  const board = createTaskBoard({ home,bot:id => ({id}),inRoom:() => true })
+  const id = await started(board,{...assignment,source:'room',roomId:'parent-room'})
+  const child = await board.offer({ title:'Private title', source:'room', roomId:'other-room',
+    inputId:'other', botId:'review',issuerId:'lead',parentId:id })
+  await board.delivery(child.id,'stopped',{reason:'Private reason'})
+  for (const who of [{...human,roomId:'parent-room'},{...owner,roomId:'parent-room'},owner]) {
+    const detail = await board.get(who,id)
+    const [compact] = await board.list(who,{ compact:true })
+    assert.equal(detail.stoppedRequired,undefined)
+    assert.equal(compact.stoppedRequired,undefined)
+    assert.equal(detail.dependencies[0].id,undefined)
+    assert.doesNotMatch(JSON.stringify([detail, compact]),/Private title|Private reason/)
+  }
+  assert.equal((await board.get(human,id)).stoppedRequired,1)
+})
+
+test('issuer actions: a failed delivery stays visible past detail pagination and restart',async t => {
+  const { board,open } = await bench(t)
+  const id = await started(board)
+  const rows = await Promise.all(Array.from({length:25},(_,i) => board.offer({
+    title:'Child '+i,botId:'review', issuerId:'lead', source:'bot',parentId:id,inputId:'queued-'+i,delivery:'sending',
+  })))
+  await board.delivery(rows[0].id,'failed',{reason:'Channel refused'})
+  const after = open()
+  const page = await after.get(human,id,{})
+  assert.equal(page.dependencies.length,24)
+  assert.equal(page.history.dependencies.total,25)
+  assert.equal(page.stoppedRequired,1)
+  const parent = (await after.list(owner,{ compact:true })).find(item => item.id === id)
+  assert.equal(parent.stoppedRequired,1)
+  assert.equal(parent.status,'doing')
+  await assert.rejects(after.act(reviewer,{action:'waive',id:rows[0].id,reason:'No'}))
+  await assert.rejects(after.act(human,{action:'waive',id:rows[0].id,reason:'No'}))
+  await after.act(owner,{action:'waive',id:rows[0].id,reason:'Superseded'})
+  assert.equal((await after.get(human,id,{})).stoppedRequired,undefined)
+})
+
+test('issuer actions: cancelled and stopped children need review while a blocked child remains active',async t => {
+  const { board } = await bench(t)
+  const id = await started(board)
+  const child = { botId:'review', issuerId:'lead', source:'bot',title:'Evidence',parentId:id }
+  const first = await started(board,{...child,inputId:'first'})
+  const second = await started(board,{...child,inputId:'second'})
+  const third = await board.offer({...child,inputId:'third'})
+  await board.act(reviewer,{action:'block',id:second,reason:'Missing evidence'})
+  const control = await board.act(human,{action:'cancel',id:first})
+  assert.equal((await board.get(human,id)).stoppedRequired,undefined)
+  await board.act(reviewer,{action:'checkpoint',id:first,controlId:control.control.id,reason:'Saved'})
+  await board.delivery(third.id,'stopped',{reason:'Request expired'})
+  const detail = await board.get(human,id)
+  assert.equal(detail.stoppedRequired,2)
+  assert.deepEqual(detail.progress,{done:0,total:3})
+  assert.equal((await board.get(owner,id)).stoppedRequired,2)
+  assert.equal((await board.get(reviewer,id)),undefined)
+})
+
 test('a scoped child does not leak ids, history or authors to the other room', async t => {
   const { home } = await bench(t)
   const board = createTaskBoard({ home, bot: id => ({ id }), inRoom: () => true })

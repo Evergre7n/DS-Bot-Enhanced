@@ -14677,6 +14677,7 @@ var rows = [
   ["Same deliverable", "同一目标的历史记录", "同じ成果物の履歴", "같은 결과물의 기록", "Misma entrega", "Même livrable", "Gleiche Lieferung"],
   ["Verify notice", "通知待核", "通知の確認待ち", "공지 확인 필요", "Verificar aviso", "Vérifier la notification", "Hinweis prüfen"],
   ["The issuer waived submission for this notice and the owner confirmed. Check the source. The card remains open.", "派单方说明这是通知并免交，负责人也已确认。请核对原消息，卡片仍未结案。", "依頼者が通知のため提出は不要と明記し、担当者も確認しました。元のメッセージを確認してください。カードは未完了です。", "요청자가 공지이므로 제출할 필요가 없다고 밝혔고 담당자도 확인했습니다. 원문을 확인하세요. 카드는 아직 열려 있습니다.", "El emisor eximió de la entrega por tratarse de un aviso y el responsable lo confirmó. Comprueba el mensaje original. La tarjeta sigue abierta.", "Pour cette notification, le demandeur a dispensé le responsable de remise et ce dernier a confirmé. Vérifiez le message initial. La fiche reste ouverte.", "Der Auftraggeber hat für diesen Hinweis auf die Abgabe verzichtet. Die zuständige Person hat dies bestätigt. Bitte die ursprüngliche Nachricht prüfen. Die Karte bleibt offen."],
+  ["A required subtask was stopped or cancelled. The issuer must review it before the parent task can be submitted.", "必需子任务已停止或取消，主任务暂不能提交。请由派单方核对是否仍需完成。", "必須の子タスクが停止またはキャンセルされました。親タスクの提出前に依頼者の確認が必要です。", "필수 하위 작업이 중지 또는 취소되었습니다. 상위 작업을 제출하려면 의뢰인의 확인이 필요합니다.", "Una subtarea obligatoria se detuvo o se canceló. Quien la asignó debe revisarla antes de que se pueda entregar la tarea principal.", "Une sous-tâche obligatoire a été arrêtée ou annulée. La personne qui l’a attribuée doit la vérifier avant la remise de la tâche principale.", "Eine erforderliche Teilaufgabe wurde gestoppt oder abgebrochen. Der Auftraggeber muss sie prüfen, bevor die Hauptaufgabe eingereicht werden kann."],
   ["Health check only. Verify the actual result before accepting.", "仅附服务健康检查链接。请核对实际交付内容后再验收。", "正常性確認用リンクのみです。実際の成果を確認してから承認してください。", "상태 확인 링크만 있습니다. 승인 전에 실제 결과를 확인하세요.", "Solo se adjunta un enlace de estado. Compruebe el resultado antes de aceptarlo.", "Seul un lien de contrôle du service est fourni. Vérifiez le résultat avant de valider.", "Nur ein Link zum Dienststatus. Bitte vor der Abnahme das tatsächliche Ergebnis prüfen."],
   ["A registration receipt is required", "尚未确认登记，请核对原卡。", "登録を確認できません。元のカードを確認してください。", "등록을 확인할 수 없습니다. 원래 카드를 확인하세요.", "Registro sin confirmar. Revisa la tarjeta original.", "Enregistrement non confirmé. Vérifiez la fiche initiale.", "Registrierung nicht bestätigt. Bitte die ursprüngliche Karte prüfen."],
   ["Recovery could not be verified for a submitted task. Check the original delivery.", "任务已提交，恢复请求未能核实。请核对原卡交付。", "提出済みのタスクです。再開を確認できないため、元の提出を確認してください。", "이미 제출된 작업입니다. 재개 여부를 확인할 수 없으니 원래 제출 내용을 확인하세요.", "La tarea ya se entregó. No se pudo verificar la reanudación. Revisa la entrega original.", "Tâche déjà soumise. Reprise non vérifiée. Vérifiez la soumission initiale.", "Aufgabe bereits eingereicht. Fortsetzung nicht bestätigt. Bitte die ursprüngliche Abgabe prüfen."],
@@ -38893,6 +38894,11 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
     ),
     live && now - card.lastProgressAt >= staleAfter ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("No progress in 24 hr"), " · ", duration(now - card.lastProgressAt)) : null,
     due ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("Overdue"), " · ", duration(now - card.dueAt)) : null,
+    live && card.stoppedRequired > 0 ? (0, import_react37.createElement)(
+      "p",
+      { className: "bt-board-alert" },
+      t("A required subtask was stopped or cancelled. The issuer must review it before the parent task can be submitted.")
+    ) : null,
     card.evidenceWarning ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t(card.evidenceWarning)) : null,
     card.recoveryPending && !card.control && !report2 && card.status === "doing" ? (0, import_react37.createElement)(
       "p",

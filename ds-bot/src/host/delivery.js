@@ -427,6 +427,8 @@ export function install(rt) {
           }
         }
       } else agent.followup(message)
+      // 与入队处于同一同步调用栈，只对本次派发执行。回放和队列记录不携带回调。
+      if (role === 'request') boardAssignment?.onEnqueued?.()
     }
     if (rt.board && (role === 'request' || (role === 'reply' && boardAssignment)) && fromId && !roomId
         && !fromRoomId && !abandoned && !deferred && !resumed && !retried && !resent && !replay && !workAlert && !verifiedPeerReply) {

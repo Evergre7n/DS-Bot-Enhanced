@@ -1024,6 +1024,108 @@ test('issuer receipt: a matching message cannot choose between two goals or foll
   assert.equal((await store.get(issuer,other.id)).status,'pending')
 })
 
+// 退回要求通过看板发出，派单席必须能区分发送、回执和收到后的新交付。
+test('issuer actions: a return reports one dispatch and retains the original card', async t => {
+  const { rt, store, id, exec, deliveryId } = await issuedReview(t)
+  const sent = []
+  rt.deliver = async row => { sent.push(row) }
+  const action = { action:'rework', id, deliveryId, reason:'Recheck the release file' }
+  const ack = await exec(action)
+  assert.equal(sent.length,1)
+  assert.equal(sent[0].boardCommand,true)
+  assert.equal(ack.id,id)
+  assert.equal(ack.status,'ready')
+  assert.equal(ack.deliveryId,undefined)
+  assert.equal(ack.reworkSent,true)
+  assert.equal(ack.receiptSaved,true)
+  assert.match(ack.next,/same card/i)
+  assert.match(ack.next,/do not.*message_bot/i)
+  assert.equal(JSON.stringify(ack).includes(sent[0].exchangeId),false)
+  await assert.rejects(exec(action))
+  assert.equal(sent.length,1)
+  const cards = await store.list({ user:true })
+  assert.equal(cards.length,1)
+  assert.equal(cards[0].deliveries[0].inputId,sent[0].exchangeId)
+})
+
+test('issuer actions: failed write after dispatch cannot invite a second assignment', async t => {
+  const { rt, store, exec, id, deliveryId } = await issuedReview(t)
+  let sent = 0
+  rt.deliver = async () => { sent++ }
+  store.complete = async () => { throw new Error('receipt offline') }
+  const action = { action:'rework', id, deliveryId, reason:'Check the attachment' }
+  const ack = await exec(action)
+  assert.equal(sent,1)
+  assert.equal(ack.reworkSent,true)
+  assert.equal(ack.receiptSaved,false)
+  assert.equal(ack.deliveryId,undefined)
+  assert.match(ack.next,/verify/i)
+  const pending = await exec({ action:'get',id })
+  assert.equal(pending.deliveryId,undefined)
+  assert.match(pending.dispatchWarning,/verify/i)
+  assert.doesNotMatch(JSON.stringify([ack,pending]), /receipt offline|private-message|private-run|private-session|message:secret/)
+  await assert.rejects(exec(action))
+  assert.equal(sent,1)
+})
+
+test('issuer actions: delivery refusal stays an error with no false sent receipt', async t => {
+  const { rt, exec, id, deliveryId } = await issuedReview(t)
+  rt.deliver = async () => { throw new Error('channel offline') }
+  await assert.rejects(exec({ action:'rework', id, deliveryId, reason:'Try again' }),/channel offline/)
+  const card = await exec({ action:'get', id })
+  assert.equal(card.status,'review')
+  assert.equal(card.deliveryId,deliveryId)
+  assert.equal(card.dispatchWarning,undefined)
+  assert.equal(card.deliveries[0].returnedAt,undefined)
+})
+
+async function issuerDependency(t) {
+  const { rt, ctx, agent } = await team(t)
+  const { store } = rt.board
+  const issuer = { botId:'lead' }
+  const exec = async args => JSON.parse(await ctx.registeredTools.get('task_board').execute(args,{ agent }))
+  const { id } = await store.offer({ source:'user', inputId:'main', botId:'lead', sessionId:'s', title:'Collect evidence' })
+  await store.act(issuer,{ action:'register',id })
+  await store.admit(issuer,{id, inputId:'main', runId:'parent-run', sessionId:'s'})
+  const child = async key => store.offer({ source:'bot',parentId:id,botId:'peer',issuerId:'lead',sessionId:'p',
+    inputId:key,title:'Check '+key })
+  return { rt, store, exec, id, issuer, child }
+}
+
+test('issuer actions: accepting a replacement leaves a stopped required child visible until an explicit waiver', async t => {
+  const { rt, store, exec, id, child } = await issuerDependency(t)
+  const old = await child('old')
+  await rt.board.stopped('peer',['old'],'Superseded by issuer')
+  const next = await child('new')
+  const worker = { botId:'peer' }
+  await store.act(worker,{ action:'register',id:next.id })
+  await store.admit(worker,{ id:next.id,inputId:'new',runId:'new-run',sessionId:'p' })
+  const work = await store.act(worker,{ action:'submit',id:next.id,summary:'Done',evidence:['message:secret'] })
+  await exec({ action:'accept',id:next.id,deliveryId:work.deliveries[0].id })
+  const rows = await exec({ action:'list' })
+  assert.equal(rows.length,1)
+  assert.equal(rows[0].id,id)
+  assert.equal(rows[0].status,'doing')
+  assert.equal(rows[0].stoppedRequired,1)
+  assert.deepEqual(rows[0].progress,{done:1,total:2})
+  const card = await exec({ action:'get',id })
+  assert.equal(card.stoppedRequired,1)
+  assert.match(card.dependencyNote,/waive.*reason/i)
+  assert.equal(card.dependencies.find(d => d.id === old.id).required,true)
+  assert.doesNotMatch(JSON.stringify(rows),/Check old|Check new|message:secret/)
+  const submit = { action:'submit', id, summary:'Done', evidence:['message:result'] }
+  await assert.rejects(store.act({botId:'lead'},submit),/required dependency/)
+  await assert.rejects(exec({ action:'waive',id:old.id,reason:' ' }))
+  await exec({ action:'waive',id:old.id,reason:'New version passed instead' })
+  const after = await exec({action:'get',id})
+  assert.equal(after.stoppedRequired,undefined)
+  assert.equal(after.dependencyNote,undefined)
+  assert.equal((await exec({action:'list'}))[0].stoppedRequired,undefined)
+  assert.deepEqual(after.progress,{done:1,total:1})
+  assert.equal((await exec({action:'get',id:old.id})).status,'ended')
+  assert.equal((await store.act({botId:'lead'},submit)).status,'review')
+})
+
 test('review contract: list and get identify the exact submission for its issuer without carrying private evidence', async t => {
   const { exec, store, id, owner, deliveryId, rt } = await issuedReview(t)
   const rows = await exec({ action:'list' })
@@ -3827,6 +3929,53 @@ test('retry before exit: ambiguous, conflicting and partial results still requir
     o=>{o.ok.data.message.content[0].text='{}'},
     o=>{o.ok.data.message.content[0].text=o.failure.data.message.content[0].text},
   ]) await retryBeforeExit(t,routes[0],change)
+})
+
+// 正常接到另一项任务时，负责人可在同一回合手动恢复原卡。旧卡的进度、退出和交付范围不能串到新卡。
+for (const provider of routes) test('concurrent review: manual progress remains distinct through a second task on '+provider,async t => {
+  const {rt,agent,begin,emit,admit,ctx}=await team(t)
+  const api=ctx.registeredTools.get('task_board')
+  const call=(action,id,payload={}) => api.execute({action,id,...payload},{agent})
+  const user={ user:true }, store=rt.board.store
+  const stop=async (turn,reason) => {
+    emit('turn/end',{turn,reason})
+    await rt.board.settled()
+  }
+  const message=oldRequest(Date.now()+60000)
+  begin(message,1)
+  await admit(provider,message)
+  const [first] = await store.list(user)
+  await call('plan',first.id,{steps:['inspect','build','publish','report']})
+  await stop(1,disposal)
+  const original=await store.get(user,first.id)
+  assert.equal(original.status,'blocked')
+  store.noteInterrupted([{sessionId:'s',record:{botId:'lead',turn:1,since:first.runs[0].at,startSeq:2,
+    trigger:{role:'request',senderSessionId:'peer',exchangeId:first.inputId}}}])
+  const other={...msg('[peer] Next request\n请修复无关的计时器并提交回归结果','second-input'),
+    source:{...message.source,exchangeId:'separate-goal'}}
+  begin(other,3)
+  await admit(provider,other)
+  const entries=await store.list(user)
+  assert.equal(entries.length,2)
+  const second=entries[1]
+  assert.equal(second.status,'doing')
+  await call('plan',second.id,{steps:['audit','fix']})
+  await call('resume',first.id)
+  await call('step',first.id,{index:0,outcome:'Verified'})
+  await call('step',first.id,{index:1,outcome:'Built'})
+  await call('progress',first.id,{outcome:'Checking release'})
+  await call('step',first.id,{index:2,outcome:'Released'})
+  await call('block',second.id,{reason:'Waiting for evidence'})
+  await stop(3,{kind:'completed'})
+  const row=await store.get(user,first.id)
+  assert.equal(row.status,'doing')
+  assert.deepEqual(row.progress,{done:3,total:4})
+  assert.equal(row.recoveryPending,undefined)
+  assert.equal(row.reportDue,undefined)
+  assert.deepEqual(row.runs,original.runs)
+  const snapshot=await store.workspace(user,{})
+  assert.equal(snapshot.cards.find(c => c.id===first.id).recoveryPending,undefined)
+  assert.equal(snapshot.cards.find(c => c.id===second.id).status,'blocked')
 })
 
 for (const provider of routes) test('manual progress after boot: new owner step supersedes the saved turn on '+provider,async t=>{

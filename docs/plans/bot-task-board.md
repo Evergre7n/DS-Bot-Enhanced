@@ -6,6 +6,14 @@ The person who delegates work needs to see when a Bot accepted it, what remains,
 
 An independent private assignment uses its own turn. The recipient registers it once against the original exchange. A request to prioritize the message changes its position in the queue. User messages, equal-priority work and single-flight providers can still delay it. Check the card for receipt and the recorded outcome for any stop instruction. Follow-ups to the same assignment can still steer the current turn.
 
+## Replacing a request or asking for rework
+
+Use `rework` with the current delivery ID and a reason. This action sends the request on the same card. Check `reworkSent` and `receiptSaved` separately. A missing receipt calls for verification with the recipient before further action. Sending a second message can duplicate the order.
+
+With `supersede`, the host remembers the unread requests present before preparation and checks that they are still queued when it enqueues the replacement. A request read in the meantime stays with its recipient. A later arrival keeps its place.
+
+An active parent can report `stoppedRequired` to the issuer for visible requirements that ended or were cancelled. Read the dependencies on the parent card. If another delivery has satisfied the requirement, the issuer may use `waive` with the child ID and a reason. A new message never counts as acceptance or a waiver.
+
 ## Notices that were registered as tasks
 
 A waiver removes a dependency. The task remains open until an explicit decision. In a private conversation an issuer may also identify the handoff as a notice that requires no submission. If the title, issuer waiver and final owner update agree and there is no active run, delivery or outstanding work, the user can check the original message in the confirmation column. New activity supersedes that hint. The host derives this view without rewriting the task.

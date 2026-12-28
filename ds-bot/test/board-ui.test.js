@@ -80,6 +80,20 @@ test('boot review: pending recovery is not ongoing work in either view', () => {
   }
 })
 
+test('issuer actions: dependency review is localized and never adds text to the card face',async () => {
+  const { DICTIONARY } = await import('../src/client/i18n.js')
+  const key = 'A required subtask was stopped or cancelled. The issuer must review it before the parent task can be submitted.'
+  for (const lang of ['zh','zh-TW','ja','ko','es','fr','de']) {
+    assert.ok(DICTIONARY[lang][key]?.length > 8,lang)
+    assert.notEqual(DICTIONARY[lang][key],key)
+  }
+  assert.match(DICTIONARY.zh[key],/必需子任务.*不能提交.*派单方/u)
+  for (const compact of [false,true]) {
+    const render = card => renderToStaticMarkup(h(TaskTile, {card,roster,compact})).replace(/<svg.*?<\/svg>/gs,'')
+    assert.equal(render({...row,stoppedRequired:2}),render(row))
+  }
+})
+
 test('receipt warning: localize recovery and genuine registration failures separately', async () => {
   const { DICTIONARY } = await import('../src/client/i18n.js')
   assert.match(DICTIONARY.zh['A registration receipt is required'],/登记/u)

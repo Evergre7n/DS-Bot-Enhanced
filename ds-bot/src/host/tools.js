@@ -348,11 +348,13 @@ export function install(rt) {
     }
     return undefined
   }
-  const supersedeUnreadRequests = (agent, senderId, toUser, fromPart) => {
+  const supersedeUnreadRequests = async (agent, senderId, toUser, fromPart, previous) => {
     let supersededCount = 0
+    const removed = []
     for (const message of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
       const source = message?.source
       if (source?.kind !== SOURCE_KIND || source.role !== 'request' || source.senderSessionId !== senderId) continue
+      if (!previous.has(message.id) || previous.get(message.id) !== source.exchangeId) continue
       if ((source.audience === 'user') !== toUser || source.deferred || source.resumed) continue
       if (!toUser && fromPart !== undefined && source.senderPart !== undefined && source.senderPart !== fromPart) continue
       if (agent.inbox?.remove?.(message.id) === true) {
@@ -360,11 +362,15 @@ export function install(rt) {
         if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
           rt.forgetDelivery?.(source.exchangeId)
           rt.dropWork?.(source.exchangeId)
-          void rt.board?.stopped(rt.selfOf(agent.id), [source.exchangeId], 'Superseded by issuer').catch(error => rt.warn('Task board: %s', error))
+          removed.push(source.exchangeId)
         }
       }
     }
-    return supersededCount
+    if (!supersededCount) return ''
+    const receipt = `Superseded ${supersededCount} unread queued request(s) from you.`
+    if (!rt.board || !removed.length) return receipt
+    await rt.board.stopped(rt.selfOf(agent.id), removed, 'Superseded by issuer')
+    return receipt + ' Check task_board for stopped required dependencies. Replacing a message does not waive them.'
   }
   // A message's own words and files, without its header line.
   const bodyOf = (message) => {
@@ -495,7 +501,7 @@ export function install(rt) {
       task_parent: { type: 'string', description: 'Your current task_board id when delegating a child.' },
       supersede: {
         type: 'boolean',
-        description: 'Set true to cancel and remove your unread queued request(s) in the recipient inbox before delivering this updated order.',
+        description: 'When the replacement is enqueued, cancel your prior unread requests in the same recipient queue. Required tasks still need separate dependency review.',
       },
       ttl_minutes: {
         type: 'number',
@@ -657,7 +663,18 @@ export function install(rt) {
         const chat = rt.chatOf(target.id)
         const agent = await rt.resolveAgent(chat)
         void pruneExpiredUnreadRequests(rt, agent)
-        const supersededCount = requestedSupersede ? supersedeUnreadRequests(agent, sender.id, toUser, fromPart) : 0
+        // 只认准备前的未读项。准备失败、派单被拒或新消息入队抛错都不能撤掉原请求。
+        let replacement = ''
+        if (requestedSupersede) {
+          const previous = new Map([...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
+            .filter(item => item?.id).map(item => [item.id, item.source?.exchangeId]))
+          boardAssignment.onEnqueued = () => {
+            replacement = supersedeUnreadRequests(agent, sender.id, toUser, fromPart, previous).catch(error => {
+              rt.warn('Task board: %s', error)
+              return 'Replacement queued. Verify the old request and task_board status before taking further action.'
+            })
+          }
+        }
         const status = rt.statusOf(target.id)
         // A request it has not read yet, sent for the same work, takes this one in, so
         // messages to a Bot that cannot read them do not pile up. Two parts of the
@@ -665,7 +682,7 @@ export function install(rt) {
         // only one of them, so their requests are sent and answered apart.
         // 即使派单方没有提供请求号，两个独立目标也须分别保留投递和验收身份。
         const independentGoal = needsTaskTurn('request')
-        const earlier = request === undefined && !independentGoal ? unreadRequest(agent, sender.id, toUser) : undefined
+        const earlier = !requestedSupersede && request === undefined && !independentGoal ? unreadRequest(agent, sender.id, toUser) : undefined
         const joinable = earlier !== undefined
           && earlier.message.source.independentRequest !== true
           && (toUser || ((earlier.message.source.senderPart ?? undefined) === fromPart && rt.sameWork(earlier.message.source.exchangeId, work)))
@@ -675,7 +692,11 @@ export function install(rt) {
         // receipt: admitRequest drops the pending record instead, and a retry can send.
         if (long === undefined) { if (request !== undefined) request.unsent = true; return tooLong(text) }
         const joins = before !== undefined && agent.inbox?.remove?.(earlier.message.id) === true
-        if (before !== undefined && !joins) long = await rt.attachLong(text, `Message from ${sender.name}.txt`) ?? long
+        if (before !== undefined && !joins) {
+          // 准备期间原请求已离队。单独准备失败时不可退回带有旧正文和附件的合并稿。
+          long = await rt.attachLong(text, `Message from ${sender.name}.txt`)
+          if (long === undefined) return tooLong(text)
+        }
         const liveTurnEntry = rt.live.get(chat)
         const working = liveTurnEntry?.turn !== undefined
         const runningHumanPublicTurn = working
@@ -717,7 +738,7 @@ export function install(rt) {
           const asker = rt.ownsWork(sender.id, work) ? rt.botOf(state.works[work].from)?.name : undefined
           const notes = [
             `Delivered to ${target.name} in a background task while its foreground chat is busy. Its reply will arrive later as a new message; do not wait for it.`,
-            supersededCount > 0 ? `Superseded ${supersededCount} unread queued request(s) from you.` : '',
+            requestedSupersede ? await replacement : '',
             asker ? `When you have handed on everything, end your turn: each reply brings you back to this work, and your answer goes to ${asker} once all of it is back.` : '',
           ].filter(Boolean)
           return notes.join(' ')
@@ -752,7 +773,7 @@ export function install(rt) {
                 : `Delivered to ${target.name}. Its reply will arrive later as a new message; do not wait for it.`)
         const asker = rt.ownsWork(sender.id, work) ? rt.botOf(state.works[work].from)?.name : undefined
         const notes = [
-          supersededCount > 0 ? `Superseded ${supersededCount} unread queued request(s) from you.` : '',
+          requestedSupersede ? await replacement : '',
           joins ? `${target.name} had not read your earlier message yet, so this one was added to it, and it answers both at once.` : '',
           explicitTtlMin !== undefined && explicitTtlMin > 0 ? `Expires if unread after ${Math.round(explicitTtlMin)} min.` : '',
           status === 'idle' ? '' : `${target.name} now: ${status}.`,

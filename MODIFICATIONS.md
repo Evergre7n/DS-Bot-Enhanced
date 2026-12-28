@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.69 · Preserve unread requests until their replacements enter the queue
+
+- Keep unread orders available if preparing or enqueuing the replacement fails. Preserve requests that arrive during preparation. If the recipient reads an earlier message while the host is combining replies, prepare the new content separately.
+- Tell the issuer whether a rework order went out and whether the board saved its receipt. Warn about an unconfirmed receipt on the original card.
+- Show a stopped or cancelled requirement in the parent details and in the issuing Bot’s task list, subject to the existing visibility rules. Keep the decision to waive a dependency with its issuer.
+
 ## v18.45.68 · Identify numbered assignments and handle long messages efficiently
 
 - Recognize direct requests embedded in lists and explicit handoffs with numbered deliverables. Preserve one card per goal.

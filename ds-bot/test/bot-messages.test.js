@@ -260,6 +260,176 @@ test('a request from a name with brackets keeps its body when replayed after the
   assert.equal(textOf(again.content), `[Message from R]2 · you read it during your last task; answer it now]\n${body}`)
 })
 
+async function pendingReplacement(t) {
+  const fixture = await start(team())
+  const { rt, agentOf, tool, stop } = fixture
+  t.after(stop)
+  const writer = agentOf('b')
+  writer.followup = message => { writer.calls.push(['followup',message]);writer.inbox.nextTurn.push(message) }
+  const send = args => tool('message_bot',{ to:'Writer', when:'queue', assignment:true, ...args },'a')
+  const offer = await send({ message:'请复核第一版，提交审查结论' })
+  assert.match(offer,/Writer/)
+  const old = writer.inbox.nextTurn[0]
+  assert.ok(old?.source.exchangeId)
+  const original = (await rt.board.store.list({user:true})).find(c => c.inputId === old.source.exchangeId)
+  assert.equal(original.status,'pending')
+  return { ...fixture, writer, old, original, send }
+}
+
+test('issuer replacement: failure to prepare a message preserves the unread assignment', async t => {
+  const { rt, send, writer, old, original } = await pendingReplacement(t)
+  rt.attachLong = async () => undefined
+  const reply = await send({ message:'请复核下一版，提交审查结论', supersede:true })
+  assert.doesNotMatch(reply,/Superseded/)
+  assert.deepEqual(writer.inbox.nextTurn,[old])
+  assert.equal((await rt.board.store.get({user:true},original.id)).status,'pending')
+})
+
+test('issuer replacement: a queued replacement names the separate dependency review step', async t => {
+  const { rt, send, writer, old, original } = await pendingReplacement(t)
+  const reply = await send({ message:'请复核第二版，提交审查结论', supersede:true })
+  assert.match(reply,/Superseded 1 unread/)
+  assert.match(reply,/task_board.*required|protected.*task_board/i)
+  assert.equal(writer.inbox.nextTurn.length,1)
+  assert.notEqual(writer.inbox.nextTurn[0].source.exchangeId,old.source.exchangeId)
+  const card = await rt.board.store.get({user:true},original.id)
+  assert.equal(card.status,'ended')
+  assert.equal(card.reason,'Superseded by issuer')
+})
+
+test('issuer replacement: no withdrawal when the source request was read during preparation', async t => {
+  const { rt, send, writer, old } = await pendingReplacement(t)
+  const prepare = rt.attachLong
+  rt.attachLong = (...args) => {
+    assert.equal(writer.inbox.remove(old.id),true)
+    return prepare(...args)
+  }
+  const reply = await send({ message:'请复核第三版，提交审查结论', supersede:true })
+  assert.doesNotMatch(reply,/Superseded|stoppedRequired/)
+  assert.equal(writer.inbox.nextTurn.length,1)
+})
+
+test('issuer replacement: an invalid parent never discards the prior request', async t => {
+  const { rt, send, writer, old, original } = await pendingReplacement(t)
+  await assert.rejects(send({ message:'请复核新版，提交审查结论', task_parent:'T-no-parent', supersede:true }),/Parent unavailable/)
+  assert.deepEqual(writer.inbox.nextTurn,[old])
+  assert.equal((await rt.board.store.get({user:true},original.id)).status,'pending')
+})
+
+test('issuer replacement: a rejected enqueue leaves the old request available', async t => {
+  const { rt, send, writer, old, original } = await pendingReplacement(t)
+  writer.followup = () => { throw new Error('enqueue refused') }
+  await assert.rejects(send({ message:'请复核新版，提交审查结论',supersede:true }),/enqueue refused/)
+  assert.deepEqual(writer.inbox.nextTurn,[old])
+  assert.equal((await rt.board.store.get({user:true},original.id)).status,'pending')
+})
+
+test('issuer replacement: preserve later arrivals and out-of-scope queue items', async t => {
+  const { rt, send, writer, old } = await pendingReplacement(t)
+  const retained = [
+    {senderSessionId:'elsewhere'},{audience:'user'},{role:'reply'},{senderPart:'a-different-part'},
+    {resumed:true},{deferred:true},
+  ].map((fields,i) => ({ ...old,id:'other-'+i,source:{...old.source,exchangeId:'item-'+i,...fields} }))
+  writer.inbox.nextStep.push(...retained)
+  const later = {...old,id:'later',source:{...old.source,exchangeId:'later'}}
+  const prepare = rt.attachLong
+  rt.attachLong = (...args) => { writer.inbox.nextTurn.push(later);return prepare(...args) }
+  const reply = await send({ message:'请复核新版，提交审查结论',supersede:true })
+  assert.match(reply,/Superseded 1 unread/)
+  assert.deepEqual(writer.inbox.nextStep,retained)
+  assert.equal(writer.inbox.nextTurn.length,2)
+  assert.equal(writer.inbox.nextTurn[0],later)
+})
+
+test('issuer replacement: failed splitting never resends an already read request',async t => {
+  const { rt, agentOf, tool, stop }=await start(team())
+  t.after(stop)
+  const agent=agentOf('b')
+  agent.followup = message => agent.inbox.nextTurn.push(message)
+  const send=message=>tool('message_bot',{to:'Writer',when:'queue',message},'a')
+  await send('Earlier detail')
+  assert.equal(agent.inbox.nextTurn.length,1)
+  const [prior]=agent.inbox.nextTurn
+  let attempts=0
+  const original=rt.attachLong
+  rt.attachLong=async (...args) => {
+    if (attempts++===0) {
+      assert.match(args[0],/Earlier detail/)
+      assert.equal(agent.inbox.remove(prior.id),true)
+      return original(...args)
+    }
+    return undefined
+  }
+  const result=await send('Follow-up detail')
+  assert.equal(attempts,2)
+  assert.equal(agent.inbox.nextTurn.length,0)
+  assert.match(result,/Not sent/)
+})
+
+test('issuer replacement: successful splitting sends only the new content',async t => {
+  const { rt,agentOf,tool,stop }=await start(team())
+  t.after(stop)
+  const agent=agentOf('b')
+  agent.followup=message=>agent.inbox.nextTurn.push(message)
+  const send=message=>tool('message_bot',{to:'Writer',when:'queue',message},'a')
+  await send('Previous context')
+  const [prior]=agent.inbox.nextTurn
+  const original=rt.attachLong
+  let attempts=0
+  rt.attachLong=async (...args)=>{
+    if (attempts++===0) assert.equal(agent.inbox.remove(prior.id),true)
+    return original(...args)
+  }
+  await send('Follow-up context')
+  assert.equal(attempts,2)
+  assert.equal(agent.inbox.nextTurn.length,1)
+  const [next]=agent.inbox.nextTurn
+  assert.notEqual(next.source.exchangeId,prior.source.exchangeId)
+  assert.doesNotMatch(textOf(next.content),/Previous context/)
+  assert.match(textOf(next.content),/Follow-up context/)
+})
+
+test('issuer replacement: request id replay cannot withdraw a later assignment',async t => {
+  const { send, writer } = await pendingReplacement(t)
+  const named={ message:'核对新文件并提交结果',request_id:'replace-one',supersede:true }
+  assert.match(await send(named),/Superseded 1 unread/)
+  await send({message:'核对另一个文件并提交结果'})
+  const before=writer.inbox.nextTurn.slice()
+  assert.equal(before.length,2)
+  await send(named)
+  assert.deepEqual(writer.inbox.nextTurn,before)
+})
+
+test('issuer replacement: a board write failure after enqueue does not invite a replay',async t => {
+  const {rt,writer,send,old} = await pendingReplacement(t)
+  rt.warn=()=>{}
+  rt.board.stopped=async () => { throw new Error('injected write error') }
+  const result=await send({message:'请复核新版，提交审查结论',supersede:true})
+  assert.match(result,/verify.*task_board/i)
+  assert.doesNotMatch(result,/injected write error|not sent/i)
+  assert.equal(writer.inbox.nextTurn.length,1)
+  assert.notEqual(writer.inbox.nextTurn[0].source.exchangeId,old.source.exchangeId)
+})
+
+test('issuer replacement: the background handoff uses the same enqueue boundary', async t => {
+  const {rt,writer,send,old,emit,original} = await pendingReplacement(t)
+  emit('b','turn/start',{turn:1})
+  rt.shouldMoveForeground=()=>true
+  let background=0
+  rt.spawnBotHandoffTask=async(target,_,options) => {
+    background++
+    assert.equal(writer.inbox.nextTurn[0], old)
+    await rt.deliver({fromId:'a',toId:target.id,text:options.text,role:'request',
+      sessionId:'b',steer:false,exchangeId:options.exchangeId,boardAssignment:options.boardAssignment})
+  }
+  const receipt=await send({message:'核查第四版后提交复核结论',supersede:true,when:'now'})
+  assert.equal(background,1)
+  assert.match(receipt,/background task.*Superseded 1 unread.*task_board/i)
+  assert.equal((await rt.board.store.get({user:true},original.id)).status,'ended')
+  assert.equal(writer.inbox.nextTurn.length,1)
+  assert.notEqual(writer.inbox.nextTurn[0].source.exchangeId,old.source.exchangeId)
+})
+
 test('a message its recipient has not read yet takes in the next one, however many come', async (t) => {
   const { ctx, agentOf, emit, tool, exchanges, stop } = await start(team())
   t.after(stop)

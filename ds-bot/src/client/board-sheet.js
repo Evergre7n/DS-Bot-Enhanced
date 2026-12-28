@@ -177,6 +177,8 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       parent ? item('Parent task', cssButton(parent, () => choose(parent), 'bt-board-link')) : null),
     live && now - card.lastProgressAt >= staleAfter ? h('p', { className: 'bt-board-alert' }, t('No progress in 24 hr'), ' · ', duration(now - card.lastProgressAt)) : null,
     due ? h('p', { className: 'bt-board-alert' }, t('Overdue'), ' · ', duration(now - card.dueAt)) : null,
+    live && card.stoppedRequired > 0 ? h('p',{ className:'bt-board-alert' },
+      t('A required subtask was stopped or cancelled. The issuer must review it before the parent task can be submitted.')) : null,
     card.evidenceWarning ? h('p',{ className:'bt-board-alert' },t(card.evidenceWarning)) : null,
     card.recoveryPending && !card.control && !report && card.status === 'doing' ? h('p',{ className:'bt-board-alert' },
       t('The previous turn was saved at restart. Resumption has not been verified.')) : null,

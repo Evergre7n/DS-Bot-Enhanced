@@ -274,7 +274,10 @@ export function install(rt) {
   }
   const internal = Symbol('agent intake')
   async function botDetail(card, who, agent) {
-    if (card.botId === who.botId) return resolveLinks(rt, card)
+    if (card.botId === who.botId) {
+      if (card.stoppedRequired) card.dependencyNote = 'A required child ended or was cancelled. Review dependencies before submission. Only if no longer required, use waive(child id, reason).'
+      return resolveLinks(rt, card)
+    }
     // 派单席只接收约定目标、进度和交付。执行席的私聊、后台工作与定时任务不随卡传出。
     const { id, botId, issuerId, roomId, title, criteria, status, priority, dueAt, steps, dependencies,
       progress, lastProgressAt, parentId, required, reason, delivery, waiver } = card
@@ -295,6 +298,8 @@ export function install(rt) {
     const links = roomId ? card.links.filter(ref => ['group_todo','group_task'].includes(ref.kind)) : []
     return resolveLinks(rt, { id, botId, issuerId, roomId, title, criteria, status, priority, dueAt, steps, dependencies,
       progress, lastProgressAt, parentId, required, reason, delivery, deliveryId:card.deliveryId, waiver, links, deliveries,
+      ...(card.command?.type === 'rework' && card.command.by === who.botId
+        ? { dispatchWarning:'Rework dispatch unconfirmed. Verify receipt before taking further action. Do not resend.' } : {}),
       ...(card.evidenceWarning ? { evidenceWarning:card.evidenceWarning } : {}),
       ...(status === 'pending' && card.expiresAt ? { expiresAt:card.expiresAt } : {}) })
   }
@@ -307,7 +312,7 @@ export function install(rt) {
   }
   const definition = defineTool({
     name: 'task_board',
-    description: 'Use your own task board for explicit assignments. list, get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome), progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL), issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission, waive, decline or checkpoint (controlId, reason).',
+    description: 'Use your own task board for explicit assignments. list, get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome), progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL), issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
     parameters: {
       action: { type: 'string', required: true },
       after: { type:'string', description:'For list, copy next.after from the last item to continue.' },
@@ -359,8 +364,8 @@ export function install(rt) {
       if (args.action === 'list' || args.action === 'get') {
         if (args.action === 'list') {
           const rows = await store.list(who, { compact:true, filter:isOpen, after:args.after, limit:49 })
-          const page = rows.slice(0,48).map(({ id, title, status, progress, control, deliveryId, reportDue, expiresAt }) =>
-            ({ id, title, status, progress, control, deliveryId, reportDue, expiresAt }))
+          const page = rows.slice(0,48).map(({ id, title, status, progress, control, deliveryId, reportDue, expiresAt, stoppedRequired }) =>
+            ({ id, title, status, progress, control, deliveryId, reportDue, expiresAt, stoppedRequired }))
           if (rows.length > page.length) page.at(-1).next = { action:'list', after:page.at(-1).id }
           return JSON.stringify(page)
         }
@@ -388,7 +393,17 @@ export function install(rt) {
         if (!canUseReply(run, exec.agent, result)) throw new Error('message:next reply changed. Leave this result on the original card.')
         remember(who, result, exec.agent.id, run)
       }
-      if (args.action === 'rework') result = await api.issue(result, undefined, who.botId)
+      if (args.action === 'rework') {
+        // 发出返工和记录回执是两步。回执未落盘时不沿用旧交付编号，不诱导再次派单。
+        const command = result.command.id
+        result = await api.issue(result, undefined, who.botId)
+        const saved = result.lastCommand?.id === command && result.lastCommand.inputId === command &&
+          result.lastCommand.deliveryId === args.deliveryId && !result.lastCommand.error
+        return JSON.stringify({ id:result.id, status:result.status, progress:result.progress,
+          reworkSent:true, receiptSaved:saved, next:saved
+            ? 'Rework sent on the same card. Do not repeat the order via message_bot.'
+            : 'Rework sent. Receipt not saved. Verify the original card and recipient before taking further action. Do not resend.' })
+      }
       return JSON.stringify({ id: result.id, status: result.status, progress: result.progress, deliveryId: result.status === 'review' ? result.deliveries.at(-1)?.id : undefined,
         ...(draft && result.proposal ? { awaitingConclusion: true, next: 'Repeat the exact summary in the final answer.' } : {}) })
     },
