@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { agentsAnswer, agentsProblem, agentsRequest, applyEdits, LEARNING, parseJson, skillProblem, withoutReviewedAgentsRecords } from '../src/host/learning.js'
+import { agentsAnswer, agentsProblem, agentsRequest, applyEdits, hashOf, LEARNING, parseJson, skillProblem, withoutReviewedAgentsRecords } from '../src/host/learning.js'
 import { fakeContext } from './fake-ctx.js'
 
 const TEAM = {
@@ -852,6 +852,70 @@ test('declined proposals are recorded and included in the next skill request', a
   assert.deepEqual(view.learningSettled.b2.map(entry => [entry.id, entry.name, entry.outcome, entry.sessionId]), [[proposal.id, 'release-checks', 'declined', 'b2']])
   assert.equal(typeof view.learningSettled.b2[0].settledAt, 'number')
   assert.equal((await runtime.call('learning-answer', { id: proposal.id, approve: true })).ok, false)
+})
+
+async function sharedUpdate(t) {
+  const seed = structuredClone(TEAM)
+  const original = { name: 'guide', kind: 'skill', description: 'Use for reviews', content: 'Read the report.', createdBy: 'b2', createdAt: 3, updatedAt: 3 }
+  seed.bots.b2.capabilities = ['guide']
+  seed.bots.m1.capabilities = ['guide']
+  seed.capabilities.items.guide = original
+  const proposal = {
+    id: 'p', botId: 'b2', kind: 'skill', action: 'update', name: 'guide', at: 4,
+    description: 'Use for final reviews', content: 'Read the report and check the tests.',
+    base: hashOf(`${original.description}\n${original.content}`),
+  }
+  const runtime = await startRuntime({ seed, learningSeed: { learned: { b2: ['guide'] }, proposals: { p: proposal } } })
+  t.after(() => runtime.stop())
+  return { ...runtime, original, proposal }
+}
+
+test('only the user can approve a member’s shared skill update, using the stored proposal', async t => {
+  const { rt, call, teamState, learningState, original, proposal } = await sharedUpdate(t)
+  const answer = { id: 'p', approve: true, ui: true, userChannel: true, content: 'Not in the proposal' }
+  await assert.rejects(rt.capabilitySave({ ...original, content: 'Unapproved' }, { botId: 'b2' }), /only a Main Bot/)
+  assert.equal((await rt.channelCall('learning-answer', answer)).ok, false)
+  assert.equal(learningState().proposals.p.id, 'p')
+  assert.equal(teamState().capabilities.items.guide.content, original.content)
+  assert.equal((await call('learning-answer', answer)).value.applied, true)
+  const { bots, capabilities: { items: { guide } } } = teamState()
+  assert.equal(guide.description, proposal.description)
+  assert.equal(guide.content, proposal.content)
+  assert.equal(guide.createdBy, 'b2')
+  assert.deepEqual(bots.b2.capabilities, ['guide'])
+  assert.deepEqual(bots.m1.capabilities, ['guide'])
+  assert.equal(learningState().settled.p.outcome, 'approved')
+  await assert.rejects(rt.capabilitySave(original, { botId: 'b2' }), /only a Main Bot/)
+})
+
+test('approving the identical skill already saved in settings settles without rewriting', async t => {
+  const { call, rt, learningState, proposal } = await sharedUpdate(t)
+  await call('capability-save', proposal)
+  rt.capabilitySave = () => assert.fail('must not rewrite the skill')
+  assert.equal((await call('learning-answer', { id: 'p', approve: true })).value.applied, true)
+  assert.equal(learningState().settled.p.outcome, 'approved')
+  assert.deepEqual(learningState().declined, [])
+})
+
+test('a detached skill cannot be reattached or updated by an old approval', async t => {
+  const { call, teamState, learningState, original } = await sharedUpdate(t)
+  await call('bot-capability', { botId: 'b2', name: 'guide', attached: false })
+  assert.equal((await call('learning-answer', { id: 'p', approve: true })).ok, false)
+  assert.equal(teamState().capabilities.items.guide.content, original.content)
+  assert.deepEqual(teamState().bots.b2.capabilities, [])
+  assert.ok(learningState().proposals.p)
+})
+
+test('a concurrent edit wins over an in-flight approval of an older version', async t => {
+  const { rt, call, original, teamState, learningState } = await sharedUpdate(t)
+  const save = rt.capabilitySave
+  rt.capabilitySave = async (...args) => {
+    await save({ ...original, content: 'Later edit' }, { ui: true })
+    return save(...args)
+  }
+  assert.equal((await call('learning-answer', { id: 'p', approve: true })).ok, false)
+  assert.equal(teamState().capabilities.items.guide.content, 'Later edit')
+  assert.ok(learningState().proposals.p)
 })
 
 test('an update approval fails if the learned skill description alone changed', async t => {
