@@ -1,7 +1,8 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
-import { createElement as h, Fragment, useLayoutEffect, useRef, useState } from 'react'
+import { createElement as h, Fragment, useId, useLayoutEffect, useRef, useState } from 'react'
 import { BotMark, colorOf, toolState } from './mark.js'
 import { inkText } from './inks.js'
+import { approvalSummaryNotice, approvalToolLabel } from './approval-notices.js'
 import { ChevronDownIcon } from './icons.js'
 import { Elapsed, Shimmer, workPhrase } from './cells.js'
 import { SPRING_SHAPE, SPRING_TAP, spring, useLinger } from './motion.js'
@@ -164,6 +165,29 @@ const cardHead = (bot, at, label) => h('div', { className: 'bt-mw-head' },
   label ? h('span', { className: 'bt-mw-tool' }, label) : null,
   typeof at === 'number' ? h(Elapsed, { at, className: 'bt-mw-time' }) : null)
 
+function ApprovalReason({ reason }) {
+  const id = useId()
+  const ref = useRef(null)
+  const [open, setOpen] = useState(false)
+  const [folds, setFolds] = useState(false)
+  useLayoutEffect(() => {
+    const node = ref.current
+    if (open || !node) return
+    const measure = () => setFolds(node.scrollHeight > node.clientHeight)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [reason, open])
+  return h(Fragment, null,
+    h('div', { className: 'bt-mw-reason', ref, id, 'data-open': open || undefined, tabIndex: open ? 0 : undefined }, reason),
+    folds ? h('button', {
+      type: 'button', className: 'bt-mw-expand', 'aria-controls': id, 'aria-expanded': open,
+      onClick: () => setOpen(!open),
+    }, open ? t('Collapse summary') : t('Expand summary')) : null)
+}
+
 export function ApprovalCard({ approval, bot, actions, showBot = false }) {
   const [busy, setBusy] = useState(false)
   const answer = (choice) => {
@@ -172,11 +196,14 @@ export function ApprovalCard({ approval, bot, actions, showBot = false }) {
       .catch(error => actions.reportError(error, 'approval'))
       .finally(() => setBusy(false))
   }
-  const label = approval.taskTitle ? `${approval.taskTitle} · ${approval.tool}` : approval.tool
+  const tool = approvalToolLabel(approval.tool)
+  const label = approval.taskTitle ? `${approval.taskTitle} · ${tool}` : tool
+  const notice = approvalSummaryNotice(approval)
   return h('div', { className: 'bt-mw-card', role: 'group', 'aria-label': t('{name} is waiting for your approval', { name: bot.name }) },
     showBot ? cardHead(bot, approval.at, label) : h('div', { className: 'bt-mw-tool' }, label),
     approval.detail?.text ? h('div', { className: 'bt-mw-text' }, approval.detail.text) : null,
-    approval.reason ? h('div', { className: 'bt-mw-reason' }, approval.reason) : null,
+    approval.reason ? h(ApprovalReason, { key: approval.id, reason: approval.reason }) : null,
+    notice ? h('div', { className: 'bt-mw-notice' }, notice) : null,
     approval.detail?.code ? h('code', { className: 'bt-mw-code', title: approval.detail.code }, approval.detail.code) : null,
     // Group and background-task approvals are answered directly through DS Bot;
     // foreground own-chat approvals still use DSH's own inline card.
@@ -348,7 +375,12 @@ export const MEMBER_CSS = `
 .bt-mw-time{flex:none;margin-left:auto;font-size:11px;line-height:16px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
 .bt-mw-tool{font-weight:600;color:var(--bt-ink)}
 .bt-mw-text{color:var(--bt-ink);overflow-wrap:anywhere}
-.bt-mw-reason{overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.bt-mw-reason{white-space:pre-wrap;overflow-wrap:anywhere;max-height:3lh;overflow:hidden}
+.bt-mw-reason[data-open]{max-height:min(32vh,16lh);overflow:auto;overscroll-behavior:contain}
+.bt-mw-expand{align-self:flex-start;min-height:28px;padding:0 4px;border:0;border-radius:6px;background:transparent;color:var(--bt-accent);font:inherit;cursor:pointer}
+.bt-mw-expand:hover{background:var(--bt-hover)}
+.bt-mw-expand:focus-visible,.bt-mw-reason:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-mw-notice{color:var(--bt-warn);overflow-wrap:anywhere}
 .bt-mw-code{display:block;padding:4px 8px;border-radius:6px;background:var(--bt-main);font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-mw-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:4px}
 .bt-mw-actions>button{height:28px;padding:0 12px;font-size:12px}
