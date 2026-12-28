@@ -1223,6 +1223,15 @@ var JA = {
   "Goal stopped": "目標を終了しました",
   "Reject": "拒否",
   "Allow once": "今回のみ許可",
+  "Expand summary": "概要を展開",
+  "Collapse summary": "概要を折りたたむ",
+  "Some content was omitted from this summary.": "この概要では一部の内容が省略されています。",
+  "This summary reached the display limit and may be incomplete.": "概要が表示上限に達したため、一部が欠けている可能性があります。",
+  "Action requested": "操作のリクエスト",
+  "The summary alone cannot confirm whether files will change or the network will be used.": "概要だけでは、ファイルの変更やネットワークの使用があるか判断できません。",
+  "Run command": "コマンドを実行",
+  "Read file": "ファイルを読み取る",
+  "Search files": "ファイルを検索",
   "Couldn't message {name}": "{name} にメッセージを送信できませんでした",
   "Messaged": "送信先:",
   "Couldn't stop {name}": "{name} を停止できませんでした",
@@ -4137,6 +4146,15 @@ var KO = {
   "Goal stopped": "목표 종료됨",
   Reject: "거절",
   "Allow once": "한 번만 허용",
+  "Expand summary": "요약 펼치기",
+  "Collapse summary": "요약 접기",
+  "Some content was omitted from this summary.": "요약에서 일부 내용이 생략되었습니다.",
+  "This summary reached the display limit and may be incomplete.": "요약이 표시 한도에 도달하여 일부 내용이 없을 수 있습니다.",
+  "Action requested": "작업 실행 요청",
+  "The summary alone cannot confirm whether files will change or the network will be used.": "요약만으로는 파일 변경이나 네트워크 사용 여부를 확인할 수 없습니다.",
+  "Run command": "명령 실행",
+  "Read file": "파일 읽기",
+  "Search files": "파일 검색",
   "Couldn't message {name}": "{name}에게 메시지를 보내지 못했습니다",
   Messaged: "메시지 전송됨:",
   "Couldn't stop {name}": "{name}을(를) 중지하지 못했습니다",
@@ -7066,6 +7084,15 @@ var ES = {
   "Goal stopped": "Objetivo detenido",
   Reject: "Rechazar",
   "Allow once": "Permitir una vez",
+  "Expand summary": "Ampliar resumen",
+  "Collapse summary": "Contraer resumen",
+  "Some content was omitted from this summary.": "Se ha omitido parte del contenido en este resumen.",
+  "This summary reached the display limit and may be incomplete.": "El resumen ha alcanzado el límite de visualización y puede estar incompleto.",
+  "Action requested": "Acción solicitada",
+  "The summary alone cannot confirm whether files will change or the network will be used.": "El resumen no permite confirmar si se modificarán archivos o se usará la red.",
+  "Run command": "Ejecutar comando",
+  "Read file": "Leer archivo",
+  "Search files": "Buscar archivos",
   "Couldn't message {name}": "No se pudo enviar mensaje a {name}",
   Messaged: "Mensaje enviado a",
   "Couldn't stop {name}": "No se pudo detener a {name}",
@@ -9965,6 +9992,15 @@ var FR = {
   "Goal stopped": "Objectif arrêté",
   "Reject": "Refuser",
   "Allow once": "Autoriser une fois",
+  "Expand summary": "Développer le résumé",
+  "Collapse summary": "Réduire le résumé",
+  "Some content was omitted from this summary.": "Une partie du contenu a été omise du résumé.",
+  "This summary reached the display limit and may be incomplete.": "Le résumé a atteint la limite d’affichage et peut être incomplet.",
+  "Action requested": "Action demandée",
+  "The summary alone cannot confirm whether files will change or the network will be used.": "Le résumé seul ne permet pas de savoir si des fichiers seront modifiés ou si le réseau sera utilisé.",
+  "Run command": "Exécuter une commande",
+  "Read file": "Lire un fichier",
+  "Search files": "Rechercher des fichiers",
   "Couldn't message {name}": "Impossible d’envoyer un message à {name}",
   "Messaged": "Message envoyé à",
   "Couldn't stop {name}": "Impossible d’arrêter {name}",
@@ -12879,6 +12915,15 @@ var DE = {
   "Goal stopped": "Ziel abgebrochen",
   Reject: "Ablehnen",
   "Allow once": "Einmalig erlauben",
+  "Expand summary": "Zusammenfassung ausklappen",
+  "Collapse summary": "Zusammenfassung einklappen",
+  "Some content was omitted from this summary.": "Ein Teil des Inhalts wurde in der Zusammenfassung ausgelassen.",
+  "This summary reached the display limit and may be incomplete.": "Die Zusammenfassung hat die Anzeigegrenze erreicht und ist möglicherweise unvollständig.",
+  "Action requested": "Aktion angefordert",
+  "The summary alone cannot confirm whether files will change or the network will be used.": "Aus der Zusammenfassung allein geht nicht hervor, ob Dateien geändert werden oder auf das Netzwerk zugegriffen wird.",
+  "Run command": "Befehl ausführen",
+  "Read file": "Datei lesen",
+  "Search files": "Dateien suchen",
   "Couldn't message {name}": "Nachricht an {name} fehlgeschlagen",
   Messaged: "Nachricht gesendet an",
   "Couldn't stop {name}": "{name} konnte nicht gestoppt werden",
@@ -15986,6 +16031,15 @@ var ZH = {
   "Goal stopped": "目标已终止",
   Reject: "拒绝",
   "Allow once": "允许一次",
+  "Expand summary": "展开摘要",
+  "Collapse summary": "收起摘要",
+  "Some content was omitted from this summary.": "部分内容已省略，仅显示摘要。",
+  "This summary reached the display limit and may be incomplete.": "摘要达到显示上限，可能不完整。",
+  "Action requested": "请求执行操作",
+  "The summary alone cannot confirm whether files will change or the network will be used.": "仅凭摘要无法确认是否会修改文件或访问网络。",
+  "Run command": "运行命令",
+  "Read file": "读取文件",
+  "Search files": "搜索文件",
   "Couldn't message {name}": "没能给 {name} 发消息",
   Messaged: "已发消息给",
   "Couldn't stop {name}": "没能叫停 {name}",
@@ -23383,6 +23437,52 @@ var BotMarkdown = memoize(function BotMarkdown2({ text, streaming, labels: label
     })
   );
 });
+
+// src/client/approval-notices.js
+function approvalToolLabel(tool) {
+  if (tool === "approve_agent_action") return t("Action requested");
+  if (tool === "bash" || tool === "pwsh") return t("Run command") + " · " + tool;
+  if (tool === "read") return t("Read file");
+  if (tool === "grep" || tool === "glob") return t("Search files");
+  return tool;
+}
+function approvalSummaryNotice(approval) {
+  const omitted = approval.reasonTruncated === true ? t("Some content was omitted from this summary.") : approval.reasonTruncated === void 0 && approval.reason?.length === 500 ? t("This summary reached the display limit and may be incomplete.") : "";
+  const impact = approval.tool === "approve_agent_action" ? t("The summary alone cannot confirm whether files will change or the network will be used.") : "";
+  return [omitted, impact].filter(Boolean).join(" ");
+}
+function noticeApprovals({ work, roster, shownSession, openSession, since = Date.now() }) {
+  if (typeof window !== "undefined" && typeof window.dsBotApp?.notify === "function") return () => {
+  };
+  const told = /* @__PURE__ */ new Set();
+  const notify = () => {
+    const approvals = work.getSnapshot().approvals ?? [];
+    for (const id of told) {
+      if (!approvals.some((entry) => entry.id === id)) told.delete(id);
+    }
+    if (typeof Notification !== "function" || Notification.permission !== "granted") return;
+    for (const entry of approvals) {
+      if (told.has(entry.id)) continue;
+      told.add(entry.id);
+      if ((entry.at ?? 0) < since) continue;
+      const place = entry.roomId ?? entry.sessionId;
+      if (document.visibilityState === "visible" && shownSession() === place) continue;
+      const { byId, roomsById } = roster.getSnapshot();
+      const room2 = entry.roomId ? roomsById[entry.roomId] : void 0;
+      const note = new Notification(t("{name} is waiting for your approval", { name: byId[entry.botId]?.name ?? t("A Bot") }), {
+        body: [room2?.name, entry.tool].filter(Boolean).join(" · "),
+        tag: `ds-bot-approval-${entry.id}`
+      });
+      note.onclick = () => {
+        window.focus();
+        openSession(entry.roomId ?? entry.botId);
+        note.close();
+      };
+    }
+  };
+  notify();
+  return work.subscribe(notify);
+}
 
 // src/shared/history-budget.js
 function historyBudget(capacity) {
@@ -37624,7 +37724,7 @@ function taskDeckItems({ bot, room: room2, roster, approvals = [], focusTaskId =
     const taskId = entry.kind === "tool" ? entry.approval?.taskId : void 0;
     const task = taskId !== void 0 ? taskById.get(taskId) : void 0;
     if (task !== void 0) coveredTaskIds.add(task.id);
-    const approvalTitle = entry.kind === "computer-app" ? entry.ask?.appName : entry.approval?.detail?.text || entry.approval?.taskTitle || task?.title || entry.approval?.tool;
+    const approvalTitle = entry.kind === "computer-app" ? entry.ask?.appName : entry.approval?.detail?.text || entry.approval?.taskTitle || task?.title || approvalToolLabel(entry.approval?.tool);
     items.push({
       key: `${entry.kind}:${entry.id}`,
       kind: "approval",
@@ -37793,6 +37893,7 @@ function TaskIslandPanel({ bot, room: room2, roster, approvals = [], focusTaskId
   const setDraftFor = (key, updater) => setDrafts((prev) => ({ ...prev, [key]: typeof updater === "function" ? updater(prev[key] ?? "") : updater }));
   const approvalItem = item2.kind === "approval" ? item2.approvalItem : null;
   const isApproval = approvalItem !== null;
+  const notice = approvalItem?.kind === "tool" ? approvalSummaryNotice(approvalItem.approval) : "";
   const taskActive = task !== void 0 && isActiveTask(task);
   const panelSubject = room2?.sessionId ?? room2?.id ?? bot?.sessionId ?? bot?.id ?? targetId;
   const answerApproval = (choice) => {
@@ -37870,6 +37971,7 @@ function TaskIslandPanel({ bot, room: room2, roster, approvals = [], focusTaskId
           import_react36.Fragment,
           null,
           approvalItem.approval.reason ? (0, import_react36.createElement)("div", { className: "bt-btask-reason" }, approvalItem.approval.reason) : null,
+          notice ? (0, import_react36.createElement)("div", { className: "bt-mw-notice" }, notice) : null,
           approvalItem.approval.detail?.code ? (0, import_react36.createElement)(
             "div",
             { className: "bt-btask-cmd" },
@@ -51411,19 +51513,50 @@ var cardHead = (bot, at, label) => (0, import_react65.createElement)(
   label ? (0, import_react65.createElement)("span", { className: "bt-mw-tool" }, label) : null,
   typeof at === "number" ? (0, import_react65.createElement)(Elapsed, { at, className: "bt-mw-time" }) : null
 );
+function ApprovalReason({ reason }) {
+  const id = (0, import_react65.useId)();
+  const ref = (0, import_react65.useRef)(null);
+  const [open, setOpen] = (0, import_react65.useState)(false);
+  const [folds, setFolds] = (0, import_react65.useState)(false);
+  (0, import_react65.useLayoutEffect)(() => {
+    const node = ref.current;
+    if (open || !node) return;
+    const measure = () => setFolds(node.scrollHeight > node.clientHeight);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [reason, open]);
+  return (0, import_react65.createElement)(
+    import_react65.Fragment,
+    null,
+    (0, import_react65.createElement)("div", { className: "bt-mw-reason", ref, id, "data-open": open || void 0, tabIndex: open ? 0 : void 0 }, reason),
+    folds ? (0, import_react65.createElement)("button", {
+      type: "button",
+      className: "bt-mw-expand",
+      "aria-controls": id,
+      "aria-expanded": open,
+      onClick: () => setOpen(!open)
+    }, open ? t("Collapse summary") : t("Expand summary")) : null
+  );
+}
 function ApprovalCard({ approval, bot, actions, showBot = false }) {
   const [busy, setBusy] = (0, import_react65.useState)(false);
   const answer = (choice) => {
     setBusy(true);
     void Promise.resolve(actions.answerApproval(approval.id, choice)).catch((error) => actions.reportError(error, "approval")).finally(() => setBusy(false));
   };
-  const label = approval.taskTitle ? `${approval.taskTitle} · ${approval.tool}` : approval.tool;
+  const tool = approvalToolLabel(approval.tool);
+  const label = approval.taskTitle ? `${approval.taskTitle} · ${tool}` : tool;
+  const notice = approvalSummaryNotice(approval);
   return (0, import_react65.createElement)(
     "div",
     { className: "bt-mw-card", role: "group", "aria-label": t("{name} is waiting for your approval", { name: bot.name }) },
     showBot ? cardHead(bot, approval.at, label) : (0, import_react65.createElement)("div", { className: "bt-mw-tool" }, label),
     approval.detail?.text ? (0, import_react65.createElement)("div", { className: "bt-mw-text" }, approval.detail.text) : null,
-    approval.reason ? (0, import_react65.createElement)("div", { className: "bt-mw-reason" }, approval.reason) : null,
+    approval.reason ? (0, import_react65.createElement)(ApprovalReason, { key: approval.id, reason: approval.reason }) : null,
+    notice ? (0, import_react65.createElement)("div", { className: "bt-mw-notice" }, notice) : null,
     approval.detail?.code ? (0, import_react65.createElement)("code", { className: "bt-mw-code", title: approval.detail.code }, approval.detail.code) : null,
     // Group and background-task approvals are answered directly through DS Bot;
     // foreground own-chat approvals still use DSH's own inline card.
@@ -51599,7 +51732,12 @@ var MEMBER_CSS = `
 .bt-mw-time{flex:none;margin-left:auto;font-size:11px;line-height:16px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
 .bt-mw-tool{font-weight:600;color:var(--bt-ink)}
 .bt-mw-text{color:var(--bt-ink);overflow-wrap:anywhere}
-.bt-mw-reason{overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.bt-mw-reason{white-space:pre-wrap;overflow-wrap:anywhere;max-height:3lh;overflow:hidden}
+.bt-mw-reason[data-open]{max-height:min(32vh,16lh);overflow:auto;overscroll-behavior:contain}
+.bt-mw-expand{align-self:flex-start;min-height:28px;padding:0 4px;border:0;border-radius:6px;background:transparent;color:var(--bt-accent);font:inherit;cursor:pointer}
+.bt-mw-expand:hover{background:var(--bt-hover)}
+.bt-mw-expand:focus-visible,.bt-mw-reason:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-mw-notice{color:var(--bt-warn);overflow-wrap:anywhere}
 .bt-mw-code{display:block;padding:4px 8px;border-radius:6px;background:var(--bt-main);font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-mw-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:4px}
 .bt-mw-actions>button{height:28px;padding:0 12px;font-size:12px}
@@ -60982,40 +61120,6 @@ var QUEUE_CSS = `
 .bt-queue-action:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-queue-action:disabled{cursor:default;opacity:.45}
 `;
-
-// src/client/approval-notices.js
-function noticeApprovals({ work, roster, shownSession, openSession, since = Date.now() }) {
-  if (typeof window !== "undefined" && typeof window.dsBotApp?.notify === "function") return () => {
-  };
-  const told = /* @__PURE__ */ new Set();
-  const notify = () => {
-    const approvals = work.getSnapshot().approvals ?? [];
-    for (const id of told) {
-      if (!approvals.some((entry) => entry.id === id)) told.delete(id);
-    }
-    if (typeof Notification !== "function" || Notification.permission !== "granted") return;
-    for (const entry of approvals) {
-      if (told.has(entry.id)) continue;
-      told.add(entry.id);
-      if ((entry.at ?? 0) < since) continue;
-      const place = entry.roomId ?? entry.sessionId;
-      if (document.visibilityState === "visible" && shownSession() === place) continue;
-      const { byId, roomsById } = roster.getSnapshot();
-      const room2 = entry.roomId ? roomsById[entry.roomId] : void 0;
-      const note = new Notification(t("{name} is waiting for your approval", { name: byId[entry.botId]?.name ?? t("A Bot") }), {
-        body: [room2?.name, entry.tool].filter(Boolean).join(" · "),
-        tag: `ds-bot-approval-${entry.id}`
-      });
-      note.onclick = () => {
-        window.focus();
-        openSession(entry.roomId ?? entry.botId);
-        note.close();
-      };
-    }
-  };
-  notify();
-  return work.subscribe(notify);
-}
 
 // src/client/open-listed.js
 function listedOpener({ list, open, refresh, current: current2, begin, done }) {
