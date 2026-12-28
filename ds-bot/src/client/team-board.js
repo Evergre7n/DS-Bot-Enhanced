@@ -14,6 +14,7 @@ const icons = {
   time: 'M21 12a9 9 0 1 0-18 0 9 9 0 0 0 18 0zM12 6v6l4 2',
   blocked: 'M21 12a9 9 0 1 0-18 0 9 9 0 0 0 18 0zM6 6l12 12',
   review: 'M5 12l4 4L19 6M5 6H3v15h15v-5',
+  report: 'M5 3h14v18H5z M9 8h6 M9 12h3 M9 16h3 M16 12v2 M16 17v.2',
   stale: 'M4 4v16h16M7 13l4-4 4 4h5', arrow: 'M5 12h14m-6-6 6 6-6 6',
   filter: 'M3 7h6m4 0h8M3 17h11m4 0h3M9 4v6M15 14v6',
 }
@@ -21,7 +22,7 @@ export const icon = (name, size = 17) => h('svg', { width: size, height: size, v
 const CHANGE = 'ds-bot:board-change'
 const empty = { cards: [], warnings: [], unsupported: [] }
 const all = ['pending','doing','blocked','review','paused']
-const statNames = { overdue: 'Overdue', blocked: 'Blocked', review: 'Awaiting acceptance', stale: 'No progress in 24 hr' }
+const statNames = { overdue: 'Overdue', blocked: 'Blocked', review: 'Awaiting acceptance', report:'Report needed', stale: 'No progress in 24 hr' }
 const viewPref = 'ds-bot:task-board-view'
 const signalChange = () => window.dispatchEvent(new Event(CHANGE))
 function useRows(scope, every, countsOnly = false) {
@@ -74,7 +75,7 @@ export function BoardButton({ actions, rail, selected }) {
   rail ? null : h('span', null, t('Task board')),
   stats.open || error ? h('strong', { 'data-urgent': Boolean(stats.oldest || error) }, error ? '!' : stats.open) : null,
   !rail && info.length ? h('small', null, info.map(([key]) =>
-    h('span', { key, 'data-stat': key }, icon(key === 'overdue' ? 'time' : key, 12), stats[key],
+    h('span', { key, 'data-stat': key, title: t(statNames[key]) }, icon(key === 'overdue' ? 'time' : key, 12), stats[key],
       key === 'overdue' && stats.oldest ? ' · ' + duration(stats.oldest) : null))) : null)
 }
 

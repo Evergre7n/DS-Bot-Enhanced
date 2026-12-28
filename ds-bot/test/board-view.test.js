@@ -15,7 +15,7 @@ const cards = [
   { ...base, id: 't4', status: 'done', archived: true, dueAt: now - 5000 },
 ]
 test('board, compact rows and sidebar use identical filters, archived cards do not inflate alerts', () => {
-  assert.deepEqual(boardStats(cards, now), { open: 3, blocked: 1, review: 2, mine: 1, overdue: 2, oldest: 4000, stale: 1 })
+  assert.deepEqual(boardStats(cards, now), { open: 3, report: 0, blocked: 1, review: 2, mine: 1, overdue: 2, oldest: 4000, stale: 1 })
   const ids = filters => filtered(cards, filters, roster, now).map(c => c.id)
   assert.deepEqual(ids({ mine: true }), ['t1'])
   assert.deepEqual(ids({ sectionId: 'research', due: 'overdue', roomId: 'r', priority: 'high', botId: 'a', mine: true }), ['t1'])
@@ -28,4 +28,12 @@ test('board, compact rows and sidebar use identical filters, archived cards do n
   assert.equal(progressText({ ...base, status: 'pending', delivery: 'sent', progress: { total: 0 } }), 'Sent')
   assert.equal(bucket({ status: 'ready' }), 'doing')
   assert.equal(bucket({ status: 'ended' }), 'archive')
+})
+
+test('report counts and filters exclude controls, review and closed cards',()=>{
+  const rows=[{reportDue:'delivery'},{reportDue:'progress'},{reportDue:'progress',pendingControl:'pause'},
+    {reportDue:'delivery',control:{type:'cancel'}},{reportDue:'delivery',status:'review'},
+    {reportDue:'progress',status:'cancelled',archived:true},{}].map((item,i)=>({...base,...item,id:String(i)}))
+  assert.equal(boardStats(rows,now).report,2)
+  assert.deepEqual(filtered(rows,{alert:'report'},roster,now).map(c=>c.id),['0','1'])
 })

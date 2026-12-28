@@ -12,6 +12,8 @@ When the original session and interrupted input match the task record, the Bot c
 
 Open **Task board** in the sidebar for the whole team or use the task shortcut in a chat. Choose a Bot, enter the goal and acceptance criteria, then preview and dispatch. Check a card's details for its source, required subtasks, evidence and previous deliveries. Completion requires the original issuer's approval. A pending control means the Bot still needs to save a safe checkpoint. Reminders never run on a timer.
 
+Use **Report needed** to find an unfinished report. The card shows when the receiving Bot read the task and checked its work. On upgrade, the Bot checks older open work at its next normal turn if the original session, message and completed turn are still available. No timer wakes the Bot.
+
 For a backup, close the app normally and keep the Bot data directory and session history together. Include both the board snapshot and its matching delta when present. Read the [task board design](plans/bot-task-board.md) for details.
 
 ## Resuming native sessions

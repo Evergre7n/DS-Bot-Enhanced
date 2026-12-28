@@ -14674,6 +14674,14 @@ var DSH_DE = {
 
 // src/client/locales/board.js
 var rows = [
+  ["Report needed", "待补报", "報告待ち", "보고 필요", "Informe pendiente", "Rapport attendu", "Bericht fehlt"],
+  ["Progress needed", "待补进度", "進捗報告待ち", "진행 상황 보고 필요", "Falta informar del progreso", "Avancement à préciser", "Fortschritt fehlt"],
+  ["Delivery needed", "待补交付", "成果提出待ち", "결과 제출 필요", "Falta la entrega", "Livraison attendue", "Ergebnis fehlt"],
+  ["Progress reported", "进度已记录", "進捗を記録", "진행 상황 기록됨", "Progreso registrado", "Avancement enregistré", "Fortschritt erfasst"],
+  ["Task read", "本席读卡", "担当による確認", "담당자 확인", "Tarea leída", "Tâche consultée", "Aufgabe gelesen"],
+  ["Turn checked", "收尾核对", "終了時の確認", "종료 시 확인", "Turno revisado", "Tour vérifié", "Durchgang geprüft"],
+  ["The owner needs to report progress or explain a blocker.", "执行回合已结束。负责人需补充进展或说明阻塞原因。", "実行が終了しました。担当者の進捗または阻害要因の報告が必要です。", "담당자가 진행 상황이나 차단 원인을 보고해야 합니다.", "El responsable debe registrar el progreso o explicar un bloqueo.", "Le responsable doit indiquer son avancement ou expliquer le blocage.", "Der Bearbeiter muss den Fortschritt oder ein Hindernis melden."],
+  ["The owner needs to submit a result with evidence for review.", "负责人需提交结果和证据，交由原派单方验收。", "担当者は確認用に根拠と結果を提出してください。", "담당자가 검토할 결과와 증거를 제출해야 합니다.", "El responsable debe entregar el resultado con pruebas para su revisión.", "Le responsable doit soumettre un résultat et des justificatifs.", "Der Bearbeiter muss das Ergebnis mit Nachweisen zur Prüfung einreichen."],
   ["Waiting for the final message", "等待结论消息，尚未提交验收", "最終メッセージ待ち", "최종 메시지를 기다리는 중", "Esperando el mensaje final", "En attente du message final", "Warten auf die Abschlussnachricht"],
   ["Evidence unavailable", "证据已失效或当前无权访问", "証拠を確認できません", "증빙을 확인할 수 없습니다", "Evidencia no disponible", "Justificatif indisponible", "Nachweis nicht verfügbar"],
   ["File metadata changed", "文件信息与交付时不同", "提出時とファイル情報が異なります", "제출 시점과 파일 정보가 다릅니다", "Han cambiado los datos del archivo", "Les métadonnées ont changé", "Dateidaten seit Abgabe geändert"],
@@ -38372,6 +38380,7 @@ body[data-ds-dark-theme] .bt-btask-btn.is-danger:hover:not(:disabled){background
 var staleAfter = 24 * 60 * 60 * 1e3;
 var bucket = (card) => ["done", "ended", "cancelled"].includes(card.status) ? "archive" : card.status === "ready" ? "doing" : card.status;
 var alerts = {
+  report: (card) => Boolean(card.status === "doing" && !card.control && !card.pendingControl && card.reportDue),
   blocked: (card) => card.status === "blocked",
   review: (card) => card.status === "review",
   mine: (card) => card.status === "review" && !card.issuerId,
@@ -38380,7 +38389,7 @@ var alerts = {
 };
 var names = Object.keys(alerts);
 function boardStats(cards, now, include) {
-  const counts2 = { open: 0, blocked: 0, review: 0, mine: 0, overdue: 0, oldest: 0, stale: 0 };
+  const counts2 = { open: 0, report: 0, blocked: 0, review: 0, mine: 0, overdue: 0, oldest: 0, stale: 0 };
   for (const card of cards) {
     if (bucket(card) === "archive" || include && !include(card)) continue;
     counts2.open++;
@@ -38454,6 +38463,9 @@ function filtered(cards, filter, roster, now) {
 // src/client/board-sheet.js
 var import_react37 = require("react");
 var events = {
+  "report-progress": "Progress needed",
+  "report-delivery": "Delivery needed",
+  progress: "Progress reported",
   offer: "Assigned",
   register: "Registered",
   start: "Started",
@@ -38673,6 +38685,9 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
   const parent = card.parentId;
   const reviewer = botName(roster, card.issuerId);
   const due = card.dueAt && card.dueAt < now && live;
+  const last = card.runs?.at(-1);
+  const run2 = last?.recovery ?? last;
+  const report = card.status === "doing" && !card.control && card.reportDue;
   const ordinary = card.steps.length;
   const assigned = card.dependencies.length;
   return (0, import_react37.createElement)(
@@ -38689,10 +38704,19 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       item("Progress", progressText(card)),
       item("Delivery status", t(deliveryNames[card.delivery] ?? "Unconfirmed")),
       item("Last progress", dateLabel(card.lastProgressAt)),
+      run2?.checkedAt ? item("Task read", dateLabel(run2.checkedAt)) : null,
+      run2?.closeout ? item("Turn checked", dateLabel(run2.closeout.at)) : null,
       parent ? item("Parent task", cssButton(parent, () => choose(parent), "bt-board-link")) : null
     ),
     live && now - card.lastProgressAt >= staleAfter ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("No progress in 24 hr"), " · ", duration(now - card.lastProgressAt)) : null,
     due ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("Overdue"), " · ", duration(now - card.dueAt)) : null,
+    report ? (0, import_react37.createElement)(
+      "p",
+      { className: "bt-board-alert", "data-report": report },
+      (0, import_react37.createElement)("b", null, t(report === "delivery" ? "Delivery needed" : "Progress needed")),
+      " · ",
+      t(report === "delivery" ? "The owner needs to submit a result with evidence for review." : "The owner needs to report progress or explain a blocker.")
+    ) : null,
     card.reason ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, card.reason) : null,
     card.control ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t(commands[card.control.type]), " · ", t("Awaiting confirmation")) : null,
     card.checkpoint ? (0, import_react37.createElement)("p", { className: "bt-board-sub" }, t("Checkpoint"), " · ", card.checkpoint.detail) : null,
@@ -38876,6 +38900,7 @@ var icons = {
   time: "M21 12a9 9 0 1 0-18 0 9 9 0 0 0 18 0zM12 6v6l4 2",
   blocked: "M21 12a9 9 0 1 0-18 0 9 9 0 0 0 18 0zM6 6l12 12",
   review: "M5 12l4 4L19 6M5 6H3v15h15v-5",
+  report: "M5 3h14v18H5z M9 8h6 M9 12h3 M9 16h3 M16 12v2 M16 17v.2",
   stale: "M4 4v16h16M7 13l4-4 4 4h5",
   arrow: "M5 12h14m-6-6 6 6-6 6",
   filter: "M3 7h6m4 0h8M3 17h11m4 0h3M9 4v6M15 14v6"
@@ -38884,7 +38909,7 @@ var icon = (name, size = 17) => (0, import_react38.createElement)("svg", { width
 var CHANGE = "ds-bot:board-change";
 var empty = { cards: [], warnings: [], unsupported: [] };
 var all = ["pending", "doing", "blocked", "review", "paused"];
-var statNames = { overdue: "Overdue", blocked: "Blocked", review: "Awaiting acceptance", stale: "No progress in 24 hr" };
+var statNames = { overdue: "Overdue", blocked: "Blocked", review: "Awaiting acceptance", report: "Report needed", stale: "No progress in 24 hr" };
 var viewPref = "ds-bot:task-board-view";
 var signalChange = () => window.dispatchEvent(new Event(CHANGE));
 function useRows(scope, every, countsOnly = false) {
@@ -38947,7 +38972,7 @@ function BoardButton({ actions, rail, selected }) {
     stats.open || error ? (0, import_react38.createElement)("strong", { "data-urgent": Boolean(stats.oldest || error) }, error ? "!" : stats.open) : null,
     !rail && info.length ? (0, import_react38.createElement)("small", null, info.map(([key]) => (0, import_react38.createElement)(
       "span",
-      { key, "data-stat": key },
+      { key, "data-stat": key, title: t(statNames[key]) },
       icon(key === "overdue" ? "time" : key, 12),
       stats[key],
       key === "overdue" && stats.oldest ? " · " + duration(stats.oldest) : null

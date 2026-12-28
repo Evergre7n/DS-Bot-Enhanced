@@ -4,7 +4,10 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
-## v18.45.56 · Recover assignments and review individual deliveries
+## v18.45.56 · Track every assignment, recover work and review deliveries
+
+- Route intake reads, registration and end-of-turn checks through each Bot's own board tool. Flag missing progress or delivery on the same card. Include a scoped follow-up at the next normal turn without scheduling a model call.
+- Add a Report needed filter, progress notes, and timestamps for the latest intake and completion check. Recheck room membership before each follow-up.
 
 - Keep peer work open and suppress the terminal stop reply when the host disposes a running turn for recovery.
 - Retain held upstream requests and defer additional private inputs by their original exchange IDs. User stops keep their existing notification behavior.

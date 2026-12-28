@@ -35,6 +35,8 @@ While upstream DS Bot provides a clean foundation for lightweight chat bots, rea
 
 Open **Task board** in the sidebar for the whole team or use the task shortcut in a chat. Choose a Bot, enter the goal and acceptance criteria, then preview and dispatch. Check a card's details for its source, required subtasks, evidence and previous deliveries. Completion requires the original issuer's approval. A pending control means the Bot still needs to save a safe checkpoint. Reminders never run on a timer.
 
+Every Bot reads and registers its own assignments before work starts. Open **Report needed** to find cards that lack progress or delivery evidence. The owner receives a prompt during the next normal turn in the same conversation. This does not trigger a new model request or resend the assignment.
+
 See [how Bots register work and submit evidence](docs/plans/bot-task-board.md) for the tool contract and scope rules.
 
 ## How one Bot keeps context

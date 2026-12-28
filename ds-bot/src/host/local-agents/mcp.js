@@ -15,10 +15,10 @@ const KEEPALIVE_MS = 20_000
 const MAX_ANTIGRAVITY_TOOLS_JSON_BYTES = 19_000
 
 // 压缩会去掉字段说明。两种目录都要指明卡号与交付编号，紧凑版仍控制在原有 147 字节内。
-const BOARD_HELP = 'Use id except list/backlog/backfill. get(id) returns deliveryId for issuer review. submit(id,summary,evidence) accept/rework(id,deliveryId) rework needs reason. register/link/plan/start/step(index,outcome)/block/resume/waive/checkpoint.'
+const BOARD_HELP = 'Use id except list/backlog/backfill. get(id) returns deliveryId for issuer review. submit(id,summary,evidence) accept/rework(id,deliveryId) rework needs reason. register/link/plan/start/step(index,outcome)/progress(id,outcome)/block/resume/waive/checkpoint.'
 const COMPACT_TOP_DESCRIPTIONS = Object.freeze({
   message_bot: 'Message another Bot (when="now"|"queue"; reply_to="me"|"user"; Main Bot priority=true; request_id dedupes).',
-  task_board: 'get(id) submit(id,summary,evidence) accept/rework(id,deliveryId) list/register/backlog/backfill/link/plan/start/step/block/resume/waive/checkpoint',
+  task_board: 'get(id) submit(id,summary,evidence) accept/rework(id,deliveryId) list/register/backfill/link/plan/step/progress/block/resume/waive/checkpoint',
   post_to_group: 'Post to a group chat (report_back=true returns replies; Main Bot priority=true jumps queue).',
   report_to_user: 'Publish a direct user-facing report or alert to your own chat (required from background/patrol/receipt turns).',
   show_view: 'Render interactive view card (metric/table/chart/progress/callout/sources/html/inputs/confirm/form; <8KB).',

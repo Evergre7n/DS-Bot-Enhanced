@@ -4,6 +4,7 @@ import { t } from './i18n.js'
 import { bucket, dateLabel, dateTimeLocal, deliveryNames, duration, phase, phaseNames, priorityNames, progressText, staleAfter } from './board-view.js'
 
 const events = {
+  'report-progress': 'Progress needed', 'report-delivery': 'Delivery needed', progress:'Progress reported',
   offer: 'Assigned', register: 'Registered', start: 'Started', step: 'Checklist updated', submit: 'Submitted',
   rework: 'Return for revision', accept: 'Accepted', block: 'Blocked', resume: 'Resumed', waive: 'Optional',
   checkpoint: 'Checkpoint', plan: 'Checklist', decline: 'Declined', append: 'Added requirement',
@@ -143,6 +144,9 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
   const parent = card.parentId
   const reviewer = botName(roster,card.issuerId)
   const due = card.dueAt && card.dueAt < now && live
+  const last = card.runs?.at(-1)
+  const run = last?.recovery ?? last
+  const report = card.status === 'doing' && !card.control && card.reportDue
   const ordinary = card.steps.length
   const assigned = card.dependencies.length
   return h('div', { className: 'bt-board-detail' },
@@ -153,9 +157,15 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       item('Progress', progressText(card)),
       item('Delivery status', t(deliveryNames[card.delivery] ?? 'Unconfirmed')),
       item('Last progress', dateLabel(card.lastProgressAt)),
+      run?.checkedAt ? item('Task read',dateLabel(run.checkedAt)) : null,
+      run?.closeout ? item('Turn checked',dateLabel(run.closeout.at)) : null,
       parent ? item('Parent task', cssButton(parent, () => choose(parent), 'bt-board-link')) : null),
     live && now - card.lastProgressAt >= staleAfter ? h('p', { className: 'bt-board-alert' }, t('No progress in 24 hr'), ' · ', duration(now - card.lastProgressAt)) : null,
     due ? h('p', { className: 'bt-board-alert' }, t('Overdue'), ' · ', duration(now - card.dueAt)) : null,
+    report ? h('p',{ className:'bt-board-alert', 'data-report':report },
+      h('b',null,t(report === 'delivery' ? 'Delivery needed' : 'Progress needed')), ' · ',
+      t(report === 'delivery' ? 'The owner needs to submit a result with evidence for review.'
+        : 'The owner needs to report progress or explain a blocker.')) : null,
     card.reason ? h('p', { className: 'bt-board-alert' }, card.reason) : null,
     card.control ? h('p', { className: 'bt-board-alert' }, t(commands[card.control.type]), ' · ', t('Awaiting confirmation')) : null,
     card.checkpoint ? h('p', { className: 'bt-board-sub' }, t('Checkpoint'), ' · ', card.checkpoint.detail) : null,

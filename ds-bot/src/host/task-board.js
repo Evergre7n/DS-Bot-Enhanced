@@ -25,17 +25,20 @@ const encodedRows = new WeakMap()
 function index(db) {
   const existing = indexes.get(db)
   if (existing?.length === db.cards.length) return existing
-  const byId = new Map(), children = new Map()
+  const byId = new Map(), children = new Map(), byOwner = new Map()
   for (let i = 0; i < db.cards.length; i++) {
     const card = db.cards[i]
     check(!byId.has(card.id), 'Duplicate task identifier')
     byId.set(card.id, i)
+    let owned = byOwner.get(card.botId)
+    if (!owned) byOwner.set(card.botId, owned = [])
+    owned.push(i)
     if (!card.parentId) continue
     let siblings = children.get(card.parentId)
     if (!siblings) children.set(card.parentId, siblings = [])
     siblings.push(i)
   }
-  const rows = { byId, children, length: db.cards.length }
+  const rows = { byId, children, byOwner, length: db.cards.length }
   indexes.set(db, rows)
   return rows
 }
@@ -104,6 +107,8 @@ function checklist(input) {
   return input.map(text => ({ text: required(text, 512), done: false }))
 }
 function record(card, action, by, at, detail = '', progress = true) {
+  if (card.reportDue && (closed(card) || action === 'submit' || action === 'block' ||
+      (card.reportDue === 'progress' && ['progress','step','resume'].includes(action)))) delete card.reportDue
   card.events.push({ at, action, by, detail, status: card.status })
   card.updatedAt = at
   if (progress) card.lastProgressAt = at
@@ -349,14 +354,17 @@ export function createTaskBoard({
           delete card.reason
           delete card.proposal
           record(card, 'resume', who.botId, at)
+          last.recovery.checkedAt = row.checkedAt
+          last.recovery.eventIndex = card.events.length
         }
         if (!prior) {
           const at = now()
-          card.runs.push({ inputId, runId, at, sessionId: row.sessionId, messageId: row.messageId, turn: row.turn })
+          const checkIn = { checkedAt:row.checkedAt, eventIndex:card.events.length }
+          card.runs.push({ inputId, runId, at, sessionId: row.sessionId, messageId: row.messageId, turn: row.turn, ...checkIn })
           // 先到的补充只在原消息获准时一起生效。重投不能单独再启动一次。
           if (card.inputId === inputId) for (const item of card.additions) {
             if (!item.awaitingOriginal) continue
-            card.runs.push({ inputId:item.inputId, runId, at, sessionId:row.sessionId, messageId:item.messageId, turn:row.turn })
+            card.runs.push({ inputId:item.inputId, runId, at, sessionId:row.sessionId, messageId:item.messageId, turn:row.turn, ...checkIn })
             delete item.awaitingOriginal
           }
           if (card.status === 'ready') {
@@ -367,6 +375,84 @@ export function createTaskBoard({
         return view(db, card, who)
       })
       return Array.isArray(args) ? result : result[0]
+    })
+  }
+  // 接单时只度量身份、投递和状态。无需克隆历史记录和文件清单。
+  async function readReceipt(who, id) {
+    await tail
+    const card = find(await load(),id)
+    if (visible(card,who) && isOwner(card,who) && card.roomId === who.roomId) {
+      return { id, botId:card.botId, roomId:card.roomId, status:card.status, delivery:card.delivery, checkedAt:now() }
+    }
+  }
+  function reportState(who, id) {
+    const card = committed && find(committed,id)
+    if (visible(card,who) && isOwner(card,who) && card.roomId === who.roomId &&
+        card.status === 'doing' && !card.control) return card.reportDue
+  }
+  function checklistFinished(db, card) {
+    if (!card.steps.every(s => s.done)) return false
+    const required = deps(db,card).filter(c => c.required)
+    return Boolean((card.steps.length || required.length) && required.every(c => c.status === 'done'))
+  }
+  // 在其他正常回合补完原卡或通过最后一项依赖，仍须提交证据。不能因补报清掉交付义务。
+  function checkDelivery(db,card,at) {
+    if (card.status !== 'doing' || card.control || card.reportDue === 'delivery') return
+    const last = card.runs.at(-1)
+    if (!(last?.recovery ?? last)?.closeout || !(card.proposal || checklistFinished(db,card))) return
+    card.reportDue = 'delivery'
+    record(card,'report-delivery','host',at,'',false)
+  }
+  // 仅读取执行方当前范围内需要复核的记录。不取交付正文或其他会话历史。
+  async function checksFor(who, sessionId) {
+    await tail
+    const db = await load(), missing = [], due = []
+    for (const i of index(db).byOwner.get(who.botId) ?? []) {
+      const card = db.cards[i]
+      if (card.roomId !== who.roomId || card.status !== 'doing' || card.control ||
+          !visible(card, who) || !isOwner(card, who)) continue
+      if (card.reportDue) due.push(card.id)
+      const last = card.runs.at(-1), run = last?.recovery ?? last
+      if (!run || run.closeout || last.sessionId !== sessionId ||
+          !Number.isSafeInteger(run.turn) || !run.messageId) continue
+      missing.push({ id:card.id, sessionId, turn:run.turn, runId:run.runId, messageId:run.messageId })
+    }
+    return { due, missing }
+  }
+  // 只核对已绑定的最后一轮。收尾不是进展，不改勾选、验收、真实进展时间或控制请求。
+  function closeout(who, inputs) {
+    return command(db => {
+      const results = []
+      for (const row of inputs) {
+        const before = find(db, row.id)
+        if (!before || !isOwner(before, who) || before.roomId !== who.roomId ||
+            !visible(before, who) || closed(before)) continue
+        const last = before.runs.at(-1), target = last?.recovery ?? last
+        if (!target || target.closeout || last.sessionId !== row.sessionId ||
+            target.runId !== row.runId || target.turn !== row.turn || target.messageId !== row.messageId) continue
+        const card = mutable(db, row.id)
+        const current = card.runs.at(-1)
+        const run = current.recovery ?? current
+        const at = now()
+        let result = card.control ? 'control' : card.status
+        if (card.status === 'doing' && !card.control) {
+          const progressed = card.events.some((e,i) =>
+            (Number.isSafeInteger(run.eventIndex) ? i >= run.eventIndex : e.at >= run.at) &&
+            e.by === who.botId && ['step','progress','block','resume'].includes(e.action))
+          const due = card.proposal || checklistFinished(db,card) || card.reportDue === 'delivery'
+            ? 'delivery' : progressed ? undefined : 'progress'
+          result = due ?? 'reported'
+          if (due !== card.reportDue) {
+            if (due) {
+              card.reportDue = due
+              record(card, 'report-' + due, 'host', at, '', false)
+            } else delete card.reportDue
+          }
+        }
+        run.closeout = { at, result }
+        results.push({ id:card.id, result })
+      }
+      return results
     })
   }
   // 仅记录本轮刚获准执行、仍处于进行中的卡。旧轮迟到的结束事件不能覆盖续接和手动操作。
@@ -493,6 +579,13 @@ export function createTaskBoard({
           card.required = false
           card.waiver = detail
           break
+        case 'progress': {
+          check(owner && card.status === 'doing' && who.roomId === card.roomId, 'Only the current owner may report progress')
+          detail = required(args.outcome)
+          const previous = card.events.findLast(event => event.action === 'progress')
+          check(previous?.detail !== detail, 'Progress is unchanged')
+          break
+        }
         case 'step': {
           const item = card.steps[args.index]
           check(owner && card.status === 'doing' && Number.isInteger(args.index) && item, 'Invalid task step')
@@ -525,6 +618,7 @@ export function createTaskBoard({
             const sessionId = required(args.sessionId, 512)
             card.proposal = { sessionId, summary, evidence, id: randomUUID(), at, ...proof }
             record(card, 'awaiting-conclusion', by, at)
+            checkDelivery(db,card,at)
             return view(db, card, who)
           }
           const delivery = { id: randomUUID(), at, sessionId: args.sessionId, summary, evidence, ...proof,
@@ -563,7 +657,11 @@ export function createTaskBoard({
       if (card.proposal && (progress || card.status !== 'doing')) delete card.proposal
       record(card, args.action, by, at, detail, progress)
       const parent = mutable(db, card.parentId)
-      if (progress && parent && !closed(parent)) record(parent, 'child-' + args.action, by, at, card.id)
+      if (['step','resume','unpause'].includes(args.action)) checkDelivery(db,card,at)
+      if (progress && parent && !closed(parent)) {
+        record(parent, 'child-' + args.action, by, at, card.id)
+        if (args.action === 'accept' || args.action === 'waive') checkDelivery(db,parent,at)
+      }
       return view(db, card, who)
     })
   }
@@ -605,6 +703,7 @@ export function createTaskBoard({
       if (child.status === 'done') done++
     }
     return { id, botId, issuerId, status, title, priority, dueAt, delivery, deliveryId: reviewId(card, who), lastProgressAt, roomId, updatedAt,
+      reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
       createdAt, reason, messageId, inputId, source, progress: { done, total }, control: control && { ...control },
       parentId: parentId && visible(find(db, parentId), who) ? parentId : undefined,
       command: card.command && { type: card.command.type }, lastCommand: card.lastCommand && { error: card.lastCommand.error } }
@@ -623,6 +722,7 @@ export function createTaskBoard({
       const { id, botId, issuerId, title, status, priority, dueAt, progress, delivery, control,
         lastProgressAt, updatedAt, createdAt, roomId, reason, command, parentId, lastCommand } = summary(db, card, who)
       cards.push({ id, botId, issuerId, title, status, priority, dueAt, progress, delivery, lastProgressAt, roomId,
+        reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
         updatedAt, createdAt, parentId, reason, pendingControl:control?.type, pendingDispatch:command?.type,
         failed:lastCommand?.error, archived:closed(card) })
     }
@@ -654,5 +754,5 @@ export function createTaskBoard({
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
   }
-  return { offer, delivery, extend, admit, interrupted, act, complete, list, get, controlState, linked, workspace }
+  return { offer, delivery, extend, admit, interrupted, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, readReceipt }
 }

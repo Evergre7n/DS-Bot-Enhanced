@@ -54,7 +54,7 @@ for (const provider of routes) test(provider + ' calls its scoped tool and saves
   }
   const receipt = await admit(provider,input)
   assert.match(receipt, /T-[a-z0-9]+/)
-  assert.deepEqual(calls, ['register'])
+  assert.deepEqual(calls, ['get','register'])
   const db = JSON.parse(await readFile(join(home,'task-board-v1.json'),'utf8'))
   assert.equal(db.cards.length, 1)
   assert.equal(db.cards[0].status,'doing')
@@ -64,7 +64,7 @@ for (const provider of routes) test(provider + ' calls its scoped tool and saves
   assert.ok(receipt.includes('step(id, index, outcome)') && receipt.includes('submit(id, summary, evidence)'))
   assert.ok(ctx.guards.every(fn => !fn({ name: 'shell', agent })))
   await admit(provider,input)
-  assert.deepEqual(calls, ['register'])
+  assert.deepEqual(calls, ['get','register'])
   assert.equal((await rt.board.store.list({ user: true })).length, 1)
 })
 
@@ -201,7 +201,8 @@ test('a live receipt gives usable per-card get arguments and never signs for the
   const chat = msg('你好', 'unrelated')
   begin(chat, 2)
   const other = await admit('local-acp-agent-minimax1', chat)
-  assert.ok(!other.includes(card.id) && !other.includes('submit('))
+  assert.ok(other.includes('task_board follow-up') && other.includes(card.id))
+  assert.ok(!other.includes('Your Bot registered') && !other.includes('调查并给出结论'))
 })
 
 test('submit reports the measured summary limit without exposing or truncating a draft', async t => {
@@ -545,12 +546,12 @@ test('one transport has an auditable pending entry per independent goal, all reg
   const calls = []
   tool.execute = async (args, actor) => {
     assert.equal(actor.agent, agent)
-    calls.push(args.id)
+    calls.push([args.action, args.id])
     return prior(args, actor)
   }
   begin(input)
   const context = await admit('local-antigravity',input)
-  assert.deepEqual(calls, active.map(x => x.id))
+  assert.deepEqual(calls, active.flatMap(x => [['get',x.id],['register',x.id]]))
   for (const card of await rows()) {
     assert.equal(card.runs.length, 1)
     assert.equal(card.status,'doing')
@@ -763,6 +764,7 @@ for (const mode of ['compactDescriptions', 'compactSchemas']) {
     assert.match(entry.description, /submit\(id,summary,evidence\)/u)
     assert.match(entry.description, /accept\/rework\(id,deliveryId\)/u)
     assert.match(entry.description, /step\(index,outcome\)/u)
+    assert.match(entry.description, /progress\(id,outcome\)/u)
     assert.match(entry.description, /register.*backfill|backfill.*register/u)
     assert.deepEqual(list(), catalog)
     assert.equal(catalog.length, tools().length)
@@ -799,6 +801,7 @@ test('a nearly full tool list keeps the last fitting tool and both board identif
   assert.equal(full.at(-1).name, tools.at(-1).name)
   assert.ok(bytes(full) <= 19_000)
   assert.match(full[0].description, /submit\(id,summary,evidence\)/u)
+  assert.match(full[0].description, /progress/u)
   assert.match(full[0].description, /accept\/rework\(id,deliveryId\)/u)
   tools.shift()
   assert.ok(!read().some(e => e.name === 'task_board'))
@@ -1185,4 +1188,284 @@ for (const queued of [false, true]) test('a numbered handoff keeps its owner whe
   assert.equal(rows[0].events.filter(e => e.action === 'register' && e.by === 'lead').length,1)
   assert.equal(rows[0].runs.length,1)
   assert.equal(calls,queued ? 0 : 1)
+})
+
+// 模拟完全忽略看板的执行模型。读卡、登记和收尾必须由接单 Bot 的工具作用域完成。
+for (const provider of routes) test('required reports: ' + provider + ' checks in and closes even when the model ignores its tools', async t => {
+  const { rt, ctx, agent, emit, begin, admit } = await team(t)
+  const tool = ctx.registeredTools.get('task_board')
+  const real = tool.execute, calls = []
+  tool.execute = async (args, exec) => {
+    assert.equal(exec.agent, agent)
+    calls.push(args.action)
+    return real(args, exec)
+  }
+  const input = msg('调查并给出结论','silent')
+  begin(input, 21)
+  await admit(provider, input)
+  await admit(provider, input)
+  const user = { user:true }
+  const store = rt.board.store
+  const [before] = await store.list(user)
+  assert.deepEqual(calls,['get','register'])
+  assert.equal(before.status,'doing')
+  assert.ok(before.runs[0].checkedAt <= before.registeredAt)
+  assert.equal(before.reportDue,undefined)
+  emit('turn/end',{turn:21,reason:{kind:'completed'}})
+  emit('turn/end',{turn:21,reason:{kind:'completed'}})
+  await rt.board.settled()
+  assert.deepEqual(calls,['get','register','closeout'])
+  const after = await store.get(user,before.id)
+  assert.equal(after.reportDue,'progress')
+  assert.equal(after.runs.length,1)
+  assert.equal(after.runs[0].closeout.result,'progress')
+  assert.equal(after.status,'doing')
+  assert.equal(after.lastProgressAt,before.lastProgressAt)
+  assert.equal(after.events.filter(e=>e.action==='report-progress').length,1)
+  assert.deepEqual(after.deliveries,[])
+  assert.equal((await store.workspace(user,{countsOnly:true})).stats.report,1)
+  assert.equal((await store.workspace(user,{})).cards[0].reportDue,'progress')
+  const inquiry=msg('你好','next-chat')
+  begin(inquiry,22)
+  const notice = await admit(provider,inquiry)
+  assert.match(notice,/task_board follow-up/)
+  assert.ok(notice.includes(after.id) && !notice.includes('调查') && !notice.includes('silent'))
+  assert.equal(calls.filter(a=>a==='register').length,1)
+  assert.ok(ctx.guards.every(fn=>!fn({agent,name:'read_file'})))
+  assert.equal((await store.list(user)).length,1)
+  await assert.rejects(real({action:'closeout',id:after.id},{agent}))
+  await assert.rejects(real({action:'progress',id:after.id,outcome:'  '},{agent}))
+  assert.equal((await store.get(user,before.id)).reportDue,'progress')
+  await real({action:'progress',id:after.id,outcome:'已核对输入来源，正等待复测。'},{agent})
+  assert.ok(!(await admit(provider,inquiry)).includes(after.id))
+  assert.equal((await store.get(user,before.id)).reportDue,undefined)
+  assert.equal((await store.get(user,before.id)).status,'doing')
+  assert.equal((await store.workspace(user,{countsOnly:true})).stats.report,0)
+  emit('turn/end',{turn:22,reason:{kind:'completed'}})
+  await rt.board.settled()
+  assert.equal(calls.filter(a=>a==='closeout').length,1)
+})
+
+test('required reports: reject a mismatched read and fail closed before registration or execution', async t=>{
+  const {rt,ctx,agent,begin,admit}=await team(t)
+  const tool=ctx.registeredTools.get('task_board'), call=tool.execute
+  tool.execute=(args,exec)=>args.action==='get'?JSON.stringify({id:args.id,botId:'peer',status:'pending'}):call(args,exec)
+  const task=msg('修复登录','fake-get')
+  begin(task)
+  await assert.rejects(admit(routes[0],task),/收据/)
+  const [pending]=await rt.board.store.list({user:true})
+  assert.equal(pending.status,'pending')
+  assert.equal(pending.runs.length,0)
+  assert.ok(ctx.guards.some(fn=>fn({agent,name:'message_bot'})))
+  tool.execute=call
+  await admit(routes[0],task)
+  assert.equal((await rt.board.store.get({user:true},pending.id)).runs.length,1)
+})
+
+test('required reports: a completed checklist needs delivery and cannot be cleared by an edit or empty progress',async t=>{
+  const {rt,ctx,agent,emit,begin,admit}=await team(t)
+  const input=msg('修复、打包、验收','missing-proof')
+  begin(input)
+  await admit(routes[1],input)
+  const store=rt.board.store
+  const [card]=await store.list({user:true})
+  const invoke=args=>ctx.registeredTools.get('task_board').execute({ ...args,id:card.id },{agent})
+  const read=()=>store.get({user:true},card.id)
+  assert.ok(card.steps.length>1)
+  for(const [index]of card.steps.entries())await invoke({action:'step',index,outcome:'已完成'+index})
+  const saved=await read()
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  assert.equal((await read()).reportDue,'delivery')
+  assert.equal((await read()).lastProgressAt,saved.lastProgressAt)
+  await store.act({user:true},{id:card.id,action:'edit',notes:'private'})
+  await invoke({action:'progress',outcome:'仅更新进度，尚未交付'})
+  assert.equal((await read()).reportDue,'delivery')
+  const next=msg('你好','new')
+  begin(next,2)
+  const notice=await admit(routes[1],next)
+  assert.ok(notice.includes(card.id)&&!notice.includes('private'))
+  await invoke({action:'submit',summary:'结论已确认',evidence:['message:next']})
+  assert.notEqual((await read()).status,'review')
+  const actual={turn:2,message:{role:'assistant',id:'answer-2',content:[{type:'text',text:'结论已确认'}]}}
+  emit('assistant/message',actual)
+  emit('turn/end',{turn:2,reason:{kind:'completed'}})
+  await rt.board.settled()
+  assert.equal((await read()).status,'review')
+  assert.equal((await read()).reportDue,undefined)
+  assert.equal((await read()).deliveries[0].evidence[0],'message:answer-2')
+})
+
+test('required reports: pending message evidence is not accepted on a mismatched final answer',async t=>{
+  const {rt,ctx,agent,emit,begin,admit}=await team(t)
+  const input=msg('调查并给出结论','mismatch')
+  begin(input)
+  await admit(routes[0],input)
+  const [card]=await rt.board.store.list({user:true})
+  const submit={id:card.id,action:'submit',summary:'必须逐项核实的完整结论',evidence:['message:next']}
+  await ctx.registeredTools.get('task_board').execute(submit,{agent})
+  emit('assistant/message',{turn:1,message:{id:'wrong',role:'assistant',content:[{type:'text',text:'未核实'}]}})
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const post=await rt.board.store.get({user:true},card.id)
+  assert.equal(post.reportDue,'delivery')
+  assert.equal(post.status,'doing')
+  assert.deepEqual(post.deliveries,[])
+})
+
+test('required reports: an ordinary partial step, blocking or cancellation are not missing progress',async t=>{
+  for(const action of ['step','block','cancel','pause','progress']){
+    const {rt,ctx,agent,emit,begin,admit}=await team(t)
+    const input=msg('修复、打包、验收','good-'+action)
+    begin(input)
+    await admit(routes[0],input)
+    const [card]=await rt.board.store.list({user:true})
+    if(['cancel','pause'].includes(action))await rt.board.store.act({user:true},{id:card.id,action})
+    else await ctx.registeredTools.get('task_board').execute({action,id:card.id,index:0,outcome:'已复核',reason:'需等待上游'},{agent})
+    emit('turn/end',{turn:1,reason:{kind:'completed'}})
+    await rt.board.settled()
+    const post=await rt.board.store.get({user:true},card.id)
+    assert.equal(post.reportDue,undefined,action)
+    assert.deepEqual(post.deliveries,[])
+  }
+})
+
+test('required reports: next normal wake on an upgraded or failed writer needs the same input and a completed turn', async t => {
+  for (const variant of ['ok','failed','wrong-turn','different','error','paused','wrong-session','no-history','late']) {
+    const {rt,ctx,home,agent,begin,admit,emit} = await team(t)
+    const input = msg('调查并给出结论','original')
+    begin(input,7)
+    await admit(routes[0],input)
+    const [original] = await rt.board.store.list({user:true})
+    const start = {type:'turn/start',data:{turn:7}}
+    const row = {type:'user/message',data:{...input,id:variant==='different'?'wrong-input':input.id}}
+    const end = {type:'turn/end',data:{turn:variant==='wrong-turn'?8:7,reason:{kind:variant==='error'?'error':'completed'}}}
+    if (variant==='failed') {
+      const tool = ctx.registeredTools.get('task_board'), originalCall=tool.execute
+      tool.execute = (args,actor) => {
+        if (args.action==='closeout') throw new Error('Closeout write failed')
+        return originalCall(args,actor)
+      }
+      emit(end.type,end.data)
+      await rt.board.settled()
+      assert.ok([...rt.board.warnings.values()].some(e=>e.reason.includes('Closeout write failed')))
+    }
+    if (variant==='paused') await rt.board.store.act({user:true},{action:'pause',id:original.id})
+    // 模拟从没有检查字段的旧快照升级，后续只能使用本席正常唤醒时已经持有的事件。
+    const file=join(home,'task-board-v1.json')
+    const old=JSON.parse(await readFile(file,'utf8'))
+    const run=old.cards[0].runs[0]
+    assert.equal(run.closeout,undefined)
+    delete run.checkedAt
+    delete run.eventIndex
+    if(variant==='wrong-session')run.sessionId='elsewhere'
+    await writeFile(file,JSON.stringify(old))
+    const next=await team(t,home)
+    const log=[start,row,end,{type:'turn/start',data:{turn:10}}]
+    let queries=0
+    next.agent.session.snapshotEvents=()=>{queries++;return variant==='no-history'?[]:log}
+    const inquiry=msg('你好','normal')
+    next.begin(inquiry,10)
+    if(variant==='late') {
+      const newTurn=msg('补充要求：保留导出格式','more')
+      newTurn.content[0].text=original.id+' 补充要求：保留导出格式'
+      await next.rt.board.store.extend({botId:'lead'},{id:original.id,inputId:'more',text:'保留导出格式',messageId:newTurn.id})
+      await next.rt.board.store.admit({botId:'lead'},{id:original.id,inputId:'more',runId:'new',turn:10,sessionId:'s',messageId:newTurn.id})
+      await next.rt.board.store.closeout({botId:'lead'},[{id:original.id,sessionId:'s',turn:7,runId:run.runId,messageId:input.id}])
+    }
+    const notice=await next.admit(routes[0],inquiry)
+    await next.admit(routes[0],inquiry)
+    const [after]=await next.rt.board.store.list({user:true})
+    const due=['ok','failed'].includes(variant)
+    assert.equal(notice.includes('task_board follow-up'),due,variant)
+    assert.equal(after.id,original.id)
+    assert.equal(after.reportDue,due?'progress':undefined,variant)
+    assert.equal(after.events.filter(e=>e.action==='report-progress').length,Number(due),variant)
+    assert.equal(after.deliveries.length,0)
+    assert.ok(queries<=1)
+    assert.ok(!after.runs[0].checkedAt)
+    if(due) {
+      next.emit('turn/end',{turn:10,reason:{kind:'completed'}})
+      await next.rt.board.settled()
+      next.begin(inquiry,11)
+      assert.ok((await next.admit(routes[0],inquiry)).includes(after.id))
+      assert.equal(queries,1)
+    }
+    assert.equal(agent.id,next.agent.id)
+  }
+})
+
+test('required reports: changing rooms, membership or audience invalidates pending report hints immediately', async t=>{
+  const {rt,agent,begin,admit,emit}=await team(t)
+  const room={id:'g',members:['lead','peer']}
+  let scope='g'
+  rt.roomOf = key=>key===room.id?room:undefined
+  rt.activeRoomOf=()=>scope?{roomId:scope}:undefined
+  const refs=await rt.board.roomInputs(room,'lead',[{record:{seq:8,text:'@A 修复登录',who:'User'},mentioned:[rt.botOf('lead')]}])
+  const event=(id,refs=[])=>({...msg('Group transcript',id),source:{kind:'bot',role:'room',roomId:'g',exchangeId:id,boardRefs:refs}})
+  const input=event('room-input',refs)
+  begin(input,3)
+  await admit(routes[0],input)
+  emit('turn/end',{turn:3,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const [card]=await rt.board.store.list({user:true})
+  assert.equal(card.reportDue,'progress')
+  scope=undefined
+  const inquiry=msg('你好','normal')
+  begin(inquiry,4)
+  assert.ok(!(await admit(routes[0],inquiry)).includes(card.id))
+  emit('turn/end',{turn:4,reason:{kind:'completed'}})
+  scope='g'
+  const more=event('more')
+  begin(more,5)
+  assert.ok((await admit(routes[0],more)).includes(card.id))
+  room.members=['peer']
+  assert.ok(!(await admit(routes[0],more)).includes(card.id))
+  room.members.push('lead')
+  scope='another'
+  const later=()=>rt.board.beforeModel(agent,{sessionId:'s',provider:routes[0],messages:[{role:'assistant',id:'a'}]})
+  assert.ok(!(await later()).includes(card.id))
+  scope=undefined
+  assert.ok(!(await later()).includes(card.id))
+})
+
+test('required reports: scheduled checks do not receive private follow-ups or mint cards',async t=>{
+  const {rt,begin,emit,admit}=await team(t)
+  const input=msg('调查并给出结论','private')
+  begin(input,4)
+  await admit(routes[1],input)
+  emit('turn/end',{turn:4,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const [card]=await rt.board.store.list({user:true})
+  const patrol={...msg('例行巡检','routine'),source:{kind:'schedule'}}
+  begin(patrol,5)
+  assert.ok(!(await admit(routes[1],patrol)).includes(card.id))
+  assert.equal((await rt.board.store.list({user:true})).length,1)
+})
+
+test('required reports: filling the last step during catch-up changes missing progress into missing delivery',async t=>{
+  const {rt,ctx,agent,emit,begin,admit}=await team(t)
+  const input=msg('修复、打包、验收','late')
+  begin(input,3)
+  await admit(routes[0],input)
+  emit('turn/end',{turn:3,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const [card]=await rt.board.store.list({user:true})
+  assert.equal(card.reportDue,'progress')
+  const next=msg('你好','next-chat')
+  begin(next,4)
+  assert.ok((await admit(routes[0],next)).includes(card.id))
+  const call=args=>ctx.registeredTools.get('task_board').execute({...args,id:card.id},{agent})
+  const read=()=>rt.board.store.get({user:true},card.id)
+  assert.ok(card.steps.length>1)
+  for (const [index] of card.steps.entries()) {
+    await call({action:'step',index,outcome:'完成第'+index+'步'})
+    assert.equal((await read()).reportDue,index===card.steps.length-1?'delivery':undefined)
+  }
+  await call({action:'progress',outcome:'补报'})
+  await assert.rejects(call({action:'progress',outcome:'补报'}),/unchanged/)
+  assert.ok((await admit(routes[0],next)).includes('delivery'))
+  assert.equal((await read()).reportDue,'delivery')
+  assert.equal((await read()).deliveries.length,0)
+  assert.equal((await read()).runs.length,1)
 })

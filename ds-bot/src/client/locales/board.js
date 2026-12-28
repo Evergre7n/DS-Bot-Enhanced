@@ -1,5 +1,13 @@
 // 看板文案依次为英文键、简体中文、日、韩、西、法、德。繁体中文沿用客户端转换。
 const rows = [
+  ["Report needed","待补报","報告待ち","보고 필요","Informe pendiente","Rapport attendu","Bericht fehlt"],
+  ["Progress needed","待补进度","進捗報告待ち","진행 상황 보고 필요","Falta informar del progreso","Avancement à préciser","Fortschritt fehlt"],
+  ["Delivery needed","待补交付","成果提出待ち","결과 제출 필요","Falta la entrega","Livraison attendue","Ergebnis fehlt"],
+  ["Progress reported","进度已记录","進捗を記録","진행 상황 기록됨","Progreso registrado","Avancement enregistré","Fortschritt erfasst"],
+  ["Task read","本席读卡","担当による確認","담당자 확인","Tarea leída","Tâche consultée","Aufgabe gelesen"],
+  ["Turn checked","收尾核对","終了時の確認","종료 시 확인","Turno revisado","Tour vérifié","Durchgang geprüft"],
+  ["The owner needs to report progress or explain a blocker.","执行回合已结束。负责人需补充进展或说明阻塞原因。","実行が終了しました。担当者の進捗または阻害要因の報告が必要です。","담당자가 진행 상황이나 차단 원인을 보고해야 합니다.","El responsable debe registrar el progreso o explicar un bloqueo.","Le responsable doit indiquer son avancement ou expliquer le blocage.","Der Bearbeiter muss den Fortschritt oder ein Hindernis melden."],
+  ["The owner needs to submit a result with evidence for review.","负责人需提交结果和证据，交由原派单方验收。","担当者は確認用に根拠と結果を提出してください。","담당자가 검토할 결과와 증거를 제출해야 합니다.","El responsable debe entregar el resultado con pruebas para su revisión.","Le responsable doit soumettre un résultat et des justificatifs.","Der Bearbeiter muss das Ergebnis mit Nachweisen zur Prüfung einreichen."],
   ["Waiting for the final message","等待结论消息，尚未提交验收","最終メッセージ待ち","최종 메시지를 기다리는 중","Esperando el mensaje final","En attente du message final","Warten auf die Abschlussnachricht"],
   ["Evidence unavailable","证据已失效或当前无权访问","証拠を確認できません","증빙을 확인할 수 없습니다","Evidencia no disponible","Justificatif indisponible","Nachweis nicht verfügbar"],
   ["File metadata changed","文件信息与交付时不同","提出時とファイル情報が異なります","제출 시점과 파일 정보가 다릅니다","Han cambiado los datos del archivo","Les métadonnées ont changé","Dateidaten seit Abgabe geändert"],

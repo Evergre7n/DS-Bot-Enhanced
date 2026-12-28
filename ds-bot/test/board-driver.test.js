@@ -189,7 +189,7 @@ async function verify(t, provider, missing) {
   const rejected = await send(ctx, agent)
   assert.equal(rejected.reason?.kind, 'error', JSON.stringify(rejected))
   assert.match(rejected.reason.error.message, /待登记/)
-  assert.deepEqual(calls, ['register'])
+  assert.deepEqual(calls, ['get','register'])
   assert.equal(entered, 0)
   if (provider === 'local-codex-cli') {
     // DSH prepareCall 在 stream 之前只读模型窗口；检查真实协议上的请求类型和业务输入。
@@ -228,8 +228,14 @@ async function verify(t, provider, missing) {
     assert.equal(traces.filter(line => /turn\/start.*DSBOT-BOARD-PROBE/.test(line)).length, 1)
   }
   assert.deepEqual(jobs,[pending.id])
+  await rt.board.settled()
+  const extraRead = ['direct-api','local-codex-cli'].includes(provider) ? [] : ['list']
+  assert.deepEqual(calls, ['get','register','get','register',...extraRead,'closeout'])
   const cards = await list()
   assert.equal(cards.length, 1)
+  assert.equal(cards[0].reportDue,'progress')
+  assert.equal(cards[0].runs[0].closeout.result,'progress')
+  assert.deepEqual(cards[0].deliveries,[])
   assert.equal(cards[0].runs.length, 1)
   assert.deepEqual(calls.filter(action => action === 'register'), ['register','register'])
   const replay = await send(ctx, agent)

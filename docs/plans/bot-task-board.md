@@ -17,6 +17,14 @@ For example, a user asks the lead to fix an import failure. The lead assigns a s
 - A refused or stopped offer shows a reason. An unverified local adapter or unavailable registration tool leaves work pending. A receipt write failure after a send is reported separately. The board does not automatically resend tasks.
 - On a normal wake a Bot may inspect unresolved linked work and explicitly confirm backfill. The board never wakes every Bot to reconstruct a team's past. Existing group tasks, group to-dos, background jobs and schedules keep their original controls.
 
+## Reporting at the end of a turn
+
+For every supported route, the receiving Bot uses its scoped `task_board` tool to read each card before it registers the task. An incorrect or missing receipt stops intake. A successful read records `checkedAt` in the execution record. An internal closeout checks the bound execution after a normal completion, including turns where the model did not call any board tools. It cannot manufacture progress, evidence or approval. An old completion cannot overwrite a newer execution.
+
+An unfinished card with no progress shows `reportDue: "progress"`. A finished checklist or a pending conclusion without proof shows `reportDue: "delivery"`. The owner can use `step(id,index,outcome)` for an item or `progress(id,outcome)` for other verifiable work. Progress alone cannot clear missing delivery evidence. A blocker requires a reason. The Report needed filter excludes paused tasks and pending control requests.
+
+The next normal turn for that Bot includes only task IDs and the type of missing report. It includes at most six IDs plus a count. Use `list` to find the rest and `get(id)` to check each task. Permissions are checked again. A scheduled check does not receive private reminders. On upgrade, a missing completion check requires the same session, turn and input followed by a successful end event. No extra model call, business replay or automatic approval is involved.
+
 ## Progress and controls
 
 Bots report steps with outcomes, blocking reasons, recovery and submissions. A child counts as one required step until approved. Without a checklist the face shows the current stage. The last progress timestamp changes with actual work. Editing notes or sending reminders leaves that timestamp alone.
