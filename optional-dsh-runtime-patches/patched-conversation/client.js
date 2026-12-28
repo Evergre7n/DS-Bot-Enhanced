@@ -22782,7 +22782,7 @@ window.__ModuleLoader__.load({
 				className:"bt-held-panel", "data-dsbot-held-files":"",onMouseDown:e=>e.stopPropagation(),onClick:e=>e.stopPropagation()},
 				h("div",{className:"bt-held-head"},h("strong",null,"暂存附件"),h("span",null,files.length+" 份"),
 					h("button",{type:"button","aria-label":"关闭",onClick:()=>{panel.current?.hidePopover();anchor.focus({preventScroll:true});}},"×")),
-				h("div",{className:"bt-held-note"},"旧草稿中的文件。只有点「加入」才会附到本会话。"),
+				h("div",{className:"bt-held-note"},"旧版未记录文件归属。点「加入」才会附到本会话。"),
 				h("div",{className:"bt-held-list"},rows ? rows.map(({item,count}) =>
 					h("div",{key:item.id,className:"bt-held-row"},
 						h(HeldFileIcon,{item}),
