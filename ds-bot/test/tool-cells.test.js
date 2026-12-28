@@ -13,7 +13,7 @@ const { outputFiles } = await build({
       "export { stackReplies } from './src/shared/group-replies.js'",
       "export { QuestionDock, SettledQuestion } from './src/client/questions.js'",
       "export { SecretDock } from './src/client/secret-card.js'",
-      "export { countCards } from './src/client/sources.js'",
+      "export { countCards, indexRoster } from './src/client/sources.js'",
       "export { ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } from './src/client/widget-cell.js'",
     ].join('\n'),
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
@@ -1456,5 +1456,58 @@ test('ToolCell keeps identical hook count across ownBotChat false->true transiti
     assert.ok(emptied(ackOut), 'HANDOFF_ACK boilerplate must render CellEmpty rather than a chat bubble')
   } finally {
     react.useSyncExternalStore = origUseSync
+  }
+})
+
+test('a continued group view reads the group ledger at the active part exactly once', async () => {
+  const source = Object.freeze({ kind: 'bot', form: 'relay', role: 'post', ledgerPost: true, roomId: 'room', senderSessionId: 'writer' })
+  for (const sessionId of ['room', 'part-two']) {
+    const next = { ...room, sessionId, ownParts: sessionId === room.id ? [] : [room.id] }
+    const roster = module.exports.indexRoster(team({ rooms: [next] }))
+    const reads = []
+    const actions = { groupRows: async (...args) => {
+      reads.push(args)
+      return { rows: [{ botId: 'writer', text: 'Example team note.' }], open: false }
+    } }
+    const root = call('group_relay', 'example', { content: { from: 14, anchor: 'example-anchor' } })
+    const ui = props(root, { sessionId, roster, actions })
+    ui.useTurnTrigger = () => [{ seq: 1, source }, { seq: 2, source: { kind: 'time-context', form: 'snapshot' } }]
+    const row = find(ToolCell(ui), node => node.type?.name === 'GroupReplies')
+    effects = []
+    assert.ok(row, sessionId)
+    row.type(row.props)
+    const stop = mount()
+    await new Promise(resolve => setImmediate(resolve))
+    stop()
+    timers.clear()
+    assert.deepEqual(reads, [[sessionId, 14, undefined, 'example-anchor']])
+    assert.equal(count(text(expand(ToolCell(ui))), 'Example team note.'), 1)
+    effects = []
+    assert.equal(source.roomId, 'room')
+  }
+})
+
+test('a room ledger presentation does not admit unrelated events or turn-only text', () => {
+  const sessionId = 'later'
+  const next = { ...room, sessionId, ownParts: [room.id] }
+  const base = { kind: 'bot', form: 'relay', role: 'post', ledgerPost: true, roomId: room.id, senderSessionId: 'writer' }
+  for (const opts of [
+    { change: { roomId: 'unrelated' } }, { change: { ledgerPost: false } }, { change: { lane: 'private' } },
+    { change: { senderSessionId: 'other' } }, { change: { role: 'reply' } }, { change: { stopped: true } },
+    { unready: true }, { stale: true }, { running: true }, { isError: true },
+    { content: { from: 3, anchor: '' } }, { content: { from: 3, anchor: 'example', replies: [{ text: 'Internal only' }] } },
+    { hidden: true }, { history: true }, { mixed: true }, { content: { replies: [{ text: 'Internal only' }] } },
+  ]) {
+    const roster = module.exports.indexRoster(team({ rooms: [next], exchangeTurns: opts.hidden ? { [sessionId]: [1] } : {} }))
+    if (opts.unready) roster.ready = false
+    if (opts.stale) delete roster.roomsById[room.id]
+    const root = call('group_relay', 'example', { running: opts.running, isError: opts.isError, content: opts.content ?? { from: 3, anchor: 'example' } })
+    const ui = props(root, { sessionId, roster, actions: opts.history ? { historyAudience: () => 'private' } : {} })
+    ui.useTurnTrigger = () => [{ seq: 1, source: { ...base, ...opts.change } },
+      ...(opts.mixed ? [{ seq: 2, source: { kind: 'bot', role: 'request' } }] : [])]
+    const out = ToolCell(ui)
+    assert.equal(find(out, node => node.type?.name === 'GroupReplies'), undefined)
+    assert.equal(text(expand(out)).includes('Internal only'), false)
+    effects = []
   }
 })
