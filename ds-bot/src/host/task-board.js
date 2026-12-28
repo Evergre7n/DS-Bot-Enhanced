@@ -440,6 +440,22 @@ export function createTaskBoard({
     if (visible(card,who) && isOwner(card,who) && card.roomId === who.roomId &&
         card.status === 'doing' && !card.control) return card.reportDue
   }
+  // 私聊回执只返回唯一原卡的编号。执行席或交付版次已变、卡片不再可见时，旧回执不能指向新交付。
+  function reviewForReply(who, sender, sessionId, inputId, at) {
+    const db = committed
+    if (!db || who.roomId || !who.botId || sender === who.botId || !sessionId || !Number.isSafeInteger(at)) return
+    let match
+    for (const i of index(db).byOwner.get(sender) ?? []) {
+      const card = db.cards[i]
+      if (card.inputId !== inputId || card.issuerId !== who.botId || card.source !== 'bot' || card.roomId) continue
+      if (match) return
+      match = card
+    }
+    if (!match || !visible(match,who) || !reviewId(match,who) || match.sessionId !== sessionId ||
+        match.deliveries.length !== 1 || match.runs.at(-1)?.inputId !== inputId) return
+    const delivery = match.deliveries[0]
+    if (delivery.sessionId === sessionId && Number.isSafeInteger(delivery.at) && delivery.at <= at) return match.id
+  }
   function checklistFinished(db, card) {
     if (!card.steps.every(s => s.done)) return false
     const required = deps(db,card).filter(c => c.required)
@@ -858,6 +874,6 @@ export function createTaskBoard({
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
   }
-  return { offer, delivery, extend, admit, interrupted, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, readReceipt,
+  return { offer, delivery, extend, admit, interrupted, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, reviewForReply, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

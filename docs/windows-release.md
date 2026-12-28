@@ -6,6 +6,10 @@
 
 Each normal turn shows up to six outstanding reports. The next turn in the same scope starts with the first one left out. Routine checks do not advance the list or trigger a separate wake.
 
+## Reviewing replies
+
+An issuer receiving a matching private reply can open the original card with `task_board get`. This link is available only during the live reply, for one unambiguous first submission in the same conversation. It carries no evidence or approval ID. The issuer checks the criteria and evidence and uses the current delivery ID to decide. Revisions and ambiguous replies remain available through the board. No message is sent and no Bot is woken by the link.
+
 ## Conclusion evidence
 
 When a Bot uses its next message as evidence, a bold first line no longer prevents an otherwise identical multiline conclusion from reaching review. The owner can recover an earlier submission at its next normal wake if the full private turn, successful tool call and final message are available. The issuer still reviews the original evidence.

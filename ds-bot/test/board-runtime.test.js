@@ -27,7 +27,7 @@ async function team(t, existingHome) {
   agents.set('s', agent)
   install(rt)
   for (const tool of rt.teamTools) ctx.tools.register(tool)
-  const emit = (type, data) => { for (const listener of ctx.listeners.get('session/event') ?? []) listener(agent.session, { type, data }) }
+  const emit = (type, data, time = Date.now()) => { for (const listener of ctx.listeners.get('session/event') ?? []) listener(agent.session, { type, data, time }) }
   const begin = (input, turn = 1) => {
     emit('turn/start', { turn })
     emit('user/message', input)
@@ -808,7 +808,7 @@ test('a nearly full tool list keeps the last fitting tool and both board identif
 })
 
 async function issuedReview(t) {
-  const { rt, ctx, agent } = await team(t)
+  const { rt, ctx, agent, begin, emit, admit } = await team(t)
   const { store } = rt.board
   const owner = { botId: 'peer' }, issuer = { botId: 'lead' }
   const tool = ctx.registeredTools.get('task_board')
@@ -819,8 +819,115 @@ async function issuedReview(t) {
   await store.admit(owner, { id, inputId:'private-message', runId:'private-run', sessionId:'private-session' })
   const submit = { action:'submit', id, sessionId:'private-session', summary:'Complete', evidence:['message:secret'] }
   const card = await store.act(owner, submit)
-  return { rt, store, exec, id, owner, issuer, submit, deliveryId:card.deliveries[0].id }
+  return { rt, agent, begin, emit, admit, store, exec, id, owner, issuer, submit, deliveryId:card.deliveries[0].id }
 }
+
+async function receiptReview(t) {
+  const fixture = await issuedReview(t)
+  fixture.rt.chatOf = id => id === 'peer' ? 'private-session' : 's'
+  return fixture
+}
+
+function privateReceipt(overrides = {}) {
+  return { role:'user', id:'receipt-message', content:[{ type:'text', text:'Result' }],
+    source:{ kind:'bot', form:'relay', role:'reply', senderSessionId:'peer', exchangeId:'receipt-exchange',
+      replyTo:'private-message', ...overrides } }
+}
+
+for (const provider of routes) test('issuer receipt: ' + provider + ' links a live private reply without sending, accepting or exposing the result', async t => {
+  const { rt, store, agent, begin, admit, issuer, id, deliveryId, exec } = await receiptReview(t)
+  const input = privateReceipt()
+  const before = await store.get(issuer,id)
+  begin(input)
+  const options = { provider, sessionId:agent.id, messages:[input], nativeDelivery:{ admittedIds:[input.id] } }
+  const note = await rt.board.beforeModel(agent,options)
+  assert.ok(note.includes(JSON.stringify({ action:'get', id })))
+  assert.match(note,/issuer review/u)
+  assert.doesNotMatch(note,/message:secret|private-session|Complete|Review one result|receipt-exchange/u)
+  assert.ok(!note.includes(deliveryId))
+  assert.deepEqual(await store.get(issuer,id),before)
+  assert.equal((await store.list({ user:true })).length,1)
+  assert.equal(await admit(provider,{ role:'assistant', id:'other' }),'')
+  await exec({ action:'accept', id, deliveryId })
+  assert.equal(await admit(provider,input),'')
+})
+
+test('issuer receipt: an old message, a mixed-up reply and any untrusted route have no shortcut', async t => {
+  const { rt, agent, store, begin, emit, admit, id, issuer } = await receiptReview(t)
+  const provider = 'direct-api'
+  const input = privateReceipt()
+  assert.equal(await admit(provider,input),'')
+  emit('turn/start',{ turn:2 })
+  emit('user/message',input,1)
+  assert.equal(await admit(provider,input),'')
+  let turn = 2
+  for (const bad of [
+    { replyTo:'other' }, { replyTo:undefined }, { senderSessionId:'other' }, { senderChatSessionId:'old' },
+    { roomId:'other' }, { senderRoomId:'other' }, { work:'work' }, { audience:'user' }, { form:'other' },
+    { resumed:true }, { retried:true }, { deferred:true }, { abandoned:true }, { role:'stopped' },
+    { exchangeId:undefined }, { exchangeId:'private-message' },
+  ]) {
+    const other = privateReceipt(bad)
+    begin(other,++turn)
+    assert.ok(!(await admit(provider,other)).includes(id))
+  }
+  begin(input,++turn)
+  assert.equal(await admit('local-unverified',input),'')
+  assert.equal(await rt.board.beforeModel(agent,{ sessionId:agent.id, messages:[input], provider,
+    nativeDelivery:{ admittedIds:['unrelated'] } }),'')
+  assert.equal(await admit(provider,privateReceipt({ replyTo:'other' })),'')
+  assert.ok((await admit(provider,input)).includes(id))
+  rt.taskOwners = new Map([[agent.id,{ botId:issuer.botId, taskId:'private-job' }]])
+  assert.equal(await admit(provider,input),'')
+  rt.taskOwners.clear()
+  rt.state.canceledDirectReplies = { 'private-message':true }
+  assert.equal(await admit(provider,input),'')
+  delete rt.state.canceledDirectReplies
+  rt.activeRoomOf = () => ({ roomId:'other' })
+  assert.equal(await admit(provider,input),'')
+  rt.activeRoomOf = () => undefined
+  rt.isIsolatedForUnify = bot => bot?.id === 'peer'
+  assert.equal(await admit(provider,input),'')
+  delete rt.isIsolatedForUnify
+  rt.chatOf = bot => bot === 'peer' ? 'replacement' : 's'
+  assert.equal(await admit(provider,input),'')
+  assert.equal((await store.get(issuer,id)).status,'review')
+})
+
+test('issuer receipt: an old reply cannot point to a changed submission or a later turn', async t => {
+  const { store, owner, issuer, submit, deliveryId, id, begin, admit, emit } = await receiptReview(t)
+  const input = privateReceipt()
+  begin(input)
+  assert.ok((await admit('direct-api',input)).includes(id))
+  emit('turn/end',{ turn:1, reason:{ kind:'completed' } })
+  emit('turn/start',{ turn:2 })
+  assert.equal(await admit('direct-api',input),'')
+  begin(input,3)
+  const pending = await store.act(issuer,{ id, action:'rework', deliveryId, reason:'Check files' })
+  assert.equal(await admit('direct-api',input),'')
+  await store.complete(id, pending.command.id, { inputId:'return' })
+  await store.act(owner,{ action:'start', id })
+  await store.act(owner,submit)
+  begin(input,4)
+  assert.equal(await admit('direct-api',input),'')
+  assert.equal((await store.get(issuer,id)).status,'review')
+})
+
+test('issuer receipt: a matching message cannot choose between two goals or follow an unrelated input', async t => {
+  const { store, begin, admit, emit, id, issuer, owner } = await receiptReview(t)
+  const input = privateReceipt({ senderChatSessionId:'private-session' })
+  begin(input)
+  assert.ok((await admit('direct-api',input)).includes(id))
+  emit('user/message',privateReceipt({ replyTo:'another' }))
+  assert.equal(await admit('direct-api',input),'')
+  const other = await store.offer({ source:'bot', inputId:'private-message', botId:owner.botId, goalKey:'other',
+    issuerId:issuer.botId, sessionId:'private-session', title:'Another goal' })
+  assert.notEqual(other.id,id)
+  begin(input,2)
+  assert.equal(await admit('direct-api',input),'')
+  assert.equal((await store.get(issuer,id)).status,'review')
+  assert.equal((await store.get(issuer,other.id)).status,'pending')
+})
 
 test('review contract: list and get identify the exact submission for its issuer without carrying private evidence', async t => {
   const { exec, store, id, owner, deliveryId, rt } = await issuedReview(t)

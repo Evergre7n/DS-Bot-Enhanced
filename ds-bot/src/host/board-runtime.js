@@ -450,7 +450,13 @@ export function install(rt) {
       return
     }
     if (event.type === 'turn/start') newRun(id, event.data?.turn, session)
-    if (event.type === 'user/message') track(runs.get(id) ?? newRun(id,undefined,session), event.data)
+    if (event.type === 'user/message') {
+      const run = runs.get(id) ?? newRun(id,undefined,session)
+      const peer = privateReply(event.data)
+      run.reply = peer && Number.isSafeInteger(run.turn) && generations.get(session) === run.id
+        ? { ...peer, at:event.time } : undefined
+      track(run,event.data)
+    }
     if (event.type === 'assistant/message' && conclusions.has(id)) {
       const data = event.data
       const run = runs.get(id)
@@ -628,12 +634,40 @@ export function install(rt) {
       'Keep the summary brief (max ' + SUMMARY_LIMIT + ' UTF-16 units). For a text answer use ["message:next"] and include the exact short summary in the final reply. Details may follow. ' +
       'Only the original issuer accepts. Do not repeat completed work.'
   }
-  function allowed(run, provider, agent) {
+  // 回执本身不建卡。只根据本轮实际入场的私聊回执，在原派单方这次已有的请求里给出读卡入口。
+  function privateReply(message) {
+    const src = message?.source
+    if (src?.kind !== 'bot' || src.form !== 'relay' || src.role !== 'reply' ||
+        src.roomId !== undefined || src.senderRoomId !== undefined || src.audience !== undefined ||
+        src.resumed || src.retried || src.deferred || src.abandoned || src.work || src.workAlert ||
+        src.exchangeId === src.replyTo || ![message.id,src.exchangeId,src.replyTo,src.senderSessionId]
+          .every(value => typeof value === 'string' && value.length > 0 && value.length <= 512)) return
+    return { id:message.id, sender:src.senderSessionId, session:src.senderChatSessionId,
+      exchange:src.exchangeId, input:src.replyTo }
+  }
+  function reviewContext(run,agent,last) {
+    const receipt = run.reply
+    if (!receipt || !canEnforce(run.provider) || rt.taskOwners?.has(agent.id) ||
+        runs.get(agent.id) !== run || generations.get(agent.session) !== run.id) return ''
+    const peer = privateReply(last)
+    if (!peer || receipt.id !== peer.id || receipt.exchange !== peer.exchange || receipt.input !== peer.input ||
+        receipt.sender !== peer.sender || receipt.session !== peer.session || rt.state.canceledDirectReplies?.[peer.input]) return ''
+    const who = principal(agent)
+    if (who.roomId || rt.chatOf(who.botId) !== agent.id || !rt.botOf(peer.sender)) return ''
+    const session = rt.chatOf(peer.sender)
+    if (peer.session !== undefined && peer.session !== session) return ''
+    const id = store.reviewForReply(who,peer.sender,session,peer.input,receipt.at)
+    if (!id) return ''
+    return '[task_board issuer review] This reply links to your assignment. Use task_board ' +
+      JSON.stringify({ action:'get', id }) + ' to check criteria and evidence. Receipt alone is not approval. ' +
+      'Only decide after verification, using the deliveryId from get. Leave pending if uncertain.\n'
+  }
+  function allowed(run, provider, agent, last) {
     run.unsupported = run.cards.size > 0 && !canEnforce(provider)
     if (run.unsupported) hold('接入端尚未通过登记验证。')
     const reason = barrier(run)
     if (reason) hold(reason)
-    return context(run,agent)
+    return reviewContext(run,agent,last) + context(run,agent)
   }
   async function beforeModel(agent, options) {
     const id = options.sessionId
@@ -680,7 +714,7 @@ export function install(rt) {
           await checkReports(agent,run,last.source?.roomId).catch(e => warn('closeout:' + id,rt.selfOf(id),e))
         }
       }
-      return allowed(run, options.provider, agent)
+      return allowed(run, options.provider, agent, last)
     }
     if (run.preparing) return run.preparing
     run.preparing = (async () => {
@@ -725,7 +759,7 @@ export function install(rt) {
         warnings.delete(id)
         run.closed = run.pending.size > 0
         if (run.closed || runs.get(id) !== run) hold('接单轮次已变更。')
-        return allowed(run, options.provider, agent)
+        return allowed(run, options.provider, agent, last)
       } catch (error) {
         if (error instanceof Clarify) return question(error.message)
         const reason = String(error?.message ?? error)

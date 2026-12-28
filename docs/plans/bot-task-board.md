@@ -35,6 +35,8 @@ A multiline conclusion may start with a bold first line. Only the two pairs of a
 
 For an older private submission left pending by that formatting change, use the owner's next normal wake to check its original turn in the same session. Require the original input, an explicit submit call with the identical arguments, a successful receipt, a unique final message and a completed turn. Leave ambiguous, changed, interrupted or inaccessible records for the owner. Recheck the proposal and current card before writing the original message reference. Keep the original file metadata and require the issuer's review. No wake, message replay or automatic acceptance is involved.
 
+An issuer receiving a matching private reply can open the original card with `task_board get`. This link is available only during the live reply, for one unambiguous first submission in the same conversation. It carries no evidence or approval ID. The issuer checks the criteria and evidence and uses the current delivery ID to decide. Revisions and ambiguous replies remain available through the board. No message is sent and no Bot is woken by the link.
+
 ## Progress and controls
 
 Bots report steps with outcomes, blocking reasons, recovery and submissions. A child counts as one required step until approved. Without a checklist the face shows the current stage. The last progress timestamp changes with actual work. Editing notes or sending reminders leaves that timestamp alone.
