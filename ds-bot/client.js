@@ -37492,6 +37492,25 @@ function toolStepActivityLine(call2) {
   if (raw === "" || raw === "{}") return null;
   return detail ? `Run ${tool}: ${detail}` : `Run ${tool}`;
 }
+function roomLedgerInputs(roster, sessionId, inputs, calls) {
+  if (!roster?.ready || !sessionId || calls.length !== 1 || !Array.isArray(inputs) || inputs.some((item2) => !item2?.source)) return inputs;
+  const room2 = roster.roomsById?.[sessionId];
+  if (!room2?.id || room2.id === sessionId || room2.sessionId !== sessionId || roster.roomsById[room2.id] !== room2 || roster.byId?.[sessionId] || roster.agentOf?.[sessionId]) return inputs;
+  const call2 = calls[0];
+  if (toolName(call2) !== "group_relay" || call2.kind !== "tool-result" || call2.isError || call2.error || call2.content?.length !== 1 || call2.content[0]?.type !== "text") return inputs;
+  let range;
+  try {
+    range = JSON.parse(call2.content[0].text);
+  } catch {
+    return inputs;
+  }
+  if (!Number.isSafeInteger(range?.from) || range.from < 1 || typeof range.anchor !== "string" || !range.anchor.trim() || Object.keys(range).some((key) => !["from", "anchor"].includes(key))) return inputs;
+  const other = inputs.filter(({ source }) => !(source?.kind === "time-context" && source.form === "snapshot"));
+  if (other.length !== 1) return inputs;
+  const post = other[0].source;
+  if (post?.kind !== "bot" || post.role !== "post" || post.form !== "relay" || post.ledgerPost !== true || post.roomId !== room2.id || !post.senderSessionId || !Array.isArray(room2.members) || !room2.members.includes(post.senderSessionId) || post.lane != null || post.audience != null || post.logged != null || post.work != null || post.failed != null || post.resumed === true || post.stopped === true || post.done === true) return inputs;
+  return inputs.map((item2) => item2 === other[0] ? { ...item2, source: { ...post, roomId: sessionId } } : item2);
+}
 function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
   const root = node.data.root;
   const turn = node.location?.turn?.turn ?? root.turn;
@@ -37507,7 +37526,7 @@ function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, us
   const patrolQuiet = hasAudienceSources && privatePatrol(roster, sessionId, inputs, patrolSeq(root)) && contentSourceAudience(sessionId, inputs, turn, patrolSeq(root), actions) === "quiet";
   const patrol = !ownBotChat && patrolQuiet;
   const isNonUserOwnTurn = ownBotChat && (patrolQuiet || hasAudienceSources && privateSourceContent(roster, sessionId, inputs, turn, patrolSeq(root), actions) || isHiddenTurn(roster, sessionId, turn));
-  const hidden = ownBotChat ? false : patrol || hasAudienceSources && privateSourceContent(roster, sessionId, inputs, turn, patrolSeq(root), actions) || isHiddenTurn(roster, sessionId, turn);
+  const hidden = ownBotChat ? false : patrol || hasAudienceSources && privateSourceContent(roster, sessionId, roomLedgerInputs(roster, sessionId, inputs, allCalls), turn, patrolSeq(root), actions) || isHiddenTurn(roster, sessionId, turn);
   const reports = userReports(allCalls);
   const findBot = (nameOrId) => roster.byId[nameOrId] ?? roster.bots.find((bot) => bot.name.toLowerCase() === String(nameOrId ?? "").toLowerCase());
   const closed = roster.closedCards?.[sessionId];
@@ -62457,7 +62476,8 @@ function apply(ctx) {
       sessionId,
       effectiveThrough,
       void 0,
-      cache?.audienceMemo
+      // The room tool row may use its verified part alias. Other cells keep their original source.
+      inputs?.some((item2) => item2?.source?.ledgerPost === true) ? void 0 : cache?.audienceMemo
     );
   };
   actions.failedTurnHistory = (sessionId, turn, inputs) => {
