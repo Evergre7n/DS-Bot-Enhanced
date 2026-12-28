@@ -1991,7 +1991,7 @@ export function install(rt) {
     parameters: {
       name: { type: 'string', required: true, description: 'Lowercase letters, digits, and single hyphens, up to 32 characters; "github" is reserved' },
       kind: { type: 'string', required: true, enum: ['mcp', 'skill', 'pack'] },
-      description: { type: 'string', description: 'What this capability provides' },
+      description: { type: 'string', description: 'What this capability provides. Required for skills.' },
       transport: { type: 'string', enum: ['stdio', 'streamable-http'], description: 'How to reach an MCP server: a local command or an HTTP URL' },
       command: { type: 'string', description: 'Program that starts a local MCP server' },
       args: { type: 'array', items: { type: 'string' }, description: 'Arguments for command' },

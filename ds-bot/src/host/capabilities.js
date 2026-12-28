@@ -39,6 +39,10 @@ export function expandCapabilityNames(capabilities, library) {
   return expanded
 }
 
+function checkSkillDescription(description) {
+  if (typeof description !== 'string' || !description.trim()) throw new Error('Enter a skill description in the Description field.')
+}
+
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const strings = value => {
   if (value === undefined) return []
@@ -130,6 +134,7 @@ export function install(rt) {
         Object.assign(item, { transport, url, headers: stringMap(body.headers, 'Headers'), approved: true })
       }
     } else if (kind === 'skill') {
+      checkSkillDescription(body.description)
       item.content = String(body.content ?? '').trim()
     } else {
       const names = [...new Set(strings(body.items))]
@@ -320,7 +325,11 @@ export function install(rt) {
   const resolveUrl = (url, botId) => String(url).replace(SECRET_REFERENCE, (_match, name) => encodeUrlComponent(secretFor(name, botId)))
   const resolveList = (list, botId) => (list ?? []).map(raw => String(raw).replace(SECRET_REFERENCE, (_match, name) => secretFor(name, botId)))
   const configFor = (item, botId) => {
-    if (item.kind === 'skill') return { name: item.name, description: item.description, content: item.content }
+    if (item.kind === 'skill') {
+      // Older versions allowed an empty field. Keep the skill editable until the user fills it in.
+      checkSkillDescription(item.description)
+      return { name: item.name, description: item.description, content: item.content }
+    }
     if (item.transport === 'stdio') return { transport: 'stdio', serverName: item.name, command: item.command, args: resolveList(item.args, botId), env: resolveValues(item.env, botId), failOnStartupError: true }
     return { transport: 'streamable-http', serverName: item.name, url: resolveUrl(item.url, botId), headers: resolveValues(item.headers, botId), failOnStartupError: true }
   }
