@@ -2,6 +2,15 @@
 
 English | [中文](known-issues.zh.md)
 
+## A custom Codex ACP agent connects but a Windows workspace command fails
+
+A model list or a reply confirms only that part of the connection. The agent can retry a command and finish the turn even when a previous attempt failed. The built-in Codex CLI route uses the app server. A custom ACP adapter runs its own launch command and may use different sandbox settings.
+
+1. Check which route the Bot uses, the Windows, CLI and adapter versions, and whether the adapter started and answered.
+2. Check the individual command result. For custom ACP execution tools, the activity row can show a numeric nonzero `rawOutput.exitCode` or `rawOutput.exit_code` from the final update. A failed command or nonzero exit with `registered Core launch requires an installed app` in stderr also gets a short Windows launch hint. The hint identifies the reported message only. The adapter may omit these fields, and a nonzero exit can have other meanings.
+3. If permitted, use the same CLI and workspace permissions in an empty test folder to print a fixed word. Compare that result with the same check through the custom adapter. Keep approvals and sandbox protections in place. If approval was denied, stop.
+4. If only one launch path fails, check that launcher's runtime requirements with its maintainer. Share the versions, which steps worked, the exit code and a redacted error category. Keep commands, paths, credentials and raw output private.
+
 ## "@Name" shows as a file in a message that is not sent yet
 
 **Where:** your own message while it waits: just after you press Send, or while it waits in the queue for a Bot that is busy.
