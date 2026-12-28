@@ -2,6 +2,12 @@
 
 The person who delegates work needs to see when a Bot accepted it, what remains, and which result is ready to review. A successful send establishes delivery. The receiving Bot registers the work under its own identity. Only the original issuer can approve a specific submission.
 
+## Notices that were registered as tasks
+
+A waiver removes a dependency. The task remains open until an explicit decision. In a private conversation an issuer may also identify the handoff as a notice that requires no submission. If the title, issuer waiver and final owner update agree and there is no active run, delivery or outstanding work, the user can check the original message in the confirmation column. New activity supersedes that hint. The host derives this view without rewriting the task.
+
+Step and progress outcomes can contain up to 2,048 UTF-16 units. A submission summary can contain up to 6,000. Keep the summary short and put the details in the evidence. The host checks the summary before loading evidence and checks again before saving.
+
 ## Replies and deadlines
 
 A pending conclusion can use the next reply as evidence only while the original request still owns the reply. If a different sender or request takes over, the Bot can submit a verified file or a message from the original assignment. It should keep unrelated results out of the reply. A separated historical reply can support the original request when its opening summary and both submission receipts match. Only the original issuer can approve it.

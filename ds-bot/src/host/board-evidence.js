@@ -1,7 +1,7 @@
 // 证据引用只在当前聊天和工作区内核验。既不代用户访问网址，也不把文件内容带出工作区。
 import { fileURLToPath } from 'node:url'
 import { boardFile } from './board-files.js'
-import { checkWorkState, healthCheckOnly } from './task-board.js'
+import { checkWorkState, healthCheckOnly, checkSummary } from './task-board.js'
 import { message } from './board-api.js'
 import { approval, verdictText } from './board-intake.js'
 
@@ -34,6 +34,7 @@ export async function submission(rt, store, who, agent, args) {
   const sessionId = agent.id
   const invalid = () => { throw new Error('Task evidence unavailable · 请引用本会话的结论消息、工作区文件或有效网址。') }
   if (!Array.isArray(args.evidence) || !args.evidence.length || args.evidence.length > 32) invalid()
+  if (card.roomId === who.roomId) checkSummary(args.summary)
   const evidence = [], files = []
   for (const raw of args.evidence) {
     const ref = canonicalEvidence(raw)

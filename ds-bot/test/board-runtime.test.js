@@ -2981,3 +2981,65 @@ test('reply scope: a reloaded draft with conflicting later input cannot be resto
   const otherInput=record('user/message',assignedMessage('unrelated','other'),37)
   assert.deepEqual(verifiedHeadings([...start,...own,otherInput,reply(first),end],[row]),[])
 })
+
+for (const route of routes) test('report limits: intake and ordinary follow-up show both field sizes on '+route,async t=>{
+  const {rt,begin,admit,emit}=await team(t)
+  const input=msg('调查并给出结论','sizes')
+  begin(input)
+  const text=await admit(route,input)
+  const tool=rt.teamTools.find(x=>x.name==='task_board')
+  assert.match(tool.parameters.properties.outcome.description,/2048/)
+  assert.match(tool.parameters.properties.summary.description,/6000/)
+  assert.match(text,/outcome.{1,25}2048.*summary.{1,25}6000.*UTF-16/u)
+  assert.match(text,/short sentences/u)
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const next=msg('你好','other')
+  begin(next,2)
+  const reminder=await admit(route,next)
+  assert.match(reminder,/task_board follow-up/u)
+  assert.match(reminder,/outcome.{1,25}2048.*summary.{1,25}6000.*UTF-16/u)
+  assert.doesNotMatch(reminder,/调查并给出结论/u)
+  assert.equal((await rt.board.store.list({user:true})).length,1)
+})
+
+test('report limits: overlong summary skips history reads while valid evidence is still checked',async t=>{
+  const {rt,ctx,agent,begin,admit}=await team(t)
+  const input=msg('调查并给出结论','invalid')
+  begin(input)
+  await admit(routes[0],input)
+  const [card]=await rt.board.store.list({user:true})
+  let reads=0, released=0
+  const service={ observeSession:async()=>{ reads++; return {events:[],[Symbol.dispose](){released++}} } }
+  const prior=rt.ctx.get
+  rt.ctx.get=name=>name==='sessionQuery'?service:prior(name)
+  const write=summary=>ctx.registeredTools.get('task_board').execute({
+    id:card.id,action:'submit',summary,evidence:['message:missing']
+  },{agent})
+  await assert.rejects(write('文'.repeat(5999)+'🔍'),/summary length 6001 exceeds 6000 UTF-16/u)
+  assert.equal(reads,0)
+  await assert.rejects(write('文'.repeat(5998)+'🔍'),/evidence unavailable/u)
+  assert.equal(reads,1)
+  assert.equal(released,1)
+  const stored=await rt.board.store.get({user:true},card.id)
+  assert.equal(stored.proposal,undefined)
+  assert.deepEqual(stored.deliveries,[])
+})
+
+test('report limits: step and progress accept exactly the stated UTF-16 boundary and never truncate',async t=>{
+  const {rt,ctx,agent,begin,admit}=await team(t)
+  const input=msg('调查并给出结论','step-bound')
+  begin(input)
+  await admit(routes[0],input)
+  const [card]=await rt.board.store.list({user:true})
+  const exec=args=>ctx.registeredTools.get('task_board').execute({...args,id:card.id},{agent})
+  const outcome='文'.repeat(2046)+'🔍'
+  await exec({action:'plan',steps:['verify']})
+  for(const action of ['progress','step']){
+    await assert.rejects(exec({action,index:0,outcome:outcome+'x'}),/max 2048/u)
+    await exec({action,index:0,outcome})
+  }
+  const full=await rt.board.store.get({user:true},card.id,{})
+  assert.equal(full.steps[0].outcome,outcome)
+  assert.equal(full.events.filter(x=>x.action==='progress'&&x.detail===outcome).length,1)
+})

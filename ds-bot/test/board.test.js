@@ -679,3 +679,77 @@ test('task deadline: no guess from incidental dates, malformed times, ambiguous 
     assert.equal(c.expiresAt,byPeer.expiresAt)
   }
 })
+
+async function waivedNotice(t, { title='【协同提示｜无需回复】', reason='仅为礼貌通知，免走额外 submit 流程。',
+  outcome='已收到本次通知，无需重复提交。', steps=[], leaveOpen=false }={}) {
+  const env=await bench(t), {board}=env
+  const parentId=await started(board)
+  const inputId='handoff'
+  const child=await board.offer({ botId:reviewer.botId, issuerId:owner.botId, source:'bot', inputId, sessionId:'s-2', parentId, title })
+  const id=child.id
+  await board.act(reviewer,{id,action:'register',steps})
+  const run={ id,inputId,sessionId:'s-2',messageId:'incoming',turn:5,runId:'review-run',checkedAt:Date.now() }
+  await board.admit(reviewer,run)
+  if (reason) await board.act(owner,{id,action:'waive',reason})
+  if (!leaveOpen) await board.closeout(reviewer,[run])
+  const before=await board.workspace(human,{})
+  if (outcome) await board.act(reviewer,{id,action:'progress',outcome})
+  return { ...env,id,parentId,before }
+}
+
+test('notice review: match issuer exemption and owner confirmation without closing, dispatching or rewriting',async t=>{
+  const {board,id,parentId,before,home,open}=await waivedNotice(t)
+  const prior=before.cards.find(c=>c.id===id)
+  assert.equal(prior.reportDue,'progress')
+  assert.equal(prior.noticeReview,undefined)
+  const delta=await board.workspace(human,{since:before.version,incremental:true})
+  const sub=delta.patch.find(c=>c.id===id)
+  assert.equal(sub.noticeReview,true)
+  assert.equal(sub.status,'doing')
+  assert.equal(sub.reportDue,undefined)
+  assert.equal(sub.pendingControl,undefined)
+  assert.equal(sub.deliveryId,undefined)
+  const file=join(home,'task-board-v1.json')
+  const saved=await readFile(file)
+  assert.equal(JSON.parse(saved).cards.find(c=>c.id===id).noticeReview,undefined)
+  const restored=open()
+  const detail=await restored.get(human,id,{})
+  assert.equal(detail.noticeReview,true)
+  assert.equal(detail.deliveries.length,0)
+  assert.equal((await restored.get(human,parentId,{})).progress.total,0)
+  const scoped=await restored.workspace(human,{botId:'review'})
+  assert.equal(scoped.cards.length,1)
+  assert.equal(scoped.cards[0].noticeReview,true)
+  assert.equal((await restored.workspace(human,{countsOnly:true})).stats.open,2)
+  assert.equal((await restored.get(owner,id)).noticeReview,undefined)
+  assert.equal((await restored.get(reviewer,id)).noticeReview,undefined)
+  assert.equal(await restored.get({botId:'third'},id),undefined)
+  await assert.rejects(restored.act(owner,{action:'accept',id,deliveryId:'invented'}))
+  assert.deepEqual(await readFile(file),saved)
+})
+
+test('notice review: optional work and no-reply instructions do not by themselves withdraw an assignment',async t=>{
+  for (const opts of [
+    {reason:''},{outcome:''},{reason:'从必需改为可选，仍需提交'},{outcome:'已确认，正在复核'},
+    {title:'无需回复，请核对数值'},{title:'预告，请提交测试报告'},
+    {reason:'本单不是通知，不能免交。'},{outcome:'不是无需提交，正在复核。'},
+    {steps:['确认数据']},{leaveOpen:true},
+  ]) {
+    const {board,id}=await waivedNotice(t,opts)
+    assert.equal((await board.get(human,id,{})).noticeReview,undefined,JSON.stringify(opts))
+    assert.equal((await board.workspace(human,{})).cards.find(c=>c.id===id).noticeReview,undefined)
+  }
+})
+
+test('notice review: renewed work takes precedence and clears the old hint in the next patch',async t=>{
+  const {board,id}=await waivedNotice(t)
+  const prev=await board.workspace(human,{})
+  assert.equal(prev.cards.find(c=>c.id===id).noticeReview,true)
+  await board.act(reviewer,{action:'progress',id,outcome:'已重新开始复核。'})
+  const next=await board.workspace(human,{incremental:true,since:prev.version})
+  assert.equal(next.patch.find(c=>c.id===id).noticeReview,undefined)
+  const full=await board.get(human,id,{})
+  assert.equal(full.noticeReview,undefined)
+  assert.equal(full.status,'doing')
+  assert.equal(full.required,false)
+})

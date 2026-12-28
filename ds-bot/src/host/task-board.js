@@ -18,9 +18,17 @@ export function checkWorkState(card) {
 }
 
 export const SUMMARY_LIMIT = 6000
+export const OUTCOME_LIMIT = 2048
 const check = (value, message) => { if (!value) throw new Error(message) }
-const required = (value, max = 2048) => {
+const required = (value, max = OUTCOME_LIMIT) => {
   check(typeof value === 'string' && value.trim() && value.length <= max, 'Expected non-empty task text, max ' + max)
+  return value.trim()
+}
+// 在读取文件或回看会话前校验摘要。落盘时仍用同一个检查，避免工具和存储的边界不一致。
+export function checkSummary(value) {
+  check(typeof value === 'string' && value.trim(), 'A non-empty summary is required')
+  check(value.length <= SUMMARY_LIMIT, 'Task summary length ' + value.length +
+    ' exceeds ' + SUMMARY_LIMIT + ' UTF-16 units. Submit a short conclusion and keep details in the evidence.')
   return value.trim()
 }
 const key = () => 'T-' + randomUUID().replaceAll('-', '').slice(0, 12)
@@ -157,6 +165,24 @@ function needsCloseout(card) {
       run.checkedAt !== undefined || run.eventIndex !== undefined) return false
   return !card.events.some(e => e.at >= run.at && e.by === card.botId &&
     ['step','progress','block','resume','submit'].includes(e.action))
+}
+// 解除依赖本身不等于取消。只在派单方明确免交且执行方也确认了同一通知时提示核对。
+// 后续工作、补充要求、交付或控制请求始终优先。保留原始状态和审计记录。
+function noticeReview(db, card) {
+  if (card.status !== 'doing' || !card.waiver || card.required || !card.parentId || !card.issuerId ||
+      card.source !== 'bot' || card.roomId || card.control || card.command || card.reportDue || card.proposal ||
+      card.runs.length !== 1 || card.steps.length || card.additions.length || card.deliveries.length ||
+      deps(db,card).length) return false
+  const run = card.runs[0]
+  if (!run.closeout || run.recovery || !['reported','progress'].includes(run.closeout.result)) return false
+  if (!/(?:通知|提示|知会|预告)/u.test(card.title) || !/(?:无需|不必)(?:回复|处理|行动)/u.test(card.title) ||
+      /(?:请|仍需|还需|务必|必须|但要)/u.test(card.title)) return false
+  const waiver = card.events.findLast(e => e.action === 'waive')
+  const latest = card.events.findLast(e => e.action !== 'edit')
+  if (waiver?.by !== card.issuerId || waiver.detail !== card.waiver || latest?.action !== 'progress' ||
+      latest.by !== card.botId || latest.at < waiver.at) return false
+  return /(?:^|[，。；\n])\s*(?:本单|本条|此条|该项)?(?:仅为|为|是|只是|仅|属于)?(?:礼貌)?(?:通知|提示|知会|预告)[，、 ]*(?:免走(?:额外)?\s*submit\s*流程|免交|无需(?:额外|再次|重复)?提交)[。！.!]?\s*$/iu.test(waiver.detail) &&
+    /(?:^|[，。；\n])\s*(?:无需|不必)(?:重复|再次|额外)?(?:提交|交付|回复)[。！.!]?\s*$/u.test(latest.detail)
 }
 const healthGoal = /(?:健康(?:状态|检查|检测|探测|接口|探针|监测)|(?:健康|存活|就绪|可用性)探针|健康度|探活|\/(?:ready|live)\b|\b(?:healthz?|readyz|livez|readiness|liveness)\b)/iu
 // 只判断引用类型，不访问网址。验收时对旧版仅附健康探针的交付提示原派单方核对。
@@ -373,6 +399,7 @@ export function createTaskBoard({
     if (!who.user) delete result.notes
     else if (recoveryPending(card)) result.recoveryPending = true
     else if (needsCloseout(card)) result.needsCloseout = true
+    else if (noticeReview(db,card)) result.noticeReview = true
     if (card.status === 'review' && healthCheckOnly(card,card.deliveries.at(-1)?.evidence)) {
       result.evidenceWarning = 'Health check only. Verify the actual result before accepting.'
     }
@@ -876,10 +903,7 @@ export function createTaskBoard({
             return ref
           })
           // 超长与空值分开报告。只返回长度，不回显原文，也不静默截断交付证据。
-          check(typeof args.summary === 'string' && args.summary.trim(), 'A non-empty summary is required')
-          check(args.summary.length <= SUMMARY_LIMIT, 'Task summary length ' + args.summary.length +
-            ' exceeds ' + SUMMARY_LIMIT + ' UTF-16 units. Submit a short conclusion and keep details in the evidence.')
-          const summary = args.summary.trim()
+          const summary = checkSummary(args.summary)
           const files = args.pendingId ? card.proposal.files : args.files
           const proof = files?.length ? { files:structuredClone(files) } : {}
           if (evidence.includes('message:next')) {
@@ -996,7 +1020,8 @@ export function createTaskBoard({
         lastProgressAt, updatedAt, createdAt, roomId, reason, command, parentId, lastCommand } = summary(db, card, who)
       cards.push({ id, botId, issuerId, title, status, priority, dueAt, progress, delivery, lastProgressAt, roomId,
         reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
-        ...(recoveryPending(card) ? { recoveryPending:true } : needsCloseout(card) ? { needsCloseout:true } : {}),
+        ...(recoveryPending(card) ? { recoveryPending:true } : needsCloseout(card) ? { needsCloseout:true } :
+          noticeReview(db,card) ? { noticeReview:true } : {}),
         updatedAt, createdAt, parentId, reason, pendingControl:control?.type, pendingDispatch:command?.type,
         failed:lastCommand?.error, archived:closed(card) })
     }

@@ -1,13 +1,16 @@
 // 接单在 Bot 本身的工具作用域内完成。登记前不把业务输入交给本地引擎或 API。
 import { randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { createTaskBoard, SUMMARY_LIMIT } from './task-board.js'
+import { createTaskBoard, SUMMARY_LIMIT, OUTCOME_LIMIT } from './task-board.js'
 import { createBoardApi, commandText } from './board-api.js'
 import { createTaskLinks, resolveLinks } from './board-links.js'
 import { boardFile } from './board-files.js'
 import { matchesConclusion, pinReview, reviewIntent, submission, verifiedHeadings } from './board-evidence.js'
 import { boardIsolated, canEnforce, decide, priorHandoff, requestText, taskReference, roomAssignments } from './board-intake.js'
 
+// 部分原生工具目录压缩了字段说明，接单和补报时也要给出同一组限制。
+const reportLimits = 'Use a few short sentences. Limits: outcome ' + OUTCOME_LIMIT +
+  ', summary ' + SUMMARY_LIMIT + ' UTF-16 units. Keep full details in evidence. '
 const strings = { type: 'array', items: { type: 'string' } }
 const user = { user: true }
 const textOf = message => (message?.content ?? []).filter(p => p.type === 'text').map(p => p.text).join('\n').trim()
@@ -295,8 +298,9 @@ export function install(rt) {
     parameters: {
       action: { type: 'string', required: true },
       after: { type:'string', description:'For list, copy next.after from the last item to continue.' },
-      id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: strings, index: { type: 'number' }, outcome: { type: 'string' },
-      summary: { type: 'string', description: 'Brief conclusion, up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
+      id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: strings, index: { type: 'number' },
+      outcome: { type: 'string', description: 'One step or progress update, up to ' + OUTCOME_LIMIT + ' UTF-16 units.' },
+      summary: { type: 'string', description: 'A few short sentences, up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
       evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. Use message:next only for the task addressed by this reply. Never put unrelated results in the answer.' }, reason: { type: 'string' },
       deliveryId: { type: 'string', description: 'Required for accept and rework. Copy the deliveryId reviewed with get(id).' },
       controlId: { type: 'string', description: 'Checkpoint only. Keep the task id in id.' },
@@ -535,6 +539,7 @@ export function install(rt) {
       ' During this normal turn, use task_board get(id) on each original task. Use tool_search if hidden. ' +
       'Report only verified progress with step(id,index,outcome) or progress(id,outcome), ' +
       'submit(id,summary,evidence) for a verified delivery, or block(id,reason) if you cannot verify. ' +
+      (run.cards.size ? '' : reportLimits) +
       'Do not rerun work, send reminders or describe these tasks in an unrelated reply.\n'
   }
 
@@ -803,7 +808,7 @@ export function install(rt) {
       'If progress is outside the checklist use progress(id, outcome). If blocked, use block(id, reason), then resume(id) on recovery. ' +
       'Before reporting completion, call submit(id, summary, evidence) with an array of file:<path>, https URL or message:<id> references. ' +
       'Use paths inside your workspace, e.g. file:reports/result.md. Every entry must support this result. ' +
-      'Keep the summary brief (max ' + SUMMARY_LIMIT + ' UTF-16 units). For a text answer use ["message:next"] only for the task addressed by this reply and include its exact short summary. Keep other tasks and their results out of this reply. ' +
+      reportLimits + 'For a text answer use ["message:next"] only for the task addressed by this reply and include its exact short summary. Keep other tasks and their results out of this reply. ' +
       'Only the original issuer accepts. Do not repeat completed work.'
   }
   // 回执本身不建卡。只根据本轮实际入场的私聊回执，在原派单方这次已有的请求里给出读卡入口。

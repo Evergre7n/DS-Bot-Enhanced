@@ -104,3 +104,20 @@ test('receipt warning: a Chinese page can translate both reasons before the shel
     }
   }
 })
+
+test('notice review: both layouts show a waived notice once in confirmation without exposing comments',async()=>{
+  const card={...row,status:'doing',noticeReview:true,reportDue:undefined,progress:{done:0,total:0},title:'Advisory only'}
+  const active={...card,id:'open',title:'Ongoing',noticeReview:undefined}
+  const {lanes,count}=groupRows([card,active],{},roster,Date.now())
+  assert.equal(count,2)
+  assert.deepEqual(lanes.get('confirm'),[card])
+  assert.deepEqual(lanes.get('doing'),[active])
+  for (const compact of [true,false]) {
+    const html=renderToStaticMarkup(h(TaskColumns,{lanes,roster,compact}))
+    assert.match(html,/Verify notice/)
+    assert.equal(html.split('Advisory only<').length,2)
+    assert.doesNotMatch(html,/Closeout unverified|Recovery unverified|Never on face|secret/)
+  }
+  const {DICTIONARY}=await import('../src/client/i18n.js')
+  assert.equal(DICTIONARY.zh['Verify notice'],'通知待核')
+})

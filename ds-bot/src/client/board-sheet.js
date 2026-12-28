@@ -179,6 +179,8 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
     card.evidenceWarning ? h('p',{ className:'bt-board-alert' },t(card.evidenceWarning)) : null,
     card.recoveryPending && !card.control && !report && card.status === 'doing' ? h('p',{ className:'bt-board-alert' },
       t('The previous turn was saved at restart. Resumption has not been verified.')) : null,
+    card.noticeReview && !card.control && !report && card.status === 'doing' ? h('p',{ className:'bt-board-alert' },
+      t('The issuer waived submission for this notice and the owner confirmed. Check the source. The card remains open.')) : null,
     card.needsCloseout && !card.control && !report && card.status === 'doing' ? h('p',{ className:'bt-board-alert' },
       t('No closeout record for this older turn. The owner can verify it on the next normal turn.')) : null,
     report ? h('p',{ className:'bt-board-alert', 'data-report':report },

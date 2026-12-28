@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.64 · Identify waived notices and guide task reports
+
+- Show a notice that both parties have explicitly exempted from submission in the confirmation column. Keep the original record and approval rights. An optional dependency alone leaves the existing task state unchanged.
+- Include outcome and summary limits in the normal intake and follow-up instructions, even on clients that compress tool descriptions.
+- Validate the summary before opening evidence files or reading session history. Keep the storage check and reject overlong input without dropping text.
+
 ## v18.45.63 · Keep task results with the original request
 
 - Bind a pending conclusion to the intended reply. Recheck the assignment before saving it and before linking the final message.
