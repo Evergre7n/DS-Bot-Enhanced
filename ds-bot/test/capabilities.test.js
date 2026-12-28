@@ -101,12 +101,45 @@ test('capability names use the MCP and skill validator intersection', () => {
   for (const name of ['github', 'with_underscore', 'with--dash', '1tool', 'A', 'a'.repeat(33)]) assert.throws(() => validateCapabilityName(name))
 })
 
+test('skills require their own description before saving or replacing a definition', async t => {
+  const env = await setup()
+  t.after(() => env.dispose())
+  const { rt } = env
+  const skill = { name: 'guide', kind: 'skill', content: '---\ndescription: Only in the body\n---\nInstructions' }
+  const save = body => rt.capabilityEndpoint('capability-save', body)
+  await assert.rejects(save(skill), /description/)
+  await assert.rejects(rt.capabilitySave({ ...skill, description: ' \t ' }, { botId: 'worker' }), /description/)
+  assert.equal(rt.state.capabilities.items.guide, undefined)
+  const saved = await save({ ...skill, description: '  Use for reviews  ' })
+  assert.equal(saved.description, 'Use for reviews')
+  await assert.rejects(save({ ...skill, description: '', content: 'Changed' }), /description/)
+  assert.deepEqual(rt.state.capabilities.items.guide, saved)
+})
+
+test('a legacy skill with no description can be repaired without changing its attachment', async t => {
+  const state = team()
+  const guide = { name: 'guide', kind: 'skill', description: '', content: 'Instructions' }
+  state.capabilities = { items: { guide } }
+  state.bots.chief.capabilities = ['guide']
+  const env = await setup({ state })
+  t.after(() => env.dispose())
+  const { rt, mounts, skills } = env
+  await created(env)({ agent: testAgent('chief', mounts, skills) })
+  assert.match(rt.capabilityStatusesView().chief.guide.error, /description/)
+  assert.equal(skills.get('chief').has('guide'), false)
+  await rt.capabilityEndpoint('capability-save', { ...guide, description: 'Use for reviews' })
+  await rt.reconcileCapabilities()
+  assert.equal(rt.capabilityStatusesView().chief.guide.state, 'ready')
+  assert.equal(skills.get('chief').get('guide').content, guide.content)
+  assert.deepEqual(rt.state.bots.chief.capabilities, ['guide'])
+})
+
 test('catalog mode migrates old Bots and moves attachments between disjoint tiers', async t => {
   const env = await setup()
   t.after(() => env.dispose())
   const { rt } = env
   assert.deepEqual(rt.state.bots.chief.packs, [])
-  await rt.capabilitySave({ name: 'guide', kind: 'skill', content: 'Instructions' }, { ui: true })
+  await rt.capabilitySave({ name: 'guide', kind: 'skill', description: 'Guide', content: 'Instructions' }, { ui: true })
   await rt.changeCapabilityAttachment('attach', { name: 'guide' }, 'chief')
   assert.deepEqual(rt.state.bots.chief.capabilities, ['guide'])
   await rt.changeCapabilityAttachment('attach', { name: 'guide', mode: 'catalog' }, 'chief')
@@ -168,7 +201,7 @@ test('use_pack mounts only the calling session and drop_pack waits for turn end'
   rt.resolveAgent = async id => id === 'chief' ? chief : group
   await created(env)({ agent: chief })
   await created(env)({ agent: group })
-  await rt.capabilitySave({ name: 'guide', kind: 'skill', content: 'Instructions' }, { ui: true })
+  await rt.capabilitySave({ name: 'guide', kind: 'skill', description: 'Guide', content: 'Instructions' }, { ui: true })
   await rt.capabilitySave({ name: 'bundle', kind: 'pack', items: ['guide'] }, { ui: true })
   await rt.changeCapabilityAttachment('attach', { name: 'bundle', mode: 'catalog' }, 'chief')
   assert.equal(skills.get('chief').size, 0)
@@ -270,7 +303,7 @@ test('a pending MCP startup does not block another pack removal before the next 
       rt.resolveAgent = async () => agent
       await created(env)({ agent })
       for (const name of ['slow', 'fast']) await rt.capabilitySave(mcp(name), { ui: true })
-      await rt.capabilitySave({ name: 'guide', kind: 'skill', content: 'Guide' }, { ui: true })
+      await rt.capabilitySave({ name: 'guide', kind: 'skill', description: 'Guide', content: 'Guide' }, { ui: true })
       await rt.capabilitySave({ name: 'bundle', kind: 'pack', items: ['fast', 'guide'] }, { ui: true })
       for (const name of ['slow', 'bundle']) await rt.changeCapabilityAttachment('attach', { name, mode: 'catalog' }, 'chief')
       assert.match(await rt.usePack('chief', 'bundle'), /fast: ready/)
@@ -400,7 +433,7 @@ test('removed catalog entries and library items stay mounted until turn end', as
   rt.resolveAgent = async () => agent
   await created(env)({ agent })
   for (const name of ['first', 'second']) {
-    await rt.capabilitySave({ name, kind: 'skill', content: name }, { ui: true })
+    await rt.capabilitySave({ name, kind: 'skill', description: name, content: name }, { ui: true })
     await rt.changeCapabilityAttachment('attach', { name, mode: 'catalog' }, 'chief')
     await rt.usePack('chief', name)
   }
@@ -424,7 +457,7 @@ test('only the first always-on attachment resolves Bot sessions, never catalog e
     if (!agents.has(id)) agents.set(id, testAgent(id, mounts, skills))
     return agents.get(id)
   }
-  for (const name of ['first', 'second', 'catalog']) await rt.capabilitySave({ name, kind: 'skill', content: name }, { ui: true })
+  for (const name of ['first', 'second', 'catalog']) await rt.capabilitySave({ name, kind: 'skill', description: name, content: name }, { ui: true })
   const editCatalog = async () => {
     await rt.changeCapabilityAttachment('attach', { name: 'catalog', mode: 'catalog' }, 'chief')
     await rt.changeCapabilityAttachment('detach', { name: 'catalog' }, 'chief')
@@ -450,7 +483,7 @@ test('reusing a pack preserves removed members until the turn boundary', async t
   agent.status = 'running'
   rt.resolveAgent = async () => agent
   await created(env)({ agent })
-  for (const name of ['first', 'second', 'third']) await rt.capabilitySave({ name, kind: 'skill', content: name }, { ui: true })
+  for (const name of ['first', 'second', 'third']) await rt.capabilitySave({ name, kind: 'skill', description: name, content: name }, { ui: true })
   await rt.capabilitySave({ name: 'bundle', kind: 'pack', items: ['first', 'second'] }, { ui: true })
   await rt.changeCapabilityAttachment('attach', { name: 'bundle', mode: 'catalog' }, 'chief')
   await rt.usePack('chief', 'bundle')
@@ -472,7 +505,7 @@ test('idle catalog removals reconcile before the next turn can assemble tools', 
         agent.status = 'idle'
         rt.resolveAgent = async () => agent
         await created(env)({ agent })
-        await rt.capabilitySave({ name: 'guide', kind: 'skill', content: 'Guide' }, { ui: true })
+        await rt.capabilitySave({ name: 'guide', kind: 'skill', description: 'Guide', content: 'Guide' }, { ui: true })
         const root = kind === 'pack' ? 'bundle' : 'guide'
         if (kind === 'pack') await rt.capabilitySave({ name: root, kind, items: ['guide'] }, { ui: true })
         await rt.changeCapabilityAttachment('attach', { name: root, mode: 'catalog' }, 'chief')
