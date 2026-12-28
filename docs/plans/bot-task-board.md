@@ -29,6 +29,8 @@ A Bot with a busy private conversation can receive a group assignment in the sam
 
 A continuation may reuse the original exchange ID. Its earlier interrupted turn does not acknowledge the pending continuation. Preserve the unread reference while the verified message is in the receiving session. Older installations can lack this reference, so the status check can match the original recovery record against the current inbox without scheduling a replay. Taking the message clears the unread count and continues on the same card.
 
+A shutdown can persist the session before the board receives its final event. At startup use the same session snapshot already loaded by recovery. Verify the saved turn number, start time, sequence and owner. At a later normal wake, check only missing closeouts in that owner and room. Match the last bound input to exactly one message between the start and a disposal end. If an open card has no newer activity, record the block without advancing its last progress time. Keep controls, owner decisions and newer runs intact. Verification never schedules work or sends a message.
+
 ## Reporting at the end of a turn
 
 For every supported route, the receiving Bot uses its scoped `task_board` tool to read each card before it registers the task. An incorrect or missing receipt stops intake. A successful read records `checkedAt` in the execution record. An internal closeout checks the bound execution after a normal completion, including turns where the model did not call any board tools. It cannot manufacture progress, evidence or approval. An old completion cannot overwrite a newer execution.

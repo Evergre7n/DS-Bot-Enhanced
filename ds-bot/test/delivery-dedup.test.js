@@ -433,6 +433,8 @@ test('a resumed board request stays unread on a third boot until its own receipt
 
 test('an older host lost the unread count but the verified inbox still holds one board request', t => checkPeerReboot(t, 'legacy'))
 
+test('handoff: restart blocks a missed task interruption before the queued request is consumed', t => checkPeerReboot(t, 'missed'))
+
 async function checkPeerReboot(t, extraBoot) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-disposed-'))
   const seed = baseSeed()
@@ -477,8 +479,12 @@ async function checkPeerReboot(t, extraBoot) {
   await active.rt.board.store.act(owner, { id:ticket.id, action:'step', index:0, outcome:'Verified' })
   push('assistant/message', { message: { content: [{ type: 'text', text: 'Incomplete' }] } })
   await settle(() => notes().turns?.b?.trigger?.exchangeId === key)
+  const [checkpoint] = await rows()
+  // 模拟退出时回合日志已写入，看板末次状态写入未到达。
+  if (extraBoot === 'missed') t.mock.method(active.rt.board.store,'interrupted',async () => {})
   push('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'disposed' } } })
   await active.rt.board.settled()
+  if (extraBoot === 'missed') assert.equal((await rows())[0].status,'doing')
   await active.rt.save()
   await active.stop()
   assert.equal(notes().turns.b.trigger.exchangeId, key)
@@ -490,6 +496,13 @@ async function checkPeerReboot(t, extraBoot) {
     active = second
     await settle(() => second.agentOf('b').calls.length === 1 && second.rt.referencedInflightWorkIds() !== null, 10000)
     const [pending] = second.agentOf('b').calls
+    if (extraBoot === 'missed') {
+      const [saved] = await rows()
+      assert.equal(saved.status,'blocked')
+      assert.equal(saved.lastProgressAt,checkpoint.lastProgressAt)
+      assert.equal(saved.events.filter(e=>e.action==='block').length,1)
+      assert.deepEqual(saved.steps,checkpoint.steps)
+    }
     assert.equal(pending.source.exchangeId, key)
     assert.equal(pending.source.resumed, true)
     assert.deepEqual(second.rt.unreadOf('b').map(m => m.exchangeId), [key])

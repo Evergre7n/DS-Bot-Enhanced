@@ -1520,6 +1520,12 @@ export function install(rt) {
       const boundary = later.findIndex(ev => ev.type === 'turn/start')
       const segment = boundary < 0 ? later : later.slice(0, boundary)
       const end = segment.find(ev => ev.type === 'turn/end')?.data?.reason
+      // 上次退出可能先关闭了看板，导致最后一个中断事件没有写回。只核对原记录，不触发新的投递。
+      if (end?.kind === 'aborted' && end.reason?.kind === 'disposed' && agent.session.id === sessionId && rt.board?.reconcileExit) {
+        try { await rt.board.reconcileExit(agent,record,events[start],segment) }
+        catch (error) { rt.warn?.('ds-bot: unable to reconcile interrupted tasks: %s',error?.message) }
+        if (stopped || rt.readOnly() !== undefined) return false
+      }
       if (agent.status !== 'running' && !turns[sessionId] && !agent.inbox.hasPending && !queued[sessionId]?.length
           && !Object.keys(scheduleRecoveries[sessionId] ?? {}).length
           && !state.questions?.[sessionId] && !state.views?.[sessionId]

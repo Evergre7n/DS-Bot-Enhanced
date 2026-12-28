@@ -551,7 +551,26 @@ export function createTaskBoard({
         const card = mutable(db, id)
         card.status = 'blocked'
         card.reason = kind === 'aborted' ? '执行回合中断，请核对已完成的步骤。' : '执行回合异常结束，请核对失败原因和已完成的步骤。'
-        record(card, 'block', 'host', now(), card.reason)
+        record(card, 'block', 'host', now(), card.reason, false)
+      }
+    })
+  }
+  // 启动对账与回合结束事件共用同一写入队列。上轮退出之后有编辑、操作或续办时，一律以较新的记录为准。
+  function reconcileExits(who,sessionId,verified) {
+    const turns = new Map(verified.map(row => [row.turn,row]))
+    return command(db => {
+      for (const i of index(db).byOwner.get(who.botId) ?? []) {
+        const prior = db.cards[i]
+        if (prior.status !== 'doing' || prior.control || prior.command || prior.roomId !== who.roomId ||
+            !isOwner(prior,who) || !visible(prior,who)) continue
+        const last = prior.runs.at(-1), run = last?.recovery ?? last
+        const row = turns.get(run?.turn)
+        if (!row || !run || run.closeout || last.sessionId !== sessionId || !row.ids.has(run.messageId) ||
+            !(run.at >= row.since && run.at < row.at && prior.updatedAt < row.at)) continue
+        const card = mutable(db,prior.id)
+        card.status = 'blocked'
+        card.reason = '宿主退出时执行回合中断。请核对已完成的步骤和续办状态。'
+        record(card,'block','host',now(),card.reason,false)
       }
     })
   }
@@ -562,6 +581,10 @@ export function createTaskBoard({
       const owner = isOwner(card, who), issuer = isIssuer(card, who)
       const at = now(), by = subject(who)
       check(!card.control || ['edit', 'unpause', 'checkpoint'].includes(args.action), 'Waiting for a task checkpoint')
+      if (owner && who.roomId === card.roomId && card.status === 'blocked' &&
+          ['plan','progress','step'].includes(args.action)) {
+        throw new Error('Task blocked. Use get(id) to verify the reason and saved steps. Only when resolved, use resume(id) before reporting progress.')
+      }
       let detail = ''
       switch (args.action) {
         case 'edit':
@@ -673,7 +696,10 @@ export function createTaskBoard({
         }
         case 'step': {
           const item = card.steps[args.index]
-          check(owner && card.status === 'doing' && Number.isInteger(args.index) && item, 'Invalid task step')
+          check(owner && card.status === 'doing', 'Invalid task step. Check the task status with get(id).')
+          check(Number.isInteger(args.index) && item, card.steps.length
+            ? 'Invalid task step. Use get(id) and a zero-based index from 0 to ' + (card.steps.length - 1) + '.'
+            : 'Invalid task step. No checklist exists. Use progress(id,outcome) or plan(id,steps) first.')
           const outcome = required(args.outcome)
           if (item.done && item.outcome === outcome) return view(db, card, who)
           item.outcome = outcome
@@ -690,7 +716,10 @@ export function createTaskBoard({
               card.events.length === args.priorEvents && card.reportDue === 'delivery' &&
               card.proposal?.sessionId === args.sessionId && card.proposal?.summary === args.summary, 'Task submission changed')
           }
-          check(card.steps.every(item => item.done), 'Checklist incomplete')
+          if (card.steps.some(item => !item.done)) {
+            const open = card.steps.flatMap((item,i) => item.done ? [] : [i])
+            throw new Error('Checklist incomplete. Use get(id) to verify each open step. Zero-based index: ' + open.join(', ') + '.')
+          }
           const requiredChildren = deps(db, card).filter(c => c.required)
           check(requiredChildren.every(c => c.status === 'done'), 'A required dependency is still open')
           check(Array.isArray(args.evidence) && args.evidence.length > 0 && args.evidence.length <= 32, 'Evidence is required')
@@ -880,6 +909,6 @@ export function createTaskBoard({
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
   }
-  return { offer, delivery, extend, admit, interrupted, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, reviewForReply, readReceipt,
+  return { offer, delivery, extend, admit, interrupted, reconcileExits, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, reviewForReply, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

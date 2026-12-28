@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.59 · Reconcile tasks after a shutdown
+
+- Verify the interrupted turn against its original session and input before changing a stale task status. Keep existing steps and progress timestamps. Resume at most once for the same proven continuation.
+- Recognize short repair requests with a concrete fault description. Ask for clarification when the object is missing. Preserve questions, quotations and status updates.
+- Explain when a blocker prevents reporting progress. List unfinished step indices when a submission is incomplete.
+- Check multi-restart delivery, stale history and late events. Update the release links in both readmes and the documentation index.
+
 ## v18.45.58 · Keep attachments in the intended chat
 
 - Check the selected conversation and the visible composer before accepting files. Reject mismatched attachment owners before preparing a message.

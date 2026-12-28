@@ -1926,3 +1926,102 @@ test('audit: a blocked owner gets a precise recovery hint without submitting or 
   assert.equal(review.status,'review')
   assert.equal(review.deliveries.length,1)
 })
+
+async function missedExit(t) {
+  const { rt, begin, admit, home } = await team(t)
+  const input=msg('修复加载顺序并提供核验结果','original')
+  const at=Date.now()-1000
+  begin(input,7)
+  await admit(routes[0],input)
+  const user={user:true}, who={botId:'lead'}
+  const [card]=await rt.board.store.list(user)
+  const act=(action,args={})=>rt.board.store.act(who,{action,id:card.id,...args})
+  await act('plan',{steps:['核对','更新']})
+  await act('step',{index:0,outcome:'已核对'})
+  const before=await rt.board.store.get(user,card.id)
+  const entry={type:'turn/start',seq:50,time:at,data:{turn:7}}
+  const end={type:'turn/end',seq:52,time:Date.now()+1,data:{turn:7,reason:disposal}}
+  const part=[{type:'user/message',data:input,time:at+10,seq:51},end]
+  const ref={turn:7,since:at,startSeq:50,botId:'lead'}
+  const fresh=await team(t,home)
+  const api=fresh.rt.board
+  fresh.agent.session.snapshotEvents=()=>[entry,...part,{type:'turn/start',seq:53,time:end.time+1,data:{turn:8}}]
+  const reopened=await api.store.get(user,card.id)
+  assert.deepEqual(JSON.parse(JSON.stringify(reopened)),JSON.parse(JSON.stringify(before)))
+  return { ...fresh,ref,input,entry,part,card,before:reopened,who,act:(action,args={})=>api.store.act(who,{action,id:card.id,...args}),
+    check:()=>api.reconcileExit(fresh.agent,ref,entry,part), read:()=>api.store.get(user,card.id) }
+}
+
+test('handoff: an unrecorded disposed turn is reconciled once without losing steps or creating progress',async t=>{
+  const {check,read,before,rt,card,begin,admit}=await missedExit(t)
+  assert.equal(before.status,'doing')
+  await check()
+  const held=await read()
+  assert.equal(held.status,'blocked')
+  assert.match(held.reason,/中断/)
+  assert.equal(held.events.at(-1).by,'host')
+  assert.equal(held.lastProgressAt,before.lastProgressAt)
+  assert.deepEqual(held.steps,before.steps)
+  await check()
+  assert.deepEqual(await read(),held)
+  const resume={...msg('Resume','r'),source:{kind:'bot',form:'relay',role:'resume',resumed:true,exchangeId:'resume:s:7',audience:'user'}}
+  begin(resume,8)
+  assert.ok((await admit(routes[0],resume)).includes(card.id))
+  const after=await read()
+  assert.equal(after.status,'doing')
+  assert.equal(after.runs[0].recovery.turn,8)
+  assert.equal(after.events.filter(e=>e.action==='register').length,1)
+  assert.equal(after.events.filter(e=>e.action==='resume').length,1)
+  await check()
+  assert.deepEqual(await read(),after)
+  assert.equal((await rt.board.store.list({user:true})).length,1)
+})
+
+test('handoff: late disposal ignores stale starts, mismatched input, manual operations and unverified ends', async t=>{
+  const {rt,ref,entry,part,agent,read,check,act,before}=await missedExit(t)
+  for (const [field,value] of [['startSeq',49],['turn',8],['since',ref.since-1],['botId','peer']]) {
+    await rt.board.reconcileExit(agent,{...ref,[field]:value},entry,part)
+    assert.deepEqual(await read(),before)
+  }
+  const [input,end]=part
+  for (const segment of [[],[end],[input,input,end],[input,end,end],[input,entry,end],
+      [input,{...end,data:{...end.data,turn:9}}],[input,{...end,time:entry.time-1}],
+      [input,{...end,data:{turn:7,reason:{kind:'aborted',reason:{kind:'user'}}}}],
+      [input,{...end,data:{turn:7,reason:{kind:'completed'}}}],
+      [{...input,data:{...input.data,id:'other'}},end]]) {
+    await rt.board.reconcileExit(agent,ref,entry,segment)
+    assert.deepEqual(await read(),before)
+  }
+  await act('block',{reason:'等待签收'})
+  await check()
+  assert.equal((await read()).reason,'等待签收')
+  await act('resume')
+  await act('step',{index:1,outcome:'已更新'})
+  await check()
+  assert.equal((await read()).status,'doing')
+  assert.equal((await read()).steps[1].done,true)
+})
+
+test('handoff: a later ordinary wake can prove an omitted exit without resending or repeating work', async t=>{
+  const {begin,admit,read,before}=await missedExit(t)
+  const other=msg('你好','hello')
+  begin(other,8)
+  await admit(routes[0],other)
+  const held=await read()
+  assert.equal(held.status,'blocked')
+  assert.equal(held.lastProgressAt,before.lastProgressAt)
+  assert.equal(held.events.filter(e=>e.action==='block').length,1)
+  assert.equal(held.deliveries.length,0)
+})
+
+test('task guidance: a blocked step requires confirmation, an open step returns its zero-based index', async t=>{
+  const {act,read}=await missedExit(t)
+  await act('block',{reason:'外部审批未结束'})
+  await assert.rejects(act('step',{index:1,outcome:'已更新'}),/blocked.*get.*resume/i)
+  await assert.rejects(act('progress',{outcome:'已核对'}),/blocked.*get.*resume/i)
+  assert.equal((await read()).status,'blocked')
+  await act('resume')
+  await assert.rejects(act('step',{index:2,outcome:'已更新'}),/Invalid task step.*0.*1/i)
+  await assert.rejects(act('submit',{summary:'已处理',evidence:['message:prior']}),/Checklist incomplete.*index.*1/i)
+  assert.equal((await read()).steps[1].done,false)
+})

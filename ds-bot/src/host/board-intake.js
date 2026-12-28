@@ -66,9 +66,18 @@ function independentGoals(text, source) {
 
 // 同一个词既可表示动作也可表示状态或栏目。只限制自动识别，不改变显式派单。
 const nonAction = /^(?:转发箱|更新日志(?:在|里|显示|提到|中)|(?:提交|更新|交付|执行|部署|发布|安装|验证|重启|发送|转发|合并|打包|导出|上传|下载)(?:不了|不成|不上去|不出去|失败了|成功了|已完成|完了|过了|了(?:[，,。！!\s]|$)))/u
-const actionOf = s => !nonAction.test(s) && ACTION.test(s)
+// “修”只在同一条交办中有明确问题描述时才单独构成命令。引文、条件句和咨询不提供这个依据。
+const briefFix = /^修(?:一下|下)?吧?$/u
+const concreteFix = /^修(?:一下|下)(?:这(?:个|处|条|里|些)?|那(?:个|处|条|里|些)?|上述|当前|刚才的)?(?:[\p{L}\d._-]{1,55})?(?:问题|报错|错误|故障|漏洞|缺陷|异常|输入框|对话框|图标|界面|页面|按钮|弹窗|附件|卡顿|崩溃|闪退|卡死|bug)$/iu
+function repairOrder(pieces) {
+  if (pieces.length < 2 || !briefFix.test(strip(pieces.at(-1)))) return false
+  const prior = pieces.slice(0,-1).join('，')
+  if (/[?？]|^(?:如果|假如|假设|若|当你|仅供|请勿|示例|举例|引用|有人|比如|例如)|(?:不必|不需|不要|不用|勿|暂不|先别|不许|禁止|无需)(?:再|你)?(?:修|处理|执行|动|改)/u.test(prior)) return false
+  return /(?:异常|错[误位乱]|错了|串(?:图|到|聊天|会话|了)|重复|报错|失效|故障|失败|卡顿|卡死|卡住|卡了|闪退|崩溃|坏了|漏[发报单]|不响应|没反应|不工作|不见了|不正常|打不开|发不出|加载不[了动]|无法(?:加载|更新|登录|发送|保存|使用|操作)|丢失|出问题|有问题|bug\b)/iu.test(prior)
+}
+const actionOf = s => !nonAction.test(s) && (ACTION.test(s) || concreteFix.test(s))
 const requestPrefix = /^(?:请(?!问|求|不要|不用|勿|解释)|烦请|麻烦|帮我|帮忙|先|还要|需要你|需你|下一步请|请你|务必|must\b|please\b)/iu
-const directWork = s => /^(?:修复|修正|解决|调查|排查|核查|验证|打包|重启|提交|发布|交付|执行|复核|审核|检查|生成|更新|部署|整理|回传|输出|给出|转发|发给|把)(?!已|了|成功|失败|完成|完毕|结果|结论|状态|进度|报告见|[，,。：:；;\s]|$)/u.test(s) && !nonAction.test(s)
+const directWork = s => concreteFix.test(s) || /^(?:修复|修正|修补|解决|调查|排查|核查|验证|打包|重启|提交|发布|交付|执行|复核|审核|检查|生成|更新|部署|整理|回传|输出|给出|转发|发给|把)(?!已|了|成功|失败|完成|完毕|结果|结论|状态|进度|报告见|[，,。：:；;\s]|$)/u.test(s) && !nonAction.test(s)
 function informational(signal) {
   const heading = signal.slice(0,386).match(/^(?:【([^】\n]{1,380})】|\[([^\]\n]{1,380})\])/u)
   const subject = (heading?.[1] ?? heading?.[2] ?? '').trim()
@@ -159,8 +168,9 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     const report = /^(?:结论|报告|验收结果|回执|巡检结果|例行巡检|进度汇报|status|report)[：:\s，,]/iu
     const question = /^(?:(?:请|麻烦你?)?(?:不要|不用|无需|勿|不必|不需要|暂不|别|只想问|只是问|仅咨询|仅供参考|解释|说明一下)|请问|do not\b|don.t\b|for information\b)/iu
     const completed = /^(?:修复|验证|优化|检查|测试|调查|部署|接单|发布|更新|打包|重启|合并|同步|回滚|安装|复核|任务)(?:工作)?(?:已|未|正在|成功|失败|完毕|完成|结果|进度|状态)/u
+    const repair = repairOrder(pieces)
     const explicitLater = pieces.slice(1).some(p => request.test(p) && !question.test(p) && (actionOf(strip(p)) || RESULT.test(p)))
-    const followUp = explicitLater || pieces.slice(1).some(p => directWork(p) && /(?:并|然后|再)(?:打包|修复|重启|验证|提交|发布|交付|执行|核查|回传)/u.test(p))
+    const followUp = explicitLater || pieces.slice(1).some(p => concreteFix.test(strip(p)) || directWork(p) && /(?:并|然后|再)(?:打包|修复|重启|验证|提交|发布|交付|执行|核查|回传)/u.test(p))
     const heading = headingIntent(signal, followUp)
     if (heading === 'chat') return chat
     if (!explicitLater && (question.test(signal) || report.test(signal) || ACK.test(signal) || completed.test(signal))) return chat
@@ -172,7 +182,8 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     if (/^(?:(?:请)?在(?:此次|这次|本次|这张|原有|原)(?:更新|修复|升级|任务|卡|单)|之前的任务|给(?:这|原来那)个任务再|继续(?:做|处理)?(?:上次|刚才|上一轮)的(?:任务|工作)|补充(?:要求|说明)?|追加(?:要求|条件)?|还有一点|同时还要|顺便|沿用原卡|接着做|继续(?:做|处理|上次|刚才)?[。！!]?($|，)|返工|also\b|in addition\b|continue\b)/iu.test(text)) {
       return { kind: 'append', title, deliverable: RESULT.test(signal) || pieces.some(p => ACTION.test(strip(p))) }
     }
-    const outcome = heading === 'assign' || explicitLater || RESULT.test(signal) || pieces.slice(1).some(p => !completed.test(p)
+    if (pieces.length === 1 && briefFix.test(strip(pieces[0])) && !/[?？]/u.test(signal)) return { kind:'clarify' }
+    const outcome = repair || heading === 'assign' || explicitLater || RESULT.test(signal) || pieces.slice(1).some(p => !completed.test(p)
       && !QUESTION.test(p) && !question.test(p) && !/[?？]$/u.test(p) && actionOf(strip(p)))
     if (!outcome && (QUESTION.test(signal) || ACK.test(signal))) return chat
     if (!outcome && /^(?:看一下|看看|瞅瞅|处理一下|看下|再看看|take a look\b|look into this\b)/iu.test(strip(signal))) return { kind: 'clarify' }

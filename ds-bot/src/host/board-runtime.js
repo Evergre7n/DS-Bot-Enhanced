@@ -331,7 +331,42 @@ export function install(rt) {
   }
   // 旧版本未记收尾或上次落盘失败时，只认同一会话、同一输入、同一轮的正常结束。
   // 不唤醒会话，不查其他群，不使用摘要或相似文字推断任务完成。
-  function verifiedEnds(events, missing) {
+  // 只使用宿主已加载的这一轮。原消息和正常退出中断必须在同一段中，不能借旧回合改写新进展。
+  function verifiedExit(start, segment) {
+    const turn = start?.data?.turn
+    if (start?.type !== 'turn/start' || !Number.isSafeInteger(turn) || !Number.isSafeInteger(start.time) ||
+        !Number.isSafeInteger(start.seq) || !Array.isArray(segment)) return
+    let end, seq = start.seq
+    const ids = new Set()
+    for (const event of segment) {
+      if (event.type === 'turn/start') return
+      if (event.type !== 'turn/end' && event.type !== 'user/message') continue
+      if (end || !Number.isSafeInteger(event.seq) || event.seq <= seq ||
+          !Number.isSafeInteger(event.time) || event.time < start.time) return
+      seq = event.seq
+      if (event.type === 'user/message') {
+        const id = event.data?.id
+        if (!id || ids.has(id)) return
+        ids.add(id)
+      } else {
+        const reason = event.data?.reason
+        if (event.data?.turn !== turn || reason?.kind !== 'aborted' || reason.reason?.kind !== 'disposed') return
+        end = event
+      }
+    }
+    if (end && ids.size) return { turn, since:start.time, at:end.time, ids }
+  }
+  async function reconcileExit(agent, saved, start, segment) {
+    if (!agent?.id || agent.id !== agent.session?.id || !rt.isBotSession?.(agent.id) ||
+        rt.taskOwners?.has(agent.id) || !saved || saved.scheduleOrigin || saved.scheduleInputId ||
+        saved.startSeq !== start?.seq || saved.since !== start?.time || saved.turn !== start?.data?.turn) return
+    const row = verifiedExit(start,segment)
+    if (!row || saved.botId !== rt.selfOf(agent.id)) return
+    const who = scoped(agent,saved.roomId)
+    if (!who.roomId && rt.chatOf(who.botId) !== agent.id) return
+    await store.reconcileExits(who,agent.id,[row])
+  }
+  function verifiedEnds(events, missing, exits) {
     if (!missing.length || !Array.isArray(events)) return []
     const wanted = new Map(), verified = []
     for (const row of missing) {
@@ -339,7 +374,7 @@ export function install(rt) {
       batch.push(row)
       wanted.set(row.turn,batch)
     }
-    let end, messages = new Set()
+    let end, messages = new Set(), boundary = events.length
     for (let i = events.length - 1; i >= 0 && wanted.size; i--) {
       const { type, data } = events[i]
       if (type === 'turn/end') {
@@ -350,6 +385,11 @@ export function install(rt) {
         if (end !== undefined && data.turn === end) {
           verified.push(...wanted.get(end).filter(row => messages.has(row.messageId)))
         }
+        if (end === undefined && exits && wanted.has(data.turn)) {
+          const row = verifiedExit(events[i],events.slice(i+1,boundary))
+          if (row) exits.push(row)
+        }
+        boundary = i
         wanted.delete(data.turn)
         end = undefined
       }
@@ -365,7 +405,9 @@ export function install(rt) {
     const state = await store.checksFor(who,agent.id,run.turn)
     const prior = state.missing.filter(item => item.runId !== run.id && item.turn < run.turn)
     const log = prior.length || state.drafts.length ? agent.session.snapshotEvents?.() : undefined
-    const completed = verifiedEnds(log, prior)
+    const exits = []
+    const completed = verifiedEnds(log, prior, exits)
+    if (exits.length) await store.reconcileExits(who,agent.id,exits)
     if (completed.length) {
       await closeRuns(agent,completed.map(item => ({ ...item, roomId:who.roomId })))
       warnings.delete(key)
@@ -930,6 +972,7 @@ export function install(rt) {
   const change = writing(api.handle)
   rt.board = { store, beforeModel, beforeLocal, warnings, transmit:writing(transmit), stopped:writing(stopped), withdrawn,
     roomInputs:writing(roomInputs), roomLine, settled, shutdown, sequence, attach:writing(attach),
+    reconcileExit:writing(reconcileExit),
     handle: (name, ...args) => ['board-dispatch','board-action'].includes(name)
       ? change(name,...args) : api.handle(name,...args) }
 }

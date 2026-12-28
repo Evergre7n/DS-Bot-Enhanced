@@ -283,3 +283,30 @@ test('audit: the title reflects a later user instruction instead of an unrelated
   assert.equal(decide('材料暂时提交不了。\n请排查上传失败原因。').title,'请排查上传失败原因。')
   assert.equal(decide('关于窗口\n> 请回滚\n请验证“发布实例”').title,'请验证“发布实例”')
 })
+
+test('intake intent: a brief repair request tied to the described defect is an assignment', () => {
+  for (const s of [
+    '切换到其他会话时输入框错误保留附件，修', '换个会话，预览重复了，修一下',
+    '附件串了，麻烦修下。', '切换后会卡死。帮我修一下！', '修一下这个报错', '请修下输入框',
+    '界面闪退，先修好', '文件上传失败，帮我修一下吧', '通知栏重复提醒\n修一下',
+  ]) assert.equal(decide(s).kind, 'assign', s)
+})
+
+test('intake intent: no invented assignment for quotes, hypothetical fixes or pure status', () => {
+  for (const s of [
+    '切回来还会卡，这是怎么修的？','界面闪退，先别修', '有人问“切换后卡死，修”', '附件串了，修了吗？',
+    '如果切换后卡死，修一下就好了', '附件错了，修过了', '状态同步，已经修了', '卡住了，修一下要多久？',
+    '界面闪退，修一下？', '【工作通报】已完成，修补已结束', '【提醒】仅供参考，无需处理，修补已完成',
+    '【复核结论】已完成。修补已落地。', '【终审结论】修补方案见附件。', '仅供参考，界面卡死，修一下',
+    '引用内容如下\n> 这个控件坏了，修一下','【请勿执行】修一下这个报错',
+  ]) assert.equal(decide(s).kind,'chat',s)
+  for (const s of ['修一下','帮忙修下','修']) assert.equal(decide(s).kind,'clarify',s)
+})
+
+test('intake intent: a report may contain a direct new repair instruction', () => {
+  for (const s of [
+    '【维护提醒｜无需回复】修补输入框漏洞，完成后提交报告。',
+    '【复核结论】已完成。修补这个问题并回传报告。', '【工作通报】无需回复。请修复附件泄漏。',
+    '【复核结论】已完成。请修补这个问题。', '【复核结论】已完成，修一下这个报错。',
+  ]) assert.equal(decide(s,{kind:'bot',role:'request'}).kind,'assign',s)
+})
