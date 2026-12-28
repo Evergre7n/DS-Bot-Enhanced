@@ -590,3 +590,92 @@ test('card audit: old runs with neither intake nor closeout proof leave the acti
   assert.equal(delta.patch[0].needsCloseout,undefined)
   assert.equal((await after.get(human,old.id)).needsCloseout,undefined)
 })
+
+const deadlineTitle = '【B→A｜交付任务（死线 `2026-12-29 01:45 CST`）：交付核对表】'
+const chinaDeadline = Date.UTC(2026,11,28,17,45)
+const byPeer = { ...assignment, source:'bot',issuerId:'review',title:deadlineTitle,expiresAt:chinaDeadline-1200000 }
+
+test('task deadline: exact task header and delivery expiry are separate',async t=>{
+  const {board,open}=await bench(t)
+  const card=await board.offer(byPeer)
+  assert.equal(card.dueAt,chinaDeadline)
+  assert.equal(card.expiresAt,byPeer.expiresAt)
+  assert.equal((await open().list(owner,{compact:true}))[0].dueAt,chinaDeadline)
+  assert.equal((await open().get(human,card.id)).dueAt,chinaDeadline)
+  assert.equal((await open().workspace(human,{})).cards[0].dueAt,chinaDeadline)
+})
+
+test('task deadline: keep explicit edits and explicit clearing across replay and restart',async t=>{
+  const {board,open}=await bench(t)
+  const {id}=await board.offer(byPeer)
+  assert.equal((await board.act(human,{id,action:'edit',priority:'urgent'})).dueAt,chinaDeadline)
+  await board.act(human,{id,action:'edit',dueAt:chinaDeadline+60000})
+  assert.equal((await board.get(human,id)).dueAt,chinaDeadline+60000)
+  await board.act(human,{id,action:'edit',dueAt:null})
+  assert.equal((await open().offer(byPeer)).dueAt,null)
+  assert.equal((await open().get(owner,id)).dueAt,null)
+})
+
+test('task deadline: older cards have consistent detail, list and sidebar without a write on read',async t=>{
+  const {board,home}=await bench(t)
+  const {id}=await board.offer(byPeer)
+  const file=join(home,'task-board-v1.json')
+  const db=JSON.parse(await readFile(file,'utf8'))
+  db.cards[0].dueAt=null
+  await writeFile(file,JSON.stringify(db))
+  const original=await readFile(file)
+  const load=at=>createTaskBoard({home,bot:id=>({id}),now:()=>at})
+  const next=load(chinaDeadline+120000)
+  assert.equal((await next.get(human,id)).dueAt,chinaDeadline)
+  assert.equal((await next.list(owner,{compact:true}))[0].dueAt,chinaDeadline)
+  assert.equal((await next.workspace(human,{})).cards[0].dueAt,chinaDeadline)
+  assert.equal((await next.workspace(human,{countsOnly:true})).stats.overdue,1)
+  assert.equal((await next.workspace(human,{countsOnly:true})).stats.oldest,120000)
+  assert.equal((await load(chinaDeadline-1).workspace(human,{countsOnly:true})).stats.overdue,0)
+  assert.deepEqual(await readFile(file),original)
+  await next.act(human,{id,action:'edit',notes:'note'})
+  assert.equal((await next.get(human,id)).dueAt,chinaDeadline)
+  const {version}=await next.workspace(human,{})
+  await next.act(human,{id,action:'edit',dueAt:null})
+  const delta=await next.workspace(human,{since:version,incremental:true})
+  assert.equal(delta.base,version)
+  assert.equal(delta.cards,undefined)
+  assert.deepEqual(delta.patch.map(x=>[x.id,x.dueAt]),[[id,null]])
+  assert.equal((await next.workspace(human,{countsOnly:true})).stats.overdue,0)
+})
+
+test('task deadline: exact time zone labels, leap day and user instructions',async t=>{
+  const {board}=await bench(t)
+  for(const [i,title] of [
+    '截止时间：2028-02-29 12:08 北京时间，提交核验报告',
+    '交付文档（截止 2028-02-29 12:08 UTC+08:00）',
+    '交付期限 2028-02-29 12:08 +08:00｜复查',
+  ].entries()){
+    const card=await board.offer({...assignment,title,inputId:'due-'+i})
+    assert.equal(card.dueAt,Date.UTC(2028,1,29,4,8))
+  }
+})
+
+test('task deadline: no guess from incidental dates, malformed times, ambiguous zones or conflicting instructions',async t=>{
+  const {board}=await bench(t)
+  for(const [i,title]of [
+    '核查 2026-12-29 01:45 CST 到期的合同',
+    '消息有效期（到期时间 2026-12-29 01:45 CST）',
+    '截止时间：2026-12-29 01:45',
+    '截止时间：2026-12-29 01:45 CSTD',
+    '截止 2025-02-29 12:00 北京时间',
+    '死线 2026-12-29 24:00 CST',
+    '死线 2026-12-29 01:60 CST',
+    '死线 2026-12-29 01:45 CST 和 2026-12-29 02:00 CST',
+    '（截止 2026-12-29 01:45 CST）改为稍后',
+    '旧截止时间：2026-12-29 01:45 CST',
+    '不要设置截止时间：2026-12-29 01:45 CST',
+    'deadline 2026-12-29 01:45 CST',
+    '（死线 2026-12-29 01:45 CST）延期',
+    '2026-12-29 01:45 CST',
+  ].entries()){
+    const c=await board.offer({...byPeer,title,inputId:'skip-'+i})
+    assert.equal(c.dueAt,null,title)
+    assert.equal(c.expiresAt,byPeer.expiresAt)
+  }
+})

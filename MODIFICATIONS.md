@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.63 · Keep task results with the original request
+
+- Bind a pending conclusion to the intended reply. Recheck the assignment before saving it and before linking the final message.
+- Verify the exact opening summary and both receipts before recovering the original request from an older reply that contains two separated results.
+- Recognize a lead assignment with a dated deliverable. Show explicitly labeled Beijing deadlines on new and existing cards while preserving manual changes and cleared dates.
+
 ## v18.45.62 · Verify submissions made before shutdown
 
 - Match a successful submit call and its structured result to the original card, turn and delivery before returning a status receipt. Preserve the registration guard on missing or inconsistent evidence.

@@ -118,9 +118,19 @@ function handoffOrder(piece, context) {
     || /^.{0,96}(?:工作|事项|任务|项目|报告|内容|发布|交付|验收|设计|复核|审核|收尾|维护|页面|部署)(?:就|都|全部|全权)?交给你(?:负责|处理|跟进|完成|落实|安排)?了?$/u.test(s)
 }
 
+// 牵头安排须同时包含明确负责人和带期限的交付要求。单独的“你盯着”、时间和讨论均不足以派单。
+function timedOrder(pieces) {
+  const lead = /^(?:请)?(?:你来|由你|交给你|你负责)(?:统筹|牵头|指挥|协调|督办|跟进|组织|负责)(?:盯着|跟进|落实|推进)?$/u
+  const deadline = /^(?:(?:20\d\d[-./年])?\d{1,2}[-./月]\d{1,2}[号日]?|今天|今日|今|明天|明日|明|后天|周[一二三四五六日天]|本周[一二三四五六日天])\s*(?:早上?|上午|中午|下午|晚上?|凌晨)?\s*(?:\d{1,2}[:：]\d{2}|[\d一二三四五六七八九十两]{1,3}[点时](?:半|\d{1,2}分)?)\s*(?:之)?前\s*(?:要|必须|务必|需要|须)(?:完成|交付|提交|提供|产出|交出)(?!的|了|过|情况|状态)(.{1,128})$/u
+  const index = pieces.findIndex(piece=>lead.test(piece))
+  if (index < 0) return false
+  return pieces.slice(index+1,index+5).some(p => deadline.test(p) &&
+    !/(?:[?？]|(?:吗|么|如何|好吗|行不行|能否|可否|行吗)$|已完成|已经|暂缓|取消|延期|如果|假如|建议|举例|例如|转述)/u.test(p))
+}
+
 function hasHandoff(signal, pieces) {
-  return !/^(?:如果|假如|等到|例如|比如|示例|仅供参考|转述|以下是|有人说|听说)/u.test(signal) &&
-    pieces.some(piece => handoffOrder(piece, pieces.length > 1))
+  return !/^(?:如果|假如|等到|例如|比如|示例|仅供参考|(?:只是)?转述|以下是|有人说|听说|他说|她说|我说|建议|假设)/u.test(signal) &&
+    (pieces.some(piece => handoffOrder(piece, pieces.length > 1)) || timedOrder(pieces))
 }
 
 // 只提示本次新增识别的交办句式，历史消息本身不能授权开工。
@@ -189,6 +199,7 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     const pieces = signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)
     const request = requestPrefix
     if (informational(signal)) return chat
+    if (/^(?:请)?(?:你来|由你|你负责)(?:牵头|跟进|盯着|指挥|统筹)[，,。 ]*(?:原来|此前|之前)要求[^。！？\n]{1,100}(?:暂缓|取消|不用再做)[。！!]*$/u.test(signal)) return chat
     const report = /^(?:结论|报告|验收结果|回执|巡检结果|例行巡检|进度汇报|status|report)[：:\s，,]/iu
     const question = /^(?:(?:请|麻烦你?)?(?:不要|不用|无需|勿|不必|不需要|暂不|别|只想问|只是问|仅咨询|仅供参考|解释|说明一下)|请问|do not\b|don.t\b|for information\b)/iu
     const completed = /^(?:修复|验证|优化|检查|测试|调查|部署|接单|发布|更新|打包|重启|合并|同步|回滚|安装|复核|任务)(?:工作)?(?:已|未|正在|成功|失败|完毕|完成|结果|进度|状态)/u

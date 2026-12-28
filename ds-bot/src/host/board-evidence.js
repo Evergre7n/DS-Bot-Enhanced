@@ -147,7 +147,13 @@ function originalAnswer(events, start, end, row) {
   let seen = false, call, receipt, answer
   for (let i = start + 1; i < end; i++) {
     const { type, data, time } = events[i]
-    if (type === 'user/message' && data.id === messageId) seen = true
+    if (type === 'user/message' && !['time-context','ds-bot-memory-recall','user-question-reply'].includes(data.source?.kind)) {
+      if (seen || data.id !== messageId) return
+      if (row.source === 'bot' && (data.source?.kind !== 'bot' || data.source.role !== 'request' ||
+          data.source.senderSessionId !== row.issuerId || data.source.exchangeId !== row.inputId ||
+          data.source.roomId || data.source.senderRoomId)) return
+      seen = true
+    }
     if (type === 'tool/call' && data.name === 'task_board') {
       const args = parse(data.arguments ?? data.args)
       if (args?.action !== 'submit') continue
@@ -182,6 +188,74 @@ function originalAnswer(events, start, end, row) {
   return answer
 }
 
+// 旧版可能在别人的回合同时缓存了另一张卡的结论。只给本轮唯一收件人核对首段。
+// 两份提交均须有原生成功回执，第二段不得用于补交，也不复制到别的会话。
+function separatedAnswer(events, start, end, row) {
+  const { id, issuerId, inputId, turn, proposal } = row
+  if (row.source !== 'bot' || !issuerId || !inputId || end-start > 4096 ||
+      proposal.evidence.length !== 1 || proposal.evidence[0] !== 'message:next') return
+  let incoming, pending, other, own, answer, calls = 0
+  const keys = new Set()
+  const parse = text => {
+    if (typeof text !== 'string' || text.length > 65536) return
+    try { return JSON.parse(text) } catch { return undefined }
+  }
+  for (let i=start+1; i<end; i++) {
+    const { type, data, time } = events[i]
+    if (type === 'user/message') {
+      const s = data.source
+      if (['time-context','ds-bot-memory-recall'].includes(s?.kind)) continue
+      if (incoming || data.id !== row.messageId || s?.kind !== 'bot' || s.role !== 'request' ||
+          s.form !== 'relay' || s.roomId || s.senderRoomId || s.resumed || s.abandoned ||
+          s.exchangeId !== inputId || s.senderSessionId !== issuerId) return
+      incoming = true
+    } else if (type === 'tool/call' && data.name === 'task_board') {
+      const args = parse(data.arguments)
+      if (!args) return
+      if (args.action !== 'submit') continue
+      if (++calls > 8 || own || pending || !incoming || data.turn !== turn || typeof data.callId !== 'string' ||
+          !data.callId || keys.has(data.callId) || !Number.isSafeInteger(time) || time > proposal.at) return
+      keys.add(data.callId)
+      pending = { call:data.callId, args, time }
+    } else if (type === 'tool/result' && pending) {
+      const m = data.message
+      if (m?.toolCallId !== pending.call && m?.source?.callId !== pending.call) continue
+      if (data.turn !== turn || m?.role !== 'tool' || m.toolCallId !== pending.call || m.source?.kind !== 'tool' ||
+          m.source.callId !== pending.call || !Number.isSafeInteger(time) || time < pending.time || data.error) return
+      const { args } = pending
+      pending = undefined
+      if (m.isError === true && time < proposal.at) continue
+      if (m.isError !== false || m.content?.length !== 1 || m.content[0]?.type !== 'text') return
+      const proof = parse(m.content[0].text)
+      if (!proof || proof.id !== args.id || proof.status !== 'doing' || proof.awaitingConclusion !== true ||
+          !Array.isArray(args.evidence) || args.evidence.length !== 1 || args.evidence[0] !== 'message:next' ||
+          typeof args.summary !== 'string' || args.summary.trim().length < 8) return
+      if (args.id === id) {
+        if (!other || time < proposal.at || args.summary.trim() !== proposal.summary) return
+        own = true
+      } else {
+        if (other || !/^T-[0-9a-f]{12}$/u.test(args.id) || time >= proposal.at) return
+        other = args.summary.trim()
+      }
+    } else if (type === 'assistant/message' && own) {
+      const m = data.message
+      if (answer || data.turn !== turn || data.interrupted || m?.role !== 'assistant' ||
+          !Array.isArray(m.content) || m.content.some(p => p?.type !== 'text' && p?.type !== 'reasoning')) return
+      const parts = m.content.filter(p => p.type === 'text')
+      if (parts.length !== 1 || typeof parts[0].text !== 'string') return
+      const text = parts[0].text.trim().replace(/\r\n/gu,'\n')
+      const original = proposal.summary.replace(/\r\n/gu,'\n'), extra = other.replace(/\r\n/gu,'\n')
+      const cut = original + '\n\n---\n'
+      if (!text.startsWith(cut) || text.indexOf(original,1) >= 0 ||
+          !('\n'+text.slice(cut.length)+'\n').includes('\n'+extra+'\n') ||
+          text.indexOf(extra) !== text.lastIndexOf(extra)) return
+      answer = m.id ?? data.id
+      if (typeof answer !== 'string' || !/^\S{1,512}$/u.test(answer) || answer === 'next') return
+    }
+  }
+  return answer
+}
+
 export function verifiedHeadings(events, rows) {
   if (!Array.isArray(events) || !rows.length) return []
   const wanted = new Map(), verified = []
@@ -194,7 +268,7 @@ export function verifiedHeadings(events, rows) {
     } else if (type === 'turn/start') {
       if (end !== undefined && data.turn === events[end].data.turn) {
         const row = wanted.get(data.turn)
-        const messageId = originalAnswer(events, i, end, row)
+        const messageId = originalAnswer(events, i, end, row) ?? separatedAnswer(events, i, end, row)
         if (messageId) verified.push({ ...row, messageId })
       }
       wanted.delete(data.turn)

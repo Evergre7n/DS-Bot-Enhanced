@@ -2759,3 +2759,225 @@ test('boot review: consume the existing restart file without dispatch, chatter o
     }
   }
 })
+
+function assignedMessage(key, sender = 'peer') {
+  return { ...msg('请核对交付文件并给出结论',key), source:{
+    kind:'bot', role:'request', form:'relay', senderSessionId:sender, exchangeId:key,
+  } }
+}
+
+async function twoDeliveries(t,provider,second=assignedMessage('new','other')) {
+  const env = await team(t)
+  const { rt, agent, ctx, begin, admit, emit } = env
+  rt.state.bots.other = { id:'other', name:'C' }
+  rt.chatOf = id=>({lead:'s',peer:'p',other:'o'})[id]
+  const first = assignedMessage('old')
+  const store = rt.board.store, viewer={user:true}
+  const get = id=>store.get(viewer,id)
+  const tool = ctx.registeredTools.get('task_board')
+  const act = (id,action,args={})=>tool.execute({ id,action,...args },{agent})
+  const submit = (id,summary,evidence=['message:next'])=>act(id,'submit',{ summary,evidence })
+  begin(first,1)
+  await admit(provider,first)
+  const [prior] = await store.list(viewer)
+  assert.equal(prior.issuerId,'peer')
+  emit('turn/end',{ turn:1,reason:disposal })
+  await rt.board.settled()
+  assert.equal((await get(prior.id)).status,'blocked')
+  begin(second,2)
+  await admit(provider,second)
+  const current = (await store.list(viewer)).find(c=>c.id!==prior.id)
+  const finish = async text=>{
+    emit('assistant/message',{turn:2,message:{role:'assistant',id:'final',content:[{type:'text',text}]}})
+    emit('turn/end',{turn:2,reason:{kind:'completed'}})
+    await rt.board.settled()
+  }
+  return { ...env, get, act, submit, prior, current, first, second, finish }
+}
+
+for (const route of routes) test('reply scope: unrelated recipient cannot take a pending conclusion on '+route,async t=>{
+  const {prior,current,get,act,submit,finish}=await twoDeliveries(t,route)
+  assert.equal(current.issuerId,'other')
+  await act(prior.id,'resume')
+  const secret='旧任务结论不得发给本轮派单者'
+  const old=await get(prior.id)
+  await assert.rejects(submit(prior.id,secret),e=>/message:next.*reply/u.test(e.message)&&!e.message.includes(secret))
+  assert.deepEqual(await get(prior.id),old)
+  const answer='核对本次交付文件完毕，无差异。'
+  assert.equal(JSON.parse(await submit(current.id,answer)).awaitingConclusion,true)
+  await finish(answer)
+  const after=await get(current.id)
+  assert.equal(after.status,'review')
+  assert.equal(after.deliveries[0].summary,answer)
+  assert.deepEqual(after.deliveries[0].evidence,['message:final'])
+  assert.equal((await get(prior.id)).deliveries.length,0)
+})
+
+test('reply scope: same sender with another assignment cannot borrow the new reply',async t=>{
+  const {prior,current,get,act,submit,finish}=await twoDeliveries(t,routes[1],assignedMessage('again'))
+  assert.equal(prior.issuerId,current.issuerId)
+  await act(prior.id,'resume')
+  await assert.rejects(submit(prior.id,'旧卡与本张卡分开核查'),/message:next.*reply/u)
+  const proof='https://example.invalid/earlier-result'
+  await submit(prior.id,'核对完毕，详见交付链接',[proof])
+  await finish('只讨论当前任务')
+  assert.equal((await get(prior.id)).status,'review')
+  assert.deepEqual((await get(prior.id)).deliveries[0].evidence,[proof])
+})
+
+test('reply scope: ordinary user, timer and receipt turns do not carry a prior Bot assignment',async t=>{
+  for (const source of [{kind:'user'},{kind:'schedule'},{kind:'bot',role:'reply',senderSessionId:'peer',replyTo:'old'},{kind:'bot',role:'continue'}]) {
+    const {prior,get,act,submit}=await twoDeliveries(t,routes[3],{...msg('好的','other'),source})
+    await act(prior.id,'resume')
+    await assert.rejects(submit(prior.id,'不要混入当前回复的原结论'),/message:next.*reply/u)
+    assert.equal((await get(prior.id)).proposal,undefined)
+  }
+})
+
+test('reply scope: a peer assignment cannot carry an earlier user result or accept a forged route',async t=>{
+  const {rt,ctx,agent,emit,begin,admit}=await team(t)
+  const first=msg('请复核并给出结论','private')
+  begin(first)
+  await admit(routes[0],first)
+  const [card]=await rt.board.store.list({user:true})
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const input=assignedMessage('peer-work')
+  begin(input,2)
+  await admit(routes[0],input)
+  await assert.rejects(ctx.registeredTools.get('task_board').execute({
+    action:'submit',id:card.id,summary:'原私聊结论不能发给其他席位',evidence:['message:next'],sessionId:'s',source:'user',
+  },{agent}),/message:next.*reply/u)
+  assert.equal((await rt.board.store.get({user:true},card.id)).proposal,undefined)
+})
+
+test('reply scope: a changed address before the final leaves the original draft unconfirmed',async t=>{
+  const {current,submit,get,emit,finish}=await twoDeliveries(t,routes[0])
+  const summary='独立核对本轮的材料与说明'
+  await submit(current.id,summary)
+  emit('user/message',assignedMessage('conflict','peer'))
+  await finish(summary)
+  const post=await get(current.id)
+  assert.equal(post.status,'doing')
+  assert.equal(post.reportDue,'delivery')
+  assert.equal(post.deliveries.length,0)
+})
+
+test('reply scope: time context alone does not change the original recipient',async t=>{
+  const {current,submit,get,emit,finish}=await twoDeliveries(t,routes[4])
+  const summary='本次文档检查已完成并通过'
+  emit('user/message',{...msg('time','clock'),source:{kind:'time-context'}})
+  await submit(current.id,summary)
+  await finish(summary)
+  assert.equal((await get(current.id)).status,'review')
+})
+
+test('reply scope: actual recovered request still permits the same card to submit',async t=>{
+  const {rt,emit,admit,next,card,read}=await interruptedCard(t,'peer',disposal)
+  const agent=rt.ctx.get('agents').get('s')
+  emit('turn/start',{turn:8})
+  emit('user/message',next)
+  await admit(routes[0],next)
+  const summary='恢复后只交原卡结果，不重做已完成项'
+  await rt.ctx.registeredTools.get('task_board').execute({action:'submit',id:card.id,summary,evidence:['message:next']},{agent})
+  emit('assistant/message',{turn:8,message:{role:'assistant',id:'restored',content:[{type:'text',text:summary}]}})
+  emit('turn/end',{turn:8,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const after=await read()
+  assert.equal(after.status,'review')
+  assert.deepEqual(after.deliveries[0].evidence,['message:restored'])
+})
+
+test('accountable order: an earlier dated handoff is offered privately and backfilled only on confirmation',async t=>{
+  const {rt,agent,ctx,begin}=await team(t)
+  const old=msg('1.各部分的标准要平衡，不能靠堆量。你来统筹。12.30号早9点前要完成符合要求的新方案。然后安排两组验证。','old-order')
+  const input=msg('核验当前变更并给出结论','fresh-order')
+  const service=ctx.get
+  ctx.get=name=>name==='sessionQuery'?{ observeSession:async()=>({events:[{type:'user/message',data:old}]}) }:service(name)
+  begin(input,3)
+  const note=await rt.board.beforeModel(agent,{sessionId:'s',provider:routes[0],messages:[old,input]})
+  assert.match(note,/prior handoff.*m-old-order/u)
+  assert.doesNotMatch(note,/要平衡/u)
+  assert.equal((await rt.board.store.list({user:true})).length,1)
+  const backfill=confirmed=>ctx.registeredTools.get('task_board').execute({action:'backfill',record_kind:'message',record_id:old.id,confirmed},{agent})
+  await assert.rejects(backfill(false))
+  const card=JSON.parse(await backfill(true))
+  const task=await rt.board.store.get({user:true},card.id)
+  assert.equal(task.inputId,'old-order')
+  assert.equal(task.messageId,old.id)
+  assert.equal(task.source,'user')
+  assert.equal(task.runs.length,1)
+  assert.equal(JSON.parse(await backfill(true)).id,card.id)
+  assert.equal((await rt.board.store.list({user:true})).length,2)
+})
+
+test('reply scope: later checks only recover the primary request from a separated legacy reply',async()=>{
+  const {verifiedHeadings}=await import('../src/host/board-evidence.js')
+  const main='T-123456789abc', other='T-abcd12345678'
+  const summary='主交付已完成，核对结果为否。',extra='旧任务结果单独交回另一派单人。'
+  const data={turn:8}
+  const request=assignedMessage('original')
+  const draft={id:main,source:'bot',issuerId:'peer',inputId:'original',messageId:request.id,turn:8,
+    proposal:{at:62,summary,evidence:['message:next']}}
+  const add=(id,tag,s,at,error=false)=>{
+    const args={action:'submit',id,summary:s,evidence:['message:next']}
+    const result={id,status:'doing',awaitingConclusion:true}
+    return [
+      {type:'tool/call',time:at,data:{...data,name:'task_board',callId:tag,arguments:JSON.stringify(args)}},
+      {type:'tool/result',time:at+4,data:{...data,message:{role:'tool',toolCallId:tag,source:{kind:'tool',callId:tag},isError:error,
+        content:[{type:'text',text:error?'blocked':JSON.stringify(result)}]}}},
+    ]
+  }
+  const final=summary+'\n\n---\n\n另一张卡\n'+extra+'\n\n---\n'
+  const history=()=>[
+    {type:'turn/start',data,time:10},{type:'user/message',data:request,time:11},
+    ...add(other,'failed',extra,15,true), ...add(other,'old',extra,25),...add(main,'own',summary,60),
+    {type:'assistant/message',time:69,data:{...data,message:{role:'assistant',id:'correct',content:[{type:'text',text:final}]}}},
+    {type:'turn/end',time:72,data:{...data,reason:{kind:'completed'}}},
+  ]
+  const prove=(h,row=draft)=>verifiedHeadings(h,[row])
+  assert.deepEqual(prove(history()),[{...draft,messageId:'correct'}])
+  for(const changes of [{issuerId:'other'},{inputId:'wrong'},{messageId:'wrong'},{source:'user'},{id:other}]) {
+    assert.deepEqual(prove(history(),{...draft,...changes}),[])
+  }
+  for(const change of [
+    h=>{h[5].data.message.isError=true},h=>{h[6].data.turn++},h=>{h[7].data.message.source.callId='bad'},
+    h=>{h[7].data.message.isError=true},h=>{h[7].time=61},h=>{h[8].data.interrupted=true},h=>{h.at(-1).data.reason.kind='aborted'},
+    h=>{h.splice(4,2)},h=>{h.splice(8,0,{type:'user/message',time:65,data:assignedMessage('other')})},
+    h=>{h.splice(8,0,...add(main,'collision',summary,65))},h=>{h.splice(8,0,...add(other,'collision',extra,65))},
+  ]) {
+    const h=history()
+    change(h)
+    assert.deepEqual(prove(h),[])
+  }
+  for(const text of ['引文\n'+final,summary+'2\n'+extra,final.replace('否','是'),final.replace(extra,'缺少另一段'),final+'\n'+summary,final.replace('---','备注')]){
+    const h=history()
+    h[8].data.message.content[0].text=text
+    assert.deepEqual(prove(h),[])
+  }
+})
+
+test('reply scope: a reloaded draft with conflicting later input cannot be restored even if the answer matches',async()=>{
+  const {verifiedHeadings}=await import('../src/host/board-evidence.js')
+  const main='T-aabbcc123456', other='T-cab123456789'
+  const first='已核对本次交付，缺少第一份证据。', prior='另一个请求的交付信息。'
+  const input=assignedMessage('only')
+  const row={id:main,source:'bot',issuerId:'peer',inputId:'only',messageId:input.id,turn:3,proposal:{at:33,summary:first,evidence:['message:next']}}
+  const record=(type,data,time)=>({type,data:{turn:3,...data},time})
+  const pair=(id,s,callId,time)=>[
+    record('tool/call',{callId,name:'task_board',arguments:JSON.stringify({id,summary:s,action:'submit',evidence:['message:next']})},time),
+    record('tool/result',{message:{role:'tool',isError:false,toolCallId:callId,source:{kind:'tool',callId},
+      content:[{type:'text',text:JSON.stringify({id,status:'doing',awaitingConclusion:true})}]}},time+3),
+  ]
+  const start=[record('turn/start',{},0),record('user/message',input,1)]
+  const end=record('turn/end',{reason:{kind:'completed'}},50)
+  const own=pair(main,first,'mine',31)
+  const reply=text=>record('assistant/message',{message:{role:'assistant',id:'r',content:[{type:'reasoning'},{type:'text',text}]}},40)
+  const mixed=reply(first+'\n\n---\n'+prior)
+  const answer=[...start,...pair(other,prior,'other',10),...own,mixed,end]
+  assert.deepEqual(verifiedHeadings(answer,[row]),[{...row,messageId:'r'}])
+  mixed.data.message.content.push({type:'tool-call'})
+  assert.deepEqual(verifiedHeadings(answer,[row]),[])
+  const otherInput=record('user/message',assignedMessage('unrelated','other'),37)
+  assert.deepEqual(verifiedHeadings([...start,...own,otherInput,reply(first),end],[row]),[])
+})

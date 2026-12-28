@@ -336,3 +336,44 @@ test('delegation: preserve questions, commentary, status, quotes, refusals, and 
   }
   assert.equal(decide('补充要求，报告内容交给你负责').kind,'append')
 })
+
+test('accountable order: named lead and a dated deliverable form a single task',async()=>{
+  const {priorHandoff}=await import('../src/host/board-intake.js')
+  const orders=[
+    '1.新课程的难度要分布均匀，不能一味增加题量。你来指挥盯着。12.29号早8点前要完成符合要求的新课程。随后分批验证。',
+    '新版指南要精炼。你来统筹，明早九点前必须交付终稿。',
+    '各组报告统一格式。由你牵头，周五下午三点前要提交完整清单。',
+    '首批资料按两组归档，你负责跟进。2027-01-10 09:00 前务必完成交付包。',
+    '你来指挥盯着。明天早上八点前要完成新课件的定稿。',
+  ]
+  for(const text of orders) {
+    const plan=decide(text)
+    assert.equal(plan.kind,'assign',text)
+    assert.equal(plan.goals,undefined)
+    assert.equal(priorHandoff(text,{kind:'user'}),true)
+    assert.equal(decide(text,{kind:'bot',role:'request'}).kind,'assign')
+  }
+})
+
+test('accountable order: questions, quotes and examples cannot authorize the work',async()=>{
+  const {priorHandoff}=await import('../src/host/board-intake.js')
+  const example='你来指挥盯着。明早八点前要完成新课件。'
+  for(const line of [
+    '你来指挥盯着。',
+    '课程的难度要合适。你来指挥盯着。进度怎么样？',
+    '你来统筹吗？明早八点前要完成新课件吗？',
+    '你来牵头，明早八点前要完成新课件吗？',
+    '你来指挥盯着。明早八点前不要完成新课件。',
+    '如果'+example,'例如，'+example,'只是转述，'+example,
+    '“'+example+'”是什么意思？','> '+example,
+    '你来牵头。明早八点前要完成的报告已经交了。',
+    '你来盯着，原来要求明早八点前要完成的工作暂缓。',
+  ]){
+    assert.equal(decide(line).kind,'chat',line)
+    assert.equal(priorHandoff(line,{kind:'user'}),false,line)
+  }
+  for (const source of [{kind:'schedule'},{kind:'bot',role:'reply'},{kind:'bot',role:'continue'},{kind:'user',handoff:true}]) {
+    assert.equal(decide(example,source).kind,'chat')
+    assert.equal(priorHandoff(example,source),false)
+  }
+})

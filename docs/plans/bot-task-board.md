@@ -2,6 +2,12 @@
 
 The person who delegates work needs to see when a Bot accepted it, what remains, and which result is ready to review. A successful send establishes delivery. The receiving Bot registers the work under its own identity. Only the original issuer can approve a specific submission.
 
+## Replies and deadlines
+
+A pending conclusion can use the next reply as evidence only while the original request still owns the reply. If a different sender or request takes over, the Bot can submit a verified file or a message from the original assignment. It should keep unrelated results out of the reply. A separated historical reply can support the original request when its opening summary and both submission receipts match. Only the original issuer can approve it.
+
+The board can recognize a direct instruction to lead a dated deliverable. A previous instruction needs confirmation before backfill. A task title with an explicitly labeled date, time and Beijing time zone supplies a default due date. Editing or clearing it takes precedence. A dispatch expiration only limits delivery.
+
 ## A single deliverable
 
 The board keeps one card per deliverable. A request to diagnose, repair, package and verify a change belongs on one checklist. Explicitly independent deliverables get separate cards. The source message and goal key allow a replay to find its existing record. Additional requirements extend that record. If several cards could match, the Bot asks which one to continue.

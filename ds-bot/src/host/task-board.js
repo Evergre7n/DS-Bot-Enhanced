@@ -31,6 +31,35 @@ const isOwner = (card, who) => !who.user && who.botId === card.botId
 const reviewId = (card, who) => card.status === 'review' && !card.command && !card.control && isIssuer(card, who)
   ? card.deliveries.at(-1)?.id : undefined
 // 行号索引只在新增任务时重建。状态转换复制涉及的卡，失败时直接丢弃副本。
+// 只接受独立的中文交付期限标签、完整日期和明确时区。未给时区或出现冲突时留空。
+// 发件队列的 expiresAt 仅用于判断能否送达，不能作为任务的截止时间。
+function declaredDeadline(title) {
+  if (typeof title !== 'string' || !/(?:死线|截止|交付期限)/u.test(title) ||
+      /延期|取消|改为|作废|原定|暂定|示例|举例|不设|无需|延后|顺延|更改|调整为/u.test(title) ||
+      title.match(/(?:死线|截止|交付期限)/gu)?.length !== 1 ||
+      title.match(/[0-9]{4}-[0-9]{2}-[0-9]{2}/gu)?.length !== 1) return null
+  const found = /(?:^|[（(｜|【])\s*(?:死线|截止(?:时间|日期)?|交付期限)\s*[:：]?\s*(\x60?)(20\d\d)-(\d\d)-(\d\d)[ T](\d\d):(\d\d)\s*(?:北京时间|CST|(?:UTC)?\+08:00)\1\s*(?=[）)]?(?:[，,、。:：｜|】]|$))/u.exec(title)
+  if (!found) return null
+  const [year,month,day,hour,minute] = found.slice(2).map(Number)
+  const local = new Date(Date.UTC(year,month-1,day,hour,minute))
+  if (local.getUTCFullYear() !== year || local.getUTCMonth() !== month-1 || local.getUTCDate() !== day ||
+      local.getUTCHours() !== hour || local.getUTCMinutes() !== minute) return null
+  return local.getTime() - 8 * 3600000
+}
+
+// 历史记录只在读取时补齐显示。旧的手动清空可能与编辑备注使用同一事件，无法确认就尊重现有值。
+function deadline(card) {
+  if (card.dueAt != null) return card.dueAt
+  const at = declaredDeadline(card.title)
+  return at && !card.events.some(e => e.action === 'edit') ? at : card.dueAt
+}
+function* withDeadlines(cards) {
+  for (const card of cards) {
+    const dueAt = deadline(card)
+    yield dueAt === card.dueAt ? card : { ...card, dueAt }
+  }
+}
+
 const indexes = new WeakMap()
 const pending = new WeakMap()
 const encodedRows = new WeakMap()
@@ -340,7 +369,7 @@ export function createTaskBoard({
       }
     })
     const items = [...card.steps, ...dependencies.filter(row => row.required)]
-    const result = { ...card, deliveryId: reviewId(card, who), dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
+    const result = { ...card, dueAt:deadline(card), deliveryId: reviewId(card, who), dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
     if (!who.user) delete result.notes
     else if (recoveryPending(card)) result.recoveryPending = true
     else if (needsCloseout(card)) result.needsCloseout = true
@@ -389,7 +418,7 @@ export function createTaskBoard({
         messageId: input.messageId, reason: input.reason, links: structuredClone(input.links ?? []), additions: [], runs: [],
         ...(input.roomSeq ? { roomSeq: input.roomSeq } : {}),
         ...(source === 'bot' && Number.isSafeInteger(input.expiresAt) && input.expiresAt > 0 ? { expiresAt: input.expiresAt } : {}),
-        status: 'pending', delivery: input.delivery ?? 'delivered', priority: 'normal', dueAt: null, notes: '',
+        status: 'pending', delivery: input.delivery ?? 'delivered', priority: 'normal', dueAt: declaredDeadline(input.title), notes: '',
         steps: checklist(input.steps ?? []), deliveries: [], events: [], createdAt: at, updatedAt: at, lastProgressAt: at,
       }
       record(card, 'offer', issuerId || 'user', at)
@@ -607,6 +636,7 @@ export function createTaskBoard({
           run.turn < beforeTurn && !inspected.has(draft) && drafts.length < 16) {
         inspected.add(draft)
         drafts.push({ id:card.id, turn:run.turn, runId:run.runId, messageId:run.messageId, events:card.events.length,
+          source:card.source, issuerId:card.issuerId, inputId:last.inputId,
           proposal:{ id:draft.id, at:draft.at, summary:draft.summary, evidence:[...draft.evidence] } })
       }
       if (!run || run.closeout || last.sessionId !== sessionId ||
@@ -685,7 +715,7 @@ export function createTaskBoard({
       }
     })
   }
-  function act(who, args) {
+  function act(who, args, guardReply) {
     return command(db => {
       const card = mutable(db, args.id)
       check(visible(card, who), 'Task unavailable')
@@ -710,7 +740,7 @@ export function createTaskBoard({
           if (args.dueAt !== undefined) {
             check(args.dueAt === null || (Number.isSafeInteger(args.dueAt) && args.dueAt > 0 && args.dueAt <= 8640000000000000), 'Invalid due date')
             card.dueAt = args.dueAt
-          }
+          } else if (card.dueAt == null) card.dueAt = deadline(card)
           if (args.notes !== undefined) card.notes = args.notes === '' ? '' : required(args.notes, 4000)
           break
         case 'link': {
@@ -853,6 +883,8 @@ export function createTaskBoard({
           const files = args.pendingId ? card.proposal.files : args.files
           const proof = files?.length ? { files:structuredClone(files) } : {}
           if (evidence.includes('message:next')) {
+            // 只用宿主传入的本轮接单记录，在写入队列内复核。工具参数不能指定收件人。
+            check(!guardReply || guardReply(card), 'message:next requires this task to match the current reply. Keep unrelated results out of this answer. Use verified file or URL evidence, or wait for the original request.')
             const sessionId = required(args.sessionId, 512)
             card.proposal = { sessionId, summary, evidence, id: randomUUID(), at, ...proof }
             record(card, 'awaiting-conclusion', by, at)
@@ -932,7 +964,7 @@ export function createTaskBoard({
     })
   }
   function summary(db, card, who) {
-    const { id, botId, issuerId, status, title, priority, dueAt, delivery, lastProgressAt, roomId,
+    const { id, botId, issuerId, status, title, priority, delivery, lastProgressAt, roomId,
       updatedAt, createdAt, reason, parentId, messageId, inputId, source, control } = card
     let done = 0, total = card.steps.length
     for (const item of card.steps) if (item.done) done++
@@ -940,7 +972,7 @@ export function createTaskBoard({
       total++
       if (child.status === 'done') done++
     }
-    return { id, botId, issuerId, status, title, priority, dueAt, delivery, deliveryId: reviewId(card, who), lastProgressAt, roomId, updatedAt,
+    return { id, botId, issuerId, status, title, priority, dueAt:deadline(card), delivery, deliveryId: reviewId(card, who), lastProgressAt, roomId, updatedAt,
       reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
       ...(card.status === 'pending' && card.expiresAt ? { expiresAt:card.expiresAt } : {}),
       createdAt, reason, messageId, inputId, source, progress: { done, total }, control: control && { ...control },
@@ -953,7 +985,7 @@ export function createTaskBoard({
     await tail
     const db = await load()
     const include = card => visible(card, who) && (!botId || card.botId === botId || card.issuerId === botId)
-    if (countsOnly === true) return { stats: boardStats(db.cards, now(), include) }
+    if (countsOnly === true) return { stats: boardStats(withDeadlines(db.cards), now(), include) }
     const stamp = seq => JSON.stringify([viewEpoch, seq, who.roomId || '', botId || ''])
     const version = stamp(db.revision)
     if (version === since) return { version, unchanged:true }

@@ -186,10 +186,42 @@ export function install(rt) {
     return (...args) => closing ? Promise.reject(new Error('Task board is closing')) : observe(fn(...args))
   }
   const keyOf = (who, id) => who.roomId ? JSON.stringify([who.roomId, who.botId]) : id
-  function remember(who, card, sessionId) {
+  // 结论只能随当前收件范围的回复交付。一次回合里出现不同收件目标时，不猜测最终回复属于哪一张卡。
+  function noteRecipient(run, message) {
+    const source = message?.source
+    if (!source || ['time-context','ds-bot-memory-recall','user-question-reply'].includes(source.kind)) return
+    const user = source.kind === 'user' || (source.kind === 'bot' && source.role === 'resume' &&
+      source.resumed === true && source.form === 'relay' && source.audience === 'user')
+    const room = source.kind === 'bot' && source.role === 'room' && source.roomId
+    const request = source.kind === 'bot' && source.role === 'request' && !source.roomId && !source.senderRoomId &&
+      source.senderSessionId && source.exchangeId && message.id
+    const target = room ? { roomId:room } : user && !source.roomId ? { user:true }
+      : request ? { issuerId:source.senderSessionId, inputId:source.exchangeId, messageId:message.id } : null
+    if (run.recipient === undefined) run.recipient = target
+    else if (run.recipient && (!target || target.user !== run.recipient.user || target.roomId !== run.recipient.roomId ||
+      target.issuerId !== run.recipient.issuerId || target.inputId !== run.recipient.inputId ||
+      target.messageId !== run.recipient.messageId)) {
+      run.recipient.changed = true
+      run.recipient = null
+    }
+  }
+
+  function canUseReply(run, agent, card) {
+    const target = run?.recipient
+    if (!target || runs.get(agent.id) !== run || generations.get(agent.session) !== run.id ||
+        !canEnforce(run.provider) || rt.taskOwners?.has(agent.id) || card.sessionId !== agent.id) return false
+    if (card.roomId) return target.roomId === card.roomId && principal(agent).roomId === card.roomId
+    if (rt.chatOf(card.botId) !== agent.id || principal(agent).roomId) return false
+    if (card.source === 'user' && !card.issuerId) return target.user === true
+    const binding = run.binding.get(card.id)
+    return card.source === 'bot' && card.issuerId && card.issuerId === target.issuerId &&
+      binding?.sessionId === agent.id && binding.messageId === target.messageId && binding.inputId === target.inputId &&
+      !rt.state.canceledDirectReplies?.[target.inputId]
+  }
+  function remember(who, card, sessionId, run) {
     const key = keyOf(who, sessionId)
     const rows = conclusions.get(key) ?? new Map()
-    rows.set(card.id, { who, id: card.id, proposal: card.proposal })
+    rows.set(card.id, { who, id: card.id, proposal: card.proposal, recipient:run.recipient })
     conclusions.set(key, rows)
   }
   function forget(id) {
@@ -204,7 +236,8 @@ export function install(rt) {
     if (!rows || !messageId || !text) return
     const matching = [...rows.values()].filter(row => matchesConclusion(row.proposal, text))
     if (matching.length !== 1) return
-    const { who, id, proposal } = matching[0]
+    const { who, id, proposal, recipient } = matching[0]
+    if (!recipient || recipient.changed || (recipient.inputId && rt.state.canceledDirectReplies?.[recipient.inputId])) return
     rows.delete(id)
     if (!rows.size) conclusions.delete(key)
     const evidence = proposal.evidence.map(ref => ref === 'message:next' ? 'message:' + messageId : ref)
@@ -258,13 +291,13 @@ export function install(rt) {
   }
   const definition = defineTool({
     name: 'task_board',
-    description: 'Use your own task board for explicit assignments. list, get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome), progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next then repeat summary in the final answer, message:<id>, file:<path> or https URL), issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission, waive, decline or checkpoint (controlId, reason).',
+    description: 'Use your own task board for explicit assignments. list, get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome), progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL), issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission, waive, decline or checkpoint (controlId, reason).',
     parameters: {
       action: { type: 'string', required: true },
       after: { type:'string', description:'For list, copy next.after from the last item to continue.' },
       id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: strings, index: { type: 'number' }, outcome: { type: 'string' },
       summary: { type: 'string', description: 'Brief conclusion, up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
-      evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. For a text conclusion use message:next and repeat the summary in your final reply.' }, reason: { type: 'string' },
+      evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. Use message:next only for the task addressed by this reply. Never put unrelated results in the answer.' }, reason: { type: 'string' },
       deliveryId: { type: 'string', description: 'Required for accept and rework. Copy the deliveryId reviewed with get(id).' },
       controlId: { type: 'string', description: 'Checkpoint only. Keep the task id in id.' },
       record_kind: { type:'string' }, record_id: { type:'string' }, confirmed: { type:'boolean' },
@@ -324,11 +357,16 @@ export function install(rt) {
         return JSON.stringify(await botDetail(card, who, exec.agent))
       }
       const action = args.action === 'submit' ? await submission(rt, store, who, exec.agent, args) : args
-      let result = await store.act(who, action)
-      if (result.proposal && args.action === 'submit') remember(who, result, exec.agent.id)
+      const draft = action.action === 'submit' && action.evidence.includes('message:next')
+      const guardReply = draft ? card => canUseReply(run, exec.agent, card) : undefined
+      let result = await store.act(who, action, guardReply)
+      if (draft && result.proposal) {
+        if (!canUseReply(run, exec.agent, result)) throw new Error('message:next reply changed. Leave this result on the original card.')
+        remember(who, result, exec.agent.id, run)
+      }
       if (args.action === 'rework') result = await api.issue(result, undefined, who.botId)
       return JSON.stringify({ id: result.id, status: result.status, progress: result.progress, deliveryId: result.status === 'review' ? result.deliveries.at(-1)?.id : undefined,
-        ...(result.proposal ? { awaitingConclusion: true, next: 'Repeat the exact summary in the final answer.' } : {}) })
+        ...(draft && result.proposal ? { awaitingConclusion: true, next: 'Repeat the exact summary in the final answer.' } : {}) })
     },
   })
   rt.teamTools.push(definition)
@@ -357,7 +395,7 @@ export function install(rt) {
     if (current?.runId !== run.id || last.sessionId !== agent.id) return
     run.agent = agent
     run.binding.set(card.id, { id:card.id, roomId:card.roomId, sessionId:agent.id,
-      turn:current.turn, runId:run.id, messageId:current.messageId })
+      turn:current.turn, runId:run.id, messageId:current.messageId, inputId:last.inputId })
   }
   async function closeRuns(agent, rows) {
     const groups = new Map()
@@ -509,6 +547,7 @@ export function install(rt) {
     return run
   }
   const track = (run, message) => {
+    noteRecipient(run,message)
     if (!business(message) || run.consumed.has(message.id)) return
     run.pending.set(message.id, message)
     run.closed = true
@@ -764,7 +803,7 @@ export function install(rt) {
       'If progress is outside the checklist use progress(id, outcome). If blocked, use block(id, reason), then resume(id) on recovery. ' +
       'Before reporting completion, call submit(id, summary, evidence) with an array of file:<path>, https URL or message:<id> references. ' +
       'Use paths inside your workspace, e.g. file:reports/result.md. Every entry must support this result. ' +
-      'Keep the summary brief (max ' + SUMMARY_LIMIT + ' UTF-16 units). For a text answer use ["message:next"] and include the exact short summary in the final reply. Details may follow. ' +
+      'Keep the summary brief (max ' + SUMMARY_LIMIT + ' UTF-16 units). For a text answer use ["message:next"] only for the task addressed by this reply and include its exact short summary. Keep other tasks and their results out of this reply. ' +
       'Only the original issuer accepts. Do not repeat completed work.'
   }
   // 回执本身不建卡。只根据本轮实际入场的私聊回执，在原派单方这次已有的请求里给出读卡入口。
