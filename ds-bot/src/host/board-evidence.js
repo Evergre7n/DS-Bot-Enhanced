@@ -92,7 +92,87 @@ export async function pinReview(rt, store, input, intent) {
   }
 }
 
+// Markdown 只允许给完整首行加一对加粗标记。正文逐字比较，追加的说明必须另起一行。
+// 不删除数字、否定词、运算符或正文标点，也不把一个数的前缀当作结论。
+function boldHeading(summary, text) {
+  if (typeof summary !== 'string' || typeof text !== 'string' || summary.length < 8) return false
+  const original = summary.trim().replace(/\r\n/gu, '\n')
+  const at = original.indexOf('\n')
+  if (at < 1 || at > 512 || at + 1 >= original.length) return false
+  const heading = original.slice(0, at)
+  if (heading !== heading.trim() || heading.includes('*')) return false
+  const expected = '**' + heading + '**' + original.slice(at)
+  const actual = text.trim().replace(/\r\n/gu, '\n')
+  return actual === expected || actual.startsWith(expected + '\n')
+}
+
 export function matchesConclusion(pending, text) {
   const summary = flat(pending?.summary)
-  return Boolean(summary && (flat(text) === summary || (summary.length >= 8 && flat(text).includes(summary))))
+  const answer = flat(text)
+  return Boolean(summary && (answer === summary || (summary.length >= 8 && answer.includes(summary)) ||
+    boldHeading(pending.summary, text)))
+}
+
+// 旧卡只有一个已确认的原始提交时才能补上同一轮的结论引用。会话缺页或存在歧义仍留待补报。
+function originalAnswer(events, start, end, row) {
+  const { turn, messageId, id, proposal } = row
+  const parse = value => {
+    if (typeof value !== 'string') return value
+    try { return JSON.parse(value) } catch { return undefined }
+  }
+  const textOf = m => (m?.content ?? []).filter(p => p.type === 'text').map(p => p.text).join('\n')
+  let seen = false, call, receipt, answer
+  for (let i = start + 1; i < end; i++) {
+    const { type, data, time } = events[i]
+    if (type === 'user/message' && data.id === messageId) seen = true
+    if (type === 'tool/call' && data.name === 'task_board') {
+      const args = parse(data.arguments ?? data.args)
+      if (args?.action !== 'submit') continue
+      if (receipt || call || !seen || !data.callId || data.turn !== turn || !(time <= proposal.at)) return
+      call = { key:data.callId, args, time }
+    } else if (type === 'tool/result' && call && (data.callId ?? data.message?.toolCallId) === call.key) {
+      if (receipt || data.turn !== turn || data.message?.role !== 'tool' || !(time >= call.time)) return
+      // 明确失败的早期尝试没有生成提交意向。未收到结果或存在两次成功时不能推断来源。
+      if (data.error || data.message.isError) {
+        if (!(time < proposal.at)) return
+        call = undefined
+        continue
+      }
+      const { args } = call
+      const result = parse(textOf(data.message))
+      if (!(time >= proposal.at) || result?.id !== id || result.awaitingConclusion !== true ||
+          args.id !== id || typeof args.summary !== 'string' || args.summary.trim() !== proposal.summary ||
+          JSON.stringify(args.evidence) !== JSON.stringify(proposal.evidence)) return
+      receipt = true
+    } else if (type === 'assistant/message' && receipt) {
+      const m = data.message
+      if (answer || data.turn !== turn || data.interrupted || m?.role !== 'assistant' ||
+          m.content?.some(p => p.type === 'tool-call') || !boldHeading(proposal.summary, textOf(m))) return
+      answer = m.id ?? data.id
+      if (typeof answer !== 'string' || !/^\S{1,512}$/u.test(answer) || answer === 'next') return
+    }
+  }
+  return answer
+}
+
+export function verifiedHeadings(events, rows) {
+  if (!Array.isArray(events) || !rows.length) return []
+  const wanted = new Map(), verified = []
+  for (const row of rows) wanted.set(row.turn, wanted.has(row.turn) ? null : row)
+  let end
+  for (let i = events.length - 1; i >= 0 && wanted.size && i >= events.length - 65536; i--) {
+    const { type, data } = events[i]
+    if (type === 'turn/end') {
+      end = data.reason?.kind === 'completed' && wanted.get(data.turn) ? i : undefined
+    } else if (type === 'turn/start') {
+      if (end !== undefined && data.turn === events[end].data.turn) {
+        const row = wanted.get(data.turn)
+        const messageId = originalAnswer(events, i, end, row)
+        if (messageId) verified.push({ ...row, messageId })
+      }
+      wanted.delete(data.turn)
+      end = undefined
+    }
+  }
+  return verified
 }

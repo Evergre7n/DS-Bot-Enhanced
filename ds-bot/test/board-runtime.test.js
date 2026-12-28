@@ -1296,6 +1296,106 @@ test('required reports: a completed checklist needs delivery and cannot be clear
   assert.equal((await read()).deliveries[0].evidence[0],'message:answer-2')
 })
 
+test('conclusion evidence: accept only a complete and unchanged bold first line and verbatim body', async t => {
+  const { matchesConclusion } = await import('../src/host/board-evidence.js')
+  const summary = '完成 2 项复核\n结论为未通过，计数 11'
+  const formatted = '**完成 2 项复核**\n结论为未通过，计数 11'
+  assert.equal(matchesConclusion({summary}, formatted),true)
+  assert.equal(matchesConclusion({summary}, formatted.replace('\n','\r\n')+'\n证据另附'),true)
+  for (const wrong of [
+    formatted.replace('未通过','通过'), formatted.replace(' 2 ',' 3 '), formatted+'9',
+    formatted.replace('**\n','*\n'), formatted.replace('完成','未完成'), '引用\n'+formatted,
+    formatted.replace('**\n','**。 \n'), formatted.replace('未通过','**未通过**'),
+  ]) assert.equal(matchesConclusion({summary},wrong),false,wrong)
+  const {rt,ctx,agent,emit,begin,admit} = await team(t)
+  const input = msg('调查并给出结论','heading')
+  begin(input)
+  await admit(routes[4],input)
+  const [card] = await rt.board.store.list({user:true})
+  await ctx.registeredTools.get('task_board').execute({action:'submit',id:card.id,summary,evidence:['message:next']},{agent})
+  emit('assistant/message',{turn:1,message:{id:'final-1',role:'assistant',content:[{type:'text',text:formatted+'\n证据另附'}]}})
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const post=await rt.board.store.get({user:true},card.id)
+  assert.equal(post.status,'review')
+  assert.equal(post.reportDue,undefined)
+  assert.equal(post.deliveries[0].summary,summary)
+  assert.deepEqual(post.deliveries[0].evidence,['message:final-1'])
+})
+
+test('conclusion evidence: one scoped recovery at a normal wake needs the original call, receipt, input and final', async t => {
+  for(const variant of ['match','earlier-error','earlier-success','pending-error','changed','wrong-input','wrong-turn','wrong-session','failed-call','missing-call','wrong-id','bad-evidence','no-receipt','ambiguous','interrupted','stopped','replaced','missing-history','late-append']){
+    const {rt,ctx,agent,home,emit,begin,admit}=await team(t)
+    const input=msg('调查并给出结论','prior')
+    begin(input,4)
+    await admit(routes[4],input)
+    const store=rt.board.store
+    const [card]=await store.list({user:true})
+    const args={action:'submit',id:card.id,summary:'完成 3 项复核\n编号 120 未通过',evidence:['message:next']}
+    const receipt=await ctx.registeredTools.get('task_board').execute(args,{agent})
+    assert.equal(JSON.parse(receipt).awaitingConclusion,true)
+    // 旧版已写入提交意向，未能把带加粗首行的本轮结论绑定到原卡。
+    emit('turn/end',{turn:4,reason:{kind:'completed'}})
+    await rt.board.settled()
+    const before=await store.get({user:true},card.id)
+    assert.equal(before.reportDue,'delivery')
+    const at=before.proposal.at
+    const call={turn:4,name:'task_board',callId:'submit1',arguments:{...args,summary:' '+args.summary+' '}}
+    if(variant==='wrong-id')call.arguments.id='T-wrong'
+    if(variant==='bad-evidence')call.arguments.evidence=['message:other']
+    const result={turn:4,message:{role:'tool',toolCallId:'submit1',isError:variant==='failed-call',content:[{type:'text',text:variant==='no-receipt'?'{}':receipt}]}}
+    const answer={turn:4,interrupted:variant==='interrupted',message:{role:'assistant',id:'reply',content:[{type:'text',text:'**完成 3 项复核**\n编号 '+(variant==='changed'?'121':'120')+' 未通过\n说明如下'}]}}
+    const events=[
+      {type:'turn/start',data:{turn:4},time:at-3},
+      {type:'user/message',data:{...input,id:variant==='wrong-input'?'other':input.id},time:at-2},
+      {type:'tool/call',data:call,time:at-1},
+      {type:'tool/result',data:result,time:at},
+      {type:'assistant/message',data:answer,time:at+1},
+      {type:'turn/end',data:{turn:variant==='wrong-turn'?5:4,reason:{kind:variant==='stopped'?'aborted':'completed'}},time:at+2},
+    ]
+    const allowed=variant==='match'||variant==='earlier-error'
+    if(['earlier-error','earlier-success','pending-error'].includes(variant)){
+      const prior={...call,callId:'first',arguments:{...args,evidence:['file:other']}}
+      const failed={...result,message:{...result.message,toolCallId:'first',isError:variant==='earlier-error'}}
+      events.splice(2,0,{type:'tool/call',data:prior,time:at-2})
+      if(variant!=='pending-error')events.splice(3,0,{type:'tool/result',data:failed,time:at-1})
+    }
+    if(variant==='ambiguous')events.splice(4,0,{...events[4],data:{...answer,message:{...answer.message,id:'other'}}})
+    if(variant==='missing-call')events.splice(2,1)
+    if(variant==='wrong-session'){
+      const file=join(home,'task-board-v1.json')
+      const old=JSON.parse(await readFile(file,'utf8'))
+      old.cards[0].proposal.sessionId='p'
+      await writeFile(file,JSON.stringify(old))
+    }
+    if(variant==='replaced')await store.act({botId:'lead'},{...args,sessionId:'s',summary:'新版报告\n没有交付'})
+    if(variant==='late-append')await store.extend({botId:'lead'},{id:card.id,inputId:'append',text:'新增要求',messageId:'follow-up'})
+    call.arguments=JSON.stringify(call.arguments)
+    const next=await team(t,home)
+    let reads=0
+    next.agent.session.snapshotEvents=()=>{reads++;return variant==='missing-history'?[]:events}
+    for(const turn of [5,6]){
+      const wake=msg('你好','normal-'+turn)
+      next.begin(wake,turn)
+      const hint=await next.admit(routes[4],wake)
+      if(allowed)assert.ok(!hint.includes(card.id))
+      next.emit('turn/end',{turn,reason:{kind:'completed'}})
+      await next.rt.board.settled()
+    }
+    const [after]=await next.rt.board.store.list({user:true})
+    assert.equal(after.id,card.id)
+    assert.equal(after.deliveries.length,Number(allowed),variant)
+    if(allowed){
+      assert.equal(after.status,'review')
+      assert.equal(after.reportDue,undefined)
+      assert.deepEqual(after.deliveries[0].evidence,['message:reply'])
+      assert.equal(after.deliveries[0].summary,args.summary)
+      assert.equal(after.runs.length,1)
+    }
+    assert.ok(reads<=1,variant)
+  }
+})
+
 test('required reports: pending message evidence is not accepted on a mismatched final answer',async t=>{
   const {rt,ctx,agent,emit,begin,admit}=await team(t)
   const input=msg('调查并给出结论','mismatch')
@@ -1427,6 +1527,35 @@ test('required reports: changing rooms, membership or audience invalidates pendi
   assert.ok(!(await later()).includes(card.id))
   scope=undefined
   assert.ok(!(await later()).includes(card.id))
+})
+
+test('required reports: rotate outstanding ids across normal turns only, with six slots and a stable page',async t=>{
+  const {home,rt,begin,admit,emit}=await team(t)
+  for(let turn=1;turn<=15;turn++){
+    const work=msg('调查并给出结论 '+turn,'task-'+turn)
+    begin(work,turn)
+    await admit(routes[0],work)
+    emit('turn/end',{turn,reason:{kind:'completed'}})
+    await rt.board.settled()
+  }
+  const next=await team(t,home)
+  const before=await next.rt.board.store.list({user:true})
+  assert.equal(before.filter(x=>x.reportDue==='progress').length,15)
+  const seen=new Set()
+  for(const turn of [16,17,18,19]){
+    const wake=turn===17?{...msg('例行巡检','patrol'),source:{kind:'schedule'}}:msg('你好','hi-'+turn)
+    next.begin(wake,turn)
+    const page=await next.admit(routes[0],wake)
+    assert.equal(await next.admit(routes[0],wake),page)
+    const shown=before.filter(row=>page.includes(row.id))
+    assert.equal(shown.length,turn===17?0:6)
+    if(turn!==17)assert.match(page,/9 more/u)
+    for(const item of shown)seen.add(item.id)
+    next.emit('turn/end',{turn,reason:{kind:'completed'}})
+    await next.rt.board.settled()
+  }
+  assert.equal(seen.size,15)
+  assert.deepEqual(await next.rt.board.store.list({user:true}),before)
 })
 
 test('required reports: scheduled checks do not receive private follow-ups or mint cards',async t=>{

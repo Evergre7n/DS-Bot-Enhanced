@@ -29,7 +29,11 @@ For every supported route, the receiving Bot uses its scoped `task_board` tool t
 
 An unfinished card with no progress shows `reportDue: "progress"`. A finished checklist or a pending conclusion without proof shows `reportDue: "delivery"`. The owner can use `step(id,index,outcome)` for an item or `progress(id,outcome)` for other verifiable work. Progress alone cannot clear missing delivery evidence. A blocker requires a reason. The Report needed filter excludes paused tasks and pending control requests.
 
-The next normal turn for that Bot includes only task IDs and the type of missing report. It includes at most six IDs plus a count. Use `list` to find the rest and `get(id)` to check each task. Permissions are checked again. A scheduled check does not receive private reminders. On upgrade, a missing completion check requires the same session, turn and input followed by a successful end event. No extra model call, business replay or automatic approval is involved.
+The next normal turn for that Bot includes only task IDs and the type of missing report. It includes at most six IDs plus a count. When more reports are due, the next normal turn starts with the first omitted ID. This position stays fixed within a turn and is scoped to the Bot and room. Use `list` to find the rest and `get(id)` to check each task. Permissions are checked again. A scheduled check does not receive private reminders. On upgrade, a missing completion check requires the same session, turn and input followed by a successful end event. No extra model call, business replay or automatic approval is involved.
+
+A multiline conclusion may start with a bold first line. Only the two pairs of asterisks around that whole line may be added. The body must match exactly after normalizing line endings. Any extra explanation starts on its own line. This rule never strips general punctuation, numbers or operators.
+
+For an older private submission left pending by that formatting change, use the owner's next normal wake to check its original turn in the same session. Require the original input, an explicit submit call with the identical arguments, a successful receipt, a unique final message and a completed turn. Leave ambiguous, changed, interrupted or inaccessible records for the owner. Recheck the proposal and current card before writing the original message reference. Keep the original file metadata and require the issuer's review. No wake, message replay or automatic acceptance is involved.
 
 ## Progress and controls
 

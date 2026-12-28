@@ -454,20 +454,33 @@ export function createTaskBoard({
     record(card,'report-delivery','host',at,'',false)
   }
   // 仅读取执行方当前范围内需要复核的记录。不取交付正文或其他会话历史。
-  async function checksFor(who, sessionId) {
+  // 不重复扫描没有变化的旧意向。弱引用不延长卡片或证据的生命周期。
+  const inspected = new WeakSet()
+  async function checksFor(who, sessionId, beforeTurn) {
     await tail
-    const db = await load(), missing = [], due = []
+    const db = await load(), missing = [], due = [], drafts = []
     for (const i of index(db).byOwner.get(who.botId) ?? []) {
       const card = db.cards[i]
       if (card.roomId !== who.roomId || card.status !== 'doing' || card.control ||
           !visible(card, who) || !isOwner(card, who)) continue
       if (card.reportDue) due.push(card.id)
       const last = card.runs.at(-1), run = last?.recovery ?? last
+      const draft = card.proposal
+      if (!who.roomId && !card.command && card.reportDue === 'delivery' && draft?.id &&
+          draft.sessionId === sessionId && last?.sessionId === sessionId && run?.closeout?.result === 'delivery' &&
+          run.messageId && Number.isSafeInteger(run.turn) && draft.at >= run.at && draft.at <= run.closeout.at &&
+          card.events.at(-1)?.action === 'report-delivery' && card.events.at(-2)?.action === 'awaiting-conclusion' &&
+          card.events.at(-2).by === who.botId && card.events.at(-2).at === draft.at && draft.evidence.includes('message:next') &&
+          run.turn < beforeTurn && !inspected.has(draft) && drafts.length < 16) {
+        inspected.add(draft)
+        drafts.push({ id:card.id, turn:run.turn, runId:run.runId, messageId:run.messageId, events:card.events.length,
+          proposal:{ id:draft.id, at:draft.at, summary:draft.summary, evidence:[...draft.evidence] } })
+      }
       if (!run || run.closeout || last.sessionId !== sessionId ||
           !Number.isSafeInteger(run.turn) || !run.messageId) continue
       missing.push({ id:card.id, sessionId, turn:run.turn, runId:run.runId, messageId:run.messageId })
     }
-    return { due, missing }
+    return { due, missing, drafts }
   }
   // 只核对已绑定的最后一轮。收尾不是进展，不改勾选、验收、真实进展时间或控制请求。
   function closeout(who, inputs) {
@@ -648,6 +661,13 @@ export function createTaskBoard({
         }
         case 'submit': {
           check(owner && card.status === 'doing' && (!args.pendingId || args.pendingId === card.proposal?.id), 'Only the working bot can submit')
+          if (args.priorRun) {
+            const last = card.runs.at(-1)
+            check(!card.control && !card.command && !card.roomId && !who.roomId &&
+              last?.sessionId === args.sessionId && (last?.recovery ?? last)?.runId === args.priorRun &&
+              card.events.length === args.priorEvents && card.reportDue === 'delivery' &&
+              card.proposal?.sessionId === args.sessionId && card.proposal?.summary === args.summary, 'Task submission changed')
+          }
           check(card.steps.every(item => item.done), 'Checklist incomplete')
           const requiredChildren = deps(db, card).filter(c => c.required)
           check(requiredChildren.every(c => c.status === 'done'), 'A required dependency is still open')

@@ -8,6 +8,8 @@ Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
 - Keep a shared-session group batch open while the assigned Bot is still waiting to read its group call. Check the room, the recipient and the current round before suppressing a duplicate report.
 - Distinguish an interrupted request's original receipt from its later continuation. Count an older queued continuation from the inbox only when the sender, session and saved recovery record agree. This check never dispatches work.
+- Rotate the six follow-up slots across normal turns so old pending reports cannot hide the rest of the queue.
+- Bind a final message to an explicit submission when only the first line has been set in bold. At the next normal wake, a verified match from a prior private turn can return to review. The original issuer still decides whether to accept it.
 - Cover the group and restart paths with tests for receipt, withdrawal, handoff, review, preserved progress and delivery to the original issuer.
 
 ## v18.45.56 · Track every assignment, recover work and review deliveries

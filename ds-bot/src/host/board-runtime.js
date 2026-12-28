@@ -5,7 +5,7 @@ import { createTaskBoard, SUMMARY_LIMIT } from './task-board.js'
 import { createBoardApi, commandText } from './board-api.js'
 import { createTaskLinks, resolveLinks } from './board-links.js'
 import { boardFile } from './board-files.js'
-import { matchesConclusion, pinReview, reviewIntent, submission } from './board-evidence.js'
+import { matchesConclusion, pinReview, reviewIntent, submission, verifiedHeadings } from './board-evidence.js'
 import { boardIsolated, canEnforce, decide, requestText, taskReference, roomAssignments } from './board-intake.js'
 
 const strings = { type: 'array', items: { type: 'string' } }
@@ -110,6 +110,7 @@ export function install(rt) {
   const api = createBoardApi(rt, store, warnings)
   const links = createTaskLinks(rt, store)
   const notified = new Set()
+  const nextReport = new Map()
   const conclusions = new Map()
   const ongoing = new Set()
   let operations = 0, failures = 0, closing
@@ -330,10 +331,8 @@ export function install(rt) {
   }
   // 旧版本未记收尾或上次落盘失败时，只认同一会话、同一输入、同一轮的正常结束。
   // 不唤醒会话，不查其他群，不使用摘要或相似文字推断任务完成。
-  function verifiedEnds(agent, missing) {
-    if (!missing.length) return []
-    const events = agent.session.snapshotEvents?.()
-    if (!Array.isArray(events)) return []
+  function verifiedEnds(events, missing) {
+    if (!missing.length || !Array.isArray(events)) return []
     const wanted = new Map(), verified = []
     for (const row of missing) {
       const batch = wanted.get(row.turn) ?? []
@@ -363,9 +362,10 @@ export function install(rt) {
     const who = scoped(agent, hint ?? principalScope.roomId)
     if (!who.roomId && rt.chatOf(who.botId) !== agent.id) return
     const key = 'closeout:' + agent.id
-    const state = await store.checksFor(who,agent.id)
+    const state = await store.checksFor(who,agent.id,run.turn)
     const prior = state.missing.filter(item => item.runId !== run.id && item.turn < run.turn)
-    const completed = verifiedEnds(agent, prior)
+    const log = prior.length || state.drafts.length ? agent.session.snapshotEvents?.() : undefined
+    const completed = verifiedEnds(log, prior)
     if (completed.length) {
       await closeRuns(agent,completed.map(item => ({ ...item, roomId:who.roomId })))
       warnings.delete(key)
@@ -373,20 +373,44 @@ export function install(rt) {
     run.reports = [...new Set([...state.due, ...completed.map(item => item.id)])]
     run.reportScope = who
     run.reportsChecked = true
+    // 仅在同席正常唤醒时读取已加载事件，不主动唤醒会话或重发。
+    const { drafts } = state
+    if (drafts.length) {
+      const confirmed = verifiedHeadings(log,drafts)
+      for (const { id, proposal, messageId, runId, events } of confirmed) {
+        const live = principal(agent)
+        if (runs.get(agent.id) !== run || live.roomId || live.botId !== who.botId || rt.chatOf(who.botId) !== agent.id) return
+        const evidence = proposal.evidence.map(ref => ref === 'message:next' ? 'message:' + messageId : ref)
+        await store.act(who, { action:'submit', id, pendingId:proposal.id, summary:proposal.summary,
+          evidence, sessionId:agent.id, priorRun:runId, priorEvents:events })
+      }
+    }
   }
   function reportNotice(run,agent) {
     if (!run?.reports?.length) return ''
     const who = principal(agent)
     if (who.botId !== run.reportScope.botId || who.roomId !== run.reportScope.roomId ||
         rt.taskOwners?.has(agent.id) || (!who.roomId && rt.chatOf(who.botId) !== agent.id)) return ''
+    // 当前回合固定起点。下一次正常唤醒从本次第七张起轮换，避免长期只提示相同的六张。
+    const key = JSON.stringify([who.botId,who.roomId])
+    const first = run.reportOffset === undefined
+    if (first) run.reportOffset = Math.max(0,run.reports.indexOf(nextReport.get(key)))
     const due = []
-    for (const id of run.reports) {
+    let more = 0
+    for (let i = 0; i < run.reports.length; i++) {
+      const id = run.reports[(i + run.reportOffset) % run.reports.length]
       const report = store.reportState(who,id)
-      if (report) due.push(id + ' (' + report + ')')
+      if (!report) continue
+      if (due.length < 6) due.push(id + ' (' + report + ')')
+      else if (++more === 1 && first) {
+        if (nextReport.size >= 512) nextReport.delete(nextReport.keys().next().value)
+        nextReport.set(key,id)
+      }
     }
+    if (first && !more) nextReport.delete(key)
     if (!due.length) return ''
-    return '[task_board follow-up] ' + due.slice(0,6).join(', ') +
-      (due.length > 6 ? ' and ' + (due.length - 6) + ' more. Use list for reportDue.' : '.') +
+    return '[task_board follow-up] ' + due.join(', ') +
+      (more ? ' and ' + more + ' more. Use list for reportDue.' : '.') +
       ' During this normal turn, use task_board get(id) on each original task. Use tool_search if hidden. ' +
       'Report only verified progress with step(id,index,outcome) or progress(id,outcome), ' +
       'submit(id,summary,evidence) for a verified delivery, or block(id,reason) if you cannot verify. ' +
@@ -467,7 +491,7 @@ export function install(rt) {
     if (run.unsupported) return '接入端尚未通过登记验证。'
     return barrier(run)
   })
-  ctx.effect(() => () => { dispose?.(); runs.clear(); conclusions.clear(); notified.clear(); warnings.clear() }, 'ds-bot: task intake')
+  ctx.effect(() => () => { dispose?.(); runs.clear(); conclusions.clear(); nextReport.clear(); notified.clear(); warnings.clear() }, 'ds-bot: task intake')
 
   async function receive(agent, run, message, provider, waiting) {
     const source = message.source
