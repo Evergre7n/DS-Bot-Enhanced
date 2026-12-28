@@ -962,7 +962,7 @@ export function install(rt) {
     if (room === undefined) throw new Error('Unknown group chat')
     const clean = String(text ?? '').replace(/\s+/g, ' ').trim()
     if (clean === '') throw new Error('Write the to-do first.')
-    if (clean.length > ROOM_TODO_TEXT_MAX) throw new Error(`Keep a to-do under ${ROOM_TODO_TEXT_MAX} characters.`)
+    if (clean.length > ROOM_TODO_TEXT_MAX) throw new Error(`Use at most ${ROOM_TODO_TEXT_MAX} UTF-16 code units after whitespace normalization (received ${clean.length}).`)
     const todos = room.todos ??= []
     if (todos.length >= ROOM_TODO_MAX) throw new Error(`The shared to-do list is full (${ROOM_TODO_MAX}). Remove one or clear the completed items.`)
     const item = { id: randomUUID(), text: clean, done: false, createdAt: Date.now(), ...(by ? { createdBy: by } : {}) }

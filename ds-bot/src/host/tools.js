@@ -14,7 +14,7 @@ import { install as installBoard } from './board-runtime.js'
 import { decide as decideTask } from './board-intake.js'
 import { evaluateWindowsHeadlessCommandPolicy } from './headless-window-policy.js'
 import { readAvatar } from './avatar.js'
-import { COLORS, EXTRA_COLORS, MESSAGE_INLINE_MAX, REPLY_KIND, ROOM_MODES, SOURCE_KIND, TEXT_KEPT } from './constants.js'
+import { COLORS, EXTRA_COLORS, MESSAGE_INLINE_MAX, REPLY_KIND, ROOM_MODES, ROOM_TODO_TEXT_MAX, SOURCE_KIND, TEXT_KEPT } from './constants.js'
 import { pruneExpiredUnreadRequests } from './delivery.js'
 import { within } from './folders.js'
 import { isProtectedBot } from './privacy.js'
@@ -1137,7 +1137,7 @@ export function install(rt) {
         required: true,
         description: '"list" reads the list; "add" adds one item with text; "check" ticks one item by id, or unticks it with done: false; "remove" deletes one item by id; "clear" deletes every completed item',
       },
-      text: { type: 'string', description: 'The to-do item, one line, at most 200 characters (action "add")' },
+      text: { type: 'string', description: `One line for action "add". After trimming and collapsing whitespace, use at most ${ROOM_TODO_TEXT_MAX} UTF-16 code units. Shorten an oversized item before retrying.` },
       id: { type: 'string', description: 'The to-do id from the list, or its first characters (action "check" or "remove")' },
       done: { type: 'boolean', description: 'true ticks the item, false unticks it; defaults to true (action "check")' },
     },
@@ -1145,11 +1145,13 @@ export function install(rt) {
     async execute(args, exec) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)
-      if (rt.botOf(self) === undefined) return 'Only Bots on the team can use a group to-do list.'
+      if (rt.botOf(self) === undefined) refuse('Only Bots on the team can use a group to-do list.')
       const { room, error } = pickRoom(args.group, self)
-      if (error) return error
+      if (error) refuse(error)
       const action = String(args.action ?? '').trim()
       if (action === 'list') return todoLines(room)
+      const found = action === 'check' || action === 'remove' ? findTodo(room, args.id) : undefined
+      if (found?.error) refuse(found.error)
       try {
         if (action === 'add') {
           const item = await rt.addRoomTodo(room.id, args.text, self)
@@ -1158,15 +1160,11 @@ export function install(rt) {
           return `Added "${item.text}" to the shared to-do list of "${room.name}" (${open} open, todo ${item.id.slice(0, 8)}).`
         }
         if (action === 'check') {
-          const found = findTodo(room, args.id)
-          if (found.error) return found.error
           const item = await rt.setRoomTodoDone(room.id, found.todo.id, args.done === undefined ? true : args.done === true, self)
           const { open } = todoCount(room)
           return `${item.done === true ? 'Ticked' : 'Unticked'} "${item.text}" (${open} open).`
         }
         if (action === 'remove') {
-          const found = findTodo(room, args.id)
-          if (found.error) return found.error
           const item = await rt.removeRoomTodo(room.id, found.todo.id)
           const { open } = todoCount(room)
           return `Removed "${item.text}" from the shared to-do list of "${room.name}" (${open} open).`
@@ -1178,10 +1176,10 @@ export function install(rt) {
           const noun = removed.length === 1 ? 'to-do' : 'to-dos'
           return `Cleared ${removed.length} completed ${noun} from "${room.name}" (${open} open).`
         }
-        return 'Use action "list", "add", "check", "remove" or "clear".'
       } catch (failure) {
-        return `Could not change the to-do list of "${room.name}": ${failure.message}`
+        refuse(`Could not change the to-do list of "${room.name}": ${failure.message}`)
       }
+      refuse('Use action "list", "add", "check", "remove" or "clear".')
     },
   }))
 
