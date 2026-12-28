@@ -15,7 +15,7 @@ export const priorityNames = { urgent: 'Urgent', high: 'High', normal: 'Normal',
 export const dueNames = { overdue: 'Overdue', today: 'Today', week: 'Next 7 days', set: 'Has a due date', none: 'No due date' }
 export function phase(card) {
   const lane = bucket(card)
-  if (lane === 'confirm') return t(phaseNames.confirm)
+  if (lane === 'confirm') return t(card.control || card.pendingControl ? phaseNames.confirm : 'Closeout unverified')
   if (lane === 'report') return t(card.reportDue === 'delivery' ? 'Delivery needed' : 'Progress needed')
   if (card.status === 'pending') return t(deliveryNames[card.delivery] ?? phaseNames.pending)
   return t(phaseNames[card.status] ?? card.status)

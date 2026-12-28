@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.61 · Preserve follow-up requests and flag unverified turns
+
+- Recheck an inferred parent inside the serialized task reservation. A new request sent after submission or acceptance can be delivered independently without changing that submission. Keep explicit parent, ownership and stop checks.
+- Show older tasks missing both a check-in and a closeout under Awaiting confirmation. Keep their original state until the owner reports on the task. The view does not write task history or generate a wake-up.
+
 ## v18.45.60 · Distinguish task stages and protect drafts
 
 - Separate registration, missing reports and pending controls from active work. Keep progress counts on compact cards. Report the current task state to the owner when a submission or progress update can no longer proceed.

@@ -49,3 +49,19 @@ test('board phase: both layouts separate unstarted work, missing reports and pen
     }
   }
 })
+
+test('card audit: an unverified closeout cannot appear as ongoing, accepted or a pending control', () => {
+  const old = { ...row, reportDue:undefined, progress:{ done:0, total:0 }, needsCloseout:true }
+  const current = { ...old, id:'active', title:'Ongoing', needsCloseout:undefined }
+  const control = { ...old, id:'control', title:'Pending', pendingControl:'pause' }
+  const { lanes, count } = groupRows([old,current,control],{},roster,Date.now())
+  assert.equal(count,3)
+  assert.deepEqual(lanes.get('doing'),[current])
+  assert.deepEqual(lanes.get('confirm'),[old,control])
+  for (const compact of [true,false]) {
+    const html = renderToStaticMarkup(h(TaskColumns,{ lanes, roster, compact }))
+    assert.match(html,/Closeout unverified/)
+    assert.equal(html.split('Verify installer<').length,2)
+    assert.doesNotMatch(html,/Never on face/)
+  }
+})

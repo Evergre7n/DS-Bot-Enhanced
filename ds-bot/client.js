@@ -14674,6 +14674,8 @@ var DSH_DE = {
 
 // src/client/locales/board.js
 var rows = [
+  ["Closeout unverified", "收尾待核", "終了記録の確認待ち", "종료 기록 확인 필요", "Cierre sin verificar", "Clôture à vérifier", "Abschluss ungeprüft"],
+  ["No closeout record for this older turn. The owner can verify it on the next normal turn.", "旧回合缺少收尾记录，无法确认是否仍在执行。负责人下次正常接收消息时可核对。", "以前の実行の終了記録がありません。担当者が次の通常実行で確認できます。", "이전 실행의 종료 기록이 없습니다. 담당자가 다음 정상 실행에서 확인할 수 있습니다.", "Falta el registro de cierre del turno anterior. El responsable podrá comprobarlo en su próximo turno normal.", "La clôture de cet ancien tour reste à vérifier. Le responsable pourra la vérifier au prochain tour normal.", "Für diesen früheren Durchlauf fehlt der Abschluss. Die zuständige Person kann ihn im nächsten regulären Durchlauf prüfen."],
   ["Report needed", "待补报", "報告待ち", "보고 필요", "Informe pendiente", "Rapport attendu", "Bericht fehlt"],
   ["Progress needed", "待补进度", "進捗報告待ち", "진행 상황 보고 필요", "Falta informar del progreso", "Avancement à préciser", "Fortschritt fehlt"],
   ["Delivery needed", "待补交付", "成果提出待ち", "결과 제출 필요", "Falta la entrega", "Livraison attendue", "Ergebnis fehlt"],
@@ -38511,6 +38513,7 @@ function bucket(card) {
   if (["done", "ended", "cancelled"].includes(card.status)) return "archive";
   if (pending(card)) return "confirm";
   if (report(card)) return "report";
+  if (card.status === "doing" && card.needsCloseout) return "confirm";
   return card.status;
 }
 var alerts = {
@@ -38561,7 +38564,7 @@ var priorityNames = { urgent: "Urgent", high: "High", normal: "Normal", low: "Lo
 var dueNames = { overdue: "Overdue", today: "Today", week: "Next 7 days", set: "Has a due date", none: "No due date" };
 function phase(card) {
   const lane = bucket(card);
-  if (lane === "confirm") return t(phaseNames.confirm);
+  if (lane === "confirm") return t(card.control || card.pendingControl ? phaseNames.confirm : "Closeout unverified");
   if (lane === "report") return t(card.reportDue === "delivery" ? "Delivery needed" : "Progress needed");
   if (card.status === "pending") return t(deliveryNames[card.delivery] ?? phaseNames.pending);
   return t(phaseNames[card.status] ?? card.status);
@@ -38873,6 +38876,11 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
     ),
     live && now - card.lastProgressAt >= staleAfter ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("No progress in 24 hr"), " · ", duration(now - card.lastProgressAt)) : null,
     due ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("Overdue"), " · ", duration(now - card.dueAt)) : null,
+    card.needsCloseout && !card.control && !report2 && card.status === "doing" ? (0, import_react37.createElement)(
+      "p",
+      { className: "bt-board-alert" },
+      t("No closeout record for this older turn. The owner can verify it on the next normal turn.")
+    ) : null,
     report2 ? (0, import_react37.createElement)(
       "p",
       { className: "bt-board-alert", "data-report": report2 },

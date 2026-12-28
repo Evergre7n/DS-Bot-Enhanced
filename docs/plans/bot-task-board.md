@@ -85,6 +85,12 @@ Private assignments can include a separate reminder of up to two unresolved subm
 
 Stopping a room round explicitly prevents a late assignment from reaching a member. Closing the application preserves resumable work. The host coordinates group writes with the normal store lock and drains in-flight group activity during shutdown.
 
+## Follow-up requests and older tasks
+
+When the owner has one active task, a new assignment can create a required child. The host checks the current version while reserving the new task. If the original is already awaiting acceptance or accepted, a new request without an explicit parent starts separately. An explicit parent must still be eligible. A stopped or paused task cannot grant permission to send.
+
+A previous execution with a known message and turn but no intake receipt, closeout or subsequent owner progress appears as Closeout unverified under Awaiting confirmation. The owner can reconcile it during a normal turn. Opening the board does not wake an agent or change the original record.
+
 ## Verification
 
 Run the board, delivery, interaction, history and compaction tests on an isolated profile. Start the test server with a disposable data directory and `DS_BOT_NO_SYSTEM_ACCOUNTS=1` to disable the native Antigravity account watcher. Run `dev/smoke.mjs` against the local mock provider. Check the authenticated channel, the receiving Bot's tool calls, refusal before registration, duplicate dispatch, evidence, return, stale approval and final approval. Verify the same admission sequence on every enabled adapter before rollout. Include membership changes, control checkpoints, restarts, ordinary chat, long conversations and repeated switching. Keep performance measurements separate from claims about a particular user's live machine.

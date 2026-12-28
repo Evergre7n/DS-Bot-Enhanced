@@ -119,6 +119,16 @@ async function readJSON(file) {
 }
 const closed = card => ['done', 'cancelled', 'ended'].includes(card.status)
 const active = card => ['ready', 'doing', 'blocked'].includes(card?.status)
+// 旧卡可能只有开工记录。读视图提示核对，不倒填进度、重发任务或伪造收尾。
+function needsCloseout(card) {
+  if (card.status !== 'doing' || card.reportDue || card.control) return false
+  const latest = card.runs.at(-1)
+  const run = latest?.recovery ?? latest
+  if (!run?.messageId || !Number.isSafeInteger(run.turn) || run.closeout ||
+      run.checkedAt !== undefined || run.eventIndex !== undefined) return false
+  return !card.events.some(e => e.at >= run.at && e.by === card.botId &&
+    ['step','progress','block','resume','submit'].includes(e.action))
+}
 function checklist(input) {
   check(Array.isArray(input) && input.length <= 100, 'Invalid checklist')
   return input.map(text => ({ text: required(text, 512), done: false }))
@@ -287,6 +297,7 @@ export function createTaskBoard({
     const items = [...card.steps, ...dependencies.filter(row => row.required)]
     const result = { ...card, deliveryId: reviewId(card, who), dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
     if (!who.user) delete result.notes
+    else if (needsCloseout(card)) result.needsCloseout = true
     if (hidden.size) {
       result.events = card.events.filter(event => !(event.action === 'dependency' || event.action.startsWith('child-')) || !hidden.has(event.detail))
       result.deliveries = card.deliveries.map(d => ({ ...d, dependencies: (d.dependencies ?? []).filter(id => !hidden.has(id)) }))
@@ -303,7 +314,7 @@ export function createTaskBoard({
   function offer(inputs) {
     const reserve = (db, input) => {
       check(bot(input.botId) && input.inputId && input.title, 'Invalid task assignment')
-      const { botId, source, issuerId, sessionId, roomId, parentId } = input
+      const { botId, source, issuerId, sessionId, roomId, inferredParentId } = input
       const inputId = required(input.inputId, 512)
       const goalKey = required(input.goalKey ?? 'primary', 160)
       const prior = db.cards.find(c => c.botId === botId && c.source === source && c.inputId === inputId
@@ -312,8 +323,16 @@ export function createTaskBoard({
       for (const ref of input.links ?? []) uniqueLink(db, input, ref)
       if (issuerId) check(bot(issuerId) && issuerId !== botId && !isolated(issuerId) && !isolated(botId), 'Invalid issuer')
       if (roomId) check(inRoom(roomId, botId) && (!issuerId || inRoom(roomId, issuerId)), 'Not a room participant')
+      // 与提交串行判定。已交付的快照不可追加依赖，同一回合后续独立派单无需继承它。
+      // 明确指定主卡、归属不符或已停止时保持原约束，不靠失败后重发来解除关联。
+      let parentId = input.parentId ?? inferredParentId
+      if (parentId) {
+        const candidate = find(db, parentId)
+        check(candidate && candidate.botId === issuerId && !candidate.control, 'Parent unavailable')
+        if (input.parentId == null && ['review','done'].includes(candidate.status)) parentId = undefined
+        else check(active(candidate) || candidate.status === 'pending', 'Parent unavailable')
+      }
       const parent = mutable(db, parentId)
-      if (parentId) check(parent && parent.botId === issuerId && (active(parent) || parent.status === 'pending') && !parent.control, 'Parent unavailable')
       const at = now()
       const card = {
         id: key(), title: required(input.title, 200), criteria: input.criteria ? required(input.criteria, 4000) : '',
@@ -896,6 +915,7 @@ export function createTaskBoard({
         lastProgressAt, updatedAt, createdAt, roomId, reason, command, parentId, lastCommand } = summary(db, card, who)
       cards.push({ id, botId, issuerId, title, status, priority, dueAt, progress, delivery, lastProgressAt, roomId,
         reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
+        ...(needsCloseout(card) ? { needsCloseout:true } : {}),
         updatedAt, createdAt, parentId, reason, pendingControl:control?.type, pendingDispatch:command?.type,
         failed:lastCommand?.error, archived:closed(card) })
     }

@@ -518,3 +518,75 @@ test('uptime: pages never expose hidden children or replace the pending review i
   assert.equal((await board.get(human,main.id)).runs.length,30)
   await assert.rejects(board.act(human,{ action:'accept',id:main.id,deliveryId:older.deliveries.at(-1).id }))
 })
+
+test('follow-up: serialization decides whether a new dependency can join a submission', async t => {
+  for (const first of ['submit','assign']) {
+    const { board, open } = await bench(t)
+    const id = await started(board)
+    const task = { botId:'review', issuerId:'lead', source:'bot', inputId:'check', title:'Review', inferredParentId:id }
+    const submit = () => board.act(owner, { id, action:'submit', summary:'Done', evidence:['message:42'] })
+    if (first === 'submit') {
+      const [receipt,child] = await Promise.all([submit(),board.offer(task)])
+      assert.equal(child.required, false)
+      assert.equal(child.parentId, undefined)
+      const after = open()
+      assert.deepEqual(JSON.parse(JSON.stringify(await after.get(owner,id))), JSON.parse(JSON.stringify(receipt)))
+      assert.equal((await after.offer(task)).id, child.id)
+      assert.equal((await after.list(human)).length, 2)
+    } else {
+      const [child] = await Promise.all([board.offer(task),assert.rejects(submit(), /required dependency/)])
+      assert.equal(child.required, true)
+      assert.equal((await open().get(human, child.id)).parentId, id)
+    }
+  }
+})
+
+test('follow-up: inferred links cannot bypass explicit ownership, stale references or a stopped task', async t => {
+  const { board } = await bench(t)
+  const id = await started(board)
+  const task = { botId:'review', issuerId:'lead', source:'bot', inputId:'check', title:'Review', inferredParentId:id }
+  await board.act(owner,{ action:'submit', id, summary:'Delivered', evidence:['message:42'] })
+  for (const change of [{ parentId:id }, { parentId:'missing' }, { issuerId:'third' }, { inferredParentId:'missing' }]) {
+    await assert.rejects(board.offer({ ...task, ...change }), /Parent unavailable/)
+  }
+  await board.act(human,{ id, action:'pause' })
+  await assert.rejects(board.offer(task), /Parent unavailable/)
+  await board.act(human,{ id, action:'cancel' })
+  await assert.rejects(board.offer(task), /Parent unavailable/)
+  assert.equal((await board.list(human)).length, 1)
+})
+
+test('card audit: old runs with neither intake nor closeout proof leave the active lane without writing a new state', async t => {
+  const { board, open, home } = await bench(t)
+  const put = async (inputId, stamp) => {
+    const id = (await board.offer({ ...assignment, inputId })).id
+    await board.act(owner,{ action:'register', id })
+    const row = { id, inputId, runId:'run-'+inputId, sessionId:assignment.sessionId, turn:3, messageId:'m-'+inputId }
+    await board.admit(owner,{ ...row, ...stamp })
+    return row
+  }
+  const old = await put('old')
+  const live = await put('live',{ checkedAt:Date.now() })
+  const file = join(home,'task-board-v1.json')
+  const before = await readFile(file)
+  const archived = JSON.parse(before)
+  for (const card of archived.cards) if (card.id === old.id) delete card.runs[0].eventIndex
+  await writeFile(file,JSON.stringify(archived))
+  const prior = await readFile(file)
+  const after = open()
+  const list = await after.workspace(human,{})
+  assert.equal(list.cards[0].status,'doing')
+  assert.equal(list.cards[0].needsCloseout,true)
+  assert.equal(list.cards[1].id,live.id)
+  assert.equal(list.cards[1].needsCloseout,undefined)
+  assert.equal((await after.get(human,old.id,{})).needsCloseout,true)
+  assert.equal((await after.get(owner,old.id)).needsCloseout,undefined)
+  assert.equal(await after.get(reviewer,old.id),undefined)
+  assert.deepEqual(await readFile(file),prior)
+  await after.closeout(owner,[old])
+  const delta = await after.workspace(human,{ incremental:true, since:list.version })
+  assert.equal(delta.patch.length,1)
+  assert.equal(delta.patch[0].reportDue,'progress')
+  assert.equal(delta.patch[0].needsCloseout,undefined)
+  assert.equal((await after.get(human,old.id)).needsCloseout,undefined)
+})

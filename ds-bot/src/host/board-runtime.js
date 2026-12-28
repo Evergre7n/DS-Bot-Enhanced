@@ -866,13 +866,13 @@ export function install(rt) {
       return send()
     }
     const current = runs.get(input.senderSessionId)
-    const parentId = input.parentId ?? (issuerId && current?.cards.size === 1 ? [...current.cards][0] : undefined)
+    const inferredParentId = input.parentId == null && issuerId && current?.cards.size === 1 ? [...current.cards][0] : undefined
     const owner = rt.taskOwners?.get(sessionId)
     const background = owner && owner.botId === botId && rt.botOf(botId)?.tasks?.find(t =>
       t.id === owner.taskId && t.exchangeId === inputId && t.sessionId === sessionId && !t.roomId)
     const reservation = 'reserve:' + sessionId
     const offers = (plan.goals ?? [plan]).map((goal, i) => ({
-      botId, issuerId, sessionId, inputId, source, parentId, criteria,
+      botId, issuerId, sessionId, inputId, source, parentId:input.parentId, inferredParentId, criteria,
       ...(background && !i ? { links:[{ kind:'background', id:background.id }] } : {}),
       title: !i && input.title || goal.title, steps:goal.steps, goalKey:goal.goalKey,
       delivery:'sending', messageId:input.messageId, expiresAt:input.expiresAt,

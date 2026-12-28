@@ -2145,3 +2145,62 @@ for (const provider of routes) test('backlog review: ' + provider + ' only recei
   }
   assert.deepEqual(await store.get(issuer,id),before)
 })
+
+const followUp = { botId:'peer', issuerId:'lead', senderSessionId:'s', sessionId:'p',
+  source:'bot', role:'request', inputId:'ask', text:'请独立复核安装包并回传结论' }
+
+for (const provider of routes) {
+  test('follow-up: a separate request after submission leaves the submitted version intact on ' + provider, async t => {
+    const { rt, begin, admit } = await team(t)
+    const { store, transmit } = rt.board
+    const input = msg('请修复登录')
+    begin(input)
+    await admit(provider, input)
+    const owner = { botId:'lead' }
+    const [first] = await store.list(owner)
+    const receipt = await store.act(owner, { action:'submit', id:first.id, summary:'修复已验证', evidence:['message:proof'] })
+    assert.equal(receipt.status, 'review')
+    let sent = 0
+    const send = async () => { sent++; return 'queued' }
+    await assert.rejects(transmit({ ...followUp, parentId:first.id }, send), /Parent unavailable/)
+    assert.equal(sent, 0)
+    assert.equal(await transmit(followUp, send), 'queued')
+    const [,next] = await store.list(owner)
+    assert.equal(next.parentId, undefined)
+    assert.equal(next.required, false)
+    assert.equal(next.issuerId, 'lead')
+    assert.equal(next.status, 'pending')
+    assert.equal(next.delivery, 'sent')
+    assert.equal(sent, 1)
+    assert.deepEqual(await store.get(owner, first.id), receipt)
+    await store.act({ user:true }, { action:'accept', id:first.id, deliveryId:receipt.deliveries.at(-1).id })
+    await assert.rejects(transmit({ ...followUp, inputId:'strict', parentId:first.id }, send), /Parent unavailable/)
+    assert.equal(await transmit({ ...followUp, inputId:'independent', assignment:true }, send), 'queued')
+    assert.equal(sent, 2)
+    const cards = await store.list(owner)
+    assert.equal(cards.length, 3)
+    assert.equal(cards[0].status, 'done')
+    assert.equal(cards[2].parentId, undefined)
+  })
+}
+
+test('follow-up: work assigned before submission stays required and a pending stop still prevents dispatch', async t => {
+  const { rt, begin, admit } = await team(t)
+  const { store, transmit } = rt.board
+  const input = msg('请修复登录')
+  begin(input)
+  await admit('direct-api',input)
+  const owner = { botId:'lead' }
+  let sent = 0
+  const send = async () => { sent++; return 'queued' }
+  await transmit(followUp,send)
+  const [parent,child] = await store.list(owner)
+  assert.equal(child.parentId, parent.id)
+  assert.equal(child.required, true)
+  assert.deepEqual(parent.progress, { done:0, total:1 })
+  await assert.rejects(store.act(owner, { action:'submit', id:parent.id, summary:'Done', evidence:['message:proof'] }), /required dependency/)
+  await store.act({ user:true }, { action:'pause', id:parent.id })
+  await assert.rejects(transmit({ ...followUp, inputId:'held' }, send), /Parent unavailable/)
+  assert.equal(sent, 1)
+  assert.equal((await store.list(owner)).length, 2)
+})
