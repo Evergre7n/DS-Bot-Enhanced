@@ -4802,7 +4802,7 @@ window.__ModuleLoader__.load({
 		function composerFileSets(sid, draft, occupied = false) {
 			const live = [], held = [];
 			if (draft == null) return { live, held };
-			if (draft.sessionId !== sid) throw new Error("草稿归属不一致，未恢复附件。");
+			if (draft.sessionId !== sid) throw new Error("已保存的附件与当前会话不匹配，未恢复。");
 			for (const item of draft.attachments) {
 				if (item.intakeSessionId !== void 0 && item.intakeSessionId !== sid) throw new Error("附件与会话不匹配，未恢复。");
 				if (item.intakeSessionId === sid && !occupied) live.push(item);
