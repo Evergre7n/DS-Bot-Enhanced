@@ -39,6 +39,23 @@ Data persists across starts under the gitignored `.ds-bot-local/` in the reposit
 
 Use `.\start.ps1 -DataRoot <folder>` for a different data root (relative paths are resolved against the repository root). The launcher always uses `data/`, `workspace` and `shell/` inside that root. It does not use the installed app's data or the user's `~/.dsh`. `-PrepareOnly` installs and builds without opening a window. If script execution is blocked, use `pwsh -NoProfile -ExecutionPolicy Bypass -File .\start.ps1`; this applies only to that process.
 
+## Check Windows Crashpad pipe errors
+
+If Chromium's `debug.log` contains `registration_protocol_win.cc`, `TransactNamedPipe` and `(0xE9)` on one error line, the registration pipe reported a communication failure. An application crash needs separate evidence, such as an unexpected process exit. Check for a visible failure or restart independently. Standard stream `EPIPE` errors have a separate reporting path.
+
+From the repository root, run this offline check against a local UTF-8 log sample. Use only `debug.log` for the sample since `main.log` may repeat Host output.
+
+```powershell
+node app/scripts/summarize-crashpad.mjs .\debug.log
+node app/scripts/summarize-crashpad.mjs .\debug.log .\turn-times.txt
+```
+
+The optional second file contains only the turn start times for the same observation period, one local `MMDD/HHMMSS.mmm` per line, such as `0201/120000.042`. Keep the sample within one calendar year and UTC offset. The script reads only the named files. It prints counts and timing statistics without paths, log text, timestamps or process IDs.
+
+- `matchingLines` counts recognized errors. `linesWithPid` counts lines with a process and thread prefix. `invalidTimes` are excluded from pairing. Other log formats may go unrecognized.
+- `distinctMilliseconds` counts unique local milliseconds. Two separate events in one millisecond count once for pairing. Each start in time order takes the first unused timestamp within 0–500 ms after it. The report includes unmatched counts and the minimum, median and maximum delay.
+- Concurrent turns can pair with the wrong event. Timing alone cannot identify a process or establish a cause. Share only the aggregate report, app and Electron versions, and observed symptoms. Keep crash reporting enabled and raw logs private.
+
 ## First start and import
 
 At its first start the app uses the default data location (`~/.ds-bot`) and team workspace (`~/DS Bot`) without asking, and keeps them in `locations.json` in its own data. The start window says where the data goes and how much room the drive has, with 「换个位置…」: the system folder picker opens only on that click, and the one folder picked gives the root (`src/place.mjs`, the rule of the Windows onboarding note): the folder itself when it is new or empty, otherwise `DS Bot` inside it, as inside a drive; the data goes to `<root>/data` and the Bots' files to `<root>/workspace`. A root the app added is confirmed on a card; a place without write access, inside OneDrive, inside the user's DSH data or inside the program folder is refused with the reason. The start then begins again in the new folder, and the folders this start made at the default place go away. Once a team has been copied in, the line goes, and the data moves through Settings. The offer to copy a team is still a dialog. Neither folder may be inside the other or inside the user's DSH data.
