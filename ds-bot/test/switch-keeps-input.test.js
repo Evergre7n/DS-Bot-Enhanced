@@ -303,7 +303,8 @@ test('a marked earlier part hands its kept input on after a restart, once, and i
   // copy of one message already reached the fresh part before the unload.
   const second = await start({ home: host.home, services })
   t.after(second.stop)
-  second.agentOf('s1').inbox.nextTurn.push(said('m1-copy', 'Now build it', 'e-carry'))
+  // 已送到的同一份消息保留原编号。同一交换中的不同消息另有测试。
+  second.agentOf('s1').inbox.nextTurn.push(said('m1', 'Now build it', 'e-carry'))
   await second.rt.heldBack()
 
   const delivered = second.agentOf('s1').calls
@@ -398,9 +399,9 @@ test('a state write that fails as a switch ends is warned about, not left unhand
   t.after(host.stop)
   // The write that drops the switch's mark fails, as on a full disk.
   const save = host.rt.save
-  host.rt.save = () => (host.rt.state.bots.b.sessionId === 's1' && Object.keys(host.rt.state.switching).length === 0
+  host.rt.save = (...args) => (host.rt.state.bots.b.sessionId === 's1' && Object.keys(host.rt.state.switching).length === 0
     ? Promise.reject(new Error('disk full'))
-    : save())
+    : save(...args))
   await moveWriter(host, [])
   await until(() => host.warnings.some(line => line.includes('did not finish') && line.includes('disk full')))
   await settle()
@@ -413,7 +414,7 @@ test('a state write that fails as a switch ends is warned about, not left unhand
 const cutOffServices = { ...services, tokenMeter: { measure: () => ({ totalTokens: 129_000 }) } }
 const GROUP_TEAM = {
   ...TEAM,
-  rooms: { r1: { id: 'r1', name: 'Ops', members: ['a', 'b'], mode: 'admin', admin: 'a', named: true, sessions: { b: 'gb' }, log: [], seq: 0, seen: {} } },
+  rooms: { r1: { id: 'r1', name: 'Ops', members: ['a', 'b'], mode: 'admin', admin: 'a', named: true, sessions: { b: 'gb' }, scopedGroupContexts: { gb: true }, log: [], seq: 0, seen: {} } },
 }
 const cutOff = (host, sessionId, turn) => {
   host.emit(sessionId, 'turn/start', { turn })
@@ -541,6 +542,7 @@ test('a cut-off at the model output limit is not a window cut, so the part stays
 test('a group conversation cut off with nothing written moves on too', async (t) => {
   const host = await start({ services: cutOffServices, state: GROUP_TEAM })
   t.after(host.stop)
+  assert.equal(host.rt.isLegacyGroupContext('gb'), false)
   const agent = host.agentOf('gb')
   const idle = () => host.ctx.emit('agent/status', { agent, status: 'idle' })
   for (const turn of [1, 2]) {
@@ -553,6 +555,36 @@ test('a group conversation cut off with nothing written moves on too', async (t)
   // The old part is archived just after the switch is saved.
   await until(() => host.archived.length > 0)
   assert.deepEqual(host.archived, [['gb', { stopActivity: true }]])
+})
+
+test('an unscoped legacy group cannot start a model step or move to a new session', async t => {
+  const state = structuredClone(GROUP_TEAM)
+  delete state.rooms.r1.scopedGroupContexts
+  const host = await start({ services: cutOffServices, state })
+  t.after(host.stop)
+  assert.equal(host.rt.isLegacyGroupContext('gb'), true)
+  assert.deepEqual(await host.preStep('gb', [said('one', 'check', 'legacy')]), { kind: 'reject' })
+  assert.deepEqual(host.created, [])
+  assert.deepEqual(host.archived, [])
+  assert.equal(host.rt.state.rooms.r1.sessions.b, 'gb')
+  assert.deepEqual(host.agentOf('gb').calls, [])
+})
+
+test('distinct stable message IDs on one exchange survive repeated handoff exactly once', async t => {
+  const host = await start({ fail: { flush: 2 }, services })
+  host.agentOf('b').inbox.nextTurn.push(said('carry-extra', 'follow-up input', 'e-carry'))
+  await moveWriter(host, [said('m1', 'primary input', 'e-carry')])
+  await until(() => host.infos.some(line => line.includes('plugin unloaded')))
+  await host.stop({ keep: true })
+  const second = await start({ home: host.home, services })
+  t.after(second.stop)
+  second.agentOf('s1').inbox.nextTurn.push(said('m1', 'primary input', 'e-carry'))
+  await second.rt.heldBack()
+  await second.rt.heldBack()
+  const transferred = second.agentOf('s1').calls.filter(([kind, m]) =>
+    (kind === 'followup' || kind === 'inject') && m.source?.exchangeId === 'e-carry')
+  assert.deepEqual(transferred.map(([, m]) => m.id), ['carry-extra'])
+  assert.deepEqual(second.state().switching, {})
 })
 
 test('stream-only usage on assistant/message also detects premature window cut-offs', async (t) => {

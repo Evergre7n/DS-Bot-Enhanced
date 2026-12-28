@@ -203,6 +203,31 @@ test('a live receipt gives usable per-card get arguments and never signs for the
   assert.ok(!other.includes(card.id) && !other.includes('submit('))
 })
 
+test('submit reports the measured summary limit without exposing or truncating a draft', async t => {
+  const { rt, ctx, agent, begin, admit } = await team(t)
+  const input = msg('调查并给出结论', 'long-summary')
+  begin(input)
+  const receipt = await admit('local-acp-agent-minimax1', input)
+  const [card] = await rt.board.store.list({ user:true })
+  const tool = ctx.registeredTools.get('task_board')
+  const submit = summary => tool.execute({ action:'submit', id:card.id, summary, evidence:['message:next'] }, { agent })
+  const draft = '机密'.repeat(2999) + '🔍'
+  assert.equal(draft.length, 6000)
+  for (const n of [7675, 7432, 7168, 6001]) {
+    await assert.rejects(submit(draft + '文'.repeat(n - draft.length)), err =>
+      err.message.includes(String(n)) && err.message.includes('6000') &&
+      err.message.includes('summary') && !err.message.includes('机密'))
+  }
+  await assert.rejects(submit('   '), /summary/iu)
+  const unchanged = await rt.board.store.get({ user:true }, card.id)
+  assert.equal(unchanged.status, 'doing')
+  assert.equal(unchanged.proposal, undefined)
+  assert.deepEqual(unchanged.deliveries, [])
+  assert.match(receipt, /6000/u)
+  assert.equal(JSON.parse(await submit(draft)).awaitingConclusion, true)
+  assert.equal((await rt.board.store.get({ user:true }, card.id)).proposal.summary, draft)
+})
+
 test('chat accepts only a unique live quote of the latest conclusion, after successful transmission', async t => {
   const { rt, agent, ctx, emit, begin, admit } = await team(t)
   const input = msg('调查并给出结论')

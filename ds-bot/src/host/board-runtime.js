@@ -1,7 +1,7 @@
 // 接单在 Bot 本身的工具作用域内完成。登记前不把业务输入交给本地引擎或 API。
 import { randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { createTaskBoard } from './task-board.js'
+import { createTaskBoard, SUMMARY_LIMIT } from './task-board.js'
 import { createBoardApi, commandText } from './board-api.js'
 import { createTaskLinks, resolveLinks } from './board-links.js'
 import { boardFile } from './board-files.js'
@@ -180,7 +180,8 @@ export function install(rt) {
     parameters: {
       action: { type: 'string', required: true },
       id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: strings, index: { type: 'number' }, outcome: { type: 'string' },
-      summary: { type: 'string' }, evidence: strings, reason: { type: 'string' },
+      summary: { type: 'string', description: 'Brief conclusion, up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
+      evidence: strings, reason: { type: 'string' },
       deliveryId: { type: 'string', description: 'Required for accept and rework. Copy the deliveryId reviewed with get(id).' },
       controlId: { type: 'string', description: 'Checkpoint only. Keep the task id in id.' },
       record_kind: { type:'string' }, record_id: { type:'string' }, confirmed: { type:'boolean' },
@@ -408,7 +409,7 @@ export function install(rt) {
       'Keep that id in each call. Use plan(id, steps) for missing steps and step(id, index, outcome) as each finishes (index starts at 0). ' +
       'If blocked, use block(id, reason), then resume(id) on recovery. ' +
       'Before reporting completion, call submit(id, summary, evidence) with an array of file:<path>, https URL or message:<id> references. ' +
-      'For a text answer use ["message:next"] and repeat the exact summary in the final reply. ' +
+      'Keep the summary brief (max ' + SUMMARY_LIMIT + ' UTF-16 units). For a text answer use ["message:next"] and include the exact short summary in the final reply. Details may follow. ' +
       'Only the original issuer accepts. Do not repeat completed work.'
   }
   function allowed(run, provider) {

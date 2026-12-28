@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -49,6 +49,15 @@ async function createRealLoopRig(t, { prefs = {}, failForkAndCreate = false, hol
     return origWarn(...args)
   }
   await mountAgentLoopTestDependencies(root)
+  // 向临时目录落盘并回读，给要求保存确认的运行时提供真实的会话写入。
+  const fixtureSessions = new Map()
+  root.on('session/flush', session => {
+    if (!fixtureSessions.has(session)) fixtureSessions.set(session, fixtureSessions.size)
+    const file = join(home, 'events-' + fixtureSessions.get(session) + '.json')
+    const bytes = JSON.stringify(session.snapshotEvents())
+    writeFileSync(file, bytes, { flush: true })
+    assert.equal(readFileSync(file, 'utf8'), bytes)
+  })
 
   const toolStarted = Promise.withResolvers()
   const toolGate = Promise.withResolvers()

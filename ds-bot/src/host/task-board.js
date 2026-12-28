@@ -5,6 +5,7 @@ import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { boardStats } from '../shared/board-stats.js'
 
+export const SUMMARY_LIMIT = 6000
 const check = (value, message) => { if (!value) throw new Error(message) }
 const required = (value, max = 2048) => {
   check(typeof value === 'string' && value.trim() && value.length <= max, 'Expected non-empty task text, max ' + max)
@@ -513,7 +514,11 @@ export function createTaskBoard({
             check(!ref.includes('\0') && /^(?:message:\S+|file:[^\r\n]+|https?:\/\/\S+)$/iu.test(ref), 'Expected message, file or URL evidence')
             return ref
           })
-          const summary = required(args.summary, 6000)
+          // 超长与空值分开报告。只返回长度，不回显原文，也不静默截断交付证据。
+          check(typeof args.summary === 'string' && args.summary.trim(), 'A non-empty summary is required')
+          check(args.summary.length <= SUMMARY_LIMIT, 'Task summary length ' + args.summary.length +
+            ' exceeds ' + SUMMARY_LIMIT + ' UTF-16 units. Submit a short conclusion and keep details in the evidence.')
+          const summary = args.summary.trim()
           const files = args.pendingId ? card.proposal.files : args.files
           const proof = files?.length ? { files:structuredClone(files) } : {}
           if (evidence.includes('message:next')) {
