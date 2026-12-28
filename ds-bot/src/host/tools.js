@@ -603,6 +603,8 @@ export function install(rt) {
       if (postedIn !== undefined) refuse(`Not sent: you called ${target.name} in "${postedIn}" in this turn, and it works on that there. Send each task one way only; to add to it, post in that group.`)
       // 信息反馈保持单向；明确要求答复的问题借用原生 request 回路，但不建立工作等待回边。
       // 语义由结构化字段决定，不通过正文关键词或问号猜测。
+      // 独立任务需要自己的回合。中途插入会先消耗登记收据，再因回合结束后的转交触发重复执行保护。
+      const needsTaskTurn = role => boardAssignment.assignment || Boolean(rt.board && decideTask(text, { kind:'bot', role }).kind === 'assign')
       const works = worksOf(exec)
       if (args.reply_to !== 'user' && rt.upstreamOf(works).has(target.id)) {
         const origin = rt.live.get(exec.agent?.id)?.info
@@ -630,14 +632,15 @@ export function install(rt) {
           }
           const long = await rt.attachLong(text, `Message from ${sender.name}.txt`)
           if (long === undefined) { if (request !== undefined) request.unsent = true; return tooLong(text) }
+          const separate = needsTaskTurn(requiresReply ? 'request' : 'reply')
           await rt.deliver({ fromId: sender.id, toId: target.id, ...(fromPart ? { fromPart } : {}), text: long.text, files: long.files, images,
             length: long.length, role: requiresReply ? 'request' : 'reply', parentExchangeId,
             ...(requiresReply && effectivePriority ? { priority: true } : {}),
             boardAssignment,
             ...(requiresReply && effectiveExpiresAt !== undefined ? { expiresAt: effectiveExpiresAt } : {}),
             ...(requiresReply ? { fromSessionId: exec.agent.id, peerRequest: true, replyOptional: args.requires_reply !== true } : {}),
-            steer: args.when !== 'queue' && args.reply_to !== 'user' })
-          const queued = args.when === 'queue' && rt.live.get(rt.chatOf(target.id))?.turn !== undefined
+            steer: !separate && args.when !== 'queue' && args.reply_to !== 'user' })
+          const queued = (separate || args.when === 'queue') && rt.live.get(rt.chatOf(target.id))?.turn !== undefined
           const receipt = `${queued ? 'Queued for' : 'Delivered to'} ${target.name}${requiresReply && effectivePriority ? ' with Main Bot priority' : ''}`
           return requiresReply
             ? `${receipt}${args.requires_reply === true ? ' as a question requiring its reply' : ' as a message it may answer or pass silently'}. Any answer returns to this session. No dependent work was opened; your original work remains unfinished.${priorityIgnoredNote}`
@@ -661,7 +664,7 @@ export function install(rt) {
         // sender's own chat are two conversations, though: one answer could come back to
         // only one of them, so their requests are sent and answered apart.
         // 即使派单方没有提供请求号，两个独立目标也须分别保留投递和验收身份。
-        const independentGoal = boardAssignment.assignment || Boolean(rt.board && decideTask(text, { kind:'bot', role:'request' }).kind === 'assign')
+        const independentGoal = needsTaskTurn('request')
         const earlier = request === undefined && !independentGoal ? unreadRequest(agent, sender.id, toUser) : undefined
         const joinable = earlier !== undefined
           && earlier.message.source.independentRequest !== true
@@ -694,7 +697,7 @@ export function install(rt) {
               && !(work !== undefined && rt.sameWork(liveTurnEntry.info.exchangeId, work))
             )
           )
-        const steer = !runningHumanPublicTurn && !runningQuietOrUnrelatedPeerTurn && ((args.when !== 'queue' && !toUser) || (joins && earlier.steered))
+        const steer = !independentGoal && !runningHumanPublicTurn && !runningQuietOrUnrelatedPeerTurn && ((args.when !== 'queue' && !toUser) || (joins && earlier.steered))
         const exchangeId = joins ? earlier.message.source.exchangeId : randomUUID()
         const spawnInBackground = working && !toUser && !joins && args.when !== 'queue'
           && request === undefined && images.length === 0
@@ -732,18 +735,20 @@ export function install(rt) {
           throw error
         }
         const mainPreemptActive = mergedPriority && !toUser
+        // 优先标记只改变排队顺序。用户、同级优先回合或串行接入端可能仍在执行。
+        const priorityReceipt = 'Read and interruption are unconfirmed. User or equal-priority work and non-interruptible sessions can delay processing. Any reply will arrive separately. Do not wait for it.'
         const sent = toUser
           ? `Delivered to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
           : working && steer
             ? (mainPreemptActive
-              ? `Delivered to ${target.name} with Main Bot priority (priority=true, queue-jump active): it yields ongoing colleague/scheduled work at the next safe step boundary to handle your message first (or runs right after any active user turn). Its reply will arrive later as a new message; do not wait for it.`
+              ? `Delivered to ${target.name} with Main Bot priority (priority=true, queue-jump active). ${priorityReceipt}`
               : `Delivered to ${target.name} while it is working: it reads your message at its next step and answers once that work is done. Its reply will arrive later as a new message; do not wait for it.`)
             : working
               ? (mainPreemptActive
-                ? `Queued for ${target.name} with Main Bot priority (priority=true, ahead of ordinary Bots and scheduled tasks): it reads your message right after its current work. Its reply will arrive later as a new message; do not wait for it.`
+                ? `Queued for ${target.name} with Main Bot priority (priority=true, ahead of ordinary Bots and scheduled tasks). ${priorityReceipt}`
                 : `Queued for ${target.name}: it reads your message after its current work. Its reply will arrive later as a new message; do not wait for it.`)
               : (mainPreemptActive
-                ? `Delivered to ${target.name} (Main Bot priority=true). Its reply will arrive later as a new message; do not wait for it.`
+                ? `Delivered to ${target.name} (Main Bot priority=true). ${priorityReceipt}`
                 : `Delivered to ${target.name}. Its reply will arrive later as a new message; do not wait for it.`)
         const asker = rt.ownsWork(sender.id, work) ? rt.botOf(state.works[work].from)?.name : undefined
         const notes = [

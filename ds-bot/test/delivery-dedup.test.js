@@ -1582,3 +1582,51 @@ test('an isolated node test host has no access to the Windows account backend', 
   })
   assert.deepEqual(calls, [false])
 })
+
+for (const [when, activePriority, priority, explicit] of [
+  ['now', true, true, true], ['now', false, true, true], ['queue', true, true, true],
+  ['now', true, true, false], ['now', false, false, true], ['now', false, false, false],
+]) {
+  test(`priority receipt: ${when} ${priority ? 'priority' : 'standard'} ${explicit ? 'explicit' : 'inferred'} during ${activePriority ? 'priority' : 'ordinary'} work`, async t => {
+    const seed = baseSeed()
+    seed.prefs.mainBotPreempt = true
+    const { home, rt, agents, tool, stepGate, modes, deliveries } = await createLoopRig(t, seed)
+    t.after(() => stepGate.resolve())
+    const send = (message, urgent, timing, assignment = true) => tool('message_bot', {
+      to: 'Writer', message, priority: urgent, when: timing, assignment,
+    }, 'a')
+    await send('Prepare the first report', activePriority, 'now')
+    await settle(() => modes.callCount >= 1 && rt.live.get('b')?.tool === 'wait_step')
+    const sent = await send('Review the second report and deliver a written summary', priority, when, explicit)
+    const { nextStep, nextTurn:pending } = agents.get('b').inbox
+    assert.equal(nextStep.length, 0)
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].source.mainBotPriority === true, priority)
+    const cards = JSON.parse(readFileSync(join(home, 'task-board-v1.json'), 'utf8')).cards
+    assert.equal(cards.length, 2)
+    assert.equal(cards.find(c => c.inputId === pending[0].source.exchangeId)?.status, 'pending')
+    assert.match(sent, /Queued for Writer/)
+    if (priority) {
+      assert.match(sent, /with Main Bot priority/)
+      assert.match(sent, /read and interruption are unconfirmed/i)
+      assert.match(sent, /equal-priority/i)
+    } else assert.doesNotMatch(sent, /with Main Bot priority/)
+    assert.doesNotMatch(sent, /it yields|it reads your message right after|handle your message first/)
+    const input = pending[0].source.exchangeId
+    modes.b = 'success'
+    stepGate.resolve()
+    await settle(() => deliveries.some(row => row.source.exchangeId === input))
+    // 收件事件先于登记工具。等接单持久化及处理回合结束后，再核对次数。
+    const matching = () => JSON.parse(readFileSync(join(home, 'task-board-v1.json'), 'utf8')).cards.filter(c => c.inputId === input)
+    await settle(() => matching().some(c => c.registeredAt) && rt.live.get('b')?.turn === undefined)
+    const events = () => agents.get('b').session.snapshotEvents().filter(e => e.type === 'turn/end')
+    await settle(() => events().length >= 2)
+    await rt.board.settled()
+    assert.deepEqual(events().map(e => e.data.reason.kind), ['completed','completed'])
+    assert.equal(rt.board.warnings.size, 0)
+    const results = matching()
+    assert.equal(results.length, 1)
+    assert.equal(results[0].events.filter(e => e.action === 'register').length, 1)
+    assert.equal(deliveries.filter(row => row.source.exchangeId === input).length, 1)
+  })
+}

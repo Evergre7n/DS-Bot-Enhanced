@@ -6,6 +6,7 @@ Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
 ## v18.45.64 · Identify waived notices and guide task reports
 
+- Deliver independent Bot assignments in their own turn to avoid a second admission when the preceding turn finishes. Confirm priority without promising that another task has been interrupted.
 - Show a notice that both parties have explicitly exempted from submission in the confirmation column. Keep the original record and approval rights. An optional dependency alone leaves the existing task state unchanged.
 - Include outcome and summary limits in the normal intake and follow-up instructions, even on clients that compress tool descriptions.
 - Validate the summary before opening evidence files or reading session history. Keep the storage check and reject overlong input without dropping text.

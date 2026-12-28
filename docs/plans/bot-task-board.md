@@ -2,6 +2,10 @@
 
 The person who delegates work needs to see when a Bot accepted it, what remains, and which result is ready to review. A successful send establishes delivery. The receiving Bot registers the work under its own identity. Only the original issuer can approve a specific submission.
 
+## Independent assignments in a busy chat
+
+An independent private assignment uses its own turn. The recipient registers it once against the original exchange. A request to prioritize the message changes its position in the queue. User messages, equal-priority work and single-flight providers can still delay it. Check the card for receipt and the recorded outcome for any stop instruction. Follow-ups to the same assignment can still steer the current turn.
+
 ## Notices that were registered as tasks
 
 A waiver removes a dependency. The task remains open until an explicit decision. In a private conversation an issuer may also identify the handoff as a notice that requires no submission. If the title, issuer waiver and final owner update agree and there is no active run, delivery or outstanding work, the user can check the original message in the confirmation column. New activity supersedes that hint. The host derives this view without rewriting the task.
