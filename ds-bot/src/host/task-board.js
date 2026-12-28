@@ -1103,17 +1103,15 @@ export function createTaskBoard({
   function summary(db, card, who) {
     const { id, botId, issuerId, status, title, priority, delivery, lastProgressAt, roomId,
       updatedAt, createdAt, reason, parentId, messageId, inputId, source, control } = card
-    let done = 0, total = card.steps.length, stopped = 0
+    let done = 0, total = card.steps.length
     for (const item of card.steps) if (item.done) done++
     for (const child of deps(db, card)) if (child.required) {
       total++
       if (child.status === 'done') done++
-      else if (!who.user && stoppedRequired(card,child,who)) stopped++
     }
     return { id, botId, issuerId, status, title, priority, dueAt:deadline(card), delivery, deliveryId: reviewId(card, who), lastProgressAt, roomId, updatedAt,
       reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
       ...(card.status === 'pending' && card.expiresAt ? { expiresAt:card.expiresAt } : {}),
-      ...(stopped ? { stoppedRequired:stopped } : {}),
       createdAt, reason, messageId, inputId, source, progress: { done, total }, control: control && { ...control },
       parentId: parentId && visible(find(db, parentId), who) ? parentId : undefined,
       command: card.command && { type: card.command.type }, lastCommand: card.lastCommand && { error: card.lastCommand.error } }
@@ -1160,7 +1158,18 @@ export function createTaskBoard({
       if ((!filter || filter(card)) && visible(card,who)) rows.push(card)
       if (rows.length >= limit) break
     }
-    return compact ? rows.map(card => summary(db, card, who)) : rows.map(card => structuredClone(view(db, card, who)))
+    if (!compact) return rows.map(card => structuredClone(view(db, card, who)))
+    // 只有 Bot 的工具列表需要依赖提示。侧栏和全局看板不增加检查或字段。
+    return rows.map(card => {
+      const result = summary(db, card, who)
+      if (!isOwner(card,who)) return result
+      let stopped = 0
+      for (const i of index(db).children.get(card.id) ?? []) {
+        if (stoppedRequired(card, db.cards[i], who)) stopped++
+      }
+      if (stopped) result.stoppedRequired = stopped
+      return result
+    })
   }
   async function get(who, id, history) {
     await tail
