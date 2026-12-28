@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { fakeContext } from './fake-ctx.js'
 import { install } from '../src/host/board-runtime.js'
+import { LoopbackMcp } from '../src/host/local-agents/mcp.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { installDSBotGate } from '../src/host/gate/dsbot-host.js'
 
@@ -738,6 +739,70 @@ for (const variant of ['ordinary','manual-stop','error','unverified','wrong-mess
     assert.equal((await rt.board.store.list({user:true})).length,1)
   })
 }
+
+// 直接读取原生客户端看到的 tools/list。字段说明会被压缩，关键参数须在顶层保留。
+for (const mode of ['compactDescriptions', 'compactSchemas']) {
+  test(mode + ' preserves task and review arguments in the native tool catalogue', async t => {
+    const { rt } = await team(t)
+    const task = rt.teamTools.find(x => x.name === 'task_board')
+    const extras = Array.from({ length: 34 }, (_, i) => ({
+      name: 'fixture' + i, description: 'extra '.repeat(50),
+      parameters: { type:'object', properties: { value:{ type:'string', description:'extra' } } },
+    }))
+    const tools = () => [...extras, task]
+    const server = new LoopbackMcp(tools, assert.fail, () => {}, { [mode]:true })
+    t.after(() => server.close())
+    const list = () => server.answer({ id:1, method:'tools/list' }).result.tools
+    const catalog = list()
+    const entry = catalog[0]
+    assert.equal(entry.name, 'task_board')
+    assert.deepEqual(Object.keys(entry.inputSchema.properties), Object.keys(task.parameters.properties))
+    assert.equal(entry.inputSchema.properties.deliveryId.type,'string')
+    assert.equal(entry.inputSchema.properties.deliveryId.description, undefined)
+    assert.match(entry.description, /get\(id\)/u)
+    assert.match(entry.description, /submit\(id,summary,evidence\)/u)
+    assert.match(entry.description, /accept\/rework\(id,deliveryId\)/u)
+    assert.match(entry.description, /step\(index,outcome\)/u)
+    assert.match(entry.description, /register.*backfill|backfill.*register/u)
+    assert.deepEqual(list(), catalog)
+    assert.equal(catalog.length, tools().length)
+    assert.match(entry.description, /get\(id\).*returns deliveryId/u)
+    extras.push(...Array.from({ length:80 }, (_, i) => ({ ...extras[0], name:'filler' + i })))
+    const busy = list()
+    assert.equal(busy[0].name, 'task_board')
+    assert.match(busy[0].description, /accept\/rework\(id,deliveryId\)/u)
+    if (mode === 'compactSchemas') {
+      assert.ok(busy.length >= 24 && busy.length < tools().length)
+      assert.ok(Buffer.byteLength(JSON.stringify(busy)) <= 19_000)
+    } else assert.equal(busy.length, tools().length)
+  })
+}
+
+test('a nearly full tool list keeps the last fitting tool and both board identifiers', async t => {
+  const { rt } = await team(t)
+  const task = rt.teamTools.find(x => x.name === 'task_board')
+  const tools = [task, ...Array.from({ length:24 }, (_, i) => ({
+    name:'extra' + i, parameters:{ type:'object', properties:{ value:{ type:'string', enum:['x'.repeat(550)] } } },
+  }))]
+  const server = new LoopbackMcp(() => tools, assert.fail, () => {}, { compactSchemas:true })
+  t.after(() => server.close())
+  const read = () => server.answer({ id:2, method:'tools/list' }).result.tools
+  const initial = read()
+  assert.equal(initial.length, tools.length)
+  const bytes = list => Buffer.byteLength(JSON.stringify(list))
+  // 旧版说明占 147 字节，按原预算正好容纳末件工具。新版不许挤掉它。
+  const slack = 19_000 - bytes(initial) + Buffer.byteLength(initial[0].description) - 147
+  assert.ok(slack > 0)
+  tools.at(-1).parameters.properties.value.enum[0] += 'x'.repeat(slack)
+  const full = read()
+  assert.equal(full.length, tools.length)
+  assert.equal(full.at(-1).name, tools.at(-1).name)
+  assert.ok(bytes(full) <= 19_000)
+  assert.match(full[0].description, /submit\(id,summary,evidence\)/u)
+  assert.match(full[0].description, /accept\/rework\(id,deliveryId\)/u)
+  tools.shift()
+  assert.ok(!read().some(e => e.name === 'task_board'))
+})
 
 async function issuedReview(t) {
   const { rt, ctx, agent } = await team(t)

@@ -14,9 +14,11 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26'])
 const KEEPALIVE_MS = 20_000
 const MAX_ANTIGRAVITY_TOOLS_JSON_BYTES = 19_000
 
+// 压缩会去掉字段说明。两种目录都要指明卡号与交付编号，紧凑版仍控制在原有 147 字节内。
+const BOARD_HELP = 'Use id except list/backlog/backfill. get(id) returns deliveryId for issuer review. submit(id,summary,evidence) accept/rework(id,deliveryId) rework needs reason. register/link/plan/start/step(index,outcome)/block/resume/waive/checkpoint.'
 const COMPACT_TOP_DESCRIPTIONS = Object.freeze({
   message_bot: 'Message another Bot (when="now"|"queue"; reply_to="me"|"user"; Main Bot priority=true; request_id dedupes).',
-  task_board: 'Tasks: list/get/register/backlog/backfill/link/plan/start/step(index,outcome)/block/resume/submit(summary,evidence)/accept/rework/waive/checkpoint.',
+  task_board: 'get(id) submit(id,summary,evidence) accept/rework(id,deliveryId) list/register/backlog/backfill/link/plan/start/step/block/resume/waive/checkpoint',
   post_to_group: 'Post to a group chat (report_back=true returns replies; Main Bot priority=true jumps queue).',
   report_to_user: 'Publish a direct user-facing report or alert to your own chat (required from background/patrol/receipt turns).',
   show_view: 'Render interactive view card (metric/table/chart/progress/callout/sources/html/inputs/confirm/form; <8KB).',
@@ -111,7 +113,8 @@ export function compactToolsPreserveAll(entries) {
   ]
   return ordered.map(entry => ({
     ...entry,
-    description: COMPACT_TOP_DESCRIPTIONS[entry.name] ?? trimText(entry.description ?? '', 160),
+    description: entry.name === 'task_board' ? BOARD_HELP
+      : COMPACT_TOP_DESCRIPTIONS[entry.name] ?? trimText(entry.description ?? '', 160),
     inputSchema: compactSchemaNode(entry.inputSchema),
   }))
 }
@@ -128,6 +131,12 @@ export function compactToolsForAntigravity(entries) {
     if (kept.length >= 24 && usedBytes + encoded > MAX_ANTIGRAVITY_TOOLS_JSON_BYTES) break
     kept.push(entry)
     usedBytes += encoded
+  }
+  // 先用紧凑说明选完工具。只用剩余预算补充使用说明，不能挤掉原本放得下的工具。
+  const board = kept.find(entry => entry.name === 'task_board')
+  if (board) {
+    const extra = Buffer.byteLength(JSON.stringify(BOARD_HELP)) - Buffer.byteLength(JSON.stringify(board.description))
+    if (usedBytes + extra <= MAX_ANTIGRAVITY_TOOLS_JSON_BYTES) board.description = BOARD_HELP
   }
   return kept
 }
