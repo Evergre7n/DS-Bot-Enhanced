@@ -120,9 +120,51 @@ export function createTaskBoard({
 }) {
   // 允许仅构造工具清单的客户端，没有工作目录时拒绝实际读写。
   const file = typeof home === 'string' && home.trim() ? join(home, 'task-board-v1.json') : undefined
-  const epoch = randomUUID()
+  // 窗口只记行号，每次从已提交快照重新检查可见范围。跨锁代、重启或落后太多时改取全量。
+  let viewEpoch
+  const revisions = new Map()
+  function remember(base, draft, edits) {
+    for (let i = base.cards.length; i < draft.cards.length; i++) edits.add(i)
+    const byId = index(base).byId
+    for (const i of edits) {
+      if (edits.size > 64) return revisions.clear()
+      const parent = byId.get(draft.cards[i].parentId)
+      if (parent !== undefined) edits.add(parent)
+    }
+    // 单次大批改动不常驻内存。下一次更新从新的基准重新积累。
+    if (edits.size > 64) return revisions.clear()
+    revisions.set(base.revision, [...edits])
+    if (revisions.size > 128) revisions.delete(revisions.keys().next().value)
+  }
+  function changesSince(since, stamp, db) {
+    if (db !== committed || typeof since !== 'string' || since.length > 1024) return
+    let cursor
+    try { cursor = JSON.parse(since)?.[1] } catch { return }
+    if (!validRevision(cursor) || stamp(cursor) !== since || !revisions.has(cursor)) return
+    const indices = new Set()
+    for (; cursor < db.revision; cursor++) {
+      const rows = revisions.get(cursor)
+      if (!rows) return
+      for (const i of rows) indices.add(i)
+      if (indices.size > 256) return
+    }
+    return [...indices].sort((a,b) => a-b).map(i => db.cards[i])
+  }
   const deltaFile = file && file + '.delta'
   let committed, loadedAt, loading, tail = Promise.resolve()
+  let sequence = 0, stopping = false, saveError
+  async function settled(verify = false) {
+    let queued
+    do {
+      queued = tail
+      await queued
+    } while (queued !== tail)
+    if (verify && saveError) throw saveError
+  }
+  function shutdown() {
+    stopping = true
+    return settled(true)
+  }
   let changedRows = new Set(), baseRevision, baseLength
   function load() {
     const epoch = generation()
@@ -144,6 +186,8 @@ export function createTaskBoard({
     if (patch !== undefined) recoverDelta(data, patch, dirty)
     index(data)
     changedRows = dirty
+    revisions.clear()
+    viewEpoch = randomUUID()
     if (writer && writable() && epoch === generation()) {
       loadedAt = epoch
       committed = data
@@ -151,6 +195,8 @@ export function createTaskBoard({
     return data
   }
   function command(run) {
+    if (stopping) return Promise.reject(new Error('Task board is closing'))
+    sequence++
     const result = tail.then(async () => {
       const base = await load()
       const validWriter = () => base === committed && generation() === loadedAt && writable() && owns()
@@ -164,7 +210,6 @@ export function createTaskBoard({
       if (draft.cards.length === base.cards.length &&
         [...edits].every(i => encodeRow(base.cards[i]).equals(encodeRow(draft.cards[i])))) return structuredClone(selected)
       draft.revision++
-      await mkdir(home, { recursive: true })
       const dirty = new Set(changedRows)
       for (const i of edits) dirty.add(i)
       for (let i = base.cards.length; i < draft.cards.length; i++) dirty.add(i)
@@ -172,12 +217,15 @@ export function createTaskBoard({
       const target = small ? deltaFile : file
       const tmp = target + '.' + randomUUID() + '.tmp'
       try {
+        await mkdir(home, { recursive:true })
         const bytes = small ? JSON.stringify({ version: 1, revision: draft.revision, base: baseRevision, first: draft.cards[0].id,
           length: baseLength, size: draft.cards.length, rows: [...dirty].map(i => [i, draft.cards[i]]) }) : snapshot(draft)
         await writeFile(tmp, bytes, { flush: true, mode: 0o600, flag: 'wx' })
         check(validWriter(), 'Task board is read-only')
         await rename(tmp, target)
+        saveError = undefined
       } catch (error) {
+        saveError = error
         await unlink(tmp).catch(() => {})
         throw error
       }
@@ -188,6 +236,7 @@ export function createTaskBoard({
         changedRows.clear()
       }
       committed = draft
+      remember(base, draft, edits)
       try { changed(draft.revision) } catch { /* 刷新通知失败不撤销已提交的收据。 */ }
       return structuredClone(selected)
     })
@@ -249,6 +298,7 @@ export function createTaskBoard({
         botId, source, issuerId, sessionId, roomId, inputId, goalKey, parentId, required: Boolean(parentId),
         messageId: input.messageId, reason: input.reason, links: structuredClone(input.links ?? []), additions: [], runs: [],
         ...(input.roomSeq ? { roomSeq: input.roomSeq } : {}),
+        ...(source === 'bot' && Number.isSafeInteger(input.expiresAt) && input.expiresAt > 0 ? { expiresAt: input.expiresAt } : {}),
         status: 'pending', delivery: input.delivery ?? 'delivered', priority: 'normal', dueAt: null, notes: '',
         steps: checklist(input.steps ?? []), deliveries: [], events: [], createdAt: at, updatedAt: at, lastProgressAt: at,
       }
@@ -704,21 +754,24 @@ export function createTaskBoard({
     }
     return { id, botId, issuerId, status, title, priority, dueAt, delivery, deliveryId: reviewId(card, who), lastProgressAt, roomId, updatedAt,
       reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
+      ...(card.status === 'pending' && card.expiresAt ? { expiresAt:card.expiresAt } : {}),
       createdAt, reason, messageId, inputId, source, progress: { done, total }, control: control && { ...control },
       parentId: parentId && visible(find(db, parentId), who) ? parentId : undefined,
       command: card.command && { type: card.command.type }, lastCommand: card.lastCommand && { error: card.lastCommand.error } }
   }
   // 侧栏不取明细。版本同时绑定本次进程、持久化序号和可见范围，不能跨窗口范围复用。
-  async function workspace(who, { botId, since, countsOnly }) {
+  async function workspace(who, { botId, since, countsOnly, incremental }) {
     check(who.user === true, 'User view required')
     await tail
     const db = await load()
     const include = card => visible(card, who) && (!botId || card.botId === botId || card.issuerId === botId)
     if (countsOnly === true) return { stats: boardStats(db.cards, now(), include) }
-    const version = JSON.stringify([epoch, db.revision, who.roomId || '', botId || ''])
+    const stamp = seq => JSON.stringify([viewEpoch, seq, who.roomId || '', botId || ''])
+    const version = stamp(db.revision)
     if (version === since) return { version, unchanged:true }
+    const changed = incremental === true ? changesSince(since, stamp, db) : undefined
     const cards = []
-    for (const card of db.cards) if (include(card)) {
+    for (const card of changed ?? db.cards) if (include(card)) {
       const { id, botId, issuerId, title, status, priority, dueAt, progress, delivery, control,
         lastProgressAt, updatedAt, createdAt, roomId, reason, command, parentId, lastCommand } = summary(db, card, who)
       cards.push({ id, botId, issuerId, title, status, priority, dueAt, progress, delivery, lastProgressAt, roomId,
@@ -726,24 +779,55 @@ export function createTaskBoard({
         updatedAt, createdAt, parentId, reason, pendingControl:control?.type, pendingDispatch:command?.type,
         failed:lastCommand?.error, archived:closed(card) })
     }
-    return { version, cards }
+    return changed ? { version, base:since, patch:cards } : { version, cards }
   }
-  async function list(who, { compact = false, filter } = {}) {
+  async function list(who, { compact = false, filter, after, limit = Infinity, ownerId } = {}) {
     await tail
     const db = await load()
-    const rows = db.cards.filter(c => (!filter || filter(c)) && visible(c, who))
+    const table = index(db)
+    if (after !== undefined) check(visible(find(db, after),who), 'Task cursor unavailable')
+    const position = after === undefined ? -1 : table.byId.get(after)
+    const rows = []
+    const owned = ownerId ? table.byOwner.get(ownerId) ?? [] : undefined
+    const size = owned ? owned.length : db.cards.length
+    for (let i = owned ? 0 : position + 1; i < size; i++) {
+      const n = owned ? owned[i] : i
+      if (n <= position) continue
+      const card = db.cards[n]
+      if ((!filter || filter(card)) && visible(card,who)) rows.push(card)
+      if (rows.length >= limit) break
+    }
     return compact ? rows.map(card => summary(db, card, who)) : rows.map(card => structuredClone(view(db, card, who)))
   }
-  async function get(who, id) {
+  async function get(who, id, history) {
     await tail
     const db = await load(), card = find(db, id)
-    return visible(card, who) ? structuredClone(view(db, card, who)) : undefined
+    if (!visible(card, who)) return
+    const visibleCard = view(db, card, who)
+    // 先按可见范围过滤，再按已展示记录的位置向前取。追加事件不会挤走上次翻页的边界。
+    // 详情只需最后一次执行。证据核对和写入仍然使用完整原卡和原始交付编号。
+    if (history && typeof history === 'object') {
+      visibleCard.history = {}
+      for (const [name,size] of [['events',40],['deliveries',4],['additions',20],['dependencies',24]]) {
+        const rows = visibleCard[name]
+        const total = rows.length
+        const n = history[name]
+        const end = Number.isSafeInteger(n) && n > 0 ? Math.min(n,total) : total
+        const start = Math.max(0,end-size)
+        visibleCard.history[name] = { start, end, total, size }
+        visibleCard[name] = rows.slice(start,end)
+      }
+      visibleCard.runs = visibleCard.runs.slice(-1)
+    }
+    return structuredClone(visibleCard)
   }
   async function linked(who) {
     await tail
     const db = await load()
     const used = new Set()
-    for (const c of db.cards) if (c.botId === who.botId && c.roomId === who.roomId && visible(c, who)) {
+    for (const i of index(db).byOwner.get(who.botId) ?? []) {
+      const c = db.cards[i]
+      if (c.roomId !== who.roomId || !visible(c,who)) continue
       used.add('assignment:' + c.inputId)
       for (const item of c.additions) used.add('assignment:' + item.inputId)
       for (const ref of c.links) used.add(ref.kind + ':' + ref.id)
@@ -754,5 +838,6 @@ export function createTaskBoard({
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
   }
-  return { offer, delivery, extend, admit, interrupted, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, readReceipt }
+  return { offer, delivery, extend, admit, interrupted, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, readReceipt,
+    settled, shutdown, sequence: () => sequence }
 }

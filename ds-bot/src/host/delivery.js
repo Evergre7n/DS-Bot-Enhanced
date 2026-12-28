@@ -434,6 +434,7 @@ export function install(rt) {
         source: 'bot', role, botId: toId, issuerId: fromId, inputId: exchangeId, text: boardAssignment?.text ?? text,
         sessionId: targetSessionId, senderSessionId: boardAssignment?.senderSessionId ?? fromSessionId ?? fromPart,
         messageId: message.id, assignment: boardAssignment?.assignment, parentId: boardAssignment?.parentId,
+        expiresAt: role === 'request' ? source.expiresAt : undefined,
       }, enqueue)
     } else enqueue()
     const durable = await ctx.sessions.flush(agent.session)

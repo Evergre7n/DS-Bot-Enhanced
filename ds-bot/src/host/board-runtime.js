@@ -85,10 +85,20 @@ function question(text) {
   ] }
 }
 
+// 重复故障不让窗口常驻每个历史输入编号。详细错误仍走宿主日志。
+class RecentWarnings extends Map {
+  set(key, value) {
+    this.delete(key)
+    if (this.size >= 128) this.delete(this.keys().next().value)
+    return super.set(key, { ...value, reason:String(value.reason).slice(0,500) })
+  }
+}
+
 export function install(rt) {
   const { ctx } = rt
   const runs = new Map()
-  const warnings = new Map()
+  const generations = new WeakMap()
+  const warnings = new RecentWarnings()
   const store = createTaskBoard({
     home: rt.home, bot: id => rt.botOf(id),
     inRoom: (roomId, id) => rt.roomOf(roomId)?.members?.includes(id),
@@ -102,22 +112,51 @@ export function install(rt) {
   const notified = new Set()
   const conclusions = new Map()
   const ongoing = new Set()
+  let operations = 0, failures = 0, closing
+  const sequence = () => operations + store.sequence()
+  function observe(task) {
+    operations++
+    ongoing.add(task)
+    const remove = () => ongoing.delete(task)
+    task.then(remove,remove)
+    return task
+  }
   const warn = (key, botId, error) => {
     const reason = String(error?.message ?? error)
     warnings.set(key, { botId, at: Date.now(), reason })
     rt.warn?.('ds-bot: task board: %s', reason)
   }
   const trackWrite = (key, botId, task) => {
-    const job = task.catch(error => warn(key, botId, error)).finally(() => ongoing.delete(job))
-    ongoing.add(job)
+    observe(task.catch(error => { failures++; warn(key, botId, error) }))
   }
-  const settled = async () => { await Promise.all(ongoing) }
+  // 交付完成可继续派生收尾、撤回等写入。直到任务集和写入序号均稳定才允许确认。
+  const settled = async (verify = false) => {
+    const prior = failures
+    let mark
+    do {
+      mark = sequence()
+      await Promise.allSettled(ongoing)
+      await store.settled(verify)
+    } while (ongoing.size || mark !== sequence())
+    if (verify && failures !== prior) throw new Error('Task board write failed')
+  }
+  const shutdown = () => closing ??= settled(true).finally(() => store.shutdown())
+  function writing(fn) {
+    return (...args) => closing ? Promise.reject(new Error('Task board is closing')) : observe(fn(...args))
+  }
   const keyOf = (who, id) => who.roomId ? JSON.stringify([who.roomId, who.botId]) : id
   function remember(who, card, sessionId) {
     const key = keyOf(who, sessionId)
     const rows = conclusions.get(key) ?? new Map()
     rows.set(card.id, { who, id: card.id, proposal: card.proposal })
     conclusions.set(key, rows)
+  }
+  function forget(id) {
+    conclusions.delete(id)
+    for (const [key,rows] of conclusions) {
+      for (const [card,row] of rows) if (row.proposal.sessionId === id) rows.delete(card)
+      if (!rows.size) conclusions.delete(key)
+    }
   }
   async function conclude(key, text, messageId) {
     const rows = conclusions.get(key)
@@ -165,7 +204,8 @@ export function install(rt) {
     }
     const links = roomId ? card.links.filter(ref => ['group_todo','group_task'].includes(ref.kind)) : []
     return resolveLinks(rt, { id, botId, issuerId, roomId, title, criteria, status, priority, dueAt, steps, dependencies,
-      progress, lastProgressAt, parentId, required, reason, delivery, deliveryId:card.deliveryId, waiver, links, deliveries })
+      progress, lastProgressAt, parentId, required, reason, delivery, deliveryId:card.deliveryId, waiver, links, deliveries,
+      ...(status === 'pending' && card.expiresAt ? { expiresAt:card.expiresAt } : {}) })
   }
   const barrier = run => {
     if (run?.cards.size !== 1) return
@@ -179,6 +219,7 @@ export function install(rt) {
     description: 'Use your own task board for explicit assignments. list, get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome), progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next then repeat summary in the final answer, message:<id>, file:<path> or https URL), issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission, waive, decline or checkpoint (controlId, reason).',
     parameters: {
       action: { type: 'string', required: true },
+      after: { type:'string', description:'For list, copy next.after from the last item to continue.' },
       id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: strings, index: { type: 'number' }, outcome: { type: 'string' },
       summary: { type: 'string', description: 'Brief conclusion, up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
       evidence: strings, reason: { type: 'string' },
@@ -225,8 +266,11 @@ export function install(rt) {
       }
       if (args.action === 'list' || args.action === 'get') {
         if (args.action === 'list') {
-          const rows = await store.list(who, { compact: true, filter: isOpen })
-          return JSON.stringify(rows.map(({ id, title, status, progress, control, deliveryId, reportDue }) => ({ id, title, status, progress, control, deliveryId, reportDue })))
+          const rows = await store.list(who, { compact:true, filter:isOpen, after:args.after, limit:49 })
+          const page = rows.slice(0,48).map(({ id, title, status, progress, control, deliveryId, reportDue, expiresAt }) =>
+            ({ id, title, status, progress, control, deliveryId, reportDue, expiresAt }))
+          if (rows.length > page.length) page.at(-1).next = { action:'list', after:page.at(-1).id }
+          return JSON.stringify(page)
         }
         if (exec[internal]?.intake) {
           const receipt = await store.readReceipt(who,args.id)
@@ -328,14 +372,13 @@ export function install(rt) {
     }
     run.reports = [...new Set([...state.due, ...completed.map(item => item.id)])]
     run.reportScope = who
-    run.reportAgent = agent
     run.reportsChecked = true
   }
-  function reportNotice(run) {
+  function reportNotice(run,agent) {
     if (!run?.reports?.length) return ''
-    const who = principal(run.reportAgent)
+    const who = principal(agent)
     if (who.botId !== run.reportScope.botId || who.roomId !== run.reportScope.roomId ||
-        rt.taskOwners?.has(run.reportAgent.id) || (!who.roomId && rt.chatOf(who.botId) !== run.reportAgent.id)) return ''
+        rt.taskOwners?.has(agent.id) || (!who.roomId && rt.chatOf(who.botId) !== agent.id)) return ''
     const due = []
     for (const id of run.reports) {
       const report = store.reportState(who,id)
@@ -350,8 +393,11 @@ export function install(rt) {
       'Do not rerun work, send reminders or describe these tasks in an unrelated reply.\n'
   }
 
-  function newRun(id, turn) {
+  function newRun(id, turn, session) {
+    // 上次群回复可能晚于 turn/end，但绝不能被下一轮的同文误认。
+    forget(id)
     const run = { turn, id: randomUUID(), pending: new Map(), consumed: new Set(), cards: new Set(), binding: new Map(), reads: new Map(), closed: true }
+    if (session) generations.set(session,run.id)
     runs.set(id, run)
     return run
   }
@@ -360,11 +406,27 @@ export function install(rt) {
     run.pending.set(message.id, message)
     run.closed = true
   }
+  ctx.on('agent/disposed', ({ agent }) => {
+    const session = agent?.session
+    const run = runs.get(session?.id)
+    if (!run || generations.get(session) !== run.id) return
+    forget(session.id)
+    runs.delete(session.id)
+  })
   ctx.on('session/event', (session, event) => {
     const id = session?.id
-    if (!id || !rt.isBotSession?.(id) || !rt.selfOf?.(id)) return
-    if (event.type === 'turn/start') newRun(id, event.data?.turn)
-    if (event.type === 'user/message') track(runs.get(id) ?? newRun(id), event.data)
+    if (!id) return
+    if (!rt.isBotSession?.(id) || !rt.selfOf?.(id)) {
+      const prior = runs.get(id)
+      if (event.type === 'turn/end' && prior && generations.get(session) === prior.id &&
+          (prior.turn == null || prior.turn === event.data?.turn)) {
+        forget(id)
+        runs.delete(id)
+      }
+      return
+    }
+    if (event.type === 'turn/start') newRun(id, event.data?.turn, session)
+    if (event.type === 'user/message') track(runs.get(id) ?? newRun(id,undefined,session), event.data)
     if (event.type === 'assistant/message' && conclusions.has(id)) {
       const data = event.data
       const run = runs.get(id)
@@ -393,7 +455,8 @@ export function install(rt) {
           trackWrite(key, rt.selfOf(id), check())
         } else if (conclusion) trackWrite('conclusion:' + id, rt.selfOf(id), conclusion)
       }
-      conclusions.delete(id)
+      if (kind !== 'completed') forget(id)
+      else conclusions.delete(id)
       runs.delete(id)
     }
   })
@@ -404,7 +467,7 @@ export function install(rt) {
     if (run.unsupported) return '接入端尚未通过登记验证。'
     return barrier(run)
   })
-  ctx.effect(() => () => { dispose?.(); runs.clear(); conclusions.clear() }, 'ds-bot: task intake')
+  ctx.effect(() => () => { dispose?.(); runs.clear(); conclusions.clear(); notified.clear(); warnings.clear() }, 'ds-bot: task intake')
 
   async function receive(agent, run, message, provider, waiting) {
     const source = message.source
@@ -446,7 +509,7 @@ export function install(rt) {
     }
     const plan = groupInput ? { kind: 'chat' } : decide(text, source)
     const named = !groupInput && taskReference(text.split('\n',1)[0])
-    const mine = await store.list(who, { filter: c => c.botId === botId && c.roomId === roomId &&
+    const mine = await store.list(who, { ownerId:botId, filter: c => c.roomId === roomId &&
       (groupInput ? refMap.has(c.id) : c.inputId === inputId || c.command?.id === inputId
         || c.lastCommand?.inputId === inputId || named === c.id
         || (source.resumed && c.runs.some(r => r.inputId === inputId))) })
@@ -520,8 +583,8 @@ export function install(rt) {
     return batch
   }
 
-  function context(run) {
-    let notice = reportNotice(run) + (run?.notice ?? '')
+  function context(run,agent) {
+    let notice = reportNotice(run,agent) + (run?.notice ?? '')
     // 只在接单席原本就要收到消息时带上暂停或取消请求。卡片状态变化后旧编号立即失效。
     const waiting = []
     for (const id of new Set([...(run?.controls ?? []), ...(run?.cards ?? [])])) {
@@ -541,18 +604,18 @@ export function install(rt) {
       'Keep the summary brief (max ' + SUMMARY_LIMIT + ' UTF-16 units). For a text answer use ["message:next"] and include the exact short summary in the final reply. Details may follow. ' +
       'Only the original issuer accepts. Do not repeat completed work.'
   }
-  function allowed(run, provider) {
+  function allowed(run, provider, agent) {
     run.unsupported = run.cards.size > 0 && !canEnforce(provider)
     if (run.unsupported) hold('接入端尚未通过登记验证。')
     const reason = barrier(run)
     if (reason) hold(reason)
-    return context(run)
+    return context(run,agent)
   }
   async function beforeModel(agent, options) {
     const id = options.sessionId
     if (!rt.isBotSession?.(id) || !rt.selfOf?.(id)) return ''
     if (!agent || agent.id !== id || agent.session?.id !== id) hold('无法核实当前接单 Bot。')
-    const run = runs.get(id) ?? newRun(id)
+    const run = runs.get(id) ?? newRun(id,undefined,agent.session)
     run.provider = options.provider
     const task = rt.taskOwners?.get(id)
     if (task && !run.boundTask) {
@@ -593,7 +656,7 @@ export function install(rt) {
           await checkReports(agent,run,last.source?.roomId).catch(e => warn('closeout:' + id,rt.selfOf(id),e))
         }
       }
-      return allowed(run, options.provider)
+      return allowed(run, options.provider, agent)
     }
     if (run.preparing) return run.preparing
     run.preparing = (async () => {
@@ -624,20 +687,21 @@ export function install(rt) {
           await checkReports(agent,run,last?.source?.roomId).catch(e => warn('closeout:' + id,who.botId,e))
           const key = JSON.stringify([who.botId, who.roomId])
           if (!rt.taskOwners?.has(id) && (who.roomId || rt.chatOf(who.botId) === id)) {
-            const pending = await store.list(who, { compact:true, filter:card =>
+            const pending = await store.list(who, { compact:true, ownerId:who.botId, filter:card =>
               Boolean(card.control) && card.botId === who.botId && card.roomId === who.roomId })
             run.controls = pending.map(card => card.id)
           }
           if (!notified.has(key)) {
             const rows = await links.backlog(who)
             if (rows.length) run.notice = '[task_board backlog] Check your existing records. Only backfill confirmed, still-open explicit work (confirmed=true, record_kind, record_id, original room_seq or message_id). Link matching cards. Do not restart work.\n'
+            if (notified.size >= 512) notified.delete(notified.keys().next().value)
             notified.add(key)
           }
         }
         warnings.delete(id)
         run.closed = run.pending.size > 0
         if (run.closed || runs.get(id) !== run) hold('接单轮次已变更。')
-        return allowed(run, options.provider)
+        return allowed(run, options.provider, agent)
       } catch (error) {
         if (error instanceof Clarify) return question(error.message)
         const reason = String(error?.message ?? error)
@@ -677,7 +741,7 @@ export function install(rt) {
       botId, issuerId, sessionId, inputId, source, parentId, criteria,
       ...(background && !i ? { links:[{ kind:'background', id:background.id }] } : {}),
       title: !i && input.title || goal.title, steps:goal.steps, goalKey:goal.goalKey,
-      delivery: 'sending', messageId: input.messageId,
+      delivery:'sending', messageId:input.messageId, expiresAt:input.expiresAt,
     }))
     let cards
     try {
@@ -710,14 +774,24 @@ export function install(rt) {
     const after = new Promise(resolve => setImmediate(resolve))
     trackWrite('withdraw:' + inputId, botId, after.then(() => stopped(botId, [inputId], 'Withdrawn before registration')))
   }
+  const withdrawals = new Map()
   async function stopped(botId, inputIds, reason) {
-    const keys = new Set(inputIds.filter(Boolean))
-    if (!keys.size) return
-    for (const card of await store.list(user, { compact: true, filter: c => c.botId === botId && c.status === 'pending' })) {
-      if (card.botId === botId && card.status === 'pending' && (keys.has(card.inputId) || keys.has(card.messageId))) {
-        await store.delivery(card.id, 'stopped', { reason })
-      }
+    if (!botId || !inputIds.some(Boolean)) return
+    // 同轮清扫只合并同一接收席、同一原因。落盘前仍会复核待登记状态。
+    const key = JSON.stringify([botId,reason])
+    let batch = withdrawals.get(key)
+    if (!batch) {
+      const ids = new Set()
+      const done = Promise.resolve().then(async () => {
+        withdrawals.delete(key)
+        const cards = await store.list(user, { compact:true, ownerId:botId, filter: c =>
+          c.status === 'pending' && (ids.has(c.inputId) || ids.has(c.messageId)) })
+        if (cards.length) await store.delivery(cards.map(c => c.id), 'stopped', { reason })
+      })
+      withdrawals.set(key, batch = { ids, done })
     }
+    for (const id of inputIds) if (id) batch.ids.add(id)
+    return batch.done
   }
   // 群分工只看该轮未读的原始发言，不用随提示重放的上下文创建卡。
   async function roomInputs(room, recipient, lines) {
@@ -792,5 +866,9 @@ export function install(rt) {
     const agents = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents
     return beforeModel(agents?.get?.(options.sessionId), options)
   }
-  rt.board = { store, beforeModel, beforeLocal, warnings, transmit, stopped, withdrawn, roomInputs, roomLine, settled, attach, handle: api.handle }
+  const change = writing(api.handle)
+  rt.board = { store, beforeModel, beforeLocal, warnings, transmit:writing(transmit), stopped:writing(stopped), withdrawn,
+    roomInputs:writing(roomInputs), roomLine, settled, shutdown, sequence, attach:writing(attach),
+    handle: (name, ...args) => ['board-dispatch','board-action'].includes(name)
+      ? change(name,...args) : api.handle(name,...args) }
 }

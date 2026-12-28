@@ -318,3 +318,37 @@ test('history does not skip save failure', async t => {
   await f.wait('blocked', 'session-save')
   assert.ok(!f.replies.some(r => r.state === 'ready'))
 })
+
+test('uptime: a quiet exit waits for board writes, includes changes during state save and can be cancelled', async t => {
+  const f = fixture(t)
+  let seq = 0, unblock, entered
+  const gate = new Promise(resolve => { unblock = resolve })
+  const pending = new Promise(resolve => { entered = resolve })
+  let calls = 0
+  f.rt.board = { sequence: () => seq, async settled() { calls++; entered(); await gate } }
+  const save = f.rt.save.bind(f.rt)
+  f.rt.save = async args => { await save(args); if (f.rt.state.revision === 1) seq++ }
+  f.request('prepare')
+  await Promise.race([pending, f.wait('ready')])
+  try {
+    assert.equal(f.replies.some(r=>r.state==='ready'),false)
+    assert.equal(f.rt.state.revision,0)
+  } finally { unblock() }
+  await f.wait('ready')
+  assert.ok(calls >= 3)
+  assert.equal(f.rt.state.revision,3)
+  f.request('cancel')
+  await f.wait('cancelled')
+})
+
+test('uptime: a failed board flush cannot seal shutdown and the pause can be lifted', async t => {
+  const f = fixture(t)
+  f.rt.board = { async settled(){ throw new Error('storage failed') } }
+  f.request('prepare')
+  const reply = await Promise.race([f.wait('blocked'),f.wait('ready')])
+  assert.equal(reply.state,'blocked')
+  assert.equal(f.rt.state.revision,0)
+  f.request('cancel')
+  await f.wait('cancelled')
+  assert.ok(!f.replies.some(r=>r.state==='ready'))
+})

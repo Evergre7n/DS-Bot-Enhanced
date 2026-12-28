@@ -1,6 +1,7 @@
 // 全局看板与会话筛选共用同一数据源，卡片不渲染详情或私有备注。
 import { createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { call } from './api.js'
+import { observeBoard } from './board-poll.js'
 import { t } from './i18n.js'
 import { BotMark } from './mark.js'
 import { boardStats, bucket, dueNames, duration, filtered, phaseNames, priorityNames, progressText } from './board-view.js'
@@ -32,34 +33,28 @@ function useRows(scope, every, countsOnly = false) {
   const [waiting, setWaiting] = useState(true)
   const { botId, roomId } = scope
   useEffect(() => {
-    let alive = true, serial = 0, controller, version
-    const update = () => {
-      if (!alive || document.visibilityState === 'hidden') return
-      const mine = ++serial
-      controller?.abort()
-      controller = new AbortController()
-      void call('board-list', { botId, roomId, countsOnly, since:version }, controller.signal).then(next => {
-        if (alive && mine === serial) {
-          version = next.version
-          setValue(prev => next.unchanged ? { ...next, cards:prev.cards } : next)
-          setError('')
-          setNow(Date.now())
-        }
-      }, err => {
-        if (alive && mine === serial && err.name !== 'AbortError') setError(err.message)
-      }).finally(() => { if (alive && mine === serial) setWaiting(false) })
-    }
-    update()
-    const timer = setInterval(update, every)
-    window.addEventListener(CHANGE, update)
-    document.addEventListener('visibilitychange', update)
-    return () => {
-      alive = false
-      controller?.abort()
-      clearInterval(timer)
-      window.removeEventListener(CHANGE, update)
-      document.removeEventListener('visibilitychange', update)
-    }
+    let latest, labels, minute
+    return observeBoard({
+      every,
+      request:(since, signal) => call('board-list', { botId, roomId, countsOnly, incremental:!countsOnly, since }, signal),
+      receive:page => {
+        const time = Date.now()
+        const next = JSON.stringify([page.warnings, page.unsupported, page.stats])
+        if (latest !== page.cards || labels !== next) {
+          setValue(page)
+          latest = page.cards
+          labels = next
+          setNow(time)
+        } else if (minute !== Math.floor(time / 60000)) setNow(time)
+        minute = Math.floor(time / 60000)
+        setError('')
+        setWaiting(false)
+      },
+      fail:error => {
+        setError(error?.message || t('Could not reach DSH. Check that it is still running.'))
+        setWaiting(false)
+      },
+    })
   }, [botId, roomId, every, countsOnly])
   return { value, error, now, waiting }
 }
@@ -161,7 +156,12 @@ function groupRows(cards, filter, roster, now) {
   const archived = lanes.get('archive').sort((a,b) => b.updatedAt - a.updatedAt)
   return { count:matches.length, lanes, archived }
 }
-export function BoardWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraft }) {
+export function BoardWorkspace(props) {
+  const { botId, roomId } = props.scope ?? {}
+  return h(ScopedWorkspace, { ...props, key: JSON.stringify([botId,roomId]) })
+}
+
+function ScopedWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraft }) {
   const [filter, setFilter] = useState({})
   const [sheet, setSheet] = useState(null)
   const [showFilters, setShowFilters] = useState(false)
@@ -231,6 +231,6 @@ export function BoardWorkspace({ roster, actions, paneLeft, scope = {}, draft, s
           h('button', { type: 'button', 'aria-expanded': Boolean(history || filter.query), onClick: () => setHistory(!history) },
             icon('next',14),t('Closed tasks'),h('span',null, archived.length)),
           history || filter.query ? h(TaskPage,{ key:pageKey, cards:archived, roster, choose, compact:true }) : null) : null)),
-    sheet ? h(BoardSheet, { key: sheet.id || 'create', scope, sheet, draft, setDraft, actions, roster, canChange, now, choose, revision: detail?.updatedAt,
+    sheet ? h(BoardSheet, { key: sheet.id || 'create', scope, sheet, draft, setDraft, actions, roster, canChange, now, choose, revision: detail,
       close: () => setSheet(null), changed: signalChange, icon }) : null)
 }

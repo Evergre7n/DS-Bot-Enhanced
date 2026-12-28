@@ -477,10 +477,12 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
     if (remaining.size || globalThis[Symbol.for('ds-bot.agent-setup.v1')] > 0) return status('waiting', 'active')
     const nativeBusy = rt.quietNativeBusy?.()
     if (nativeBusy !== false) return status(nativeBusy === true ? 'waiting' : 'blocked', nativeBusy === true ? 'native' : 'check-failed')
-    return { agents, sessions: agents.map(agent => agent.session), generation: s.generation, revision: rt.state.revision }
+    return { agents, sessions: agents.map(agent => agent.session), generation: s.generation, revision: rt.state.revision,
+      boardRevision: rt.board?.sequence?.() }
   }
   function same(before, after) {
     return !!after.agents && before.generation === after.generation && before.revision === after.revision &&
+      before.boardRevision === after.boardRevision &&
       before.agents.length === after.agents.length &&
       before.agents.every((agent, i) => agent === after.agents[i] && before.sessions[i] === after.sessions[i])
   }
@@ -508,6 +510,11 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
       if (!current(a) || !channel.connected) return
       const wasStable = a.stable && same(a.stable, before)
       reason = 'state-save'
+      // 消息本身已保存不等于任务卡已收尾，连续两次观察都需包含看板。
+      if (rt.board?.settled) {
+        await rt.board.settled(true)
+        if (!current(a) || !channel.connected) return
+      }
       await rt.save({ required: true })
       if (!current(a) || !channel.connected) return
       reason = 'check-failed'

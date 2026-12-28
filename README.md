@@ -37,6 +37,8 @@ Open **Task board** in the sidebar for the whole team or use the task shortcut i
 
 Every Bot reads and registers its own assignments before work starts. Open **Report needed** to find cards that lack progress or delivery evidence. The owner receives a prompt during the next normal turn in the same conversation. This does not trigger a new model request or resend the assignment.
 
+In a pending task, **Unread request expires** shows how long the original request can wait in the inbox. The task due date is separate. To review an older delivery, use the page controls in the task details. Return to the latest delivery before accepting or returning it.
+
 See [how Bots register work and submit evidence](docs/plans/bot-task-board.md) for the tool contract and scope rules.
 
 ## How one Bot keeps context

@@ -14734,6 +14734,8 @@ var rows = [
   ["Delivered", "已投递", "配信済み", "전달됨", "Entregada", "Transmise", "Zugestellt"],
   ["Deliveries", "历次交付", "成果履歴", "제출 이력", "Entregas", "Livraisons", "Ergebnisse"],
   ["Delivery goal", "交付目标", "成果の目標", "작업 목표", "Objetivo", "Objectif", "Aufgabenziel"],
+  ["Unread request expires", "未读请求失效时间", "未読依頼の期限", "읽지 않은 요청 만료", "Caducidad de la solicitud sin leer", "Expiration de la demande non lue", "Ablauf der ungelesenen Anfrage"],
+  ["Request expired", "请求在接单前已到期", "受領前に依頼の期限が切れました", "수락 전 요청이 만료됨", "La solicitud caducó antes de aceptarla", "La demande a expiré avant sa prise en charge", "Anfrage vor der Annahme abgelaufen"],
   ["Delivery status", "投递状态", "配信状況", "전송 상태", "Estado de envío", "Statut de l’envoi", "Zustellstatus"],
   ["Department", "部门", "部門", "부서", "Departamento", "Service", "Abteilung"],
   ["Dependency", "依赖任务", "依存タスク", "종속 작업", "Dependencia", "Dépendance", "Abhängigkeit"],
@@ -14796,6 +14798,7 @@ var rows = [
   ["Task board", "任务看板", "タスクボード", "작업 보드", "Tablero de tareas", "Tableau des tâches", "Aufgabenübersicht"],
   ["Task details", "任务详情", "タスク詳細", "작업 상세", "Detalles de la tarea", "Détails de la tâche", "Aufgabendetails"],
   ["The delivery has changed. Review it again.", "交付已更新，请重新核对。", "成果が更新されました。再確認してください。", "결과가 변경되었습니다. 다시 확인하세요.", "La entrega ha cambiado. Revísala de nuevo.", "La livraison a changé. Vérifiez-la à nouveau.", "Das Ergebnis wurde geändert. Bitte erneut prüfen."],
+  ["Latest delivery", "回到最新交付", "最新の成果", "최신 결과", "Última entrega", "Dernier livrable", "Letzte Lieferung"],
   ["Timeline", "时间线", "履歴", "타임라인", "Cronología", "Historique", "Verlauf"],
   ["Unavailable", "不可用", "利用不可", "사용 불가", "No disponible", "Indisponible", "Nicht verfügbar"],
   ["Unconfirmed", "未确认", "未確認", "미확인", "Sin confirmar", "Non confirmé", "Unbestätigt"],
@@ -38376,6 +38379,107 @@ body[data-ds-dark-theme] .bt-btask-btn.is-danger:hover:not(:disabled){background
 @media (prefers-reduced-motion:reduce){.bt-task-bar,.bt-task-panel{animation:none!important}}
 `;
 
+// src/client/board-poll.js
+function mergeBoardPage(current2, page) {
+  if (page?.stats || Array.isArray(page?.cards)) return page;
+  if (!current2 || typeof current2.version !== "string" || typeof page?.version !== "string") return;
+  if (page.unchanged) return page.version === current2.version ? { ...page, cards: current2.cards } : void 0;
+  const { base, patch, ...next } = page;
+  if (base !== current2.version || !Array.isArray(patch) || !Array.isArray(current2.cards)) return;
+  if (!patch.length) return { ...next, cards: current2.cards };
+  const changed = /* @__PURE__ */ new Map();
+  for (const card of patch) {
+    if (typeof card?.id !== "string" || !card.id || changed.has(card.id)) return;
+    changed.set(card.id, card);
+  }
+  const cards = current2.cards.map((card) => {
+    const updated = changed.get(card.id);
+    if (!updated) return card;
+    changed.delete(card.id);
+    return updated;
+  });
+  for (const card of changed.values()) cards.push(card);
+  return { ...next, cards };
+}
+function observeBoard({ every, request, receive, fail: fail2, env = window }) {
+  const doc = env.document;
+  const event = "ds-bot:board-change";
+  let current2, pending, disposed = false, queued = false;
+  function cancel() {
+    const job = pending;
+    if (!job) return;
+    pending = void 0;
+    env.clearTimeout(job.timer);
+    job.controller.abort();
+  }
+  function update(force = false, full2 = false) {
+    if (disposed || doc.visibilityState === "hidden") return;
+    const priority = Boolean(pending) || full2;
+    if (pending) {
+      if (!force) return;
+      if (pending.priority) {
+        queued = true;
+        return;
+      }
+      cancel();
+    }
+    const controller = new AbortController();
+    const job = { controller, priority };
+    pending = job;
+    job.timer = env.setTimeout(() => {
+      if (job !== pending) return;
+      cancel();
+      queued = false;
+      fail2();
+    }, 6e4);
+    function finish() {
+      if (job !== pending) return false;
+      env.clearTimeout(job.timer);
+      pending = void 0;
+      return true;
+    }
+    function follow() {
+      if (!queued) return;
+      queued = false;
+      update(true);
+    }
+    void request(full2 ? void 0 : current2?.version, controller.signal).then((page) => {
+      if (!finish()) return;
+      const next = mergeBoardPage(current2, page);
+      if (next) {
+        current2 = next;
+        receive(next);
+      } else if (!full2) {
+        queued = false;
+        return update(true, true);
+      } else fail2();
+      follow();
+    }, (error) => {
+      if (!finish()) return;
+      fail2(error);
+      follow();
+    });
+  }
+  const refresh = () => update(true);
+  const visibility = () => {
+    if (doc.visibilityState === "hidden") {
+      queued = false;
+      cancel();
+    } else update();
+  };
+  update();
+  const timer = env.setInterval(() => update(), every);
+  env.addEventListener(event, refresh);
+  doc.addEventListener("visibilitychange", visibility);
+  return () => {
+    disposed = true;
+    cancel();
+    env.clearInterval(timer);
+    env.removeEventListener(event, refresh);
+    doc.removeEventListener("visibilitychange", visibility);
+  };
+}
+
 // src/shared/board-stats.js
 var staleAfter = 24 * 60 * 60 * 1e3;
 var bucket = (card) => ["done", "ended", "cancelled"].includes(card.status) ? "archive" : card.status === "ready" ? "doing" : card.status;
@@ -38679,7 +38783,7 @@ function Evidence({ delivery, inspect, proof }) {
     delivery.reason ? (0, import_react37.createElement)("div", { className: "bt-board-alert" }, t("Revision requested"), " · ", delivery.reason) : null
   );
 }
-function CardBody({ data, roster, actions, choose, now, canChange, act, busy, inspect, proof }) {
+function CardBody({ data, roster, actions, choose, now, canChange, act, busy, inspect, proof, page, icon: icon3 }) {
   const { origin, card } = data;
   const live = bucket(card) !== "archive";
   const parent = card.parentId;
@@ -38690,6 +38794,30 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
   const report = card.status === "doing" && !card.control && card.reportDue;
   const ordinary = card.steps.length;
   const assigned = card.dependencies.length;
+  const deliveryPage = card.history?.deliveries;
+  const previousDelivery = deliveryPage && deliveryPage.end !== deliveryPage.total;
+  function pages(name) {
+    const range = card.history?.[name];
+    if (!range || range.total <= range.size) return null;
+    const { start, end, total, size } = range;
+    return (0, import_react37.createElement)(
+      "div",
+      { className: "bt-board-pages", "data-history": name },
+      (0, import_react37.createElement)("button", {
+        type: "button",
+        disabled: busy || end === total,
+        "aria-label": t("Previous page"),
+        onClick: () => page(name, end + size >= total ? void 0 : end + size)
+      }, icon3("next", 14)),
+      (0, import_react37.createElement)("span", { "aria-live": "polite" }, total - end + 1 + "–" + (total - start) + " / " + total),
+      (0, import_react37.createElement)("button", {
+        type: "button",
+        disabled: busy || !start,
+        "aria-label": t("Next page"),
+        onClick: () => page(name, start)
+      }, icon3("next", 14))
+    );
+  }
   return (0, import_react37.createElement)(
     "div",
     { className: "bt-board-detail" },
@@ -38703,6 +38831,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       card.roomId ? item("Group chat", roster.roomsById[card.roomId]?.name || t("Unavailable")) : null,
       item("Progress", progressText(card)),
       item("Delivery status", t(deliveryNames[card.delivery] ?? "Unconfirmed")),
+      card.expiresAt && ["pending", "ended"].includes(card.status) ? item("Unread request expires", dateLabel(card.expiresAt)) : null,
       item("Last progress", dateLabel(card.lastProgressAt)),
       run2?.checkedAt ? item("Task read", dateLabel(run2.checkedAt)) : null,
       run2?.closeout ? item("Turn checked", dateLabel(run2.closeout.at)) : null,
@@ -38717,13 +38846,13 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       " · ",
       t(report === "delivery" ? "The owner needs to submit a result with evidence for review." : "The owner needs to report progress or explain a blocker.")
     ) : null,
-    card.reason ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, card.reason) : null,
+    card.reason ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, card.reason === "Request expired" ? t("Request expired") : card.reason) : null,
     card.control ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t(commands[card.control.type]), " · ", t("Awaiting confirmation")) : null,
     card.checkpoint ? (0, import_react37.createElement)("p", { className: "bt-board-sub" }, t("Checkpoint"), " · ", card.checkpoint.detail) : null,
     card.lastCommand?.error ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("Send failed"), " · ", card.lastCommand.error) : null,
     card.proposal ? (0, import_react37.createElement)("p", { className: "bt-board-sub" }, t("Waiting for the final message")) : null,
     card.criteria ? section("Acceptance criteria", (0, import_react37.createElement)("p", null, card.criteria)) : null,
-    card.additions.length ? section("Added requirement", ...card.additions.map((row) => (0, import_react37.createElement)("p", { key: row.inputId }, row.text))) : null,
+    card.additions.length ? section("Added requirement", pages("additions"), ...card.additions.map((row) => (0, import_react37.createElement)("p", { key: row.inputId }, row.text))) : null,
     ordinary || assigned ? section(
       "Checklist",
       ...card.steps.map((step, i) => (0, import_react37.createElement)(
@@ -38732,6 +38861,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
         (0, import_react37.createElement)("input", { type: "checkbox", checked: Boolean(step.done), disabled: true, "aria-label": step.text }),
         (0, import_react37.createElement)("div", null, step.text, step.outcome ? (0, import_react37.createElement)("small", null, step.outcome) : null)
       )),
+      pages("dependencies"),
       ...card.dependencies.map((child, i) => (0, import_react37.createElement)(
         "div",
         { className: "bt-board-step", key: "sub" + i },
@@ -38746,8 +38876,8 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
         )
       ))
     ) : null,
-    card.deliveries.length ? section("Deliveries", ...card.deliveries.slice().reverse().map((d) => (0, import_react37.createElement)(Evidence, { key: d.id, delivery: d, inspect, proof }))) : null,
-    live && canChange ? section("Task actions", (0, import_react37.createElement)(Execution, { card, busy, act, roster })) : null,
+    card.deliveries.length ? section("Deliveries", pages("deliveries"), ...card.deliveries.slice().reverse().map((d) => (0, import_react37.createElement)(Evidence, { key: d.id, delivery: d, inspect, proof }))) : null,
+    live && canChange ? section("Task actions", previousDelivery ? cssButton(t("Latest delivery"), () => page("deliveries", void 0), "bt-board-link", busy) : (0, import_react37.createElement)(Execution, { card, busy, act, roster })) : null,
     live && canChange ? (0, import_react37.createElement)(EditMeta, { card, busy, act }) : (0, import_react37.createElement)(
       "dl",
       null,
@@ -38767,7 +38897,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       (0, import_react37.createElement)("small", { className: "bt-board-id" }, card.inputId)
     ),
     card.links?.length ? section("Linked records", ...card.links.map((link, i) => (0, import_react37.createElement)("p", { key: i }, link.title || link.id, " · ", link.available === false ? t("Unavailable") : t(recordNames[link.kind] ?? "Linked records")))) : null,
-    section("Timeline", ...card.events.slice().reverse().map((entry, i) => (0, import_react37.createElement)(
+    section("Timeline", pages("events"), ...card.events.slice().reverse().map((entry, i) => (0, import_react37.createElement)(
       "div",
       { key: i, className: "bt-board-event" },
       (0, import_react37.createElement)("small", null, dateLabel(entry.at), " · ", botName(roster, entry.by)),
@@ -38790,6 +38920,10 @@ function BoardSheet({ sheet, scope, revision, choose, roster, actions, canChange
   const checking = (0, import_react37.useRef)(null);
   const [error, setError] = (0, import_react37.useState)("");
   const [refresh, setRefresh] = (0, import_react37.useState)(0);
+  const [history, setHistory] = (0, import_react37.useState)({});
+  const [reading, setReading] = (0, import_react37.useState)(false);
+  const [loadError, setLoadError] = (0, import_react37.useState)("");
+  const page = (name, end) => setHistory((prev) => ({ ...prev, [name]: end }));
   (0, import_react37.useEffect)(() => {
     const original = document.activeElement;
     panel.current?.focus();
@@ -38819,17 +38953,28 @@ function BoardSheet({ sheet, scope, revision, choose, roster, actions, canChange
   (0, import_react37.useEffect)(() => {
     if (sheet.create) return;
     setProof(null);
+    setLoadError("");
+    setReading(true);
     const controller = new AbortController();
-    void call("board-detail", { ...scope, id: sheet.id }, controller.signal).then((result) => {
+    const timeout = setTimeout(() => {
+      controller.abort();
+      setLoadError(t("Could not reach DSH. Check that it is still running."));
+      setReading(false);
+    }, 6e4);
+    void call("board-detail", { ...scope, id: sheet.id, history }, controller.signal).then((result) => {
       if (!controller.signal.aborted) setData(result);
     }, (e) => {
-      if (!controller.signal.aborted) setError(e.message);
+      if (!controller.signal.aborted) setLoadError(e.message);
+    }).finally(() => {
+      clearTimeout(timeout);
+      if (!controller.signal.aborted) setReading(false);
     });
     return () => {
+      clearTimeout(timeout);
       controller.abort();
       checking.current?.abort();
     };
-  }, [sheet.id, refresh, revision]);
+  }, [sheet.id, refresh, revision, history]);
   const perform = async (endpoint, args, done) => {
     if (inFlight.current || !canChange) return;
     inFlight.current = true;
@@ -38879,10 +39024,30 @@ function BoardSheet({ sheet, scope, revision, choose, roster, actions, canChange
         (0, import_react37.createElement)("button", { type: "button", disabled: busy, onClick: close, title: t("Close"), "aria-label": t("Close") }, icon3("close", 18))
       ),
       error ? (0, import_react37.createElement)("div", { role: "alert", className: "bt-board-alert" }, error) : null,
+      loadError ? (0, import_react37.createElement)(
+        "div",
+        { role: "alert", className: "bt-board-alert" },
+        loadError,
+        " ",
+        cssButton(t("Refresh all"), () => setRefresh((v) => v + 1), "bt-board-link")
+      ) : null,
       (0, import_react37.createElement)(
         "div",
         { className: "bt-board-scroll" },
-        sheet.create ? (0, import_react37.createElement)(NewTask, { roster, scope, draft, setDraft, perform, busy, choose, close }) : data ? (0, import_react37.createElement)(CardBody, { data, roster, actions, choose, now, canChange, act, busy, inspect, proof }) : !error ? t("Loading…") : null
+        sheet.create ? (0, import_react37.createElement)(NewTask, { roster, scope, draft, setDraft, perform, busy, choose, close }) : data ? (0, import_react37.createElement)(CardBody, {
+          data,
+          roster,
+          actions,
+          choose,
+          now,
+          canChange,
+          act,
+          busy: busy || reading || Boolean(loadError),
+          inspect,
+          proof,
+          page,
+          icon: icon3
+        }) : !loadError ? t("Loading…") : null
       )
     )
   );
@@ -38919,36 +39084,28 @@ function useRows(scope, every, countsOnly = false) {
   const [waiting, setWaiting] = (0, import_react38.useState)(true);
   const { botId, roomId } = scope;
   (0, import_react38.useEffect)(() => {
-    let alive = true, serial2 = 0, controller, version;
-    const update = () => {
-      if (!alive || document.visibilityState === "hidden") return;
-      const mine = ++serial2;
-      controller?.abort();
-      controller = new AbortController();
-      void call("board-list", { botId, roomId, countsOnly, since: version }, controller.signal).then((next) => {
-        if (alive && mine === serial2) {
-          version = next.version;
-          setValue((prev) => next.unchanged ? { ...next, cards: prev.cards } : next);
-          setError("");
-          setNow(Date.now());
-        }
-      }, (err) => {
-        if (alive && mine === serial2 && err.name !== "AbortError") setError(err.message);
-      }).finally(() => {
-        if (alive && mine === serial2) setWaiting(false);
-      });
-    };
-    update();
-    const timer = setInterval(update, every);
-    window.addEventListener(CHANGE, update);
-    document.addEventListener("visibilitychange", update);
-    return () => {
-      alive = false;
-      controller?.abort();
-      clearInterval(timer);
-      window.removeEventListener(CHANGE, update);
-      document.removeEventListener("visibilitychange", update);
-    };
+    let latest, labels2, minute;
+    return observeBoard({
+      every,
+      request: (since, signal) => call("board-list", { botId, roomId, countsOnly, incremental: !countsOnly, since }, signal),
+      receive: (page) => {
+        const time = Date.now();
+        const next = JSON.stringify([page.warnings, page.unsupported, page.stats]);
+        if (latest !== page.cards || labels2 !== next) {
+          setValue(page);
+          latest = page.cards;
+          labels2 = next;
+          setNow(time);
+        } else if (minute !== Math.floor(time / 6e4)) setNow(time);
+        minute = Math.floor(time / 6e4);
+        setError("");
+        setWaiting(false);
+      },
+      fail: (error2) => {
+        setError(error2?.message || t("Could not reach DSH. Check that it is still running."));
+        setWaiting(false);
+      }
+    });
   }, [botId, roomId, every, countsOnly]);
   return { value, error, now, waiting };
 }
@@ -39110,7 +39267,11 @@ function groupRows(cards, filter, roster, now) {
   const archived = lanes.get("archive").sort((a, b) => b.updatedAt - a.updatedAt);
   return { count: matches3.length, lanes, archived };
 }
-function BoardWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraft }) {
+function BoardWorkspace(props) {
+  const { botId, roomId } = props.scope ?? {};
+  return (0, import_react38.createElement)(ScopedWorkspace, { ...props, key: JSON.stringify([botId, roomId]) });
+}
+function ScopedWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraft }) {
   const [filter, setFilter] = (0, import_react38.useState)({});
   const [sheet, setSheet] = (0, import_react38.useState)(null);
   const [showFilters, setShowFilters] = (0, import_react38.useState)(false);
@@ -39242,7 +39403,7 @@ function BoardWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraft
       canChange,
       now,
       choose,
-      revision: detail?.updatedAt,
+      revision: detail,
       close: () => setSheet(null),
       changed: signalChange,
       icon

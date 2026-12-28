@@ -724,3 +724,39 @@ test('handoff cleanup is skipped when a transient Windows lock defers the disk w
     restore()
   }
 })
+
+test('uptime: incoming board writes drain under the exact state lock before disposal releases it', async t => {
+  const { rt,home,dispose } = runtime(t)
+  await rt.load()
+  await rt.save()
+  const { createTaskBoard } = await import('../src/host/task-board.js')
+  const board = createTaskBoard({ home,bot: id=>({id}), generation:rt.boardGeneration, owns:rt.ownsBoardStorage })
+  const pending = await board.offer({ botId:'a',source:'user',title:'Test',inputId:'one' })
+  let entered, unblock
+  const saving = new Promise(resolve=>{ entered=resolve })
+  const gate = new Promise(resolve=>{ unblock=resolve })
+  const file = join(home,'task-board-v1.json')
+  const restore = patch('writeFile', write=>async (path,...rest)=>{
+    if (String(path).startsWith(file+'.')) { entered(); await gate }
+    return write(path,...rest)
+  })
+  try {
+    rt.board = { shutdown: () => board.shutdown() }
+    const final = board.act({user:true},{id:pending.id,action:'edit',notes:'committed during disposal'})
+    await saving
+    const finishing = dispose()
+    await new Promise(resolve => setImmediate(resolve))
+    const ownedDuring = rt.ownsBoardStorage()
+    const lockDuring = fs.existsSync(join(home,'state.lock'))
+    unblock()
+    const result = await Promise.allSettled([final, finishing])
+    assert.equal(ownedDuring,true)
+    assert.equal(lockDuring,true)
+    assert.equal(result[0].status,'fulfilled')
+    assert.equal(result[1].status,'fulfilled')
+    assert.equal(rt.ownsBoardStorage(),false)
+    assert.equal(fs.existsSync(join(home,'state.lock')),false)
+    assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).cards[0].notes,'committed during disposal')
+    await assert.rejects(board.offer({botId:'a',source:'user',title:'After',inputId:'two'}))
+  } finally { unblock(); restore() }
+})

@@ -1469,3 +1469,136 @@ test('required reports: filling the last step during catch-up changes missing pr
   assert.equal((await read()).deliveries.length,0)
   assert.equal((await read()).runs.length,1)
 })
+
+test('uptime: shutdown includes work queued by an earlier closeout and rejects new writes', async t=>{
+  const { rt,ctx,begin,admit,emit } = await team(t)
+  const input = msg('请修复并打包','quit')
+  begin(input)
+  await admit(routes[0],input)
+  const store = rt.board.store
+  const next = await store.offer({botId:'lead',source:'user',inputId:'another',title:'Another'})
+  const tool = ctx.registeredTools.get('task_board')
+  const execute = tool.execute
+  let enter, release
+  const atClose = new Promise(resolve=>{enter=resolve})
+  const gate = new Promise(resolve=>{release=resolve})
+  tool.execute = async (args,exec)=>{
+    if (args.action==='closeout') {
+      enter()
+      await gate
+      rt.board.withdrawn('lead','another')
+    }
+    return execute(args,exec)
+  }
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await atClose
+  const settled = rt.board.settled()
+  release()
+  await settled
+  const card = await store.get({user:true},next.id)
+  assert.equal(card.status,'ended')
+  await rt.board.shutdown()
+  await assert.rejects(store.offer({botId:'lead',source:'user',inputId:'late',title:'Late'}))
+  assert.equal((await store.list({user:true})).length,2)
+})
+
+test('uptime: a matching group line can only prove a proposal from its original turn', async t=>{
+  const {rt,ctx,agent,begin,admit,emit}=await team(t)
+  const room={id:'g',members:['lead','peer']}
+  rt.roomOf = id=>id==='g'?room:undefined
+  rt.activeRoomOf=()=>({roomId:'g'})
+  const refs=await rt.board.roomInputs(room,'lead',[{record:{seq:1,text:'@A 修复登录',who:'User'},mentioned:[rt.botOf('lead')]}])
+  const start = async (i, rows=[]) => {
+    const input={...msg('Group transcript','g'+i),source:{kind:'bot',role:'room',roomId:'g',exchangeId:'e'+i,boardRefs:rows}}
+    begin(input,i)
+    await admit(routes[0],input)
+  }
+  await start(1,refs)
+  const [card]=await rt.board.store.list({user:true})
+  const read=()=>rt.board.store.get({user:true},card.id)
+  const summary='登录问题已修复，复测通过。'
+  const tool=ctx.registeredTools.get('task_board')
+  const propose=()=>tool.execute({action:'submit',id:card.id,summary,evidence:['message:next']},{agent})
+  const post=async seq=>{
+    rt.board.roomLine(room,{seq,botId:'lead',text:summary})
+    await rt.board.settled()
+  }
+  await propose()
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  await start(2)
+  await post(5)
+  assert.equal((await read()).status,'doing')
+  await propose()
+  emit('turn/end',{turn:2,reason:{kind:'completed'}})
+  await post(7)
+  assert.equal((await read()).status,'review')
+  assert.equal((await read()).deliveries[0].evidence[0],'message:7')
+})
+
+test('uptime: late disposal cannot lend a pending approval or tool guard to another session', async t=>{
+  const {rt,ctx,begin,emit,agent}=await team(t)
+  const input = msg('修复登录并打包')
+  const guard=()=>ctx.guards.map(check=>check({agent,name:'bash'})).filter(Boolean)
+  begin(input,4)
+  assert.ok(guard().length)
+  const dispose = target => { for (const fn of ctx.listeners.get('agent/disposed')??[]) fn({agent:target}) }
+  dispose({id:'s',session:{id:'s'}})
+  assert.ok(guard().length)
+  rt.selfOf=()=>undefined
+  emit('turn/end',{turn:3,reason:{kind:'completed'}})
+  assert.ok(guard().length)
+  dispose(agent)
+  assert.equal(guard().length,0)
+  rt.selfOf=()=> 'lead'
+  begin(input,5)
+  assert.ok(guard().length)
+  rt.isBotSession=()=>false
+  emit('turn/end',{turn:5,reason:{kind:'aborted'}})
+  assert.equal(guard().length,0)
+})
+
+test('uptime: paged tool output covers each live assignment once and uses an exclusive visible cursor', async t=>{
+  const {rt,ctx,agent}=await team(t)
+  const board=rt.board.store
+  for (let i=0;i<4;i++) await board.offer(Array.from({length:20},(_,n)=>({
+    botId:'lead',source:'user',inputId:'p'+i+'-'+n,title:'Goal '+n,
+  })))
+  const secret=await board.offer({botId:'peer',source:'user',inputId:'other',title:'Private'})
+  const fetch=async args=>JSON.parse(await ctx.registeredTools.get('task_board').execute({action:'list',...args},{agent}))
+  const first=await fetch()
+  assert.equal(first.length,48)
+  assert.equal(first.at(-1).next.after,first.at(-1).id)
+  const next=await fetch(first.at(-1).next)
+  assert.equal(next.length,32)
+  assert.equal(next.at(-1).next,undefined)
+  assert.equal(new Set([...first,...next].map(row=>row.id)).size,80)
+  assert.equal([...first,...next].some(row=>row.id===secret.id),false)
+  await assert.rejects(fetch({after:secret.id}))
+})
+
+test('uptime: expire same-seat offers in one durable update without touching a live run or another seat', async t=>{
+  const {rt,begin,admit,ctx,agent}=await team(t)
+  const expiresAt=Date.now()+120000
+  const offer = { botId:'lead',issuerId:'peer',sessionId:'s',source:'bot',role:'request',text:'请复核安装包',expiresAt }
+  const send=async()=> 'queued'
+  const ids=Array.from({length:12},(_,i)=>'order-'+i)
+  for (const inputId of ids) await rt.board.transmit({...offer,inputId},send)
+  const peer=await rt.board.store.offer({botId:'peer',source:'user',inputId:ids[1],title:'Private'})
+  const rows=()=>rt.board.store.list({botId:'lead'})
+  const message={ ...msg('forwarded'),source:{kind:'bot',role:'request',senderSessionId:'peer',exchangeId:ids[0]} }
+  begin(message)
+  await admit(routes[0],message)
+  const list=JSON.parse(await ctx.registeredTools.get('task_board').execute({action:'list'},{agent}))
+  assert.equal(list[1].expiresAt,expiresAt)
+  assert.equal(list[0].expiresAt,undefined)
+  const pre=rt.board.store.sequence()
+  await Promise.all(ids.map(id=>rt.board.stopped('lead',[id],'Request expired')))
+  assert.equal(rt.board.store.sequence()-pre,1)
+  const after=await rows()
+  assert.equal(after[0].status,'doing')
+  assert.equal(after.filter(c=>c.status==='ended'&&c.reason==='Request expired').length,11)
+  assert.equal((await rt.board.store.get({user:true},peer.id)).status,'pending')
+  assert.equal(after[1].expiresAt,expiresAt)
+  assert.equal(after[1].dueAt,null)
+})

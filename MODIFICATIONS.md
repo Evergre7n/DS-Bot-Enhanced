@@ -9,6 +9,9 @@ Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 - Route intake reads, registration and end-of-turn checks through each Bot's own board tool. Flag missing progress or delivery on the same card. Include a scoped follow-up at the next normal turn without scheduling a model call.
 - Add a Report needed filter, progress notes, and timestamps for the latest intake and completion check. Recheck room membership before each follow-up.
 
+- Send scoped changes for recent board versions. Bound the refresh queue, drop late results and stop hidden tabs from polling. Page long card histories and open-task lists.
+- Show the inbox expiry of new peer requests separately from task due dates. Batch same-seat removals by reason, preserve registered work and retire obsolete session guards and pending conclusion references.
+- Drain board writes before releasing the state lock. Include board changes in both idle exit checks.
 - Keep peer work open and suppress the terminal stop reply when the host disposes a running turn for recovery.
 - Retain held upstream requests and defer additional private inputs by their original exchange IDs. User stops keep their existing notification behavior.
 - Reconnect a verified restart to the original card and its checklist. Recover the outstanding parent work after an interrupted child reply and retain conflicting work or sender records for review.

@@ -138,7 +138,7 @@ function Evidence({ delivery, inspect, proof }) {
       proof?.deliveryId === delivery.id && proof.value === value ? h(EvidenceDetail, { proof }) : null)),
     delivery.reason ? h('div', { className: 'bt-board-alert' }, t('Revision requested'), ' · ', delivery.reason) : null)
 }
-function CardBody({ data, roster, actions, choose, now, canChange, act, busy, inspect, proof }) {
+function CardBody({ data, roster, actions, choose, now, canChange, act, busy, inspect, proof, page, icon }) {
   const { origin, card } = data
   const live = bucket(card) !== 'archive'
   const parent = card.parentId
@@ -149,6 +149,19 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
   const report = card.status === 'doing' && !card.control && card.reportDue
   const ordinary = card.steps.length
   const assigned = card.dependencies.length
+  const deliveryPage = card.history?.deliveries
+  const previousDelivery = deliveryPage && deliveryPage.end !== deliveryPage.total
+  function pages(name) {
+    const range = card.history?.[name]
+    if (!range || range.total <= range.size) return null
+    const { start, end, total, size } = range
+    return h('div', { className:'bt-board-pages', 'data-history':name },
+      h('button', { type:'button', disabled:busy || end === total, 'aria-label':t('Previous page'),
+        onClick:() => page(name, end + size >= total ? undefined : end + size) }, icon('next',14)),
+      h('span', { 'aria-live':'polite' }, (total - end + 1) + '–' + (total - start) + ' / ' + total),
+      h('button', { type:'button', disabled:busy || !start, 'aria-label':t('Next page'),
+        onClick:() => page(name, start) }, icon('next',14)))
+  }
   return h('div', { className: 'bt-board-detail' },
     h('small', { className: 'bt-board-id' }, card.id, ' · ', phase(card)),
     h('h3', null, card.title),
@@ -156,6 +169,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       card.roomId ? item('Group chat', roster.roomsById[card.roomId]?.name || t('Unavailable')) : null,
       item('Progress', progressText(card)),
       item('Delivery status', t(deliveryNames[card.delivery] ?? 'Unconfirmed')),
+      card.expiresAt && ['pending','ended'].includes(card.status) ? item('Unread request expires',dateLabel(card.expiresAt)) : null,
       item('Last progress', dateLabel(card.lastProgressAt)),
       run?.checkedAt ? item('Task read',dateLabel(run.checkedAt)) : null,
       run?.closeout ? item('Turn checked',dateLabel(run.closeout.at)) : null,
@@ -166,26 +180,29 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       h('b',null,t(report === 'delivery' ? 'Delivery needed' : 'Progress needed')), ' · ',
       t(report === 'delivery' ? 'The owner needs to submit a result with evidence for review.'
         : 'The owner needs to report progress or explain a blocker.')) : null,
-    card.reason ? h('p', { className: 'bt-board-alert' }, card.reason) : null,
+    card.reason ? h('p', { className: 'bt-board-alert' }, card.reason === 'Request expired' ? t('Request expired') : card.reason) : null,
     card.control ? h('p', { className: 'bt-board-alert' }, t(commands[card.control.type]), ' · ', t('Awaiting confirmation')) : null,
     card.checkpoint ? h('p', { className: 'bt-board-sub' }, t('Checkpoint'), ' · ', card.checkpoint.detail) : null,
     card.lastCommand?.error ? h('p', { className: 'bt-board-alert' }, t('Send failed'), ' · ', card.lastCommand.error) : null,
     card.proposal ? h('p', { className:'bt-board-sub' }, t('Waiting for the final message')) : null,
     card.criteria ? section('Acceptance criteria',h('p',null,card.criteria)) : null,
-    card.additions.length ? section('Added requirement', ...card.additions.map(row => h('p', { key: row.inputId }, row.text))) : null,
+    card.additions.length ? section('Added requirement', pages('additions'), ...card.additions.map(row => h('p', { key: row.inputId }, row.text))) : null,
     ordinary || assigned ? section('Checklist',
       ...card.steps.map((step,i) => h('div', { key: i, className: 'bt-board-step' },
         h('input', { type: 'checkbox', checked: Boolean(step.done), disabled: true, 'aria-label': step.text }),
         h('div', null, step.text, step.outcome ? h('small',null,step.outcome) : null))),
+      pages('dependencies'),
       ...card.dependencies.map((child,i) => h('div', { className: 'bt-board-step', key: 'sub' + i },
         child.required ? h('input', { type: 'checkbox', checked: child.done, disabled: true, 'aria-label': t('Required task') }) : null,
         h('div', null, child.id
           ? cssButton(child.title, () => choose(child.id), 'bt-board-link') : t('Linked task'),
         h('small', null, t(child.required ? 'Required task' : 'Optional'), ' · ', t(phaseNames[child.status])),
         child.summary ? h('p', null, child.summary) : null, child.waiver ? h('small',null,child.waiver) : null)))) : null,
-    card.deliveries.length ? section('Deliveries', ...card.deliveries.slice().reverse().map(d =>
+    card.deliveries.length ? section('Deliveries', pages('deliveries'), ...card.deliveries.slice().reverse().map(d =>
       h(Evidence,{ key: d.id, delivery: d, inspect, proof }))) : null,
-    live && canChange ? section('Task actions', h(Execution, { card, busy, act, roster })) : null,
+    live && canChange ? section('Task actions', previousDelivery
+      ? cssButton(t('Latest delivery'), () => page('deliveries',undefined), 'bt-board-link', busy)
+      : h(Execution, { card, busy, act, roster })) : null,
     live && canChange ? h(EditMeta, { card, busy, act }) : h('dl',null,
       item('Priority',t(priorityNames[card.priority])), item('Due date',dateLabel(card.dueAt)),
       card.notes ? item('Private notes',card.notes) : null),
@@ -197,7 +214,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
     h('small', { className: 'bt-board-id' }, card.inputId)),
     card.links?.length ? section('Linked records', ...card.links.map((link, i) =>
       h('p', { key: i }, link.title || link.id, ' · ', link.available === false ? t('Unavailable') : t(recordNames[link.kind] ?? 'Linked records')))) : null,
-    section('Timeline', ...card.events.slice().reverse().map((entry, i) =>
+    section('Timeline', pages('events'), ...card.events.slice().reverse().map((entry, i) =>
       h('div', { key: i, className: 'bt-board-event' },
         h('small', null, dateLabel(entry.at), ' · ',botName(roster,entry.by)),
         h('div',null, entry.action.startsWith('child-') ? t('Dependency') + ' · ' : null,
@@ -214,6 +231,10 @@ export function BoardSheet({ sheet, scope, revision, choose, roster, actions, ca
   const checking = useRef(null)
   const [error,setError] = useState('')
   const [refresh, setRefresh] = useState(0)
+  const [history, setHistory] = useState({})
+  const [reading, setReading] = useState(false)
+  const [loadError, setLoadError] = useState('')
+  const page = (name, end) => setHistory(prev => ({ ...prev, [name]:end }))
   useEffect(() => {
     const original = document.activeElement
     panel.current?.focus()
@@ -243,15 +264,26 @@ export function BoardSheet({ sheet, scope, revision, choose, roster, actions, ca
   useEffect(() => {
     if (sheet.create) return
     setProof(null)
+    setLoadError('')
+    setReading(true)
     const controller = new AbortController()
-    void call('board-detail', { ...scope, id: sheet.id }, controller.signal).then(result => {
+    const timeout = setTimeout(() => {
+      controller.abort()
+      setLoadError(t('Could not reach DSH. Check that it is still running.'))
+      setReading(false)
+    }, 60000)
+    void call('board-detail', { ...scope, id: sheet.id, history }, controller.signal).then(result => {
       if (!controller.signal.aborted) setData(result)
-    }, e => { if (!controller.signal.aborted) setError(e.message) })
+    }, e => { if (!controller.signal.aborted) setLoadError(e.message) }).finally(() => {
+      clearTimeout(timeout)
+      if (!controller.signal.aborted) setReading(false)
+    })
     return () => {
+      clearTimeout(timeout)
       controller.abort()
       checking.current?.abort()
     }
-  }, [sheet.id, refresh, revision])
+  }, [sheet.id, refresh, revision, history])
   const perform = async (endpoint, args, done) => {
     if (inFlight.current || !canChange) return
     inFlight.current = true
@@ -287,7 +319,10 @@ export function BoardSheet({ sheet, scope, revision, choose, roster, actions, ca
       h('header', null, h('strong',null,title),
         h('button', { type: 'button', disabled: busy, onClick: close, title: t('Close'), 'aria-label': t('Close') }, icon('close', 18))),
       error ? h('div', { role: 'alert', className: 'bt-board-alert' }, error) : null,
+      loadError ? h('div', { role:'alert', className:'bt-board-alert' }, loadError, ' ',
+        cssButton(t('Refresh all'), () => setRefresh(v => v+1), 'bt-board-link')) : null,
       h('div', { className: 'bt-board-scroll' },
         sheet.create ? h(NewTask,{ roster, scope, draft, setDraft, perform, busy, choose, close }) :
-          data ? h(CardBody, { data, roster, actions, choose, now, canChange, act, busy, inspect, proof }) : !error ? t('Loading…') : null)))
+          data ? h(CardBody, { data, roster, actions, choose, now, canChange, act, busy:busy || reading || Boolean(loadError),
+            inspect, proof, page, icon }) : !loadError ? t('Loading…') : null)))
 }

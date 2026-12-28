@@ -75,8 +75,8 @@ export function createBoardApi(rt, store, warnings) {
   }
   const ownerScope = body => body.roomId ? { user: true, roomId: String(body.roomId) } : USER
   const matches = (card, body) => !body.botId || card.botId === body.botId || card.issuerId === body.botId
-  async function cardOf(body) {
-    const card = await store.get(ownerScope(body), body.id)
+  async function cardOf(body, history) {
+    const card = await store.get(ownerScope(body), body.id, history)
     check(card && matches(card, body), '任务不可用。')
     return card
   }
@@ -161,7 +161,7 @@ export function createBoardApi(rt, store, warnings) {
         }
       }
       case 'board-detail': {
-        const card = await cardOf(body)
+        const card = await cardOf(body, body.history)
         const origin = await message(rt, card, card.roomId ? card.roomSeq : card.messageId, true)
         return { card: await resolveLinks(rt, card), origin }
       }

@@ -16,6 +16,10 @@ Use **Report needed** to find an unfinished report. The card shows when the rece
 
 For a backup, close the app normally and keep the Bot data directory and session history together. Include both the board snapshot and its matching delta when present. Read the [task board design](plans/bot-task-board.md) for details.
 
+Task board updates include only changed cards when the client has a recent version of the same view. The app reloads the list on restart or after a gap. Inactive tabs stop refreshing the board. Large timelines and delivery histories are paged.
+
+The idle exit check waits for pending board writes and repeats verification if the board changes while state is being saved. Keep the app open while saving. If a disk error is reported, correct the storage problem and verify the affected work before retrying the update.
+
 ## Resuming native sessions
 
 MiniMax now takes project startup checks from the current native hook. A replayed reminder alone does not request another read. When verification is pending, the required checks still apply.

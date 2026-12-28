@@ -38,7 +38,7 @@ export function install(rt) {
   let lockBroken = false
   let stuck
   let warnedReadOnly = false
-  let stopped = false
+  let stopped = false, drainingBoard = false
   // mtime and size of the state.json this host last read or wrote.
   let seen = ''
   // Bumped each time the in-memory state is replaced from the file, so a queued
@@ -744,7 +744,12 @@ export function install(rt) {
     stopped = true
     flushSaveDebounce()
     clearTimeout(waitingForSchedules)
-    return Promise.allSettled([writing, retiring]).finally(() => lock.release())
+    // 主状态停止接收新写入，已接收的看板操作仍须持原锁完成。不能让后继宿主先读到旧版本。
+    drainingBoard = Boolean(rt.board?.shutdown)
+    const board = drainingBoard ? Promise.resolve().then(() => rt.board.shutdown())
+      .catch(error => warn('ds-bot: task board shutdown failed: %s', error))
+      .finally(() => { drainingBoard = false }) : undefined
+    return Promise.allSettled([writing, retiring, board]).finally(() => lock.release())
   }, 'ds-bot: state lock')
 
   const botOf = id => (id === undefined ? undefined : own(state.bots, id))
@@ -1022,7 +1027,7 @@ export function install(rt) {
     state, load, save, refresh, readOnly, hasLoaded, retireParts, isRetiring, syncReadOnly, own, onSaved, closeCard,
     // 看板沿用团队锁。交接后重新读取独立快照，提交前再次核对磁盘上的持有者。
     boardGeneration: () => boardGeneration,
-    ownsBoardStorage: () => storeReady && !stopped && !lockBroken && !readOnly() && lock.owns(),
+    ownsBoardStorage: () => storeReady && (!stopped || drainingBoard) && !lockBroken && !readOnly() && lock.owns(),
     botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession,
     chatOwners, taskOwners, groupOwners, roomOwners, pastOwners, isLegacyGroupContext, markScopedGroupContext,
     canUnifyGroupSession, canUnifyRoomReport, canUnifyPeerBrain, canUnifyScheduleBrain, isIsolatedForUnify, activeRoomOf, archiveUnifiedGroupSession,

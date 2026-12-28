@@ -113,3 +113,24 @@ test('sidebar counts never send the task list and a matching version elides unch
   const reloaded = await other.handle('board-list',{ since:changed.version })
   assert.equal(reloaded.cards[0].id, card.id)
 })
+
+test('uptime: detail pages bound the response, keep the latest run and enforce scope before slicing', async t => {
+  const { store, call } = await rig(t)
+  const { id } = await call('board-dispatch', goal)
+  for (let i = 0; i < 51; i++) await store.act(user,{ action:'edit', id, notes:String(i) })
+  const full = await call('board-detail',{ id })
+  const pages = (history = {}) => call('board-detail',{ id, history })
+  const last = (await pages()).card
+  assert.equal(last.events.length, 40)
+  assert.equal(last.history.events.total, full.card.events.length)
+  await store.act(user,{ action:'edit', id, notes:'new' })
+  const older = (await pages({ events:last.history.events.start })).card
+  assert.equal(older.history.events.start, 0)
+  assert.deepEqual([...older.events, ...last.events], full.card.events)
+  assert.equal(older.notes,'new')
+  assert.equal((await pages({ events:-2 })).card.events.length,40)
+  assert.equal((await pages({ events:Number.MAX_SAFE_INTEGER })).card.events.length,40)
+  await assert.rejects(call('board-detail',{ id, history:{},botId:'b' }))
+  await assert.rejects(call('board-detail',{ id, history:{},roomId:'other' }))
+  assert.equal((await store.get(user,id)).events.length, full.card.events.length+1)
+})

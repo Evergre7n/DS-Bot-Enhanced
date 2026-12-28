@@ -838,15 +838,20 @@ test('reconcileEnded settles distinct parent works that steered into the same fa
 test('a completed turn hands a steered request back after a restart', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-dedup-reconcile-completed-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+  let host
+  t.after(async () => {
+    await host?.stop()
+    rmSync(home, { recursive:true, force:true, maxRetries:5, retryDelay:20 })
+  })
 
   const seed = baseSeed()
   seed.bots.c = { id: 'c', name: 'Lead', role: 'Lead', sessionId: 'c', createdAt: 3 }
+  const at = Date.now() - 10
   seed.works = {
-    p1: { from: 'c', to: 'a', open: ['req-1'], results: [], at: 1 },
-    p2: { from: 'c', to: 'a', open: ['req-2'], results: [], at: 1 },
-    'req-1': { from: 'a', to: 'b', parent: 'p1', open: [], results: [], at: 2 },
-    'req-2': { from: 'a', to: 'b', parent: 'p2', open: [], results: [], at: 3 },
+    p1: { from: 'c', to: 'a', open: ['req-1'], results: [], at: at + 1 },
+    p2: { from: 'c', to: 'a', open: ['req-2'], results: [], at: at + 1 },
+    'req-1': { from: 'a', to: 'b', parent: 'p1', open: [], results: [], at: at + 2 },
+    'req-2': { from: 'a', to: 'b', parent: 'p2', open: [], results: [], at: at + 3 },
   }
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
   const req1 = { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'req-1', senderName: 'Chief', senderSessionId: 'a' }
@@ -867,9 +872,22 @@ test('a completed turn hands a steered request back after a restart', async (t) 
     queued: {},
   }))
 
-  const host = await createRestartHost(t, home, logs)
+  host = await createRestartHost(t, home, logs)
+  const recovery = t.mock.method(host.rt, 'reconcileTasksAfterRestart')
   t.mock.timers.tick(3000)
-  await settle(() => host.agentOf('a').calls.length >= 1 && host.agentOf('b').calls.length >= 1)
+  // 两个收件回调发生在后续写盘之前，必须等待恢复和真实磁盘状态，不能手工替宿主补写。
+  await settle(() => {
+    if (recovery.mock.callCount()) return true
+    t.mock.timers.tick(25)
+    return false
+  })
+  await recovery.mock.calls[0].result
+  assert.equal(host.rt.state.works['req-1'], undefined)
+  await settle(() => {
+    if (JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).works?.['req-1'] === undefined) return true
+    t.mock.timers.tick(25)
+    return false
+  })
 
   const replies = host.agentOf('a').calls
   assert.equal(replies.filter(msg => msg.source.replyTo === 'req-1').length, 1, 'the primary request is answered once')
@@ -887,7 +905,6 @@ test('a completed turn hands a steered request back after a restart', async (t) 
   assert.equal(state.works['req-1'], undefined, 'the answered request is closed')
   assert.deepEqual(state.works['req-2'], seed.works['req-2'], 'the handed-back request keeps its work and parent')
   assert.deepEqual(state.works['p2'].open, ['req-2'], 'its parent work still waits for it')
-  await host.stop()
 })
 
 // The deferred delivery may already be in the durable log when the crash happens; it

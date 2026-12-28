@@ -45,6 +45,14 @@ The sidebar opens a team board or compact list. Conversation shortcuts narrow th
 
 The host publishes compact rows and a version. Badge reads do not include card bodies. Chat updates reuse unchanged roster rows, and bounded history caches evict older content. Inactive conversation panels release retained data over time. Drafts, mid-scroll panels and pending submissions receive separate protection.
 
+A board version belongs to one storage generation and one view. Clients that opt in receive the latest row for each changed card, including affected parents. Up to 128 revision steps are retained by row index. A missed base, scope change or larger patch triggers a full refresh. Reads of an unchanged board keep the same card references. Background tabs suspend polling. A slow read has a 60-second deadline independent of the refresh interval.
+
+The detail view reads at most 40 events, four deliveries, 20 requirements and 24 dependencies per page. It checks visibility before counting or slicing, and gates acceptance on the most recent delivery. For Bot calls, `list` returns up to 48 open cards. When the last row carries `next`, pass its `after` value to the next `list` call. Access is checked on every page.
+
+An unread peer request can expire before intake. New requests carry their actual inbox expiry in the detail view when the sender or platform sets one. The due date controls deadline displays separately. The existing receipt, stop and expiry rules still apply. Several expirations in the same sweep share one write per recipient and reason.
+
+A host preparing to quit waits for board writes and any follow-on work they enqueue. It checks for changes across two observations. Disposal keeps the storage lock through the last accepted write. Group messages can prove a pending conclusion only in the original turn or its final reply before another turn starts.
+
 ## Verification
 
 Run the board, delivery, interaction, history and compaction tests on an isolated profile. Start the test server with a disposable data directory and `DS_BOT_NO_SYSTEM_ACCOUNTS=1` to disable the native Antigravity account watcher. Run `dev/smoke.mjs` against the local mock provider. Check the authenticated channel, the receiving Bot's tool calls, refusal before registration, duplicate dispatch, evidence, return, stale approval and final approval. Verify the same admission sequence on every enabled adapter before rollout. Include membership changes, control checkpoints, restarts, ordinary chat, long conversations and repeated switching. Keep performance measurements separate from claims about a particular user's live machine.
