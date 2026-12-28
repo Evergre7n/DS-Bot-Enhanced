@@ -5,8 +5,27 @@
 // (IM chats, the phone app): the request is raced — whichever side answers first wins,
 // and the other card withdraws.
 import { randomUUID } from 'node:crypto'
+import { cleanText } from './diagnostics.js'
 
 const OUTCOMES = { allow: 'allowed-once', reject: 'rejected' }
+
+const REASON_LIMIT = 500
+export function approvalSummary(value, redact) {
+  const source = String(value ?? '')
+  const clean = text => cleanText(text, { redact, home: '', max: REASON_LIMIT + 2 })
+  const text = clean(source)
+  let end = Math.min(REASON_LIMIT, text.length)
+  if (source.length > REASON_LIMIT) {
+    // Only show text common to both redacted views. A secret can span the cut,
+    // and shortening one earlier in the text must not reveal the hidden tail.
+    const visible = clean(source.slice(0, REASON_LIMIT))
+    let shared = 0
+    while (shared < end && visible[shared] === text[shared]) shared += 1
+    end = shared
+  }
+  if (end < text.length) end = new Intl.Segmenter().segment(text).containing(end).index
+  return { reason: text.slice(0, end), reasonTruncated: source.length > REASON_LIMIT || end < text.length }
+}
 
 export function install(rt) {
   const { ctx } = rt
@@ -62,6 +81,7 @@ export function install(rt) {
     const roomId = owner?.roomId ?? taskOwner?.roomId
     const isOwnChat = owner === undefined && taskOwner === undefined
     const turn = isOwnChat ? rt.live?.get(sessionId)?.turn : undefined
+    const summary = approvalSummary(request.reason, rt.redactSecrets)
     const entry = {
       id,
       sessionId,
@@ -71,7 +91,9 @@ export function install(rt) {
       ...(Number.isSafeInteger(turn) && turn > 0 ? { turn } : {}),
       tool: String(request.toolName ?? ''),
       ...(typeof request.callId === 'string' ? { callId: request.callId } : {}),
-      reason: String(request.reason ?? '').slice(0, 500),
+      reason: summary.reason,
+      ...(summary.reasonTruncated || request.reasonTruncated === true ? { reasonTruncated: true }
+        : request.reasonTruncated === false ? { reasonTruncated: false } : {}),
       detail: rt.callDetail?.(sessionId, request.callId) ?? {},
       at: Date.now(),
     }
