@@ -65,6 +65,7 @@ export const BOARD_CSS = `
 .bt-board-col{border-radius:12px;background:color-mix(in srgb,var(--bt-ink) 3.8%,var(--bt-main));padding:10px;--tw-phase:var(--bt-ink-2)}
 .bt-board-col[data-status=doing]{--tw-phase:var(--bt-accent)}
 .bt-board-col[data-status=blocked]{--tw-phase:var(--tw-alert)}
+.bt-board-col[data-status=report],.bt-board-col[data-status=confirm]{--tw-phase:var(--bt-warn)}
 .bt-board-col[data-status=review]{--tw-phase:var(--tw-good)}
 .bt-board-col h3{display:flex;align-items:center;gap:8px;font-size:13px;line-height:24px;font-weight:600;padding:3px 4px 11px}
 .bt-board-col h3 i{width:8px;height:8px;border-radius:50%;background:var(--tw-phase)}

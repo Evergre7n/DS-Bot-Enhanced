@@ -73,6 +73,39 @@ test('the + Set a goal entry stores the room id when the Session moved', () => {
   } finally { react.useState = original }
 })
 
+test('draft tray: legacy files appear only inside the plus menu and use the current session', () => {
+  const calls = []
+  const original = react.useState
+  function mount(heldFileCount) {
+    return ComposerPlus({
+      sessionId:'g-part2',useRoster:select=>select(movedRoster),
+      useInput:select=>select({phase:'plain',draft:'',queue:[],attachmentIds:[],heldFileCount}),
+      inputActions:{reviewHeldFiles:id=>calls.push(id)}, actions:{canReferenceChat:()=>false},
+    })
+  }
+  const entries = (tree) => {
+    const items = []
+    function walk(node) {
+      if (!node || typeof node !== 'object') return
+      if (node.props?.['data-bt-held-entry']) items.push(node)
+      for (const child of node.children ?? []) walk(child)
+    }
+    walk(tree)
+    return items
+  }
+  try {
+    assert.equal(entries(mount(6)).length,0)
+    react.useState = initial => [initial === null ? { files:true } : initial, () => {}]
+    assert.equal(entries(mount(0)).length,0)
+    const items=entries(mount(6))
+    assert.equal(items.length,1)
+    assert.equal(items[0].props.role,'menuitem')
+    assert.ok(JSON.stringify(items[0]).includes('6'))
+    items[0].props.onClick()
+    assert.deepEqual(calls,['g-part2'])
+  } finally { react.useState = original }
+})
+
 test('the "+" calls the same hooks whether or not its roster knows the Bot yet', () => {
   const roster = { ready: false }
   const unknown = render(roster)

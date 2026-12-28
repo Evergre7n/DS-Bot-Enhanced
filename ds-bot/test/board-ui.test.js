@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createElement as h } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { TaskTile, TaskPage, BoardWorkspace, BoardButton } from '../src/client/team-board.js'
+import { TaskTile, TaskPage, groupRows, TaskColumns, BoardWorkspace, BoardButton } from '../src/client/team-board.js'
 
 const roster = { ready: true, bots: [{ id: 'a', name: 'Alpha' }], byId: { a: { id: 'a', name: 'Alpha' } }, roomsById: {}, sections: [], rooms: [] }
 const row = { botId: 'a', id: 'task-not-on-face', reportDue:'progress', title: 'Verify installer', status: 'doing', notes: 'secret',
@@ -32,5 +32,20 @@ test('large task and archive columns mount a bounded first page without hiding t
     assert.match(html,/3000/)
     assert.match(html,/Next page/)
     assert.doesNotMatch(html,/Example-2999/)
+  }
+})
+
+test('board phase: both layouts separate unstarted work, missing reports and pending controls without duplicates', () => {
+  const cards = [{status:'ready'}, {reportDue:'progress'}, {pendingControl:'pause'}, {reportDue:undefined}].map((c,i) =>
+    ({ ...row, ...c, id:'s'+i, title:'Scoped row '+i }))
+  for (const compact of [true,false]) {
+    const { lanes, count } = groupRows(cards,{},roster,Date.now())
+    assert.equal(count,4)
+    const html = renderToStaticMarkup(h(TaskColumns,{ lanes, roster, compact }))
+    for (const [i,lane] of ['ready','report','confirm','doing'].entries()) {
+      const segment = html.split('data-status="'+lane+'"').at(1)?.split('data-status=')[0] ?? ''
+      assert.ok(segment.includes('Scoped row '+i), lane)
+      assert.equal(html.split('Scoped row '+i+'<').length,2)
+    }
   }
 })

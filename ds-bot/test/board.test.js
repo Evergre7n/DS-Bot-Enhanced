@@ -143,6 +143,48 @@ test('a parent waits for the issuing bot to accept each required result, then fo
   assert.equal((await board.list(reviewer)).length, 1)
 })
 
+test('state guidance: the owner sees the real registration phase and cannot post progress on a cancelled request', async t => {
+  const {board}=await bench(t)
+  const {id}=await board.offer(assignment)
+  const report=()=>board.act(owner,{id,action:'progress',outcome:'check'})
+  await assert.rejects(report(),/not in progress.*get/i)
+  await board.act(owner,{id,action:'register'})
+  await assert.rejects(report(),/registered.*start/i)
+  await board.act(owner,{id,action:'start'})
+  assert.equal((await report()).status,'doing')
+  const other=await board.offer({...assignment,inputId:'another'})
+  await board.act(human,{id:other.id,action:'cancel',reason:'withdrawn'})
+  await assert.rejects(board.act(owner,{id:other.id,action:'progress',outcome:'late'}),/ended before registration/i)
+  assert.equal((await board.get(owner,other.id)).status,'ended')
+  assert.equal((await board.get(owner,id)).status,'doing')
+  const pause=await board.act(human,{id,action:'pause'})
+  await assert.rejects(report(),/waiting for a task checkpoint/i)
+  await board.act(owner,{id,action:'checkpoint',controlId:pause.control.id,reason:'safe'})
+  await assert.rejects(report(),/paused/i)
+  await board.act(human,{id,action:'cancel'})
+  await assert.rejects(report(),/cancelled/i)
+  assert.equal((await board.get(owner,id)).status,'cancelled')
+})
+
+for (const accepted of [false, true]) {
+  test('state guidance: stale progress after ' + (accepted ? 'acceptance' : 'submission') + ' cannot reopen a card or blame its owner', async t => {
+    const { board, open } = await bench(t)
+    const id = await started(board)
+    const sent = await board.act(owner, { action:'submit', id, summary:'Verified', evidence:['message:release'] })
+    if (accepted) await board.act(human, { action:'accept', id, deliveryId:sent.deliveries[0].id })
+    const before = await board.get(owner,id)
+    assert.equal(before.status,accepted ? 'done' : 'review')
+    const expected = accepted ? /already accepted.*no further progress/i : /in review.*issuer/i
+    for (const action of ['progress','plan','step','block','submit']) {
+      await assert.rejects(board.act(owner,{ id, action, index:0, outcome:'stale' }),expected)
+    }
+    await assert.rejects(board.act(reviewer,{ id, action:'progress', outcome:'x' }), /Task unavailable/)
+    await assert.rejects(board.act({ ...owner, roomId:'other' },{ id, action:'progress', outcome:'x' }),/Task unavailable/)
+    assert.deepEqual(await board.get(owner,id),before)
+    assert.deepEqual(JSON.parse(JSON.stringify(await open().get(owner,id))),JSON.parse(JSON.stringify(before)))
+  })
+}
+
 test('a return needs a reason and a confirmed send, stale approvals cannot accept a newer delivery', async t => {
   const { board, open } = await bench(t)
   const id = await started(board)

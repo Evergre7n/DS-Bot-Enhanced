@@ -15994,6 +15994,7 @@ window.__ModuleLoader__.load({
 			/** The public provide-channel action face (one stable identity per session). */
 			actions = {
 				insertQuote: (text) => this.insertQuote(text),
+				reviewHeldFiles: (id, anchor) => this.showHeldComposerFiles?.(id, anchor) === true,
 				captureInsertion: () => ({
 					...this.caretSpan(),
 					draftRev: this.rev
@@ -22645,38 +22646,151 @@ window.__ModuleLoader__.load({
 		* The no-session state renders the SAME div inert as the Workspace-picker
 		* trigger instead of a parallel tree.
 		*/
-		// 暂存项惰性展开。仅在用户主动查看后读取文件名，图片从不自动进入当前会话。
+		// 暂存区只在用户从当前会话的加号菜单打开后读取。比较开销有上限，读不到或不确定的一律分开显示。
+		async function heldFileRows(files, active) {
+			const rows = [], groups = new Map();
+			let remaining = 12582912;
+			const data = async (file) => {
+				if (!active() || file.blob.size > remaining || file.blob.size > 2097152) return;
+				remaining -= file.blob.size;
+				try {
+					const bytes = new Uint8Array(await file.blob.arrayBuffer());
+					if (bytes.length === file.blob.size) return bytes;
+				} catch { /* 原件留在暂存区 */ }
+			};
+			for (const item of files) {
+				if (!active()) return [];
+				const key = JSON.stringify([item.name,item.mediaType,item.blob.size]);
+				const group = groups.get(key);
+				if (group) {
+					const bytes = await data(item);
+					if (bytes && active()) {
+						if (!group.checked) {
+							group.bytes = await data(group.row.item);
+							group.checked = true;
+						}
+						let found = false;
+						for (const prior of group.variants) {
+							if (prior.bytes && bytes.length === prior.bytes.length && bytes.every((b,i) => b === prior.bytes[i])) {
+								prior.row.count++;
+								found = true;
+								break;
+							}
+						}
+						if (found) continue;
+						const row = { item, count:1 };
+						rows.push(row);
+						if (group.variants.length < 4) group.variants.push({ row, bytes });
+						continue;
+					}
+				}
+				const row = { item, count:1 };
+				rows.push(row);
+				if (!group) {
+					const first = { row, checked:false };
+					first.variants = [first];
+					groups.set(key,first);
+				}
+			}
+			return active() ? rows : [];
+		}
+		function HeldFileIcon({ item }) {
+			const [src,setSrc] = (0,react.useState)(null);
+			const file = item.blob;
+			(0,react.useEffect)(() => {
+				if (!/^image\/(png|jpeg|webp)$/i.test(file.type) || file.size > 4194304) return;
+				const url = URL.createObjectURL(file);
+				setSrc(url);
+				return () => URL.revokeObjectURL(url);
+			},[file]);
+			return react.createElement("span",{className:"bt-held-icon","aria-hidden":true},
+				src ? react.createElement("img",{src,alt:"",loading:"lazy",decoding:"async",onError:()=>setSrc(null)}) : "FILE");
+		}
 		function HeldComposerFiles({ shell, cardRef, sessionId, intakeFiles, disabled }) {
-			const [open, setOpen] = (0, react.useState)(false);
-			const files = shell.heldComposerFiles ?? [];
+			const [anchor, setAnchor] = (0,react.useState)(null);
+			const [view, setView] = (0,react.useState)(null);
+			const panel = (0,react.useRef)(null);
+			const files = shell.heldComposerFiles;
 			const h = react.createElement;
+			(0,react.useLayoutEffect)(() => {
+				const show = (id, button) => {
+					if (sessionId !== id || !button || !button.isConnected || shell.disposed || shell.nativeRestorePending ||
+						button.closest("[data-composer-card]") !== cardRef.current || !ownsComposerIntake(cardRef.current,id)) return false;
+					setAnchor(button);
+					return true;
+				};
+				shell.showHeldComposerFiles = show;
+				return () => { if (shell.showHeldComposerFiles === show) delete shell.showHeldComposerFiles; };
+			},[shell,cardRef,sessionId]);
+			(0,react.useLayoutEffect)(() => {
+				const node = panel.current;
+				if (!anchor || !node) return;
+				const card = cardRef.current;
+				const close = () => { setAnchor(null); setView(null); };
+				const place = () => {
+					if (!anchor.isConnected || !ownsComposerIntake(card,sessionId)) { close(); return; }
+					const box = card.getBoundingClientRect();
+					const width = Math.min(364, window.innerWidth-24);
+					node.style.width = width+"px";
+					node.style.left = Math.max(12,Math.min(box.left,window.innerWidth-width-12))+"px";
+					node.style.bottom = Math.max(12,Math.min(window.innerHeight-148,window.innerHeight-box.top+8))+"px";
+					node.style.maxHeight = Math.min(384,Math.max(0,window.innerHeight-parseFloat(node.style.bottom)-12))+"px";
+				};
+				const onToggle = e => { if (e.newState === "closed" && !node.matches(":popover-open")) close(); };
+				const slot = card?.closest("[data-dsbot-deck-slot]");
+				const observer = new MutationObserver(place);
+				if (slot) observer.observe(slot,{attributes:true,attributeFilter:["data-dsbot-deck-active","data-dsbot-deck-inactive","aria-hidden","inert"]});
+				const resize = new ResizeObserver(place);
+				if (card) resize.observe(card);
+				node.addEventListener("toggle",onToggle);
+				window.addEventListener("resize",place);
+				place();
+				if (node.isConnected && ownsComposerIntake(card,sessionId)) {
+					node.showPopover();
+					node.querySelector("button")?.focus({preventScroll:true});
+				}
+				return () => {
+					observer.disconnect(); resize.disconnect();
+					window.removeEventListener("resize",place);
+					node.removeEventListener("toggle",onToggle);
+					if (node.isConnected && node.matches(":popover-open")) node.hidePopover();
+				};
+			},[anchor,sessionId,cardRef]);
+			(0,react.useEffect)(() => {
+				if (!anchor || !files?.length) return;
+				let live = true;
+				const active = () => live && panel.current?.matches(":popover-open") && shell.heldComposerFiles === files && ownsComposerIntake(cardRef.current,sessionId);
+				void heldFileRows(files,active).then(rows => { if (active()) setView({files,rows}); });
+				return () => { live = false; };
+			},[anchor,files,cardRef,sessionId,shell]);
+			if (!anchor || !files?.length) return null;
 			const choose = (item, restore) => {
 				if (disabled || shell.disposed || shell.nativeRestorePending || frozen(shell.snapshot.phase) ||
-					!ownsComposerIntake(cardRef.current, sessionId) || !shell.heldComposerFiles?.includes(item)) return;
-				const before = shell.heldComposerFiles;
-				shell.heldComposerFiles = before.filter(file => file !== item);
+					!panel.current?.matches(":popover-open") || !ownsComposerIntake(cardRef.current, sessionId) ||
+					shell.heldComposerFiles !== files || !files.includes(item)) return;
+				shell.heldComposerFiles = files.filter(file => file !== item);
 				try {
-					if (restore && !intakeFiles([new File([item.blob], item.name, { type: item.mediaType, lastModified: item.lastModified })])) {
-						shell.heldComposerFiles = before;
-					}
+					if (restore && !intakeFiles([new File([item.blob],item.name,{type:item.mediaType,lastModified:item.lastModified})])) shell.heldComposerFiles = files;
 				} catch {
-					shell.heldComposerFiles = before;
+					shell.heldComposerFiles = files;
 					shell.notify("error","附件无法恢复，仍在暂存区。");
 				}
 				shell.publish();
 			};
-			const button = (text, onClick, extra = {}) => h("button", { type: "button", onClick, disabled,
-				style:{ flexShrink:0, padding:"3px 8px", color:"inherit", cursor:"pointer", border:"1px solid currentColor", background:"transparent", borderRadius:6 }, ...extra }, text);
-			return h("div", { "data-dsbot-held-files":"", style:{ margin:"5px 8px", fontSize:12, lineHeight:1.6 },
-				onMouseDown:e => e.stopPropagation(), onClick:e => e.stopPropagation() },
-				button((open ? "收起" : "查看") + "暂存附件（" + files.length + "）", () => setOpen(!open), {"aria-expanded":open}),
-				h("span",{style:{marginLeft:8}},"未附加，不会随消息发送"),
-				open && h("div",{style:{maxHeight:144, overflow:"auto"}},
-					h("div",null,"请先核对归属，再逐个加入本会话。"),
-					files.map((file,i) => h("div",{key:file.id,style:{display:"flex",alignItems:"center",gap:6,marginTop:4}},
-						h("span",{style:{flex:1,minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}},
-							(i+1) + ". " + file.name + " · " + Math.ceil(file.blob.size/1000) + " KB"),
-						button("加入本会话",()=>choose(file,true)), button("移除",()=>choose(file,false))))));
+			const rows = view?.files === files ? view.rows : null;
+			return (0,react_dom.createPortal)(h("div", {ref:panel, popover:"auto", role:"dialog", "aria-label":"暂存附件",
+				className:"bt-held-panel", "data-dsbot-held-files":"",onMouseDown:e=>e.stopPropagation(),onClick:e=>e.stopPropagation()},
+				h("div",{className:"bt-held-head"},h("strong",null,"暂存附件"),h("span",null,files.length+" 份"),
+					h("button",{type:"button","aria-label":"关闭",onClick:()=>{panel.current?.hidePopover();anchor.focus({preventScroll:true});}},"×")),
+				h("div",{className:"bt-held-note"},"旧草稿中的文件。只有点「加入」才会附到本会话。"),
+				h("div",{className:"bt-held-list"},rows ? rows.map(({item,count}) =>
+					h("div",{key:item.id,className:"bt-held-row"},
+						h(HeldFileIcon,{item}),
+						h("div",{className:"bt-held-info"},h("bdi",{title:item.name},item.name),
+							h("span",null,Math.ceil(item.blob.size/1000)+" KB"+(count > 1 ? "  ·  相同 "+count+" 份" : ""))),
+						h("button",{type:"button",disabled,"data-restore":"",title:"加入一份到本会话",onClick:()=>choose(item,true)},"加入"),
+						h("button",{type:"button",disabled,"data-remove":"",title:"移除一份暂存附件",onClick:()=>choose(item,false)},"移除")))
+					: h("div",{role:"status"},"正在核对文件…"))),document.body);
 		}
 		function ownsComposerIntake(card, sessionId) {
 			// 文件拖放监听挂在 document。保留在内存中的旧输入框仍会收到事件，必须在创建附件和上传前复核。

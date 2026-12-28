@@ -110,7 +110,7 @@ export function install(rt) {
   const api = createBoardApi(rt, store, warnings)
   const links = createTaskLinks(rt, store)
   const notified = new Set()
-  const nextReport = new Map()
+  const nextReport = new Map(), nextReview = new Map(), hintUntil = new WeakMap()
   const conclusions = new Map()
   const ongoing = new Set()
   let operations = 0, failures = 0, closing
@@ -494,6 +494,7 @@ export function install(rt) {
     if (event.type === 'turn/start') newRun(id, event.data?.turn, session)
     if (event.type === 'user/message') {
       const run = runs.get(id) ?? newRun(id,undefined,session)
+      run.fresh = event.data?.id
       const peer = privateReply(event.data)
       run.reply = peer && Number.isSafeInteger(run.turn) && generations.get(session) === run.id
         ? { ...peer, at:event.time } : undefined
@@ -539,7 +540,7 @@ export function install(rt) {
     if (run.unsupported) return '接入端尚未通过登记验证。'
     return barrier(run)
   })
-  ctx.effect(() => () => { dispose?.(); runs.clear(); conclusions.clear(); nextReport.clear(); notified.clear(); warnings.clear() }, 'ds-bot: task intake')
+  ctx.effect(() => () => { dispose?.(); runs.clear(); conclusions.clear(); nextReport.clear(); nextReview.clear(); notified.clear(); warnings.clear() }, 'ds-bot: task intake')
 
   async function receive(agent, run, message, provider, waiting) {
     const source = message.source
@@ -707,12 +708,42 @@ export function install(rt) {
       JSON.stringify({ action:'get', id }) + ' to check criteria and evidence. Receipt alone is not approval. ' +
       'Only decide after verification, using the deliveryId from get. Leave pending if uncertain.\n'
   }
+  // 旧派单的回复可能早于交付，或根本没有回传。只在本席自然收到新的私聊任务时轮换提醒。
+  // 不参与接单拦截，不派生消息或模型回合。提示只带原卡号，与本次交付及关联回执分开。
+  function reviewBacklog(run,agent,last) {
+    if (!run?.binding.size || run.reviewHint || !run.fresh || run.fresh !== last?.id ||
+        !canEnforce(run.provider) || runs.get(agent.id) !== run || generations.get(agent.session) !== run.id ||
+        rt.taskOwners?.has(agent.id) || last.source?.roomId || last.source?.senderRoomId ||
+        last.source?.resumed || last.source?.deferred || last.source?.retried || last.source?.abandoned ||
+        !(last.source?.kind === 'user' || (last.source?.kind === 'bot' && last.source.role === 'request'))) return ''
+    const who = principal(agent)
+    if (who.roomId || rt.chatOf(who.botId) !== agent.id ||
+        ![...run.binding.values()].some(v => !v.roomId && v.messageId === last.id)) return ''
+    run.reviewHint = true
+    const at = Date.now(), offered = []
+    const page = store.reviewPage(who,at,nextReview.get(who.botId),(owner,session,card) => {
+      if (rt.chatOf(owner) !== session || run.cards.has(card.id) ||
+          rt.state.canceledDirectReplies?.[card.inputId] || (hintUntil.get(card) ?? 0) > at) return false
+      offered.push(card)
+      return true
+    })
+    if (!page) return ''
+    if (nextReview.size >= 512) nextReview.delete(nextReview.keys().next().value)
+    nextReview.set(who.botId,page.after)
+    for (const card of offered) hintUntil.set(card,at + 6 * 3600000)
+    return '[task_board issuer backlog] Separate older assignments you issued: ' + page.ids.join(', ') +
+      '. Prioritize the current task. Only if safe in this turn, use task_board get(id) to verify the specific assignment, criteria and latest evidence. ' +
+      'Use accept(id,deliveryId) only after independent verification of that exact delivery. Never infer approval from a receipt, age or a similar task. ' +
+      'If uncertain leave it open. Do not send messages, rerun work or mention these cards in unrelated replies.\n'
+  }
   function allowed(run, provider, agent, last) {
     run.unsupported = run.cards.size > 0 && !canEnforce(provider)
     if (run.unsupported) hold('接入端尚未通过登记验证。')
     const reason = barrier(run)
     if (reason) hold(reason)
-    return reviewContext(run,agent,last) + context(run,agent)
+    let backlog = ''
+    try { backlog = reviewBacklog(run,agent,last) } catch (e) { warn('review:' + agent.id,rt.selfOf(agent.id),e) }
+    return reviewContext(run,agent,last) + context(run,agent) + backlog
   }
   async function beforeModel(agent, options) {
     const id = options.sessionId
@@ -897,6 +928,12 @@ export function install(rt) {
     return batch.done
   }
   // 群分工只看该轮未读的原始发言，不用随提示重放的上下文创建卡。
+  // 只处理本次群派单生成的卡号。补充、催办和命令引用均为对象，不能据此终止原卡。
+  async function stopRoomOffers(roomId, botId, refs, from, to) {
+    const ids = [...new Set(refs.filter(value => typeof value === 'string'))]
+    if (!ids.length || !roomId || !botId || !Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from > to) return
+    await store.delivery(ids,'stopped',{ roomStop:{ roomId, botId, from, to }, reason:'群轮次在投递给成员前已停止。' })
+  }
   async function roomInputs(room, recipient, lines) {
     const refs = []
     for (const { record, mentioned } of lines) {
@@ -971,7 +1008,7 @@ export function install(rt) {
   }
   const change = writing(api.handle)
   rt.board = { store, beforeModel, beforeLocal, warnings, transmit:writing(transmit), stopped:writing(stopped), withdrawn,
-    roomInputs:writing(roomInputs), roomLine, settled, shutdown, sequence, attach:writing(attach),
+    roomInputs:writing(roomInputs), stopRoomOffers:writing(stopRoomOffers), roomLine, settled, shutdown, sequence, attach:writing(attach),
     reconcileExit:writing(reconcileExit),
     handle: (name, ...args) => ['board-dispatch','board-action'].includes(name)
       ? change(name,...args) : api.handle(name,...args) }

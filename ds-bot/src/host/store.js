@@ -749,7 +749,9 @@ export function install(rt) {
     const board = drainingBoard ? Promise.resolve().then(() => rt.board.shutdown())
       .catch(error => warn('ds-bot: task board shutdown failed: %s', error))
       .finally(() => { drainingBoard = false }) : undefined
-    return Promise.allSettled([writing, retiring, board]).finally(() => lock.release())
+    // 群轮次结束时还会写入账本，续开的实例不能先接管。
+    const groups = rt.shutdownGroupRounds?.()
+    return Promise.allSettled([writing, retiring, board, groups]).finally(() => lock.release())
   }, 'ds-bot: state lock')
 
   const botOf = id => (id === undefined ? undefined : own(state.bots, id))

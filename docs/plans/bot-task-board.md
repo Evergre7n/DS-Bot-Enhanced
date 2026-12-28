@@ -77,6 +77,14 @@ An unread peer request can expire before intake. New requests carry their actual
 
 A host preparing to quit waits for board writes and any follow-on work they enqueue. It checks for changes across two observations. Disposal keeps the storage lock through the last accepted write. Group messages can prove a pending conclusion only in the original turn or its final reply before another turn starts.
 
+## Reading the current state
+
+A registration receipt puts the task in Registered. It enters In progress after work starts. When a completed turn owes progress or delivery evidence, the board shows Report needed until a valid update arrives. An unconfirmed pause or cancellation stays in Awaiting confirmation. Only nonempty auxiliary columns appear. These display decisions leave the underlying task history and authorization rules intact.
+
+Private assignments can include a separate reminder of up to two unresolved submissions that the same Bot issued at least 30 minutes earlier. A rotating cursor covers the issuing Bot's own tasks. Unchanged records have a six-hour in-memory cooldown. Ordinary questions, schedules, replies, group turns and background tasks cannot trigger this reminder. It creates no turn, transmits no new message and grants no permission. The issuer must still verify the work and use the exact delivery identifier. A delivery may be valid even when its linked acknowledgement arrived earlier.
+
+Stopping a room round explicitly prevents a late assignment from reaching a member. Closing the application preserves resumable work. The host coordinates group writes with the normal store lock and drains in-flight group activity during shutdown.
+
 ## Verification
 
 Run the board, delivery, interaction, history and compaction tests on an isolated profile. Start the test server with a disposable data directory and `DS_BOT_NO_SYSTEM_ACCOUNTS=1` to disable the native Antigravity account watcher. Run `dev/smoke.mjs` against the local mock provider. Check the authenticated channel, the receiving Bot's tool calls, refusal before registration, duplicate dispatch, evidence, return, stale approval and final approval. Verify the same admission sequence on every enabled adapter before rollout. Include membership changes, control checkpoints, restarts, ordinary chat, long conversations and repeated switching. Keep performance measurements separate from claims about a particular user's live machine.

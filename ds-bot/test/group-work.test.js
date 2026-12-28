@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -141,6 +141,73 @@ const settle = async (check) => {
 }
 const text = message => message.content.map(block => block.text ?? '').join('\n')
 const kinds = result => result.replies.map(reply => [reply.kind ?? 'message', reply.name])
+
+test('round shutdown: the final ledger row is on disk when disposal resolves, including a delayed member', async t => {
+  const host = await start(t)
+  const gate = Promise.withResolvers()
+  let finishing = false, released = false
+  rt.turnChanges = async () => { finishing = true; await gate.promise; return [] }
+  host.round('dispose-1', host.say('@Chief hello'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  await rt.ledger.flush('group-r1')
+  const runs = rt.roomRounds('r1')
+  assert.equal(runs.length, 1)
+  const disposed = host.ctx.dispose().then(result => { released = true; return result })
+  try {
+    await until(() => finishing)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(released, false, 'released before the round could append')
+    assert.equal(existsSync(join(host.home,'state.lock')),true)
+    gate.resolve()
+    const finished = await disposed
+    assert.deepEqual(finished.filter(item => item.status === 'rejected'), [])
+    assert.equal(existsSync(join(host.home,'state.lock')),false)
+    assert.equal(rt.roomRounds('r1').length, 0)
+    const rows = readFileSync(join(host.home, 'ledger', 'group-r1.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const end = rows.filter(row => row.event === 'round')
+    assert.equal(end.length, 1)
+    assert.equal(end[0].stopped, true)
+    assert.equal(host.agentOf('ga').cancelled.length, 0)
+  } finally {
+    gate.resolve()
+    await Promise.allSettled([...runs, disposed])
+    await rt.ledger.flush('group-r1')
+  }
+})
+
+test('round shutdown: an explicit stop during board intake prevents a late member dispatch', async t => {
+  const host = await start(t)
+  const gate = Promise.withResolvers()
+  const prepare = rt.board.roomInputs
+  const user = { user:true }
+  const sent = []
+  const deliver = rt.deliver
+  rt.deliver = async args => { sent.push(args); return deliver(args) }
+  let ready
+  rt.board.roomInputs = async (...args) => {
+    const refs = await prepare(...args)
+    ready = refs
+    await gate.promise
+    return refs
+  }
+  const finish = host.round('dispose-2', host.say('@Chief 修复登录错误并提交结果'))
+  try {
+    await until(() => !!ready)
+    assert.equal(ready.length,1)
+    const before = await rt.board.store.get(user,ready[0])
+    assert.equal(before.status,'pending')
+    assert.equal(before.delivery,'sent')
+    assert.equal(rt.stopRoomRound('r1'),true)
+    gate.resolve()
+    await until(() => finish() !== undefined)
+    assert.equal(sent.length,0,'delivery was invoked after the stop')
+    assert.equal(host.agentOf('ga').calls.length,0)
+    const after = await rt.board.store.get(user,ready[0])
+    assert.equal(after.status,'ended')
+    assert.equal(after.delivery,'stopped')
+    assert.equal(after.events.filter(e => e.action === 'stopped').length,1)
+  } finally { gate.resolve() }
+})
 
 test('work past the grace lets the round go on, and the member that asked answers the result', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

@@ -26,7 +26,7 @@ test('board, compact rows and sidebar use identical filters, archived cards do n
   assert.deepEqual(ids({ due: 'none' }), ['t2'])
   assert.equal(progressText(base), '2/5')
   assert.equal(progressText({ ...base, status: 'pending', delivery: 'sent', progress: { total: 0 } }), 'Sent')
-  assert.equal(bucket({ status: 'ready' }), 'doing')
+  assert.equal(bucket({ status: 'ready' }), 'ready')
   assert.equal(bucket({ status: 'ended' }), 'archive')
 })
 
@@ -36,4 +36,25 @@ test('report counts and filters exclude controls, review and closed cards',()=>{
     {reportDue:'progress',status:'cancelled',archived:true},{}].map((item,i)=>({...base,...item,id:String(i)}))
   assert.equal(boardStats(rows,now).report,2)
   assert.deepEqual(filtered(rows,{alert:'report'},roster,now).map(c=>c.id),['0','1'])
+})
+
+test('board phase: registration, missing reports and a pending control each have a single accurate lane', () => {
+  const empty = { ...base, progress:{ done:0, total:0 } }
+  for (const [row, expected, label] of [
+    [{ status:'ready' }, 'ready', 'Registered'],
+    [{ reportDue:'progress' }, 'report', 'Progress needed'],
+    [{ reportDue:'delivery' }, 'report', 'Delivery needed'],
+    [{ status:'review', pendingControl:'cancel' }, 'confirm', 'Awaiting confirmation'],
+    [{ status:'blocked', control:{ type:'cancel' } }, 'confirm', 'Awaiting confirmation'],
+    [{ status:'paused', reportDue:'delivery' }, 'paused', 'Paused'],
+    [{ status:'done', reportDue:'progress' }, 'archive', 'Accepted'],
+  ]) {
+    assert.equal(bucket({ ...empty, ...row }), expected)
+    assert.equal(progressText({ ...empty, ...row }), label)
+    assert.equal(progressText({ ...base, ...row }), '2/5')
+  }
+  const rows = ['review','blocked','doing'].map(status => ({ ...empty, status, pendingControl:'pause', reportDue:'progress' }))
+  const stats = boardStats(rows,now)
+  assert.deepEqual([stats.open,stats.blocked,stats.report,stats.review,stats.mine], [3,0,0,0,0])
+  assert.equal(filtered(rows,{mine:true},roster,now).length,0)
 })

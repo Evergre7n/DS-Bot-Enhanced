@@ -18853,7 +18853,7 @@ function pendingTailStart(buffer) {
   return Math.min(reIdx, envIdx);
 }
 function createRunawayRoleGuard() {
-  let pending = "";
+  let pending2 = "";
   let truncated = false;
   let sawAny = false;
   return {
@@ -18862,35 +18862,35 @@ function createRunawayRoleGuard() {
     },
     push(chunk) {
       if (truncated || typeof chunk !== "string" || chunk.length === 0) return "";
-      const combined = pending + chunk;
+      const combined = pending2 + chunk;
       const cutAt2 = findBoundaryIndex(combined);
       if (cutAt2 >= 0) {
         truncated = true;
-        pending = "";
+        pending2 = "";
         const safe = combined.slice(0, cutAt2);
         if (safe.length > 0) sawAny = true;
         return safe;
       }
       const holdFrom = pendingTailStart(combined);
       if (holdFrom >= combined.length) {
-        pending = "";
+        pending2 = "";
         sawAny = true;
         return combined;
       }
       const out = combined.slice(0, holdFrom);
-      pending = combined.slice(holdFrom);
+      pending2 = combined.slice(holdFrom);
       if (out.length > 0) sawAny = true;
       return out;
     },
     flush() {
-      if (truncated || pending.length === 0) {
-        pending = "";
+      if (truncated || pending2.length === 0) {
+        pending2 = "";
         return "";
       }
-      const cutAt2 = findBoundaryIndex(pending);
-      const out = cutAt2 >= 0 ? pending.slice(0, cutAt2) : pending;
+      const cutAt2 = findBoundaryIndex(pending2);
+      const out = cutAt2 >= 0 ? pending2.slice(0, cutAt2) : pending2;
       if (cutAt2 >= 0) truncated = true;
-      pending = "";
+      pending2 = "";
       if (out.length > 0) sawAny = true;
       return out;
     },
@@ -19467,16 +19467,16 @@ function privatePatrol(roster, sessionId, inputs, through = Infinity) {
 function userReports(calls) {
   const seen = /* @__PURE__ */ new Set();
   return calls.filter((call2) => {
-    const report = call2.meta?.dsbotUserReport;
+    const report2 = call2.meta?.dsbotUserReport;
     const key = call2.callId ?? call2.seq;
-    if (call2.kind !== "tool-result" || call2.isError === true || call2.error !== void 0 || report?.version !== 1 || report.audience !== "user" || typeof report.message !== "string" || report.message.trim() === "" || seen.has(key)) return false;
+    if (call2.kind !== "tool-result" || call2.isError === true || call2.error !== void 0 || report2?.version !== 1 || report2.audience !== "user" || typeof report2.message !== "string" || report2.message.trim() === "" || seen.has(key)) return false;
     seen.add(key);
     return true;
   }).map((call2) => ({ seq: call2.seq, callId: call2.callId, time: call2.time, message: call2.meta.dsbotUserReport.message, images: call2.meta.dsbotUserReport.images }));
 }
 function indexedUserReports(reports) {
   const seen = /* @__PURE__ */ new Set();
-  return (Array.isArray(reports) ? reports : []).filter((report) => Number.isSafeInteger(report.seq) && typeof report.message === "string" && report.message.trim() !== "" && !seen.has(report.seq) && seen.add(report.seq)).sort((a, b) => a.seq - b.seq);
+  return (Array.isArray(reports) ? reports : []).filter((report2) => Number.isSafeInteger(report2.seq) && typeof report2.message === "string" && report2.message.trim() !== "" && !seen.has(report2.seq) && seen.add(report2.seq)).sort((a, b) => a.seq - b.seq);
 }
 function chatTurnData(chat, turn, kind) {
   try {
@@ -19867,12 +19867,12 @@ var previewMemo = /* @__PURE__ */ new WeakMap();
 function previewOf(list, id, hiddenTurns = [], reports = [], publicTurn) {
   const outline = list.projectionsBySession?.[id]?.values?.turnOutline ?? list.byId[id]?.projectionValues?.turnOutline;
   const publicReports = indexedUserReports(reports);
-  const report = publicReports.at(-1);
-  if (!Array.isArray(outline)) return report?.message.replace(/\s+/g, " ").trim() ?? "";
-  const memoKey = `${id}|${hiddenTurns.length}|${hiddenTurns.at(-1) ?? ""}|${report?.seq ?? ""}|${Boolean(publicTurn)}`;
+  const report2 = publicReports.at(-1);
+  if (!Array.isArray(outline)) return report2?.message.replace(/\s+/g, " ").trim() ?? "";
+  const memoKey = `${id}|${hiddenTurns.length}|${hiddenTurns.at(-1) ?? ""}|${report2?.seq ?? ""}|${Boolean(publicTurn)}`;
   const hit = previewMemo.get(outline);
   if (hit?.key === memoKey) return hit.value;
-  let computed = report?.message.replace(/\s+/g, " ").trim() ?? "";
+  let computed = report2?.message.replace(/\s+/g, " ").trim() ?? "";
   for (let index = outline.length - 1; index >= 0; index -= 1) {
     const entry = outline[index];
     const resolved = publicTurn?.(id, entry.turn);
@@ -19881,7 +19881,7 @@ function previewOf(list, id, hiddenTurns = [], reports = [], publicTurn) {
     if (!visible) continue;
     const text = visible.response || visible.prompt || "";
     if (text !== "") {
-      computed = report && report.seq > (visible.seq ?? entry.seq) ? report.message.replace(/\s+/g, " ").trim() : stripHeader(text).replace(/\s+/g, " ").trim();
+      computed = report2 && report2.seq > (visible.seq ?? entry.seq) ? report2.message.replace(/\s+/g, " ").trim() : stripHeader(text).replace(/\s+/g, " ").trim();
       break;
     }
   }
@@ -21946,6 +21946,28 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 .bt-plus[aria-expanded=true] svg{rotate:45deg}
 .bt-peer-reply-intent{border:0;border-radius:8px;padding:4px 7px;font-size:12px;background:var(--bt-glass-bg);color:var(--bt-ink);white-space:nowrap}
 .bt-plus-menu{min-width:180px}
+.bt-held-panel{position:fixed;inset:auto;margin:0;padding:12px;box-sizing:border-box;overflow:auto;overscroll-behavior:contain;z-index:110;background:var(--bt-main,#fff);color:var(--bt-ink,#191b21);border:1px solid var(--bt-line-2);border-radius:14px;box-shadow:0 8px 28px rgba(0,0,0,.18);font:13px/1.45 var(--bt-font,system-ui);text-align:left}
+.bt-held-panel:popover-open{display:flex;flex-direction:column}
+.bt-held-head,.bt-held-row{display:flex;gap:8px;align-items:center}
+.bt-held-head{flex:none;padding-left:2px}
+.bt-held-head strong{font-size:14px}
+.bt-held-head span,.bt-held-note,.bt-held-info span{color:var(--bt-ink-2);font-size:12px}
+.bt-held-note{flex:none;padding:2px 2px 9px;line-height:1.5}
+.bt-held-list{overscroll-behavior:contain;overflow:auto;min-height:50px}
+.bt-held-row{gap:5px;min-height:51px;border-top:1px solid var(--bt-line);padding:0 1px}
+.bt-held-icon{width:34px;height:34px;display:grid;place-items:center;flex:none;border-radius:7px;overflow:hidden;background:var(--bt-bubble);font-size:10px;color:var(--bt-ink-2)}
+.bt-held-icon img{width:100%;height:100%;object-fit:contain}
+.bt-held-info{flex:1;min-width:0;padding:0 5px 0 3px}
+.bt-held-info bdi{display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.bt-held-info span{font-variant-numeric:tabular-nums}
+.bt-held-panel button{cursor:pointer;flex:none;border:0;border-radius:7px;background:none;color:inherit;font:inherit;line-height:20px;padding:4px 7px}
+.bt-held-panel button[data-restore]{background:var(--bt-hover);color:var(--bt-accent)}
+.bt-held-panel button[data-remove]{color:var(--bt-ink-2)}
+.bt-held-head button{margin-left:auto;font-size:18px;width:28px;padding:2px}
+.bt-held-panel button:disabled{opacity:.5;cursor:default}
+.bt-held-panel button:hover:not(:disabled){background:var(--bt-hover);color:var(--bt-ink)}
+.bt-held-panel button[data-remove]:hover{color:var(--bt-danger)}
+.bt-held-panel button:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 [data-composer-card] [class*="_tools"]{gap:0!important}
 [data-composer-card] [class*="_modes"]:empty{display:none!important}
 [data-composer-card] [class*="_activity"]:not(:has([data-slot] > *)){display:none!important}
@@ -24523,8 +24545,8 @@ function SettledQuestion({ question, answer, closed }) {
   );
 }
 function QuestionCard({ matched }) {
-  const pending = matched;
-  const questions = pending.questions ?? [];
+  const pending2 = matched;
+  const questions = pending2.questions ?? [];
   const [index, setIndex] = (0, import_react11.useState)(0);
   const [answers, setAnswers] = (0, import_react11.useState)([]);
   const question = questions[index];
@@ -24536,9 +24558,9 @@ function QuestionCard({ matched }) {
       setIndex(index + 1);
       return;
     }
-    pending.answer({ answers: next });
+    pending2.answer({ answers: next });
   };
-  return (0, import_react11.createElement)(QuestionView, { key: index, question, onAnswer, onDismiss: () => pending.dismiss(), ownAnswer: true, raised: true });
+  return (0, import_react11.createElement)(QuestionView, { key: index, question, onAnswer, onDismiss: () => pending2.dismiss(), ownAnswer: true, raised: true });
 }
 function PendingQuestion({ sessionId, question, actions, inline, enterToSend = true, bare: bare2 = false }) {
   const [answered, setAnswered] = (0, import_react11.useState)(null);
@@ -26707,8 +26729,8 @@ function themeVars2() {
 var cssValue = (value) => String(value).replace(/[<>{};]/g, "");
 function frameDocument(html, vars = {}) {
   const root = Object.entries(vars).map(([name, value]) => `${name}:${cssValue(value)}`).join(";");
-  const report = `(()=>{const send=()=>parent.postMessage({type:${JSON.stringify(HEIGHT)},height:Math.ceil(document.documentElement.getBoundingClientRect().height)},'*');new ResizeObserver(send).observe(document.documentElement);addEventListener('load',send);addEventListener('message',e=>{if(e.source!==parent||!e.data||e.data.type!==${JSON.stringify(THEME)})return;for(const[k,v]of Object.entries(e.data.vars||{}))document.documentElement.style.setProperty(k,String(v))})})()`;
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${FRAME_POLICY}"><style>:root{${root}}html,body{margin:0;padding:0;background:transparent;color:var(--view-ink,var(--bt-ink));font:14px/22px -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}*{box-sizing:border-box}</style><script>${report}<\/script></head><body>${html}</body></html>`;
+  const report2 = `(()=>{const send=()=>parent.postMessage({type:${JSON.stringify(HEIGHT)},height:Math.ceil(document.documentElement.getBoundingClientRect().height)},'*');new ResizeObserver(send).observe(document.documentElement);addEventListener('load',send);addEventListener('message',e=>{if(e.source!==parent||!e.data||e.data.type!==${JSON.stringify(THEME)})return;for(const[k,v]of Object.entries(e.data.vars||{}))document.documentElement.style.setProperty(k,String(v))})})()`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${FRAME_POLICY}"><style>:root{${root}}html,body{margin:0;padding:0;background:transparent;color:var(--view-ink,var(--bt-ink));font:14px/22px -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}*{box-sizing:border-box}</style><script>${report2}<\/script></head><body>${html}</body></html>`;
 }
 function HtmlFrame({ node }) {
   const ui = useViewUi();
@@ -30880,11 +30902,11 @@ function CapabilitiesPage({ roster, actions, run: run2 }) {
   );
 }
 function BotCapabilitiesCard({ bot, roster, actions, run: run2, Card: Card3 }) {
-  const pending = (0, import_react25.useRef)(/* @__PURE__ */ new Map());
+  const pending2 = (0, import_react25.useRef)(/* @__PURE__ */ new Map());
   const [, redraw] = (0, import_react25.useState)(0);
   const refresh = () => redraw((value) => value + 1);
   const choose = (name, mode, value) => {
-    let entry = pending.current.get(name);
+    let entry = pending2.current.get(name);
     if ((entry?.desired ?? mode) === value) return;
     if (entry) {
       entry.desired = value;
@@ -30892,7 +30914,7 @@ function BotCapabilitiesCard({ bot, roster, actions, run: run2, Card: Card3 }) {
       return;
     }
     entry = { desired: value, saved: mode };
-    pending.current.set(name, entry);
+    pending2.current.set(name, entry);
     refresh();
     const save = async () => {
       try {
@@ -30902,7 +30924,7 @@ function BotCapabilitiesCard({ bot, roster, actions, run: run2, Card: Card3 }) {
           entry.saved = next;
         }
       } finally {
-        pending.current.delete(name);
+        pending2.current.delete(name);
         refresh();
       }
     };
@@ -30912,7 +30934,7 @@ function BotCapabilitiesCard({ bot, roster, actions, run: run2, Card: Card3 }) {
   const attached = new Set(bot.capabilities ?? []);
   const catalog = new Set(bot.packs ?? []);
   const savedMode = (name) => attached.has(name) ? "always" : catalog.has(name) ? "catalog" : "off";
-  const modeOf = (name) => pending.current.get(name)?.desired ?? savedMode(name);
+  const modeOf = (name) => pending2.current.get(name)?.desired ?? savedMode(name);
   const statuses = roster.capabilityStatuses?.[bot.id] ?? {};
   if (items.length === 0) return null;
   return (0, import_react25.createElement)(
@@ -31005,7 +31027,7 @@ function AvatarLibraryPanel({ actions, onPick }) {
   const [offset, setOffset] = (0, import_react26.useState)(0);
   const [busy, setBusy] = (0, import_react26.useState)(false);
   const [error, setError] = (0, import_react26.useState)("");
-  const [report, setReport] = (0, import_react26.useState)(null);
+  const [report2, setReport] = (0, import_react26.useState)(null);
   const fileRef = (0, import_react26.useRef)(null);
   const load = (0, import_react26.useCallback)(async (from = 0, append = false) => {
     try {
@@ -31099,12 +31121,12 @@ function AvatarLibraryPanel({ actions, onPick }) {
       (0, import_react26.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => void load(offset, true) }, t("Show more photos")),
       (0, import_react26.createElement)("span", { className: "bt-note" }, t("Showing {shown} of {total} photos", { shown, total }))
     ) : null,
-    report ? (0, import_react26.createElement)(
+    report2 ? (0, import_react26.createElement)(
       "div",
       { className: "bt-lib-report" },
-      report.imported.length ? (0, import_react26.createElement)("div", { className: "bt-note" }, report.imported.length === 1 ? t("1 photo imported") : t("{count} photos imported", { count: report.imported.length })) : null,
-      report.duplicates.length ? (0, import_react26.createElement)("div", { className: "bt-note" }, report.duplicates.length === 1 ? t("1 photo was already in the library") : t("{count} photos were already in the library", { count: report.duplicates.length })) : null,
-      report.failed.map((item2, index) => (0, import_react26.createElement)(
+      report2.imported.length ? (0, import_react26.createElement)("div", { className: "bt-note" }, report2.imported.length === 1 ? t("1 photo imported") : t("{count} photos imported", { count: report2.imported.length })) : null,
+      report2.duplicates.length ? (0, import_react26.createElement)("div", { className: "bt-note" }, report2.duplicates.length === 1 ? t("1 photo was already in the library") : t("{count} photos were already in the library", { count: report2.duplicates.length })) : null,
+      report2.failed.map((item2, index) => (0, import_react26.createElement)(
         "div",
         { key: index, className: "bt-note bt-danger" },
         t("{name}: {reason}", { name: item2.name || t("photo"), reason: hostText(item2.message) })
@@ -32635,10 +32657,10 @@ function TokenPanel({ connector, actions, run: run2, onDone }) {
   );
 }
 var openSignIn = (win, id, view) => {
-  const pending = view?.connectors?.find((entry) => entry.id === id)?.pending;
-  if (pending?.kind === "browser") return void win.go(pending.url);
-  if (pending?.kind === "device") {
-    return void Promise.resolve(copyCode(pending.userCode)).then(() => win.go(pending.verificationUri));
+  const pending2 = view?.connectors?.find((entry) => entry.id === id)?.pending;
+  if (pending2?.kind === "browser") return void win.go(pending2.url);
+  if (pending2?.kind === "device") {
+    return void Promise.resolve(copyCode(pending2.userCode)).then(() => win.go(pending2.verificationUri));
   }
   win.close();
 };
@@ -32657,9 +32679,9 @@ function ConnectorRow({ connector, actions }) {
     }).finally(() => setBusy(false));
   };
   const on = connector.state !== "off" && connector.state !== "needs-client";
-  const pending = connector.pending;
+  const pending2 = connector.pending;
   const row = (0, import_react30.useRef)(null);
-  useMorph(row, `${form}:${error !== null}:${connector.state}:${pending?.kind ?? ""}`);
+  useMorph(row, `${form}:${error !== null}:${connector.state}:${pending2?.kind ?? ""}`);
   const signIn = () => {
     const win = reserveWindow();
     void run2(actions.connectorConnect(connector.id, {}), (view) => openSignIn(win, connector.id, view), () => win.close());
@@ -32672,7 +32694,7 @@ function ConnectorRow({ connector, actions }) {
   };
   const button = (label, onClick) => (0, import_react30.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick }, label);
   let actionsNode = null;
-  if (pending || form || connector.state === "needs-client") actionsNode = null;
+  if (pending2 || form || connector.state === "needs-client") actionsNode = null;
   else if (connector.state === "needs-sign-in") actionsNode = [button(t("Sign in again"), signIn), button(t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id)))];
   else if (connector.state === "error") actionsNode = [button(t("Try again"), () => void run2(actions.connectorRetry(connector.id))), button(connector.custom ? t("Remove") : t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id)))];
   else if (on) actionsNode = button(connector.custom ? t("Remove") : t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id)));
@@ -32705,7 +32727,7 @@ function ConnectorRow({ connector, actions }) {
       (0, import_react30.createElement)(SwitchRow, { label: t("Read-only"), on: connector.readOnly === true, onChange: (checked) => void run2(actions.connectorSet(connector.id, { readOnly: checked })) })
     ) : null,
     (0, import_react30.createElement)(SignInPanel, { connector, actions, run: run2, onUseToken: () => setForm("token") }),
-    connector.state === "needs-client" && !pending?.kind ? (0, import_react30.createElement)(ClientPanel, { connector, actions, run: run2 }) : null,
+    connector.state === "needs-client" && !pending2?.kind ? (0, import_react30.createElement)(ClientPanel, { connector, actions, run: run2 }) : null,
     form === "token" ? (0, import_react30.createElement)(TokenPanel, { connector, actions, run: run2, onDone: () => {
       setForm(null);
       setError(null);
@@ -32785,7 +32807,7 @@ function MailAccount({ account, actions, run: run2 }) {
     )
   );
 }
-function MailPending({ pending }) {
+function MailPending({ pending: pending2 }) {
   return (0, import_react30.createElement)(
     "div",
     { className: "bt-connector", "data-state": "connecting" },
@@ -32796,13 +32818,13 @@ function MailPending({ pending }) {
       (0, import_react30.createElement)(
         "span",
         { className: "bt-connector-text" },
-        (0, import_react30.createElement)("span", { className: "bt-connector-name" }, pending.address ?? "Gmail"),
+        (0, import_react30.createElement)("span", { className: "bt-connector-name" }, pending2.address ?? "Gmail"),
         (0, import_react30.createElement)("span", { className: "bt-connector-status" }, t("Finish signing in in your browser."))
       ),
       (0, import_react30.createElement)(
         "span",
         { className: "bt-connector-actions" },
-        (0, import_react30.createElement)("button", { type: "button", className: "bt-connector-link", onClick: () => openPage(pending.url) }, t("Open again"))
+        (0, import_react30.createElement)("button", { type: "button", className: "bt-connector-link", onClick: () => openPage(pending2.url) }, t("Open again"))
       )
     )
   );
@@ -33981,8 +34003,8 @@ function ownerSegment(card, content) {
 var btwRow = (card) => ({ kind: "btw", card });
 function withBtwRows(items, cards) {
   const list = Array.isArray(items) ? items : [];
-  const pending = (Array.isArray(cards) ? cards : []).filter((card) => card && card.id !== void 0 && card.id !== null);
-  if (pending.length === 0) return list;
+  const pending2 = (Array.isArray(cards) ? cards : []).filter((card) => card && card.id !== void 0 && card.id !== null);
+  if (pending2.length === 0) return list;
   const segments = segmentsOf(list);
   const content = segments.filter((segment) => segment.kind === "rows");
   let floor;
@@ -33992,7 +34014,7 @@ function withBtwRows(items, cards) {
   }
   const buckets = /* @__PURE__ */ new Map();
   const aside = [];
-  for (const card of pending) {
+  for (const card of pending2) {
     const owner = ownerSegment(card, content);
     if (owner) {
       const bucket2 = buckets.get(owner) ?? [];
@@ -34802,11 +34824,11 @@ function PatrolContextCell(props) {
   return (0, import_react35.createElement)(kind === "schedule" || kind === "dsbot-continuation" ? TriggerCell : CellEmpty, props);
 }
 function reportBubbles(reports, sessionId, roster, actions, useUi) {
-  return reports.map((report) => (0, import_react35.createElement)(
+  return reports.map((report2) => (0, import_react35.createElement)(
     import_react35.Fragment,
-    { key: `report:${report.seq ?? report.callId}` },
-    (0, import_react35.createElement)(Bubbles, { texts: [report.message], roster, selfId: roster.byId[sessionId]?.id, actions, sessionId, msgKey: `${sessionId}:report:${report.seq ?? report.callId}`, useUi, fold: FOLD_HUGE, time: report.time }),
-    (0, import_react35.createElement)(BotImages, { images: report.images, sessionId: report.imageSessionId ?? sessionId, actions })
+    { key: `report:${report2.seq ?? report2.callId}` },
+    (0, import_react35.createElement)(Bubbles, { texts: [report2.message], roster, selfId: roster.byId[sessionId]?.id, actions, sessionId, msgKey: `${sessionId}:report:${report2.seq ?? report2.callId}`, useUi, fold: FOLD_HUGE, time: report2.time }),
+    (0, import_react35.createElement)(BotImages, { images: report2.images, sessionId: report2.imageSessionId ?? sessionId, actions })
   ));
 }
 function repeatedToolAnswer(event, history, wasVisible) {
@@ -36170,9 +36192,9 @@ function EarlierParts({ sessionId, roster, actions }) {
     };
   }, [sessionId, closedEarlier]);
   (0, import_react35.useLayoutEffect)(() => {
-    const pending = restore.current;
+    const pending2 = restore.current;
     restore.current = null;
-    if (pending) pending.scroller.scrollTop = pending.scroller.scrollHeight - pending.fromEnd;
+    if (pending2) pending2.scroller.scrollTop = pending2.scroller.scrollHeight - pending2.fromEnd;
   }, [view.pages]);
   (0, import_react35.useEffect)(() => {
     const node = top.current;
@@ -36261,39 +36283,39 @@ function handoffReviewKey(ref) {
   return JSON.stringify([ref.partId, ref.id]);
 }
 function HandoffReviewCard({ botId, row, actions }) {
-  const review = handoffReviewRef(row);
-  const scope = review && JSON.stringify([botId, review.partId, review.id]);
+  const review2 = handoffReviewRef(row);
+  const scope = review2 && JSON.stringify([botId, review2.partId, review2.id]);
   const [loaded, setLoaded] = (0, import_react35.useState)(null);
-  const pending = (0, import_react35.useRef)(null);
+  const pending2 = (0, import_react35.useRef)(null);
   (0, import_react35.useEffect)(() => () => {
-    pending.current = null;
+    pending2.current = null;
   }, [scope]);
   const status = loaded?.scope === scope ? loaded.status : "idle";
   const load = () => {
-    if (!scope || pending.current || status === "ready") return;
+    if (!scope || pending2.current || status === "ready") return;
     const ticket = {};
-    pending.current = ticket;
+    pending2.current = ticket;
     setLoaded({ scope, status: "loading" });
-    void actions.partHandoffReview(botId, review).then((detail2) => {
-      if (pending.current !== ticket) return;
-      pending.current = null;
-      const valid = detail2?.id === review.id && detail2.status === "held-for-review" && Number.isSafeInteger(detail2.sourceTurn) && Number.isSafeInteger(detail2.sourceSeq) && typeof detail2.sourceSessionId === "string" && typeof detail2.originalInputId === "string" && detail2.originalInputId && typeof detail2.originalSchedule === "string" && Array.isArray(detail2.tools);
+    void actions.partHandoffReview(botId, review2).then((detail2) => {
+      if (pending2.current !== ticket) return;
+      pending2.current = null;
+      const valid = detail2?.id === review2.id && detail2.status === "held-for-review" && Number.isSafeInteger(detail2.sourceTurn) && Number.isSafeInteger(detail2.sourceSeq) && typeof detail2.sourceSessionId === "string" && typeof detail2.originalInputId === "string" && detail2.originalInputId && typeof detail2.originalSchedule === "string" && Array.isArray(detail2.tools);
       setLoaded(valid ? { scope, status: "ready", detail: detail2 } : { scope, status: "failed" });
     }, () => {
-      if (pending.current !== ticket) return;
-      pending.current = null;
+      if (pending2.current !== ticket) return;
+      pending2.current = null;
       setLoaded({ scope, status: "failed" });
     });
   };
-  if (!botId || !review) return null;
+  if (!botId || !review2) return null;
   const detail = status === "ready" ? loaded.detail : null;
   return (0, import_react35.createElement)(
     "details",
     {
       className: "bt-fail-tech",
       "data-part-handoff-review": "",
-      "data-review-part": review.partId,
-      "data-review-id": review.id,
+      "data-review-part": review2.partId,
+      "data-review-id": review2.id,
       onToggle: (event) => {
         if (event.currentTarget.open && status === "idle") load();
       }
@@ -36323,27 +36345,27 @@ function HandoffReviewCard({ botId, row, actions }) {
 }
 function HandoffReviewList({ botId, sessionId, actions }) {
   const [view, setView] = (0, import_react35.useState)({ items: [], next: null, status: "idle" });
-  const pending = (0, import_react35.useRef)(null);
+  const pending2 = (0, import_react35.useRef)(null);
   (0, import_react35.useEffect)(() => () => {
-    pending.current = null;
+    pending2.current = null;
   }, [botId, sessionId]);
   const load = () => {
-    if (pending.current) return;
+    if (pending2.current) return;
     const ticket = {};
-    pending.current = ticket;
+    pending2.current = ticket;
     setView((current2) => ({ ...current2, status: "loading" }));
     const fail2 = () => {
-      if (pending.current !== ticket) return;
-      pending.current = null;
+      if (pending2.current !== ticket) return;
+      pending2.current = null;
       setView((current2) => ({ ...current2, status: "failed" }));
     };
     void actions.partHandoffReviewPage(botId, view.next).then((page) => {
-      if (pending.current !== ticket) return;
+      if (pending2.current !== ticket) return;
       if (page?.sessionId !== sessionId || !Array.isArray(page.items)) {
         fail2();
         return;
       }
-      pending.current = null;
+      pending2.current = null;
       setView((current2) => {
         const rows3 = new Map(current2.items.map((row) => [handoffReviewKey(row.handoffReview), row]));
         for (const row of page.items) {
@@ -36422,8 +36444,8 @@ function PatrolHistoryList({ botId, sessionId, roster, actions }) {
     view.status === "loading" ? (0, import_react35.createElement)("div", { role: "status" }, t("Loading history…")) : null,
     view.status === "failed" ? (0, import_react35.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(view.cursor) }, t("Retry")) : null,
     ...view.rows.map((row) => {
-      const review = row.patrolReview;
-      const tools = review.tools.flatMap((call2) => (call2.results.length ? call2.results : [null]).map((result) => ({
+      const review2 = row.patrolReview;
+      const tools = review2.tools.flatMap((call2) => (call2.results.length ? call2.results : [null]).map((result) => ({
         name: call2.name,
         callId: call2.callId,
         callSeq: call2.callSeq,
@@ -36435,9 +36457,9 @@ function PatrolHistoryList({ botId, sessionId, roster, actions }) {
       })));
       return (0, import_react35.createElement)(
         "div",
-        { key: JSON.stringify([review.partId, review.originalInputId]), "data-patrol-history-origin": review.originalInputId },
-        (0, import_react35.createElement)("div", null, t("Original message ID "), (0, import_react35.createElement)("code", { style: { userSelect: "text", overflowWrap: "anywhere" } }, review.originalInputId)),
-        (0, import_react35.createElement)("div", null, t("Entered #{start} · Ended #{end}", { start: review.sourceSeq, end: review.endSeq })),
+        { key: JSON.stringify([review2.partId, review2.originalInputId]), "data-patrol-history-origin": review2.originalInputId },
+        (0, import_react35.createElement)("div", null, t("Original message ID "), (0, import_react35.createElement)("code", { style: { userSelect: "text", overflowWrap: "anywhere" } }, review2.originalInputId)),
+        (0, import_react35.createElement)("div", null, t("Entered #{start} · Ended #{end}", { start: review2.sourceSeq, end: review2.endSeq })),
         (0, import_react35.createElement)(PatrolDetails, { text: row.text, toolRows: tools, sessionId, roster, actions })
       );
     }),
@@ -37137,12 +37159,12 @@ function GroupReplies({ sessionId, callId, done, content, roster, useRoster = (s
       broken = parsed.broken;
     }
   }
-  const pending = range !== void 0 ? view?.open ? view.speaking ?? [] : [] : done ? [] : live.speaking;
-  const doing = JSON.parse(useWork?.((work) => pending.length === 0 ? "[]" : JSON.stringify(pending.map((id) => {
+  const pending2 = range !== void 0 ? view?.open ? view.speaking ?? [] : [] : done ? [] : live.speaking;
+  const doing = JSON.parse(useWork?.((work) => pending2.length === 0 ? "[]" : JSON.stringify(pending2.map((id) => {
     const tool = work.bots?.[id]?.tool;
     return tool ? [tool, workPhrase(work.bots[id])] : [];
   }))) ?? "[]");
-  if (replies.length === 0 && pending.length === 0) {
+  if (replies.length === 0 && pending2.length === 0) {
     return broken ? (0, import_react35.createElement)("div", { className: "bt-group-replies" }, (0, import_react35.createElement)("div", { className: "bt-event" }, t("The group replies could not be shown"))) : (0, import_react35.createElement)(CellEmpty);
   }
   const room2 = roster.roomsById[sessionId];
@@ -37188,7 +37210,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, useRoster = (s
         changes
       });
     }),
-    pending.map((id, at) => {
+    pending2.map((id, at) => {
       const bot = roster.byId[id];
       if (!bot) return null;
       const [tool, phrase] = doing[at] ?? [];
@@ -38404,20 +38426,20 @@ function mergeBoardPage(current2, page) {
 function observeBoard({ every, request, receive, fail: fail2, env = window }) {
   const doc = env.document;
   const event = "ds-bot:board-change";
-  let current2, pending, disposed = false, queued = false;
+  let current2, pending2, disposed = false, queued = false;
   function cancel() {
-    const job = pending;
+    const job = pending2;
     if (!job) return;
-    pending = void 0;
+    pending2 = void 0;
     env.clearTimeout(job.timer);
     job.controller.abort();
   }
   function update(force = false, full2 = false) {
     if (disposed || doc.visibilityState === "hidden") return;
-    const priority = Boolean(pending) || full2;
-    if (pending) {
+    const priority = Boolean(pending2) || full2;
+    if (pending2) {
       if (!force) return;
-      if (pending.priority) {
+      if (pending2.priority) {
         queued = true;
         return;
       }
@@ -38425,17 +38447,17 @@ function observeBoard({ every, request, receive, fail: fail2, env = window }) {
     }
     const controller = new AbortController();
     const job = { controller, priority };
-    pending = job;
+    pending2 = job;
     job.timer = env.setTimeout(() => {
-      if (job !== pending) return;
+      if (job !== pending2) return;
       cancel();
       queued = false;
       fail2();
     }, 6e4);
     function finish() {
-      if (job !== pending) return false;
+      if (job !== pending2) return false;
       env.clearTimeout(job.timer);
-      pending = void 0;
+      pending2 = void 0;
       return true;
     }
     function follow() {
@@ -38482,12 +38504,20 @@ function observeBoard({ every, request, receive, fail: fail2, env = window }) {
 
 // src/shared/board-stats.js
 var staleAfter = 24 * 60 * 60 * 1e3;
-var bucket = (card) => ["done", "ended", "cancelled"].includes(card.status) ? "archive" : card.status === "ready" ? "doing" : card.status;
+var pending = (card) => Boolean(card.control || card.pendingControl);
+var report = (card) => card.status === "doing" && !pending(card) && Boolean(card.reportDue);
+var review = (card) => card.status === "review" && !pending(card);
+function bucket(card) {
+  if (["done", "ended", "cancelled"].includes(card.status)) return "archive";
+  if (pending(card)) return "confirm";
+  if (report(card)) return "report";
+  return card.status;
+}
 var alerts = {
-  report: (card) => Boolean(card.status === "doing" && !card.control && !card.pendingControl && card.reportDue),
-  blocked: (card) => card.status === "blocked",
-  review: (card) => card.status === "review",
-  mine: (card) => card.status === "review" && !card.issuerId,
+  report,
+  blocked: (card) => card.status === "blocked" && !pending(card),
+  review,
+  mine: (card) => review(card) && !card.issuerId,
   overdue: (card, now) => Boolean(card.dueAt && card.dueAt < now),
   stale: (card, now) => now - card.lastProgressAt >= staleAfter
 };
@@ -38514,7 +38544,9 @@ var phaseNames = {
   done: "Accepted",
   cancelled: "Cancelled",
   ended: "Stopped before pickup",
-  archive: "Closed tasks"
+  archive: "Closed tasks",
+  report: "Report needed",
+  confirm: "Awaiting confirmation"
 };
 var deliveryNames = {
   sending: "Sending",
@@ -38528,7 +38560,9 @@ var deliveryNames = {
 var priorityNames = { urgent: "Urgent", high: "High", normal: "Normal", low: "Low" };
 var dueNames = { overdue: "Overdue", today: "Today", week: "Next 7 days", set: "Has a due date", none: "No due date" };
 function phase(card) {
-  if (card.control || card.pendingControl) return t("Awaiting confirmation");
+  const lane = bucket(card);
+  if (lane === "confirm") return t(phaseNames.confirm);
+  if (lane === "report") return t(card.reportDue === "delivery" ? "Delivery needed" : "Progress needed");
   if (card.status === "pending") return t(deliveryNames[card.delivery] ?? phaseNames.pending);
   return t(phaseNames[card.status] ?? card.status);
 }
@@ -38791,7 +38825,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
   const due = card.dueAt && card.dueAt < now && live;
   const last = card.runs?.at(-1);
   const run2 = last?.recovery ?? last;
-  const report = card.status === "doing" && !card.control && card.reportDue;
+  const report2 = card.status === "doing" && !card.control && card.reportDue;
   const ordinary = card.steps.length;
   const assigned = card.dependencies.length;
   const deliveryPage = card.history?.deliveries;
@@ -38839,12 +38873,12 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
     ),
     live && now - card.lastProgressAt >= staleAfter ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("No progress in 24 hr"), " · ", duration(now - card.lastProgressAt)) : null,
     due ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("Overdue"), " · ", duration(now - card.dueAt)) : null,
-    report ? (0, import_react37.createElement)(
+    report2 ? (0, import_react37.createElement)(
       "p",
-      { className: "bt-board-alert", "data-report": report },
-      (0, import_react37.createElement)("b", null, t(report === "delivery" ? "Delivery needed" : "Progress needed")),
+      { className: "bt-board-alert", "data-report": report2 },
+      (0, import_react37.createElement)("b", null, t(report2 === "delivery" ? "Delivery needed" : "Progress needed")),
       " · ",
-      t(report === "delivery" ? "The owner needs to submit a result with evidence for review." : "The owner needs to report progress or explain a blocker.")
+      t(report2 === "delivery" ? "The owner needs to submit a result with evidence for review." : "The owner needs to report progress or explain a blocker.")
     ) : null,
     card.reason ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, card.reason === "Request expired" ? t("Request expired") : card.reason) : null,
     card.control ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t(commands[card.control.type]), " · ", t("Awaiting confirmation")) : null,
@@ -39073,7 +39107,8 @@ var icons = {
 var icon = (name, size = 17) => (0, import_react38.createElement)("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.75, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react38.createElement)("path", { d: icons[name] }));
 var CHANGE = "ds-bot:board-change";
 var empty = { cards: [], warnings: [], unsupported: [] };
-var all = ["pending", "doing", "blocked", "review", "paused"];
+var all = ["pending", "ready", "doing", "blocked", "review", "report", "confirm", "paused"];
+var standard = /* @__PURE__ */ new Set(["pending", "doing", "blocked", "review"]);
 var statNames = { overdue: "Overdue", blocked: "Blocked", review: "Awaiting acceptance", report: "Report needed", stale: "No progress in 24 hr" };
 var viewPref = "ds-bot:task-board-view";
 var signalChange = () => window.dispatchEvent(new Event(CHANGE));
@@ -39267,6 +39302,14 @@ function groupRows(cards, filter, roster, now) {
   const archived = lanes.get("archive").sort((a, b) => b.updatedAt - a.updatedAt);
   return { count: matches3.length, lanes, archived };
 }
+function TaskColumns({ lanes, roster, choose, compact: compact2, pageKey }) {
+  const columns2 = all.filter((id) => lanes.get(id).length > 0 || !compact2 && standard.has(id));
+  return (0, import_react38.createElement)(
+    "div",
+    { className: "bt-board-lanes" + (compact2 ? " is-compact" : "") },
+    ...columns2.map((id) => (0, import_react38.createElement)(Column, { id, key: id, cards: lanes.get(id), roster, choose, compact: compact2, pageKey }))
+  );
+}
 function BoardWorkspace(props) {
   const { botId, roomId } = props.scope ?? {};
   return (0, import_react38.createElement)(ScopedWorkspace, { ...props, key: JSON.stringify([botId, roomId]) });
@@ -39322,7 +39365,6 @@ function ScopedWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraf
     } catch {
     }
   };
-  const columns2 = all.filter((id) => lanes.get(id).length > 0 || !compact2 && id !== "paused");
   const detail = sheet && value.cards.find((c) => c.id === sheet.id);
   const mode = (kind, label) => (0, import_react38.createElement)("button", {
     type: "button",
@@ -39373,11 +39415,7 @@ function ScopedWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraf
           (0, import_react38.createElement)("span", null, t("An assigned Bot registers its task here."))
         ) : null,
         !waiting && value.cards.length && !count ? (0, import_react38.createElement)("div", { className: "bt-board-placeholder" }, t("No matching tasks")) : null,
-        count > archived.length ? (0, import_react38.createElement)(
-          "div",
-          { className: "bt-board-lanes" + (compact2 ? " is-compact" : "") },
-          ...columns2.map((id) => (0, import_react38.createElement)(Column, { id, key: id, cards: lanes.get(id), roster, choose, compact: compact2, pageKey }))
-        ) : null,
+        count > archived.length ? (0, import_react38.createElement)(TaskColumns, { lanes, roster, choose, compact: compact2, pageKey }) : null,
         archived.length ? (0, import_react38.createElement)(
           "div",
           { className: "bt-board-history" },
@@ -39898,17 +39936,17 @@ var BotRow = (0, import_react40.memo)(function BotRow2({ bot, roster, actions, u
   );
   const useReadBgWork = useWork ?? useFalse;
   const bgApproval = useReadBgWork((work) => (work.approvals ?? []).some((entry) => entry.roomId === void 0 && entry.botId === id && entry.taskId !== void 0 && entry.answerable !== false));
-  const pending = botPendingOf(roster, bot);
-  const blockingApproval = fgApproval || pending.cardApproval;
-  const nonBlockingApproval = bgApproval || pending.learning;
+  const pending2 = botPendingOf(roster, bot);
+  const blockingApproval = fgApproval || pending2.cardApproval;
+  const nonBlockingApproval = bgApproval || pending2.learning;
   const approval = blockingApproval || nonBlockingApproval;
-  const alert = approval || pending.question;
+  const alert = approval || pending2.question;
   const groups = useGroupWork(useWork, (rooms) => Object.entries(rooms).flatMap(([roomId, entries2]) => entries2.filter((entry) => entry.botId === id).map((entry) => ({ id: roomId, ...doingOf(entry) }))));
   const away = !running && groups.length > 0;
-  const blockingAlert = blockingApproval || pending.question;
+  const blockingAlert = blockingApproval || pending2.question;
   const dmDoing = blockingAlert ? "alert" : doing === "alert" ? void 0 : doing;
   const state = botState(running || away, dmDoing, alert);
-  const waitLine = blockingApproval ? t("Waiting for your approval") : pending.question ? t("Waiting for your answer") : null;
+  const waitLine = blockingApproval ? t("Waiting for your approval") : pending2.question ? t("Waiting for your answer") : null;
   const deferredWaitLine = nonBlockingApproval ? t("Waiting for your approval") : null;
   const useReadBotWork = useWork ?? useNullJson;
   const botWorkRaw = useReadBotWork((work) => JSON.stringify(work.bots?.[id] ?? null));
@@ -40264,8 +40302,8 @@ var SectionBlock = (0, import_react40.memo)(function SectionBlock2({ section: se
   const [hasApproval, hasRoomWork] = workBits.split("|").map((v) => v === "1");
   const hasPendingCard = shownEntries.some((entry) => {
     if (entry.kind !== "bot") return false;
-    const pending = botPendingOf(roster, entry.item);
-    return pending.learning || pending.cardApproval || pending.question;
+    const pending2 = botPendingOf(roster, entry.item);
+    return pending2.learning || pending2.cardApproval || pending2.question;
   });
   const hasAlert = hasPendingCard || hasApproval || hasComputerAsk;
   const hasWorking = hasRoomWork || parsedStatuses.some(([, run2]) => run2 === 1);
@@ -41442,12 +41480,12 @@ var DANGER = /* @__PURE__ */ new Set(["danger-full-access"]);
 var presetDanger = (value) => DANGER.has(value);
 var presetName = (value, catalog) => LABELS[value] ? t(LABELS[value]) : catalog?.options?.find((option2) => option2.value === value)?.name ?? value;
 function PermissionPicker({ catalog, saved, onPick, repick = false }) {
-  const [pending, setPending] = (0, import_react41.useState)(null);
+  const [pending2, setPending] = (0, import_react41.useState)(null);
   const flight = (0, import_react41.useRef)({ value: void 0, latest: void 0 });
   (0, import_react41.useEffect)(() => {
     const flying = flight.current.value;
-    if (pending === saved && (flying === void 0 || flying === pending)) setPending(null);
-  }, [pending, saved]);
+    if (pending2 === saved && (flying === void 0 || flying === pending2)) setPending(null);
+  }, [pending2, saved]);
   const send = (value) => {
     flight.current.value = value;
     void Promise.resolve(onPick(value)).then((done) => done !== false, () => false).then((ok) => {
@@ -41461,7 +41499,7 @@ function PermissionPicker({ catalog, saved, onPick, repick = false }) {
       if (!ok) setPending(null);
     });
   };
-  const current2 = pending ?? saved;
+  const current2 = pending2 ?? saved;
   const pick2 = (value) => {
     if (value === current2 && !repick) return;
     setPending(value);
@@ -46416,7 +46454,7 @@ function entrySummary(entry) {
 var SOURCES = { turn: "Model call", host: "DS Bot", api: "DS Bot", browser: "This window" };
 function FeedbackPage({ actions, run: run2, Section: Section2, Row: Row4 }) {
   const [what, setWhat] = (0, import_react52.useState)("");
-  const [report, setReport] = (0, import_react52.useState)(null);
+  const [report2, setReport] = (0, import_react52.useState)(null);
   const [preview, setPreview] = (0, import_react52.useState)(false);
   const [note, setNote] = (0, import_react52.useState)("");
   const fetchReport = () => actions.diagnostics({ client: clientFacts(), clientErrors: clientErrors() }).then((next) => {
@@ -46452,8 +46490,8 @@ ${what}
   }));
   const clearLog = () => run2(actions.diagnosticsClear().then(clearClientErrors).then(load).then(() => setNote(t("Cleared the error log."))));
   const browserErrors = clientErrors().map((entry) => ({ ...entry, source: "browser" }));
-  const entries2 = [...report?.entries ?? [], ...browserErrors].sort((a, b) => new Date(b.time) - new Date(a.time));
-  const total = (report?.total ?? 0) + browserErrors.length;
+  const entries2 = [...report2?.entries ?? [], ...browserErrors].sort((a, b) => new Date(b.time) - new Date(a.time));
+  const total = (report2?.total ?? 0) + browserErrors.length;
   const shown = entries2.slice(0, 8);
   return [
     (0, import_react52.createElement)(
@@ -46476,7 +46514,7 @@ ${what}
         (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => setPreview(!preview), "aria-expanded": preview }, preview ? t("Hide") : t("Show")),
         (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: copyReport }, t("Copy"))
       ),
-      preview ? (0, import_react52.createElement)("div", { className: "bt-set-row bt-fb-preview" }, (0, import_react52.createElement)("pre", { tabIndex: 0, "aria-label": t("Diagnostics") }, report?.markdown || t("Loading…"))) : null,
+      preview ? (0, import_react52.createElement)("div", { className: "bt-set-row bt-fb-preview" }, (0, import_react52.createElement)("pre", { tabIndex: 0, "aria-label": t("Diagnostics") }, report2?.markdown || t("Loading…"))) : null,
       (0, import_react52.createElement)(
         Row4,
         { label: "本地诊断报告", hint: "仅在本地下载并复制脱敏诊断摘要，永不外发至公开 GitHub 仓库。" },
@@ -46491,7 +46529,7 @@ ${what}
     ) : null,
     (0, import_react52.createElement)(
       Section2,
-      { key: "errors", title: report ? t("Recent errors · {count}", { count: total }) : t("Recent errors") },
+      { key: "errors", title: report2 ? t("Recent errors · {count}", { count: total }) : t("Recent errors") },
       shown.length === 0 ? (0, import_react52.createElement)(Row4, { label: t("No errors recorded."), hint: t("Failed model calls and DS Bot problems show here, newest first.") }) : shown.map((entry, index) => (0, import_react52.createElement)(
         "div",
         { key: `${entry.time}-${index}`, className: "bt-set-row bt-fb-entry", title: entry.text },
@@ -46508,7 +46546,7 @@ ${what}
         Row4,
         { label: t("Error log"), hint: t("Kept on this computer across restarts, up to about 1 MB.") },
         (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: downloadLog }, t("Download")),
-        (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: clearLog, disabled: !report || total === 0 }, t("Clear"))
+        (0, import_react52.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: clearLog, disabled: !report2 || total === 0 }, t("Clear"))
       )
     )
   ];
@@ -48769,9 +48807,9 @@ function PermissionPreference({ preferences }) {
       },
       onConfirm: () => {
         if (!acknowledged || !confirmation) return;
-        const pending = confirmation;
+        const pending2 = confirmation;
         setConfirmation(null);
-        savePreference(form, "defaultPreset", pending.value).then(pending.resolve, pending.reject);
+        savePreference(form, "defaultPreset", pending2.value).then(pending2.resolve, pending2.reject);
       }
     })
   );
@@ -49399,16 +49437,16 @@ function Choice2({ label, value, options, pick: pick2, className = "bt-look-seg"
 }
 function WidthSlider({ label, value, save }) {
   const [width, setWidth] = (0, import_react61.useState)(value);
-  const pending = (0, import_react61.useRef)(null);
+  const pending2 = (0, import_react61.useRef)(null);
   const timer = (0, import_react61.useRef)(0);
   const saveRef = (0, import_react61.useRef)(save);
   saveRef.current = save;
   (0, import_react61.useEffect)(() => {
-    if (pending.current === null) setWidth(value);
+    if (pending2.current === null) setWidth(value);
   }, [value]);
   const flush = () => {
-    const next = pending.current;
-    pending.current = null;
+    const next = pending2.current;
+    pending2.current = null;
     if (next !== null) saveRef.current(next);
   };
   (0, import_react61.useEffect)(() => () => {
@@ -49417,7 +49455,7 @@ function WidthSlider({ label, value, save }) {
   }, []);
   const pick2 = (next) => {
     setWidth(next);
-    pending.current = next;
+    pending2.current = next;
     clearTimeout(timer.current);
     timer.current = setTimeout(flush, 350);
   };
@@ -52324,6 +52362,7 @@ function ComposerPlus({ sessionId, inputActions, useInput, useRoster, useWork, a
     inputNow.current = state;
     return steerable(state);
   }) === true;
+  const heldCount = useInput?.((state) => state.heldFileCount) ?? 0;
   (0, import_react67.useEffect)(() => {
     if (!open) return void 0;
     const onDown = (event) => {
@@ -52447,6 +52486,10 @@ function ComposerPlus({ sessionId, inputActions, useInput, useRoster, useWork, a
         }, label))
       ) : null,
       shown.files ? (0, import_react67.createElement)("button", { type: "button", role: "menuitem", onClick: attach }, (0, import_react67.createElement)(PaperclipIcon), (0, import_react67.createElement)("span", { className: "bt-menu-label" }, t("Add files"))) : null,
+      heldCount > 0 && typeof inputActions?.reviewHeldFiles === "function" ? (0, import_react67.createElement)("button", { type: "button", role: "menuitem", "data-bt-held-entry": true, "aria-haspopup": "dialog", onClick: () => {
+        setOpen(null);
+        inputActions.reviewHeldFiles(sessionId, button.current);
+      } }, (0, import_react67.createElement)(FolderIcon), (0, import_react67.createElement)("span", { className: "bt-menu-label" }, "暂存附件"), (0, import_react67.createElement)("span", { className: "bt-menu-hint" }, heldCount)) : null,
       canReference ? (0, import_react67.createElement)("button", { type: "button", role: "menuitem", onMouseDown: keepComposerFocus, onClick: reference }, (0, import_react67.createElement)(ChatsIcon), (0, import_react67.createElement)("span", { className: "bt-menu-label" }, t("Reference a chat"))) : null,
       canSetGoal(room2, roster) ? (0, import_react67.createElement)("button", { type: "button", role: "menuitem", onClick: goal }, (0, import_react67.createElement)(GoalIcon), (0, import_react67.createElement)("span", { className: "bt-menu-label" }, t("Set a goal"))) : null,
       (0, import_react67.createElement)("button", { type: "button", role: "menuitem", onClick: schedule }, (0, import_react67.createElement)(ClockIcon), (0, import_react67.createElement)("span", { className: "bt-menu-label" }, t("Scheduled task")))
@@ -52469,7 +52512,7 @@ function DraftKeeper({ sessionId, inputActions, useInput, useRoster, actions }) 
     return () => deck?.keepInput?.(sessionId, false);
   }, [sessionId, inputBusy]);
   const restored = (0, import_react67.useRef)("");
-  const pending = (0, import_react67.useRef)({ text: false, files: false });
+  const pending2 = (0, import_react67.useRef)({ text: false, files: false });
   (0, import_react67.useEffect)(() => {
     if (!current2 || frozen || inputActions === void 0) return;
     const key = `${chatId}:${sessionId}`;
@@ -52501,7 +52544,7 @@ function DraftKeeper({ sessionId, inputActions, useInput, useRoster, actions }) 
       ok = false;
       console.warn("[ds-bot] could not put the draft back", error);
     }
-    pending.current = { text: restoredText, files: restoredFiles };
+    pending2.current = { text: restoredText, files: restoredFiles };
     restored.current = key;
     if (!ok && back.files.length > 0) actions.notice?.(t("The files attached to this draft could not be put back."));
   }, [current2, frozen, chatId, sessionId, inputActions]);
@@ -52511,9 +52554,9 @@ function DraftKeeper({ sessionId, inputActions, useInput, useRoster, actions }) 
       keepDraft({ chatId, part: sessionId, text: "", files: [] });
       return;
     }
-    if (pending.current.text && draft === "") return;
-    if (pending.current.files && ids.length === 0) return;
-    pending.current = { text: false, files: false };
+    if (pending2.current.text && draft === "") return;
+    if (pending2.current.files && ids.length === 0) return;
+    pending2.current = { text: false, files: false };
     keepDraft({ chatId, part: sessionId, text: draft, files: actions.draftFiles(ids) });
   }, [current2, frozen, chatId, sessionId, draft, ids]);
   return null;
@@ -53399,7 +53442,7 @@ function presentedFileTarget(actionUrl) {
 
 // src/client/file-save.js
 var import_react69 = require("react");
-function SaveFileAction({ actionUrl, available = true, pending = false }) {
+function SaveFileAction({ actionUrl, available = true, pending: pending2 = false }) {
   const [busy, setBusy] = (0, import_react69.useState)(false);
   const [error, setError] = (0, import_react69.useState)(null);
   const target = presentedFileTarget(actionUrl);
@@ -53427,7 +53470,7 @@ function SaveFileAction({ actionUrl, available = true, pending = false }) {
     { className: "bt-file-save" },
     (0, import_react69.createElement)(
       "button",
-      { type: "button", className: "bt-soft bt-soft-sm", disabled: busy || pending || available !== true, onClick: save },
+      { type: "button", className: "bt-soft bt-soft-sm", disabled: busy || pending2 || available !== true, onClick: save },
       busy ? t("Saving…") : t("Save")
     ),
     error === null ? null : (0, import_react69.createElement)("span", { className: "bt-set-hint", role: "alert" }, error)
@@ -53679,7 +53722,7 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, useTurnTools, u
   const [retry, setRetry] = (0, import_react70.useState)("idle");
   const [error, setError] = (0, import_react70.useState)("");
   const [joining, setJoining] = (0, import_react70.useState)(null);
-  const [review, setReview] = (0, import_react70.useState)("checking");
+  const [review2, setReview] = (0, import_react70.useState)("checking");
   const [reviewRevision, setReviewRevision] = (0, import_react70.useState)(0);
   const [loadedDirectNotice, setDirectNotice] = (0, import_react70.useState)(null);
   const directEligible = own && data.code === "DIRECT_VISIBLE_REPLY_MISSING" && Number.isSafeInteger(turn);
@@ -53798,10 +53841,10 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, useTurnTools, u
   if (recoveryCard) {
     return (0, import_react70.createElement)(
       "div",
-      { className: "bt-fail", role: "status", "data-recovery-review": review, "data-recovery-review-turn": data.turn },
+      { className: "bt-fail", role: "status", "data-recovery-review": review2, "data-recovery-review-turn": data.turn },
       (0, import_react70.createElement)("div", { className: "bt-fail-head" }, (0, import_react70.createElement)("span", { className: "bt-fail-text" }, text)),
-      review === "cancelled" ? (0, import_react70.createElement)("div", { className: "bt-fail-text" }, t("Old task cancelled. Recorded results are kept.")) : null,
-      review === "held" || review === "busy" ? (0, import_react70.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: review === "busy", onClick: cancelReview }, t("Cancel old task")) : null,
+      review2 === "cancelled" ? (0, import_react70.createElement)("div", { className: "bt-fail-text" }, t("Old task cancelled. Recorded results are kept.")) : null,
+      review2 === "held" || review2 === "busy" ? (0, import_react70.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: review2 === "busy", onClick: cancelReview }, t("Cancel old task")) : null,
       error ? (0, import_react70.createElement)("div", { className: "bt-fail-error", role: "alert" }, error) : null,
       toolResults,
       (0, import_react70.createElement)(TechnicalDetails, { facts })
@@ -56165,20 +56208,20 @@ function PanelMenu({ items, className, "aria-label": label }) {
   );
 }
 function menuItemFor(key, actions, subject) {
-  const report = (run2) => () => {
+  const report2 = (run2) => () => {
     void Promise.resolve(run2()).catch((error) => actions.reportError(error, "panel-menu"));
   };
   switch (key) {
     case "browser":
-      return { key, icon: GlobeIcon2, label: t("Browser"), onPick: report(() => actions.openBrowser(subject)) };
+      return { key, icon: GlobeIcon2, label: t("Browser"), onPick: report2(() => actions.openBrowser(subject)) };
     case "new-tab":
-      return { key, icon: PlusTabIcon, label: t("New browser tab"), onPick: report(() => actions.browserNewTab(subject)) };
+      return { key, icon: PlusTabIcon, label: t("New browser tab"), onPick: report2(() => actions.browserNewTab(subject)) };
     case "side":
-      return { key, icon: SideIcon, label: t("Side chat"), onPick: report(() => actions.newSideChat(subject)) };
+      return { key, icon: SideIcon, label: t("Side chat"), onPick: report2(() => actions.newSideChat(subject)) };
     case "terminal":
-      return { key, icon: TerminalIcon, label: t("Terminal"), onPick: report(() => actions.newTerminal()) };
+      return { key, icon: TerminalIcon, label: t("Terminal"), onPick: report2(() => actions.newTerminal()) };
     case "files":
-      return { key, icon: FolderIcon, label: t("Files"), onPick: report(() => actions.openFiles()) };
+      return { key, icon: FolderIcon, label: t("Files"), onPick: report2(() => actions.openFiles()) };
     default:
       return { sep: true };
   }
@@ -56347,7 +56390,7 @@ var import_react80 = require("react");
 function transcriptOf(list, id, name, hiddenTurns = [], reports = [], publicTurn) {
   const outline = list.projectionsBySession?.[id]?.values?.turnOutline ?? list.byId[id]?.projectionValues?.turnOutline;
   const publicReports = indexedUserReports(reports);
-  if (!Array.isArray(outline)) return publicReports.map((report) => `**${name}:** ${report.message}`).join("\n\n");
+  if (!Array.isArray(outline)) return publicReports.map((report2) => `**${name}:** ${report2.message}`).join("\n\n");
   const lines = [];
   const pendingReports = publicReports.slice();
   for (const entry of outline) {
@@ -56358,7 +56401,7 @@ function transcriptOf(list, id, name, hiddenTurns = [], reports = [], publicTurn
     if (visible.prompt && !HEADER.test(visible.prompt)) lines.push(`**${t("You")}:** ${visible.prompt.trim()}`);
     if (visible.response) lines.push(`**${name}:** ${stripHeader(visible.response).trim()}`);
   }
-  for (const report of pendingReports) lines.push(`**${name}:** ${report.message}`);
+  for (const report2 of pendingReports) lines.push(`**${name}:** ${report2.message}`);
   return lines.join("\n\n");
 }
 var TAB_LABELS = { details: "Details", tasks: "Tasks", browser: "Browser", computer: "Computer" };
@@ -56473,7 +56516,7 @@ function BrowserCards({ bot, sessionId, roster, actions, useBrowserTabs, useBrow
   );
 }
 function useSaved(value, save) {
-  const [pending, setPending] = (0, import_react80.useState)(null);
+  const [pending2, setPending] = (0, import_react80.useState)(null);
   const commit = (next) => {
     setPending({ next });
     return Promise.resolve(save(next)).then(
@@ -56487,7 +56530,7 @@ function useSaved(value, save) {
       }
     );
   };
-  return [pending ? pending.next : value, commit];
+  return [pending2 ? pending2.next : value, commit];
 }
 function BotLabel({ bot, actions, run: run2 }) {
   const [role, save] = useSaved(bot.role ?? "", (next) => run2(actions.updateBot(bot.id, { role: next })));
@@ -57339,18 +57382,18 @@ function BrowserView({ bot, tabId, leaving, landed, actions, useBrowserPages, ho
   const applyImport = (options) => job(async (token) => {
     const current2 = flowRef.current;
     if (!current2?.id) return;
-    const report = await imports.apply(bot.id, current2.id, options);
+    const report2 = await imports.apply(bot.id, current2.id, options);
     if (token !== reqRef.current) return;
     const sourceId = current2.preview?.source?.id;
     if (sourceId) {
       saveLastImportSource(sourceId);
       setLastSourceId(sourceId);
     }
-    const shouldReload = Boolean(page.url) && ((report?.stored ?? 0) > 0 || (report?.originsStored ?? 0) > 0);
+    const shouldReload = Boolean(page.url) && ((report2?.stored ?? 0) > 0 || (report2?.originsStored ?? 0) > 0);
     if (shouldReload) void actions.browserCommand(tabId, "reload");
     setFlowTracked({
       stage: "result",
-      report,
+      report: report2,
       label: current2.preview?.source?.label ?? null,
       reloaded: shouldReload
     });
@@ -57896,9 +57939,9 @@ function ImportCard({ flow, page, busy, imports, onApply, onCancel, onCloseAndIm
     ));
   }
   if (stage === "result") {
-    const { report } = flow;
-    const problems = [...report.dropped ?? [], ...report.failed ?? []];
-    const title = report.stored > 0 ? t("Imported {count} cookies", { count: report.stored }) : (report.originsStored ?? 0) > 0 ? t("Imported storage for {count} sites", { count: report.originsStored }) : t("No cookies were stored");
+    const { report: report2 } = flow;
+    const problems = [...report2.dropped ?? [], ...report2.failed ?? []];
+    const title = report2.stored > 0 ? t("Imported {count} cookies", { count: report2.stored }) : (report2.originsStored ?? 0) > 0 ? t("Imported storage for {count} sites", { count: report2.originsStored }) : t("No cookies were stored");
     return (0, import_react81.createElement)("div", { className: "bt-import-card" }, (0, import_react81.createElement)(
       "div",
       { className: "bt-import-box" },
@@ -57908,7 +57951,7 @@ function ImportCard({ flow, page, busy, imports, onApply, onCancel, onCloseAndIm
         { className: "bt-import-sub" },
         [
           flow.label,
-          (report.originsStored ?? 0) > 0 ? t("{count} sites storage", { count: report.originsStored }) : null,
+          (report2.originsStored ?? 0) > 0 ? t("{count} sites storage", { count: report2.originsStored }) : null,
           flow.reloaded ? t("page reloaded") : null
         ].filter(Boolean).join(" · ")
       ),
@@ -58362,19 +58405,19 @@ function bindOpeningWait(ui, { waitMs = OPENING_WAIT_MS, schedule = setTimeout, 
     if (wait?.timer != null) clear(wait.timer);
   };
   return {
-    begin(pending) {
+    begin(pending2) {
       stop();
       const wait = { timer: null };
       active = wait;
-      ui.set((state) => ({ ...state, pendingOpen: pending }));
-      if (active !== wait || !pending) return;
+      ui.set((state) => ({ ...state, pendingOpen: pending2 }));
+      if (active !== wait || !pending2) return;
       const timer = schedule(() => {
         if (active !== wait) return;
         wait.timer = null;
         let held = false;
         ui.set((state) => {
-          held = state.pendingOpen === pending && pending.slow !== true;
-          return held ? { ...state, pendingOpen: { ...pending, slow: true } } : state;
+          held = state.pendingOpen === pending2 && pending2.slow !== true;
+          return held ? { ...state, pendingOpen: { ...pending2, slow: true } } : state;
         });
         if (active === wait && held) onSlow?.();
       }, waitMs);
@@ -58387,16 +58430,16 @@ function bindOpeningWait(ui, { waitMs = OPENING_WAIT_MS, schedule = setTimeout, 
     }
   };
 }
-function openingModel({ pending, current: current2, roster }) {
-  if (!pending || pending.target === void 0 || current2 === pending.target) return null;
-  const bot = roster?.byId?.[pending.id];
-  const room2 = roster?.roomsById?.[pending.id];
+function openingModel({ pending: pending2, current: current2, roster }) {
+  if (!pending2 || pending2.target === void 0 || current2 === pending2.target) return null;
+  const bot = roster?.byId?.[pending2.id];
+  const room2 = roster?.roomsById?.[pending2.id];
   return {
-    id: pending.id,
-    name: bot?.name ?? room2?.name ?? pending.name ?? "",
+    id: pending2.id,
+    name: bot?.name ?? room2?.name ?? pending2.name ?? "",
     bot,
     group: room2 !== void 0,
-    slow: pending.slow === true
+    slow: pending2.slow === true
   };
 }
 
@@ -59221,7 +59264,7 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
   async function create(tabId) {
     const botId = owner.get(tabId);
     const guest = await makeGuest({ bridge: bridge2, document: doc, botId, tabId });
-    const pending = pages.getSnapshot()[tabId]?.url || savedTab(botId, tabId)?.url;
+    const pending2 = pages.getSnapshot()[tabId]?.url || savedTab(botId, tabId)?.url;
     const reservation = guest.appView ? void 0 : await bridge2.acquire(`bot:${botId}`);
     if (disposed) {
       if (reservation) await bridge2.release(reservation.lease).catch(() => {
@@ -59230,7 +59273,7 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
       });
       return void 0;
     }
-    if (guest.appView) await bridge2.views.create(botId, tabId, pending ?? "");
+    if (guest.appView) await bridge2.views.create(botId, tabId, pending2 ?? "");
     const element = guest.element;
     element.dataset.sidebarBrowserFrame = "webview";
     Object.assign(element.style, { position: "fixed", display: "flex", border: "0", pointerEvents: "auto", background: "#fff" });
@@ -59241,7 +59284,7 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
       element.setAttribute("allowpopups", "");
       element.setAttribute("src", `about:blank#${reservation.lease}`);
     }
-    const entry = { botId, tabId, element, lease: reservation?.lease, appView: guest.appView, botAttached: false, ready: false, fresh: !guest.appView, pending: guest.appView ? void 0 : pending, usedAt: Date.now() };
+    const entry = { botId, tabId, element, lease: reservation?.lease, appView: guest.appView, botAttached: false, ready: false, fresh: !guest.appView, pending: guest.appView ? void 0 : pending2, usedAt: Date.now() };
     const lifetime = new AbortController();
     entry.stop = () => lifetime.abort();
     const { signal } = lifetime;
@@ -60320,6 +60363,7 @@ var BOARD_CSS = `
 .bt-board-col{border-radius:12px;background:color-mix(in srgb,var(--bt-ink) 3.8%,var(--bt-main));padding:10px;--tw-phase:var(--bt-ink-2)}
 .bt-board-col[data-status=doing]{--tw-phase:var(--bt-accent)}
 .bt-board-col[data-status=blocked]{--tw-phase:var(--tw-alert)}
+.bt-board-col[data-status=report],.bt-board-col[data-status=confirm]{--tw-phase:var(--bt-warn)}
 .bt-board-col[data-status=review]{--tw-phase:var(--tw-good)}
 .bt-board-col h3{display:flex;align-items:center;gap:8px;font-size:13px;line-height:24px;font-weight:600;padding:3px 4px 11px}
 .bt-board-col h3 i{width:8px;height:8px;border-radius:50%;background:var(--tw-phase)}
@@ -61204,8 +61248,8 @@ function installMotionRest({ doc = document, win = window, restMs = REST_MS, now
 }
 
 // src/client/agent-new.js
-function agentSessionToReuse(list, latest, pending) {
-  if (pending !== void 0 && list.byId[pending] === void 0) return pending;
+function agentSessionToReuse(list, latest, pending2) {
+  if (pending2 !== void 0 && list.byId[pending2] === void 0) return pending2;
   return latest !== void 0 && list.byId[latest]?.blank === true ? latest : void 0;
 }
 function singleFlight(map, key, run2) {
@@ -61239,7 +61283,7 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
   const [sending, setSending] = (0, import_react87.useState)(false);
   const [closing, setClosing] = (0, import_react87.useState)(false);
   const field2 = (0, import_react87.useRef)(null);
-  const pending = (0, import_react87.useRef)(false);
+  const pending2 = (0, import_react87.useRef)(false);
   const closeTimer = (0, import_react87.useRef)(null);
   (0, import_react87.useEffect)(() => {
     if (!enabled) dismiss();
@@ -61294,8 +61338,8 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
       close();
       return;
     }
-    if (pending.current || closing) return;
-    pending.current = true;
+    if (pending2.current || closing) return;
+    pending2.current = true;
     setSending(true);
     try {
       await actions.send(sessionId, annotatedMessage(text, annotation));
@@ -61303,7 +61347,7 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
     } catch (error) {
       actions.reportError(error, "text-annotation");
       setSending(false);
-      pending.current = false;
+      pending2.current = false;
       field2.current?.focus();
     }
   };
@@ -61441,7 +61485,7 @@ var mutateJournal = (storage, update) => {
   } catch {
   }
 };
-function installAgentForks({ sessions, ownerOf, hasAgent, pending, adopt, refresh, report, storage, ready }) {
+function installAgentForks({ sessions, ownerOf, hasAgent, pending: pending2, adopt, refresh, report: report2, storage, ready }) {
   const localJournal = readJournal(storage);
   const inFlight = /* @__PURE__ */ new Map();
   const forks = /* @__PURE__ */ new Set();
@@ -61449,7 +61493,7 @@ function installAgentForks({ sessions, ownerOf, hasAgent, pending, adopt, refres
   const remember = (agentId, sessionId) => {
     const entry = { agentId, sessionId };
     localJournal.set(sessionId, entry);
-    pending.set(sessionId, agentId);
+    pending2.set(sessionId, agentId);
     mutateJournal(storage, (map) => {
       map.set(sessionId, entry);
     });
@@ -61462,19 +61506,19 @@ function installAgentForks({ sessions, ownerOf, hasAgent, pending, adopt, refres
   const persist = (entry) => {
     const running = inFlight.get(entry.sessionId);
     if (running !== void 0) return running;
-    pending.set(entry.sessionId, entry.agentId);
+    pending2.set(entry.sessionId, entry.agentId);
     const task = Promise.resolve().then(() => adopt(entry.agentId, entry.sessionId)).then(async () => {
       forget(entry.sessionId);
       if (!stopped) {
         try {
           await refresh();
         } catch (error) {
-          report(error, "agent-fork-refresh");
+          report2(error, "agent-fork-refresh");
         }
       }
     }).catch((error) => {
-      if (pending.get(entry.sessionId) === entry.agentId) pending.delete(entry.sessionId);
-      if (!stopped) report(error, "agent-fork-adopt");
+      if (pending2.get(entry.sessionId) === entry.agentId) pending2.delete(entry.sessionId);
+      if (!stopped) report2(error, "agent-fork-adopt");
     }).finally(() => {
       inFlight.delete(entry.sessionId);
     });
@@ -61486,7 +61530,7 @@ function installAgentForks({ sessions, ownerOf, hasAgent, pending, adopt, refres
   const wrapped = function(options) {
     if (stopped) return Reflect.apply(original, this, [options]);
     const receiver = this;
-    const captured = ownerOf(options.sessionId) ?? pending.get(options.sessionId);
+    const captured = ownerOf(options.sessionId) ?? pending2.get(options.sessionId);
     const task = (async () => {
       if (captured === void 0) {
         try {
@@ -61494,7 +61538,7 @@ function installAgentForks({ sessions, ownerOf, hasAgent, pending, adopt, refres
         } catch {
         }
       }
-      const agentId = captured ?? ownerOf(options.sessionId) ?? pending.get(options.sessionId);
+      const agentId = captured ?? ownerOf(options.sessionId) ?? pending2.get(options.sessionId);
       if (agentId === void 0) return Reflect.apply(original, receiver, [options]);
       let created;
       let adoption;
@@ -62251,9 +62295,9 @@ function apply(ctx) {
       return singleFlight(agentNewInFlight, agentId, async () => {
         const list = ctx.sessions.list.getSnapshot();
         const latest = latestAgentSession(agentId, list);
-        const pending = pendingAgentSession.get(agentId);
-        if (pending !== void 0 && list.byId[pending] !== void 0) pendingAgentSession.delete(agentId);
-        const reuse = agentSessionToReuse(list, latest, pending);
+        const pending2 = pendingAgentSession.get(agentId);
+        if (pending2 !== void 0 && list.byId[pending2] !== void 0) pendingAgentSession.delete(agentId);
+        const reuse = agentSessionToReuse(list, latest, pending2);
         if (reuse !== void 0) {
           actions.openAgentSession(reuse);
           return reuse;
@@ -62421,8 +62465,8 @@ function apply(ctx) {
         paste: typeof bridge2.importPaste === "function" ? (text, defaultUrl) => bridge2.importPaste(text, defaultUrl) : null,
         launch: typeof bridge2.importLaunch === "function" ? (source) => bridge2.importLaunch(source) : null,
         live: (source, close, requestId) => bridge2.importLive(source, close, requestId),
-        apply: (botId, pending, options) => bridge2.importApply(`bot:${botId}`, pending, options),
-        cancel: (pending) => bridge2.importCancel(pending)
+        apply: (botId, pending2, options) => bridge2.importApply(`bot:${botId}`, pending2, options),
+        cancel: (pending2) => bridge2.importCancel(pending2)
       } : null
     });
   }
@@ -62505,9 +62549,9 @@ function apply(ctx) {
     try {
       const binding = ctx.sessions.binding(sessionId);
       const chat = binding === void 0 ? void 0 : ctx.uiConversation.binding(binding).target("chat").getSnapshot();
-      const indexed = indexedUserReports(snapshot.userReportsBySession?.[sessionId]).filter((report) => report.turn === turn);
+      const indexed = indexedUserReports(snapshot.userReportsBySession?.[sessionId]).filter((report2) => report2.turn === turn);
       const reports = indexed.length ? indexed : userReports(chatTurnData(chat, turn, "tool-call").flatMap((data) => callTree(data.root ?? data)));
-      if (reports.length) return reports.map((report) => report.message).join("\n\n");
+      if (reports.length) return reports.map((report2) => report2.message).join("\n\n");
       const inputs = chatPatrolInputs(chat, turn);
       const isPrivateOrPatrol = isHiddenTurn(snapshot, sessionId, turn) || privatePatrol(snapshot, sessionId, inputs) || privateSourceContent(snapshot, sessionId, inputs, turn, Infinity, actions);
       if (!chat) return isPrivateOrPatrol ? void 0 : null;

@@ -1313,6 +1313,15 @@ export function install(rt) {
       const boardRefs = await rt.board?.roomInputs(room, member.id, unseenLines(room, member.id)
         .filter(record => record.seq >= round.startSeq && record.seq <= seenAt && record.text)
         .map(record => ({ record, mentioned: mentionsIn(record.displayText ?? record.text, roster, record.references).found })))
+      // 登记可能跨越群停止操作。尚未投递时不唤醒成员，也不取消该成员的其他工作。
+      if (signal.reason === ROOM_ROUND_STOPPED || drainExpired) {
+        const at = started.indexOf(turn)
+        if (at !== -1) started.splice(at, 1)
+        if (!drainExpired && boardRefs?.length) {
+          await rt.board.stopRoomOffers(room.id, member.id, boardRefs, round.startSeq, seenAt)
+        }
+        return null
+      }
       await rt.deliver({ fromId: undefined, toId: member.id, sessionId, role: 'room', roomId: room.id, exchangeId, note, text, images, files, boardRefs, steer: shouldSteer, ...(unified ? { unifiedBrain: true } : {}), ...(mainPriority ? { priority: true } : {}), ...(by ? { askedBy: by } : {}) })
       // The prompt reached the member: its read position moves on.
       room.seen[member.id] = seenAt
@@ -1613,6 +1622,7 @@ export function install(rt) {
     round.closed = true
     await Promise.allSettled([...turns])
     delete round.nudge
+    if (drainExpired) return
     // The admin was alone with the user's message and passed: the round ends with
     // nothing said. The group says so once, so the user knows to call a member.
     const alone = round.soleAdmin !== undefined && round.slots.find(slot => slot.id === round.soleAdmin.id)?.status === 'passed'
@@ -1681,6 +1691,7 @@ export function install(rt) {
     const final = typeof reply === 'string' && !isPass(reply) ? reply : undefined
     // Tool-only turns can finish without assistant text; their changes still belong here.
     const changes = await rt.turnChanges?.(session.id)
+    if (drainExpired) return
     const bgRunning = rt.hasSubagents?.(session.id) === true || rt.hasRoomTasks?.(room.id, member.id) === true
     if (reply?.failure !== undefined) {
       // Not a pass: the user sees why the member is silent, and the round goes on.
@@ -1843,12 +1854,35 @@ export function install(rt) {
   }
 
   // Rounds stop with the plugin.
-  ctx.effect(() => () => {
+  // 各模块的退出钩子可同时运行。轮次在结束时才追加最后一行，必须等到追加后再等该群账本落盘。
+  // 与状态锁共享同一次收尾。宿主退出只中断轮次，不把排队工作当作用户点了停止。
+  let closingRounds, drainExpired = false
+  rt.shutdownGroupRounds = () => closingRounds ??= (async () => {
     disposed = true
+    const pending = [...roundRuns].map(([id,runs]) => [bookOf(id), [...runs]])
     for (const round of rt.roomProgress.values()) round.abort?.abort()
-  }, 'ds-bot: group rounds')
+    if (pending.length === 0) return
+    let timer
+    try {
+      const complete = Promise.all(pending.map(async ([book,runs]) => {
+        await Promise.allSettled(runs)
+        if (!drainExpired) await rt.ledger.flush(book)
+      }))
+      await Promise.race([complete, new Promise(resolve => {
+        timer = setTimeout(() => {
+          drainExpired = true
+          resolve()
+        }, 2000)
+      })])
+      if (drainExpired) rt.warn('ds-bot: group round shutdown exceeded 2s. Final ledger writes could not be confirmed.')
+    } finally {
+      clearTimeout(timer)
+    }
+  })()
+  ctx.effect(() => rt.shutdownGroupRounds, 'ds-bot: group rounds')
 
   function startRound(room, queued, agent, key = randomUUID()) {
+    if (disposed) return
     const controller = new AbortController()
     // Taken at once, so a call that comes in while this one sets up joins it.
     const holder = { roomId: room.id, slots: [], starting: true, abort: controller }
@@ -2019,9 +2053,10 @@ export function install(rt) {
       rt.roomProgress.delete(key)
       round.to = room.seq
       // How the round ended, beside what was said in it.
-      rt.ledger.append(bookOf(room.id), { event: 'round', from: round.from, to: round.to, passed: round.passed, failed: round.failed, ...(signal.aborted ? { stopped: true } : {}), time: Date.now() })
+      if (!drainExpired) rt.ledger.append(bookOf(room.id), { event: 'round', from: round.from, to: round.to, passed: round.passed, failed: round.failed, ...(signal.aborted ? { stopped: true } : {}), time: Date.now() })
     }
     try {
+      if (drainExpired) return
       if (signal.reason === ROOM_ROUND_STOPPED) {
         for (const turn of round.started) {
           const sessionId = turn.unified ? rt.chatOf(turn.botId) : room.sessions?.[turn.botId]
@@ -2074,6 +2109,7 @@ export function install(rt) {
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
     async execute(_args, exec) {
       await rt.load()
+      if (disposed) return JSON.stringify({ error: 'Group chat is closing' })
       const room = rt.roomOf(exec.agent?.id)
       if (room === undefined) return JSON.stringify({ error: 'Not a group chat' })
       ensureRoomLog(room)

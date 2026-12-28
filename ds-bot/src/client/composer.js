@@ -1,6 +1,6 @@
 import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ChatsIcon, ClockIcon, GoalIcon, MicIcon, PaperclipIcon, PeopleIcon, PlusIcon, WaveIcon } from './icons.js'
+import { ChatsIcon, ClockIcon, FolderIcon, GoalIcon, MicIcon, PaperclipIcon, PeopleIcon, PlusIcon, WaveIcon } from './icons.js'
 import { canSetGoal } from './goal.js'
 import { BotMark } from './mark.js'
 import { stepMenuFocus, useLinger, useViewport, viewBottom } from './motion.js'
@@ -156,6 +156,7 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, use
   // handler while `ready` re-renders only when steerability flips.
   const inputNow = useRef(undefined)
   const ready = useInput?.((state) => { inputNow.current = state; return steerable(state) }) === true
+  const heldCount = useInput?.(state => state.heldFileCount) ?? 0
   useEffect(() => {
     if (!open) return undefined
     const onDown = (event) => { if (![button.current, menu.current].some(node => node?.contains(event.target))) setOpen(null) }
@@ -258,6 +259,12 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, use
         },
       }, label))) : null,
     shown.files ? h('button', { type: 'button', role: 'menuitem', onClick: attach }, h(PaperclipIcon), h('span', { className: 'bt-menu-label' }, t('Add files'))) : null,
+    heldCount > 0 && typeof inputActions?.reviewHeldFiles === 'function'
+      ? h('button', { type:'button', role:'menuitem', 'data-bt-held-entry':true, 'aria-haspopup':'dialog', onClick:() => {
+        setOpen(null)
+        inputActions.reviewHeldFiles(sessionId,button.current)
+      } }, h(FolderIcon), h('span',{className:'bt-menu-label'},'暂存附件'), h('span',{className:'bt-menu-hint'},heldCount))
+      : null,
     canReference ? h('button', { type: 'button', role: 'menuitem', onMouseDown: keepComposerFocus, onClick: reference }, h(ChatsIcon), h('span', { className: 'bt-menu-label' }, t('Reference a chat'))) : null,
     canSetGoal(room, roster) ? h('button', { type: 'button', role: 'menuitem', onClick: goal }, h(GoalIcon), h('span', { className: 'bt-menu-label' }, t('Set a goal'))) : null,
     h('button', { type: 'button', role: 'menuitem', onClick: schedule }, h(ClockIcon), h('span', { className: 'bt-menu-label' }, t('Scheduled task')))), document.body) : null)

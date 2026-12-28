@@ -243,6 +243,35 @@ test('group delivery binds to mentioned source rows even when the assistant rece
   assert.equal((await rows()).length, 2)
 })
 
+test('round shutdown: a pre-dispatch stop cannot close another member, a different room, or a received task',async t => {
+  const {rt}=await team(t)
+  rt.roomOf=id=>({ id, members:['lead','peer'] })
+  const {store,stopRoomOffers}=rt.board
+  const make=async (roomId,botId,seq) => (await store.offer({
+    source:'room', roomId, botId, roomSeq:seq, inputId:'room:'+roomId+':'+seq, title:'Review', delivery:'sent',
+  })).id
+  const target=await make('r','lead',8)
+  const other=await make('r','peer',8)
+  const elsewhere=await make('q','lead',8)
+  const earlier=await make('r','lead',7)
+  const arrived=await make('r','lead',9)
+  const accepted=await make('r','lead',10)
+  const remind=await make('r','lead',11)
+  const get=id=>store.get({user:true},id)
+  await store.delivery([arrived,accepted],'delivered')
+  await store.act({roomId:'r',botId:'lead'},{id:accepted,action:'register'})
+  const unaffected=[other,elsewhere,earlier,arrived,accepted,remind]
+  const before=await Promise.all(unaffected.map(get))
+  const refs=[target,other,elsewhere,earlier,arrived,accepted,{ id:remind,remind:true },'clarify','unassigned',target]
+  await stopRoomOffers('r','lead',refs,8,11)
+  await stopRoomOffers('r','lead',refs,8,11)
+  assert.deepEqual(await Promise.all(unaffected.map(get)),before)
+  const card=await get(target)
+  assert.equal(card.status,'ended')
+  assert.equal(card.events.filter(e=>e.action==='stopped').length,1)
+  assert.match(card.reason,/停止/)
+})
+
 test('a live receipt gives usable per-card get arguments and never signs for the owner', async t => {
   const { rt, ctx, agent, emit, begin, admit } = await team(t)
   const input = msg('调查并给出结论', 'tracked')
@@ -2024,4 +2053,95 @@ test('task guidance: a blocked step requires confirmation, an open step returns 
   await assert.rejects(act('step',{index:2,outcome:'已更新'}),/Invalid task step.*0.*1/i)
   await assert.rejects(act('submit',{summary:'已处理',evidence:['message:prior']}),/Checklist incomplete.*index.*1/i)
   assert.equal((await read()).steps[1].done,false)
+})
+
+test('backlog review: only a new private assignment can surface an old unreviewed delivery, as an id only', async t => {
+  const { rt, store, begin, emit, admit, id, issuer, deliveryId, exec } = await receiptReview(t)
+  const before = await store.get(issuer,id)
+  let clock = before.deliveries[0].at + 1000
+  t.mock.method(Date,'now',()=>clock)
+  const fresh = msg('请复核安装包并给出结论','work1')
+  begin(fresh)
+  assert.ok(!(await admit(routes[0],fresh)).includes(id))
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  clock += 3600000
+  const request = msg('请核对版本并给出结论','work2')
+  begin(request,2)
+  const prompt = await admit(routes[1],request)
+  assert.ok(prompt.includes(id))
+  assert.match(prompt,/issuer backlog/u)
+  assert.doesNotMatch(prompt,/message:secret|private-session|Complete|Review one result|private-message/u)
+  assert.ok(!prompt.includes(deliveryId))
+  assert.deepEqual(await store.get(issuer,id),before)
+  assert.ok(!(await admit(routes[1],{role:'assistant',id:'out'})).includes(id))
+  await exec({action:'accept',id,deliveryId})
+  assert.ok(!(await admit(routes[1],request)).includes(id))
+  assert.equal((await store.get(issuer,id)).status,'done')
+})
+
+test('backlog review: no old id on questions, timers, unrelated receipts, mixed rooms or old sessions',async t=>{
+  const {rt,agent,store,begin,emit,admit,issuer,id} = await receiptReview(t)
+  const before = await store.get(issuer,id)
+  const clock = before.deliveries[0].at + 3600000
+  t.mock.method(Date,'now',()=>clock)
+  let turn=1
+  for (const input of [msg('你好','one'),{...msg('例行巡检','two'),source:{kind:'schedule'}},privateReceipt({replyTo:'other'})]) {
+    begin(input,turn)
+    assert.ok(!(await admit(routes[0],input)).includes(id))
+    emit('turn/end',{turn:turn++,reason:{kind:'completed'}})
+    await rt.board.settled()
+  }
+  rt.chatOf = bot => bot==='lead' ? agent.id : 'new-peer'
+  const task = msg('请核对版本并给出结论','verify')
+  begin(task,turn)
+  assert.ok(!(await admit(routes[0],task)).includes(id))
+  assert.deepEqual(await store.get(issuer,id),before)
+})
+
+test('backlog review: bounded rotation rechecks permission, room, status, delivery, timing and checkpoint on each read', async t => {
+  const {store,owner,issuer,id,submit} = await receiptReview(t)
+  const tickets=[id]
+  for (let i=0;i<3;i++) {
+    const inputId='r'+i
+    const card=await store.offer({source:'bot',title:'Private',inputId,sessionId:'private-session',botId:owner.botId,issuerId:issuer.botId})
+    const id=card.id
+    await store.act(owner,{action:'register',id})
+    await store.admit(owner,{id,inputId,sessionId:'private-session',runId:'run'+i})
+    await store.act(owner,{...submit,id})
+    tickets.push(id)
+  }
+  const now=Date.now()+3600000
+  const match=(b,s)=>b===owner.botId&&s==='private-session'
+  const page=(after=-1,who=issuer,when=now)=>store.reviewPage(who,when,after,match)
+  assert.equal(page(-1,owner),undefined)
+  assert.equal(page(-1,{...issuer,roomId:'group'}),undefined)
+  assert.equal(page(-1,issuer,Date.now()),undefined)
+  const taken=page()
+  assert.deepEqual(taken.ids,tickets.slice(0,2))
+  assert.deepEqual(page(taken.after).ids,tickets.slice(2))
+  await store.act({user:true},{action:'cancel',id})
+  await store.act(issuer,{action:'accept',id:tickets[1],deliveryId:(await store.get(issuer,tickets[1])).deliveryId})
+  assert.deepEqual(page().ids,tickets.slice(2))
+  assert.equal(store.reviewPage(issuer,now,-1,()=>false),undefined)
+  assert.deepEqual(page(page().after).ids,tickets.slice(2))
+})
+
+for (const provider of routes) test('backlog review: ' + provider + ' only receives one old reference per version until the cooldown ends',async t=>{
+  const {store,issuer,id,begin,admit,emit,rt}=await receiptReview(t)
+  const before=await store.get(issuer,id)
+  let clock=before.deliveries[0].at+3600000
+  t.mock.method(Date,'now',()=>clock)
+  for(const turn of [1,2,3]) {
+    if(turn===3)clock+=7*3600000
+    const input=msg('请核对安装包版本并给出结论','check'+turn)
+    begin(input,turn)
+    const prompt=await admit(provider,input)
+    assert.equal(prompt.includes(id),turn!==2,provider)
+    assert.equal((prompt.match(/issuer backlog/gu)??[]).length,turn===2?0:1)
+    assert.ok(!(await admit(provider,input)).includes(id))
+    emit('turn/end',{turn,reason:{kind:'completed'}})
+    await rt.board.settled()
+  }
+  assert.deepEqual(await store.get(issuer,id),before)
 })

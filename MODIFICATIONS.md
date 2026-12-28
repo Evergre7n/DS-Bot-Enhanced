@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.60 · Distinguish task stages and protect drafts
+
+- Separate registration, missing reports and pending controls from active work. Keep progress counts on compact cards. Report the current task state to the owner when a submission or progress update can no longer proceed.
+- Surface older unresolved deliveries to their original issuing Bot during normal private assignment intake. Check the active session, visibility and exact delivery. Preserve manual acceptance and task history.
+- Stop outstanding group offers only for an explicitly stopped round. Drain group work on shutdown and avoid delivering a late assignment after a stop.
+- Move held attachments into the add menu. Compare small files before grouping previews, keep every original and allow only an explicit selection to join the current draft.
+
 ## v18.45.59 · Reconcile tasks after a shutdown
 
 - Verify the interrupted turn against its original session and input before changing a stale task status. Keep existing steps and progress timestamps. Resume at most once for the same proven continuation.

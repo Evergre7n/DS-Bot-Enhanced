@@ -6,6 +6,17 @@ import { randomUUID } from 'node:crypto'
 import { boardStats } from '../shared/board-stats.js'
 import { replaceFile } from './files.js'
 
+// 仅在已验证负责人和会话范围后使用。提交核查与写入可跨越验收，必须按当前状态再判断。
+export function checkWorkState(card) {
+  switch (card.status) {
+    case 'review': throw new Error('Task already in review. Use get(id) to inspect the submitted delivery. Only the original issuer can decide.')
+    case 'done': throw new Error('Task already accepted. No further progress is required. Do not resubmit or open a replacement.')
+    case 'cancelled': throw new Error('Task cancelled. Do not continue or resubmit.')
+    case 'ended': throw new Error('Assignment ended before registration. Do not continue or resubmit.')
+    case 'paused': throw new Error('Task paused. Keep the saved progress and wait for an explicit unpause.')
+  }
+}
+
 export const SUMMARY_LIMIT = 6000
 const check = (value, message) => { if (!value) throw new Error(message) }
 const required = (value, max = 2048) => {
@@ -26,7 +37,7 @@ const encodedRows = new WeakMap()
 function index(db) {
   const existing = indexes.get(db)
   if (existing?.length === db.cards.length) return existing
-  const byId = new Map(), children = new Map(), byOwner = new Map()
+  const byId = new Map(), children = new Map(), byOwner = new Map(), byIssuer = new Map()
   for (let i = 0; i < db.cards.length; i++) {
     const card = db.cards[i]
     check(!byId.has(card.id), 'Duplicate task identifier')
@@ -34,12 +45,17 @@ function index(db) {
     let owned = byOwner.get(card.botId)
     if (!owned) byOwner.set(card.botId, owned = [])
     owned.push(i)
+    if (card.issuerId) {
+      let issued = byIssuer.get(card.issuerId)
+      if (!issued) byIssuer.set(card.issuerId, issued = [])
+      issued.push(i)
+    }
     if (!card.parentId) continue
     let siblings = children.get(card.parentId)
     if (!siblings) children.set(card.parentId, siblings = [])
     siblings.push(i)
   }
-  const rows = { byId, children, byOwner, length: db.cards.length }
+  const rows = { byId, children, byOwner, byIssuer, length: db.cards.length }
   indexes.set(db, rows)
   return rows
 }
@@ -322,6 +338,15 @@ export function createTaskBoard({
   // 投递与登记可能跨越不同事件循环。迟到的发送回执不能覆盖实际接收或终止。
   function delivery(ids, state, meta = {}) {
     const receive = (db, id) => {
+      // 同一写入队列中再次确认归属、原始消息范围和投递状态，保留已接单或正在办理的任务。
+      if (meta.roomStop) {
+        const { roomId, botId, from, to } = meta.roomStop
+        const prior = find(db, id)
+        if (state !== 'stopped' || prior?.source !== 'room' || prior.roomId !== roomId ||
+            prior.botId !== botId || prior.status !== 'pending' || prior.delivery !== 'sent' ||
+            !Number.isSafeInteger(prior.roomSeq) || prior.roomSeq < from || prior.roomSeq > to ||
+            prior.inputId !== 'room:' + roomId + ':' + prior.roomSeq) return
+      }
       const card = mutable(db, id)
       check(card && ['sent', 'delivered', 'stopped', 'failed', 'unsupported', 'unverified'].includes(state), 'Invalid delivery')
       if (card.status !== 'pending') return view(db, card, { user: true })
@@ -445,6 +470,24 @@ export function createTaskBoard({
     const card = committed && find(committed,id)
     if (visible(card,who) && isOwner(card,who) && card.roomId === who.roomId &&
         card.status === 'doing' && !card.control) return card.reportDue
+  }
+  // 只按派单人索引轮换。旧答复、跨群记录、控制中的卡和已变更的会话不能作为审核入口。
+  function reviewPage(who, at, after, current) {
+    if (!committed || !who.botId || who.user || who.roomId || !Number.isSafeInteger(at)) return
+    const rows = index(committed).byIssuer.get(who.botId)
+    if (!rows?.length) return
+    const ids = []
+    let pos = Number.isSafeInteger(after) && after >= 0 && after < rows.length ? after : -1
+    for (let i=0; i<rows.length && ids.length<2; i++) {
+      pos = (pos + 1) % rows.length
+      const card = committed.cards[rows[pos]]
+      if (card.source !== 'bot' || card.roomId || !reviewId(card,who) || !visible(card,who)) continue
+      const last = card.deliveries.at(-1)
+      if (last.sessionId !== card.sessionId || !Number.isSafeInteger(last.at) || last.at > at - 30 * 60000 ||
+          last.acceptedAt || last.returnedAt || !current(card.botId,card.sessionId,card)) continue
+      ids.push(card.id)
+    }
+    if (ids.length) return { ids, after:pos }
   }
   // 私聊回执只返回唯一原卡的编号。执行席或交付版次已变、卡片不再可见时，旧回执不能指向新交付。
   function reviewForReply(who, sender, sessionId, inputId, at) {
@@ -581,6 +624,9 @@ export function createTaskBoard({
       const owner = isOwner(card, who), issuer = isIssuer(card, who)
       const at = now(), by = subject(who)
       check(!card.control || ['edit', 'unpause', 'checkpoint'].includes(args.action), 'Waiting for a task checkpoint')
+      if (owner && who.roomId === card.roomId && ['plan','step','progress','block','resume','submit'].includes(args.action)) {
+        checkWorkState(card)
+      }
       if (owner && who.roomId === card.roomId && card.status === 'blocked' &&
           ['plan','progress','step'].includes(args.action)) {
         throw new Error('Task blocked. Use get(id) to verify the reason and saved steps. Only when resolved, use resume(id) before reporting progress.')
@@ -688,7 +734,10 @@ export function createTaskBoard({
           card.waiver = detail
           break
         case 'progress': {
-          check(owner && card.status === 'doing' && who.roomId === card.roomId, 'Only the current owner may report progress')
+          check(owner && who.roomId === card.roomId, 'Only the current owner may report progress')
+          check(card.status === 'doing', card.status === 'ready'
+            ? 'Task registered. Use start(id) when beginning work, before reporting progress.'
+            : 'Task not in progress. Use get(id) to verify its status before proceeding.')
           detail = required(args.outcome)
           const previous = card.events.findLast(event => event.action === 'progress')
           check(previous?.detail !== detail, 'Progress is unchanged')
@@ -909,6 +958,6 @@ export function createTaskBoard({
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
   }
-  return { offer, delivery, extend, admit, interrupted, reconcileExits, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, reviewForReply, readReceipt,
+  return { offer, delivery, extend, admit, interrupted, reconcileExits, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

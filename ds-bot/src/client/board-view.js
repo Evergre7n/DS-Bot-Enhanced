@@ -5,7 +5,7 @@ export { boardStats, bucket, staleAfter } from '../shared/board-stats.js'
 export const phaseNames = {
   pending: 'Awaiting pickup', ready: 'Registered', doing: 'In progress', blocked: 'Blocked',
   review: 'Awaiting acceptance', paused: 'Paused', done: 'Accepted', cancelled: 'Cancelled',
-  ended: 'Stopped before pickup', archive: 'Closed tasks',
+  ended: 'Stopped before pickup', archive: 'Closed tasks', report:'Report needed', confirm:'Awaiting confirmation',
 }
 export const deliveryNames = {
   sending: 'Sending', sent: 'Sent', failed: 'Send failed', stopped: 'Stopped',
@@ -14,7 +14,9 @@ export const deliveryNames = {
 export const priorityNames = { urgent: 'Urgent', high: 'High', normal: 'Normal', low: 'Low' }
 export const dueNames = { overdue: 'Overdue', today: 'Today', week: 'Next 7 days', set: 'Has a due date', none: 'No due date' }
 export function phase(card) {
-  if (card.control || card.pendingControl) return t('Awaiting confirmation')
+  const lane = bucket(card)
+  if (lane === 'confirm') return t(phaseNames.confirm)
+  if (lane === 'report') return t(card.reportDue === 'delivery' ? 'Delivery needed' : 'Progress needed')
   if (card.status === 'pending') return t(deliveryNames[card.delivery] ?? phaseNames.pending)
   return t(phaseNames[card.status] ?? card.status)
 }

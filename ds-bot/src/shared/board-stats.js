@@ -1,12 +1,20 @@
 // 状态、到期和停滞的计算由宿主侧栏与前端筛选共用。
 export const staleAfter = 24 * 60 * 60 * 1000
-export const bucket = card => ['done','ended','cancelled'].includes(card.status)
-  ? 'archive' : card.status === 'ready' ? 'doing' : card.status
+// 区分流程状态与看板分列。待补报不等于正在执行，待确认也不代表已经暂停或取消。
+const pending = card => Boolean(card.control || card.pendingControl)
+const report = card => card.status === 'doing' && !pending(card) && Boolean(card.reportDue)
+const review = card => card.status === 'review' && !pending(card)
+export function bucket(card) {
+  if (['done','ended','cancelled'].includes(card.status)) return 'archive'
+  if (pending(card)) return 'confirm'
+  if (report(card)) return 'report'
+  return card.status
+}
 export const alerts = {
-  report: card => Boolean(card.status === 'doing' && !card.control && !card.pendingControl && card.reportDue),
-  blocked: card => card.status === 'blocked',
-  review: card => card.status === 'review',
-  mine: card => card.status === 'review' && !card.issuerId,
+  report,
+  blocked: card => card.status === 'blocked' && !pending(card),
+  review,
+  mine: card => review(card) && !card.issuerId,
   overdue: (card, now) => Boolean(card.dueAt && card.dueAt < now),
   stale: (card, now) => now - card.lastProgressAt >= staleAfter,
 }

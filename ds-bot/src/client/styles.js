@@ -1604,6 +1604,28 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 .bt-plus[aria-expanded=true] svg{rotate:45deg}
 .bt-peer-reply-intent{border:0;border-radius:8px;padding:4px 7px;font-size:12px;background:var(--bt-glass-bg);color:var(--bt-ink);white-space:nowrap}
 .bt-plus-menu{min-width:180px}
+.bt-held-panel{position:fixed;inset:auto;margin:0;padding:12px;box-sizing:border-box;overflow:auto;overscroll-behavior:contain;z-index:110;background:var(--bt-main,#fff);color:var(--bt-ink,#191b21);border:1px solid var(--bt-line-2);border-radius:14px;box-shadow:0 8px 28px rgba(0,0,0,.18);font:13px/1.45 var(--bt-font,system-ui);text-align:left}
+.bt-held-panel:popover-open{display:flex;flex-direction:column}
+.bt-held-head,.bt-held-row{display:flex;gap:8px;align-items:center}
+.bt-held-head{flex:none;padding-left:2px}
+.bt-held-head strong{font-size:14px}
+.bt-held-head span,.bt-held-note,.bt-held-info span{color:var(--bt-ink-2);font-size:12px}
+.bt-held-note{flex:none;padding:2px 2px 9px;line-height:1.5}
+.bt-held-list{overscroll-behavior:contain;overflow:auto;min-height:50px}
+.bt-held-row{gap:5px;min-height:51px;border-top:1px solid var(--bt-line);padding:0 1px}
+.bt-held-icon{width:34px;height:34px;display:grid;place-items:center;flex:none;border-radius:7px;overflow:hidden;background:var(--bt-bubble);font-size:10px;color:var(--bt-ink-2)}
+.bt-held-icon img{width:100%;height:100%;object-fit:contain}
+.bt-held-info{flex:1;min-width:0;padding:0 5px 0 3px}
+.bt-held-info bdi{display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.bt-held-info span{font-variant-numeric:tabular-nums}
+.bt-held-panel button{cursor:pointer;flex:none;border:0;border-radius:7px;background:none;color:inherit;font:inherit;line-height:20px;padding:4px 7px}
+.bt-held-panel button[data-restore]{background:var(--bt-hover);color:var(--bt-accent)}
+.bt-held-panel button[data-remove]{color:var(--bt-ink-2)}
+.bt-held-head button{margin-left:auto;font-size:18px;width:28px;padding:2px}
+.bt-held-panel button:disabled{opacity:.5;cursor:default}
+.bt-held-panel button:hover:not(:disabled){background:var(--bt-hover);color:var(--bt-ink)}
+.bt-held-panel button[data-remove]:hover{color:var(--bt-danger)}
+.bt-held-panel button:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 [data-composer-card] [class*="_tools"]{gap:0!important}
 [data-composer-card] [class*="_modes"]:empty{display:none!important}
 [data-composer-card] [class*="_activity"]:not(:has([data-slot] > *)){display:none!important}

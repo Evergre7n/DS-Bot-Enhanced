@@ -20,6 +20,7 @@ const build = new Function('fixture', `
   let disposed = false
   const finalizing = new Set()
   const laterPosts = new Map()
+  const roundRuns = fixture.roundRuns
   const stoppedFinishing = new Set()
   const stoppedRoomTurns = new Set()
   const rememberStopped = (set, id) => set.add(id)
@@ -72,7 +73,7 @@ function setup({ shared = false } = {}) {
     goalDrive: async () => { goals++ },
     save: async () => {},
     warn: (_msg, _room, error) => { throw error },
-    ledger: { append: (_id, row) => ledger.push(row) },
+    ledger: { append: (_id, row) => ledger.push(row), flush: async () => {} },
   }
   const fixture = {
     rt, room, round, key, agent, cancelRoomAgent,
@@ -82,8 +83,10 @@ function setup({ shared = false } = {}) {
     runRound: () => gate.promise,
     groupRows: () => [],
     pendingStops: [],
+    roundRuns: new Map(),
   }
   const finish = build(fixture)()
+  fixture.roundRuns.set(room.id, new Set([finish]))
   const settle = async () => {
     gate.resolve()
     await finish
@@ -100,6 +103,23 @@ test('plugin disposal preserves all queued work and does not send the explicit s
   assert.deepEqual({ queue: f.agent.inbox.nextTurn.map(row => row.id), cancellations: f.calls }, { queue: f.queued, cancellations: [] })
   assert.equal(f.ledger.at(-1).stopped, true)
   assert.equal(f.goals(), 0)
+})
+
+test('round shutdown: repeated disposal joins the same bounded drain and ignores a late finalizer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const f = setup()
+  const warnings = []
+  f.rt.warn = message => warnings.push(message)
+  const first = f.dispose()
+  assert.equal(f.dispose(),first)
+  t.mock.timers.tick(2001)
+  await first
+  assert.equal(warnings.length,1)
+  assert.match(warnings[0],/could not be confirmed/)
+  assert.deepEqual(f.agent.inbox.nextTurn.map(item => item.id),f.queued)
+  await f.settle()
+  assert.equal(f.ledger.length,0)
+  assert.equal(f.calls.length,0)
 })
 
 test('explicit stop retains dedicated room cancellation semantics', async () => {

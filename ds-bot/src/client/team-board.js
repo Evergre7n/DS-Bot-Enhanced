@@ -22,7 +22,8 @@ const icons = {
 export const icon = (name, size = 17) => h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: icons[name] }))
 const CHANGE = 'ds-bot:board-change'
 const empty = { cards: [], warnings: [], unsupported: [] }
-const all = ['pending','doing','blocked','review','paused']
+const all = ['pending','ready','doing','blocked','review','report','confirm','paused']
+const standard = new Set(['pending','doing','blocked','review'])
 const statNames = { overdue: 'Overdue', blocked: 'Blocked', review: 'Awaiting acceptance', report:'Report needed', stale: 'No progress in 24 hr' }
 const viewPref = 'ds-bot:task-board-view'
 const signalChange = () => window.dispatchEvent(new Event(CHANGE))
@@ -148,13 +149,18 @@ function statsBar(stats, filter, setFilter) {
 const ranks = Object.keys(priorityNames)
 const compare = (a,b) => ranks.indexOf(a.priority) - ranks.indexOf(b.priority) ||
   (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || b.updatedAt - a.updatedAt
-function groupRows(cards, filter, roster, now) {
+export function groupRows(cards, filter, roster, now) {
   const lanes = new Map([...all, 'archive'].map(id => [id,[]]))
   const matches = filtered(cards, filter, roster, now)
   for (const card of matches) lanes.get(bucket(card))?.push(card)
   for (const id of all) lanes.get(id).sort(compare)
   const archived = lanes.get('archive').sort((a,b) => b.updatedAt - a.updatedAt)
   return { count:matches.length, lanes, archived }
+}
+export function TaskColumns({ lanes, roster, choose, compact, pageKey }) {
+  const columns = all.filter(id => lanes.get(id).length > 0 || (!compact && standard.has(id)))
+  return h('div', { className: 'bt-board-lanes' + (compact ? ' is-compact' : '') },
+    ...columns.map(id => h(Column,{ id, key:id, cards:lanes.get(id), roster, choose, compact, pageKey })))
 }
 export function BoardWorkspace(props) {
   const { botId, roomId } = props.scope ?? {}
@@ -201,7 +207,6 @@ function ScopedWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraf
     setCompact(next)
     try { localStorage.setItem(viewPref,next ? 'list' : 'board') } catch { /* 使用本次视图。 */ }
   }
-  const columns = all.filter(id => lanes.get(id).length > 0 || (!compact && id !== 'paused'))
   const detail = sheet && value.cards.find(c => c.id === sheet.id)
   const mode = (kind, label) => h('button', { type: 'button', 'aria-label': t(label), title: t(label),
     'aria-pressed': compact === (kind === 'list'), onClick: () => switchView(kind === 'list') }, icon(kind,16))
@@ -225,8 +230,7 @@ function ScopedWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraf
         !waiting && !error && !value.cards.length ? h('div', { className: 'bt-board-placeholder' }, icon('board',30),
           h('b', null, t('No tasks yet')), h('span', null, t('An assigned Bot registers its task here.')) ) : null,
         !waiting && value.cards.length && !count ? h('div', { className: 'bt-board-placeholder' }, t('No matching tasks')) : null,
-        count > archived.length ? h('div', { className: 'bt-board-lanes' + (compact ? ' is-compact' : '') },
-          ...columns.map(id => h(Column,{ id, key:id, cards:lanes.get(id), roster, choose, compact, pageKey }))) : null,
+        count > archived.length ? h(TaskColumns,{ lanes, roster, choose, compact, pageKey }) : null,
         archived.length ? h('div', { className: 'bt-board-history' },
           h('button', { type: 'button', 'aria-expanded': Boolean(history || filter.query), onClick: () => setHistory(!history) },
             icon('next',14),t('Closed tasks'),h('span',null, archived.length)),

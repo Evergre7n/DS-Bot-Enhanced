@@ -71,6 +71,19 @@ function screen() {
     select:id=>{selected=id}, show:id=>{visible=id},retire:id=>retired.add(id)}
 }
 
+test('draft tray: same names and sizes never merge different bytes or mutate the source',async () => {
+  const helper=inside(source,'async function heldFileRows(', '\n\t\tfunction HeldFileIcon(')
+  const rows=runInNewContext(helper+'\nheldFileRows',{Uint8Array})
+  const make=(id,name='one.png',text='abc')=>({id,name,mediaType:'image/png',blob:new Blob([text])})
+  const items=[make('1'),make('2','two.png'),make('3','one.png','abd'),make('4'),make('5','two.png'),make('6','one.png','abd')]
+  const grouped=await rows(items,()=>true)
+  assert.deepEqual(Array.from(grouped,g=>[g.item.id,g.count]),[['1',2],['2',2],['3',2]])
+  assert.deepEqual(items.map(it=>it.id),['1','2','3','4','5','6'])
+  assert.equal((await rows(items,()=>false)).length,0)
+  const broken={...make('7'),blob:{size:3,arrayBuffer:async()=>{throw Error('unavailable')}}}
+  assert.equal((await rows([items[0],broken],()=>true)).length,2)
+})
+
 test('draft isolation: three images dropped twice never enter hidden composers',()=>{
   const s=screen()
   const images=['one','two','three'].map(n=>({name:n+'.png',type:'image/png'}))
