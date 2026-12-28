@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.58 · Keep attachments in the intended chat
+
+- Check the selected conversation and the visible composer before accepting files. Reject mismatched attachment owners before preparing a message.
+- Keep ordinary unscoped draft files for individual review across restarts. A pending send retains its original identity and audience.
+- Recognize informational updates, completed reports and consultation after a status message. Use the actual instruction for a multiline task title. Give the owner a precise recovery step for a blocked submission.
+- Exercise the document drop handler with retained composers and check attachment scope, status, evidence and task intake.
+
 ## v18.45.57 · Keep queued work visible across restarts
 
 - Release a pending tray wait when the user sends input or answers a question before shutdown is sealed. Resume deferred drivers once. The desktop checks the request and live Host before clearing the wait.

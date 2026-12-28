@@ -1903,3 +1903,26 @@ test('uptime: expire same-seat offers in one durable update without touching a l
   assert.equal(after[1].expiresAt,expiresAt)
   assert.equal(after[1].dueAt,null)
 })
+
+// 回合被新消息打断会进入受阻。只有原执行方核对进展并主动恢复后才能提交。
+test('audit: a blocked owner gets a precise recovery hint without submitting or auto-resuming', async t => {
+  const {rt,ctx,agent,begin,admit} = await team(t)
+  const input = msg('请核查差异并提交报告')
+  begin(input)
+  await admit(routes[1],input)
+  const [card] = await rt.board.store.list({user:true})
+  const tool = ctx.registeredTools.get('task_board')
+  const call = (action,args={}) => tool.execute({action,id:card.id,...args},{agent})
+  const delivery = {summary:'No differences', evidence:['https://example.invalid/report']}
+  await call('block',{reason:'needs review'})
+  await assert.rejects(call('submit',delivery),/blocked.*resume/i)
+  const blocked = await rt.board.store.get({user:true},card.id)
+  assert.equal(blocked.status,'blocked')
+  assert.equal(blocked.deliveries.length,0)
+  await call('resume')
+  await call('submit',delivery)
+  await assert.rejects(call('submit',delivery),/already.*review/i)
+  const review = await rt.board.store.get({user:true},card.id)
+  assert.equal(review.status,'review')
+  assert.equal(review.deliveries.length,1)
+})

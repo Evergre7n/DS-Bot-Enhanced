@@ -11,7 +11,14 @@ const quote = s => {
 
 export async function submission(rt, store, who, agent, args) {
   const card = await store.get(who, args.id)
-  if (!card || card.botId !== who.botId || card.status !== 'doing') throw new Error('Task unavailable')
+  if (!card || card.botId !== who.botId) throw new Error('Task unavailable')
+  if (card.roomId === who.roomId && !card.control && card.status === 'blocked') {
+    throw new Error('Task blocked. Use get(id) to check the reason and progress. Only if the blocker is resolved, resume(id) before submitting on this same card.')
+  }
+  if (card.roomId === who.roomId && card.status === 'review') {
+    throw new Error('Task already in review. Use get(id) to inspect the submitted delivery. Only the original issuer can decide.')
+  }
+  if (card.status !== 'doing') throw new Error('Task unavailable')
   const sessionId = agent.id
   const invalid = () => { throw new Error('Task evidence unavailable · 请引用本会话的结论消息、工作区文件或有效网址。') }
   if (!Array.isArray(args.evidence) || !args.evidence.length || args.evidence.length > 32) invalid()

@@ -64,6 +64,52 @@ function independentGoals(text, source) {
   if (goals.every(Boolean)) return goals
 }
 
+// 同一个词既可表示动作也可表示状态或栏目。只限制自动识别，不改变显式派单。
+const nonAction = /^(?:转发箱|更新日志(?:在|里|显示|提到|中)|(?:提交|更新|交付|执行|部署|发布|安装|验证|重启|发送|转发|合并|打包|导出|上传|下载)(?:不了|不成|不上去|不出去|失败了|成功了|已完成|完了|过了|了(?:[，,。！!\s]|$)))/u
+const actionOf = s => !nonAction.test(s) && ACTION.test(s)
+const requestPrefix = /^(?:请(?!问|求|不要|不用|勿|解释)|烦请|麻烦|帮我|帮忙|先|还要|需要你|需你|下一步请|请你|务必|must\b|please\b)/iu
+const directWork = s => /^(?:修复|修正|解决|调查|排查|核查|验证|打包|重启|提交|发布|交付|执行|复核|审核|检查|生成|更新|部署|整理|回传|输出|给出|转发|发给|把)(?!已|了|成功|失败|完成|完毕|结果|结论|状态|进度|报告见|[，,。：:；;\s]|$)/u.test(s) && !nonAction.test(s)
+function informational(signal) {
+  const heading = signal.slice(0,386).match(/^(?:【([^】\n]{1,380})】|\[([^\]\n]{1,380})\])/u)
+  const subject = (heading?.[1] ?? heading?.[2] ?? '').trim()
+  const body = signal.slice(heading?.[0].length ?? 0).trim()
+  const lead = body.split(/[\n。；;]/u,1)[0].slice(0,128)
+  // “无需回复”单独出现时不影响派单。结果回传、例行提醒和进度增量也可能带下一项要求。
+  const result = /(?:复核|审核|评审|审计|终审|核查|检查|验证)(?:结论|结果|报告回传)|(?:落产|交付|部署|审查|执行)完成|结果回传|审单直报/u.test(subject)
+    || (!heading && /^[^，,。；;！!\n]{1,76}已(?:经)?完成[：:，,。！!\s]/u.test(body))
+  const info = /(?:提示|预告|知会|提醒|通知|通报)/u.test(subject + lead) &&
+    /(?:无需回复|不必回复|免回|仅供|仅通知|无需行动|无需处理)/u.test(signal)
+  const delta = /(?:告警后|影响增量|增量说明|新增.{0,8}影响|增量[，,｜】]|原告警|增量$)/u.test(subject) &&
+    /(?:另计|建议|单笔|监控|时间窗|新增|已确认|已核实|已发生|数据更新)/u.test(body)
+  if (!(result || info || delta) || /(?:正式(?:派单|交办|派发)|执行令|新增任务|新派单|请(?:你|先|立即)?(?:做|查|审|核|修|验|接|给|提|把|将))/u.test(subject)) return false
+  const clauses = body.split(/[。！!；;\n，,]+/u)
+  return !clauses.some(part => {
+    const p = part.trim()
+    if (!p || QUESTION.test(p) || ACK.test(p)) return false
+    if (requestPrefix.test(p)) {
+      const task = p.replace(/^(?:烦请|需你)/u,'请')
+      if (actionOf(strip(task)) || RESULT.test(task) || /(?:交付|输出|汇报|回传|核实|裁决|给出|提交)/u.test(task)) return true
+    }
+    // 报告中的单个统计字段不能派单。无“请”字的后续明确命令也要保留。
+    if (/^(?:提交|输出|交付|验证|复核|执行|检查|更新|监控|合并)(?:的|项|记录|文件已|数|另|清单|日志|[：:]|[ \t]+[A-Z]{2,}[\s，,]|无异常)/u.test(p)) return false
+    return directWork(p) && !/^(?:给出|提供|输出|提交|回传)(?:的|了|过)/u.test(p) &&
+      !/(?:已(?:核|通过|完成|发生)|为零|零(?:扣|改|写)|无(?:扣|误|新增)|见附件|见上|见下|来[自源]|为[：:]|是同类)/u.test(p)
+  })
+}
+
+function taskTitle(text, source) {
+  const lines = text.split(/\r?\n/u)
+  const first = lines[0].slice(0,120)
+  if (source.kind !== 'user' || source.assignment || lines.length < 2 || /^(?:【|\[)/u.test(first) ||
+      actionOf(strip(maskQuotes(first).trim())) || requestPrefix.test(first)) return first
+  for (const line of lines.slice(1)) {
+    const s = maskQuotes(line).trim()
+    if (!s || ACK.test(s) || QUESTION.test(s) || asksAbout.test(s)) continue
+    if (actionOf(strip(s)) || (requestPrefix.test(s) && RESULT.test(s))) return line.trim().slice(0,120)
+  }
+  return first
+}
+
 // 派单可能把目标放在首行标题里。编号、箭头或独立请求号本身都不能代表派单。
 // 只在当前正文取有界标题，绝不从标题提取身份、验收人或路由。
 function headingIntent(signal, explicitLater) {
@@ -87,7 +133,7 @@ function headingIntent(signal, explicitLater) {
   if (order.test(heading) || (work.test(heading) && directive.test(heading + '\n' + body.slice(0,256)))) return 'assign'
   // 消息主题或团队标签不影响跟在后面的直接指令。
   if (body && !QUESTION.test(body) && !asksAbout.test(body) && !ACK.test(body) &&
-      !/^(?:请勿|请不要|不要|不用|禁止|无需)/u.test(body) && ACTION.test(strip(body))) return 'assign'
+      !/^(?:请勿|请不要|不要|不用|禁止|无需)/u.test(body) && actionOf(strip(body))) return 'assign'
 }
 
 export function decide(raw, source = { kind: 'user' }, single = false) {
@@ -98,7 +144,7 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
   const text = clean(withoutQuotes).slice(0, 6000)
   if (!text) return chat
   if (verdictText(text)) return chat
-  const title = text.split(/\r?\n/u)[0].slice(0, 120)
+  const title = taskTitle(text, source)
   if (!single) {
     const goals = independentGoals(text, source)
     if (goals) return { kind:'assign', title:goals[0].title, steps:goals[0].steps, goals }
@@ -108,12 +154,14 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     // 标题后保留引号占位，避免把「其他人」已完成误当作本单回执。引文内容仍全部屏蔽。
     const signal = maskQuotes(text, /^(?:【|\[)/u.test(text)).trim().replace(/^请问(?:能否|可否|可以|能不能)(?=帮我|帮忙|请你)/u, '')
     const pieces = signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)
-    const request = /^(?:请(?!问|不要|不用|勿|解释)|麻烦|帮我|帮忙|先|还要|需要你|下一步请|请你|务必|must\b|please\b)/iu
+    const request = requestPrefix
+    if (informational(signal)) return chat
     const report = /^(?:结论|报告|验收结果|回执|巡检结果|例行巡检|进度汇报|status|report)[：:\s，,]/iu
     const question = /^(?:(?:请|麻烦你?)?(?:不要|不用|无需|勿|不必|不需要|暂不|别|只想问|只是问|仅咨询|仅供参考|解释|说明一下)|请问|do not\b|don.t\b|for information\b)/iu
     const completed = /^(?:修复|验证|优化|检查|测试|调查|部署|接单|发布|更新|打包|重启|合并|同步|回滚|安装|复核|任务)(?:工作)?(?:已|未|正在|成功|失败|完毕|完成|结果|进度|状态)/u
-    const explicitLater = pieces.slice(1).some(p => request.test(p) && !question.test(p) && (ACTION.test(strip(p)) || RESULT.test(p)))
-    const heading = headingIntent(signal, explicitLater)
+    const explicitLater = pieces.slice(1).some(p => request.test(p) && !question.test(p) && (actionOf(strip(p)) || RESULT.test(p)))
+    const followUp = explicitLater || pieces.slice(1).some(p => directWork(p) && /(?:并|然后|再)(?:打包|修复|重启|验证|提交|发布|交付|执行|核查|回传)/u.test(p))
+    const heading = headingIntent(signal, followUp)
     if (heading === 'chat') return chat
     if (!explicitLater && (question.test(signal) || report.test(signal) || ACK.test(signal) || completed.test(signal))) return chat
     if (!explicitLater && asksAbout.test(signal) && !RESULT.test(signal)) return chat
@@ -125,10 +173,10 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
       return { kind: 'append', title, deliverable: RESULT.test(signal) || pieces.some(p => ACTION.test(strip(p))) }
     }
     const outcome = heading === 'assign' || explicitLater || RESULT.test(signal) || pieces.slice(1).some(p => !completed.test(p)
-      && !QUESTION.test(p) && !question.test(p) && !/[?？]$/u.test(p) && ACTION.test(strip(p)))
+      && !QUESTION.test(p) && !question.test(p) && !/[?？]$/u.test(p) && actionOf(strip(p)))
     if (!outcome && (QUESTION.test(signal) || ACK.test(signal))) return chat
     if (!outcome && /^(?:看一下|看看|瞅瞅|处理一下|看下|再看看|take a look\b|look into this\b)/iu.test(strip(signal))) return { kind: 'clarify' }
-    if (!outcome && !ACTION.test(strip(signal)) && !/^(?:任务|正式派发|派单|委托|交办|assignment|task)[：:\s]/iu.test(text)) return chat
+    if (!outcome && !actionOf(strip(signal)) && !/^(?:任务|正式派发|派单|委托|交办|assignment|task)[：:\s]/iu.test(text)) return chat
     if (!outcome && /(?:如何|怎么|为什么|是吗|了吗|了没|了吗[？?]|了[？?]|的原因[？?])/u.test(text)) return chat
   }
   const parts = text.split(/(?:[、，；;。\n]|,\s+|(?:然后|接着|再把|之后再|最后)|\s+(?:and then|then)\s+)/iu).map(s => strip(s.trim())).filter(Boolean)

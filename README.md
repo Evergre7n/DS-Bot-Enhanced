@@ -4,7 +4,7 @@
 
 **Production-grade multi-agent desktop orchestration for 20+ persistent Bots across heterogeneous model APIs and native local CLI harnesses.**
 
-[**Windows x64 · Download v18.45.57**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.57/DS-Bot-Enhanced-18.45.57-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.57/SHA256SUMS.txt) · [Files-only upgrade for strict Defender ASR devices](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
+[**Windows x64 · Download v18.45.58**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.58/DS-Bot-Enhanced-18.45.58-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.58/SHA256SUMS.txt) · [Files-only upgrade for strict Defender ASR devices](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
 
 English | [中文](README.zh.md) · [Modifications Ledger](MODIFICATIONS.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md)
 
@@ -40,6 +40,12 @@ Every Bot reads and registers its own assignments before work starts. Open **Rep
 In a pending task, **Unread request expires** shows how long the original request can wait in the inbox. The task due date is separate. To review an older delivery, use the page controls in the task details. Return to the latest delivery before accepting or returning it.
 
 See [how Bots register work and submit evidence](docs/plans/bot-task-board.md) for the tool contract and scope rules.
+
+## Attachments when switching chats
+
+Only the visible composer for the selected chat accepts dropped, pasted or picked files. If you switch while choosing files, wait for the intended chat to open and add them there.
+
+Older unsent attachments have no record of which composer received the file. They stay in a separate holding list. Open the list to add or remove each file. Files on hold stay out of uploads and outgoing messages. An earlier send awaiting confirmation keeps its original audience and request ID.
 
 ## How one Bot keeps context
 

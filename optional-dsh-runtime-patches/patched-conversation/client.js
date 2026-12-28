@@ -4797,13 +4797,29 @@ window.__ModuleLoader__.load({
 		function composerDraftWithAudience(sid, draft, snapshot) {
 			validateComposerDraft(sid, draft);
 			return { version: 1, revision: snapshot.revision, sessionId: sid, peerReplyIntent: snapshot.intent,
-				attachments: draft?.attachments ?? [], ...(snapshot.continuable ? { continuable: true } : {}) };
+				attachments: draft?.attachments ?? [], ...(draft?.heldAttachments?.length ? { heldAttachments: draft.heldAttachments } : {}), ...(snapshot.continuable ? { continuable: true } : {}) };
+		}
+		function composerFileSets(sid, draft, occupied = false) {
+			const live = [], held = [];
+			if (draft == null) return { live, held };
+			if (draft.sessionId !== sid) throw new Error("草稿归属不一致，未恢复附件。");
+			for (const item of draft.attachments) {
+				if (item.intakeSessionId !== void 0 && item.intakeSessionId !== sid) throw new Error("附件与会话不匹配，未恢复。");
+				if (item.intakeSessionId === sid && !occupied) live.push(item);
+				else held.push(item);
+			}
+			for (const item of draft.heldAttachments ?? []) {
+				if (!(item?.blob instanceof Blob) || typeof item.id !== "string" ||
+					(item.intakeSessionId !== void 0 && item.intakeSessionId !== sid)) throw new Error("暂存附件无法核对。");
+				held.push(item);
+			}
+			return { live, held };
 		}
 		function composerDraftSnapshotApplies(snapshot, stored) {
 			return snapshot && (snapshot.previousRevision === void 0 || (stored?.revision ?? null) === snapshot.previousRevision);
 		}
-		function composerDraftSignature(ids, intent) {
-			return JSON.stringify([ids, intent]);
+		function composerDraftSignature(ids, intent, held) {
+			return JSON.stringify(held?.length ? [ids, intent, held.map(a => a.id)] : [ids, intent]);
 		}
 		function savedDraftAttachment(attachment, upload) {
 			const { id, kind, file, width, height } = attachment;
@@ -4976,7 +4992,7 @@ window.__ModuleLoader__.load({
 						intent = null;
 					const changed = attachments.length !== (prior?.attachments.length ?? 0) ||
 						!nativeSendAudienceMatches(intent, prior?.peerReplyIntent);
-					const draft = changed ? attachments.length || intent !== null
+					const draft = changed ? attachments.length || prior?.heldAttachments?.length || intent !== null
 						? { ...prior, revision: randomUUID(), attachments, peerReplyIntent: intent }
 						: void 0 : prior ?? void 0;
 					outcome = { draft, pending };
@@ -4999,7 +5015,7 @@ window.__ModuleLoader__.load({
 					const snapshot = { audienceOnly: true, revision: randomUUID(), intent, continuable };
 					if (pending && !pending.audienceOnly) {
 						const value = composerDraftWithAudience(sid, pending.value, snapshot);
-						this.queueComposerDraftSave(sid, { value, continuable, signature: composerDraftSignature(value.attachments.map(a => a.id), intent) });
+						this.queueComposerDraftSave(sid, { value, continuable, signature: composerDraftSignature(value.attachments.map(a => a.id), intent, value.heldAttachments) });
 					} else this.queueComposerDraftSave(sid, snapshot);
 					return;
 				}
@@ -5007,17 +5023,19 @@ window.__ModuleLoader__.load({
 				const attachments = this.resolveDraftAttachments(ids);
 				if (attachments.length !== ids.length) return;
 				shell.composerOwnedAttachments = attachments;
-				const signature = composerDraftSignature(ids, intent);
+				const held = shell.heldComposerFiles ?? [];
+				const signature = composerDraftSignature(ids, intent, held);
 				if (shell.skippedComposerDraftSignature === signature) return;
 				shell.skippedComposerDraftSignature = void 0;
 				if (pending?.signature === signature && (!pending.failed || !retry)) return;
 				if (!pending && shell.composerDraftSignature === signature) return;
 				const uploads = this.fileUploads.getSnapshot();
 				const pendingHadExplicitAudience = this.nativeSendDrafts.get(sid)?.peerReplyIntent?.replyTo === "user";
-				const value = !attachments.length && intent === null && !pendingHadExplicitAudience ? null : {
+				const value = !attachments.length && !held.length && intent === null && !pendingHadExplicitAudience ? null : {
 					version: 1, revision: randomUUID(), sessionId: sid, peerReplyIntent: intent,
 					...(continuable ? { continuable: true } : {}),
-					attachments: attachments.map(a => ({ ...savedDraftAttachment(a), stageImage: a.kind === "image" && uploads[a.id] !== void 0 })),
+					...(held.length ? { heldAttachments: held } : {}),
+					attachments: attachments.map(a => ({ ...savedDraftAttachment(a), intakeSessionId: sid, stageImage: a.kind === "image" && uploads[a.id] !== void 0 })),
 				};
 				this.queueComposerDraftSave(sid, { value, signature, continuable, previousRevision });
 			}
@@ -5041,7 +5059,7 @@ window.__ModuleLoader__.load({
 				for (const attachment of saved) {
 					const { id, kind, blob, name, mediaType, lastModified, upload, width, height, stageImage } = attachment;
 					const file = new File([blob], name, { type: mediaType, lastModified });
-					const draft = { kind, id, file, nativeRetryOnly: retryOnly,
+					const draft = { kind, id, file, intakeSessionId: sessionId, nativeRetryOnly: retryOnly,
 						...(kind === "image" ? { previewUrl: URL.createObjectURL(file), width, height } : {}) };
 					this.releaseDraftAttachment(id);
 					this.draftAttachments.set(id, draft);
@@ -5080,6 +5098,12 @@ window.__ModuleLoader__.load({
 				let previousComposerRevision = null;
 				let recoverableDraft;
 				let recoveredUncommitted = false;
+				const restoreScoped = draft => {
+					// 旧版未记录实际接收输入的会话。保留原文件，用户逐项选取之前不能创建预览、上传或进入发送列表。
+					const parts = composerFileSets(sid, draft, shell.snapshot.attachmentIds.length > 0);
+					shell.heldComposerFiles = parts.held;
+					this.restoreDraftAttachments(sid, shell, parts.live, false);
+				};
 				shell.nativeRestorePending = true; shell.publish();
 				const task = (async () => {
 					await nextPaint();
@@ -5089,7 +5113,7 @@ window.__ModuleLoader__.load({
 					validateComposerDraft(sid, draft);
 					recoverableDraft = draft;
 					previousComposerRevision = working.memory ? void 0 : draft?.revision ?? null;
-					if (!working.memory) shell.composerDraftSignature = composerDraftSignature(draft?.attachments.map(a => a.id) ?? [], draft?.peerReplyIntent ?? null);
+					if (!working.memory) shell.composerDraftSignature = composerDraftSignature(draft?.attachments.map(a => a.id) ?? [], draft?.peerReplyIntent ?? null, draft?.heldAttachments);
 					recoveredUncommitted = working.memory?.failed === true;
 					let attachments = draft?.attachments ?? [];
 					let intent = composerDraftAudience(draft?.peerReplyIntent);
@@ -5127,7 +5151,7 @@ window.__ModuleLoader__.load({
 									attachments = draft?.attachments ?? [];
 									intent = composerDraftAudience(draft?.peerReplyIntent);
 									previousComposerRevision = draft?.revision ?? null;
-									shell.composerDraftSignature = composerDraftSignature(attachments.map(a => a.id), intent);
+									shell.composerDraftSignature = composerDraftSignature(attachments.map(a => a.id), intent, draft?.heldAttachments);
 									this.nativeRestoring.add(sid); try { shell.setDraft(""); } finally { this.nativeRestoring.delete(sid); }
 									nativeDraftMarkSave(sid); // Only retire the original identity after attachment cleanup commits.
 								}
@@ -5158,21 +5182,23 @@ window.__ModuleLoader__.load({
 							// 恢复的原请求仍用原受众。用户刚改的选择保留，原ID重试由受众核对拦截。
 							restoreAudience(draft === void 0 ? recovery.peerReplyIntent : intent);
 							shell.setDraft(recovery.draft);
+							const retryIds = new Set(recovery.attachmentIds);
+							shell.heldComposerFiles = composerFileSets(sid, draft, true).held.filter(a => !retryIds.has(a.id));
 							this.restoreDraftAttachments(sid, shell, recovery.attachments, true);
 							this.nativeSendDrafts.set(sid, recovery);
 							shell.notify("error", "已恢复未确认发送及原附件；发送将沿原请求重试。");
 						} finally { this.nativeRestoring.delete(sid); }
 					} else {
 						if (intent !== null) restoreAudience(intent);
-						this.restoreDraftAttachments(sid, shell, attachments, false);
+						restoreScoped(draft);
 					}
 				})().catch(error => {
 					if (!live()) return;
 					if (recoverableDraft) {
 						restoreAudience(recoverableDraft.peerReplyIntent);
-						this.restoreDraftAttachments(sid, shell, recoverableDraft.attachments, false);
+						restoreScoped(recoverableDraft);
 					}
-					shell.skippedComposerDraftSignature = composerDraftSignature(shell.snapshot.attachmentIds, composerDraftAudience(session.peerReplyIntent));
+					shell.skippedComposerDraftSignature = composerDraftSignature(shell.snapshot.attachmentIds, composerDraftAudience(session.peerReplyIntent), shell.heldComposerFiles);
 					this.nativeBadSends.set(sid, readConversationDraft(sid).text);
 					shell.notify("error", "此会话发送恢复未完成：" + error.message);
 				}).finally(() => {
@@ -5238,6 +5264,7 @@ window.__ModuleLoader__.load({
                     throw new Error("这份未确认发送保留着原收件范围。当前选择已改变，原请求尚未重投；请先核对原消息，或编辑正文建立明确的新发送。");
                 }
 				const attachments = this.resolveDraftAttachments(ids); if (attachments.length !== ids.length) throw new Error("原附件不可用，没有提交缺图替代正文。");
+				if (attachments.some(a => a.intakeSessionId !== sid)) throw new Error("附件归属与当前会话不一致，未发送。");
 				if (entry === void 0) {
 					for (const a of attachments) if (a.nativeRetryOnly) { a.nativeRetryOnly = false; this.beginFileUpload(sid, a); await this.fileUploadOperations.get(a.id)?.done; }
 					const uploads = this.fileUploads.getSnapshot(), content = [], saved = [];
@@ -5337,6 +5364,7 @@ window.__ModuleLoader__.load({
 			async sendSession(session, text, attachmentIds, mode, signal, accept) {
 				if (session.getSnapshot().subagent == null && typeof localStorage !== "undefined") return this.sendNativeIntent(session, text, attachmentIds, mode, signal, accept);
 				const attachments = this.resolveDraftAttachments(attachmentIds);
+				if (attachments.some(a => a.intakeSessionId !== session.sessionId)) throw new Error("附件与目标会话不符，未发送。");
 				if (attachments.length !== attachmentIds.length) throw new Error("conversation.sendSession: one or more draft attachments are no longer available");
 				const uploads = this.fileUploads.getSnapshot();
 				const uploadFor = (attachment) => {
@@ -5434,6 +5462,7 @@ window.__ModuleLoader__.load({
 				return files.map((file) => {
 					if (isImageMediaType(file.type)) {
 						const attachment = browserDraftAttachment(file);
+						attachment.intakeSessionId = sessionId;
 						this.draftAttachments.set(attachment.id, attachment);
 						probeDimensions(attachment);
 						if (uploadImages) this.beginFileUpload(sessionId, attachment);
@@ -5441,6 +5470,7 @@ window.__ModuleLoader__.load({
 					}
 					const attachment = {
 						kind: "file",
+						intakeSessionId: sessionId,
 						id: randomUUID(),
 						file
 					};
@@ -5470,6 +5500,7 @@ window.__ModuleLoader__.load({
 				for (const id of ids) {
 					const attachment = this.draftAttachments.get(id);
 					if (attachment === void 0) continue;
+					attachment.intakeSessionId = sessionId;
 					if (attachment.kind === "image" && !uploadImages) this.dropUpload(id);
 					else this.beginFileUpload(sessionId, attachment);
 				}
@@ -16647,6 +16678,7 @@ window.__ModuleLoader__.load({
 				return {
 					draft: this.projection.clipboardText,
 					nativeRestorePending: this.nativeRestorePending === true,
+					heldFileCount: this.heldComposerFiles?.length ?? 0,
 					attachmentIds: this.attachmentIds,
 					draftRev: this.rev,
 					phase: core.phase,
@@ -22613,6 +22645,52 @@ window.__ModuleLoader__.load({
 		* The no-session state renders the SAME div inert as the Workspace-picker
 		* trigger instead of a parallel tree.
 		*/
+		// 暂存项惰性展开。仅在用户主动查看后读取文件名，图片从不自动进入当前会话。
+		function HeldComposerFiles({ shell, cardRef, sessionId, intakeFiles, disabled }) {
+			const [open, setOpen] = (0, react.useState)(false);
+			const files = shell.heldComposerFiles ?? [];
+			const h = react.createElement;
+			const choose = (item, restore) => {
+				if (disabled || shell.disposed || shell.nativeRestorePending || frozen(shell.snapshot.phase) ||
+					!ownsComposerIntake(cardRef.current, sessionId) || !shell.heldComposerFiles?.includes(item)) return;
+				const before = shell.heldComposerFiles;
+				shell.heldComposerFiles = before.filter(file => file !== item);
+				try {
+					if (restore && !intakeFiles([new File([item.blob], item.name, { type: item.mediaType, lastModified: item.lastModified })])) {
+						shell.heldComposerFiles = before;
+					}
+				} catch {
+					shell.heldComposerFiles = before;
+					shell.notify("error","附件无法恢复，仍在暂存区。");
+				}
+				shell.publish();
+			};
+			const button = (text, onClick, extra = {}) => h("button", { type: "button", onClick, disabled,
+				style:{ flexShrink:0, padding:"3px 8px", color:"inherit", cursor:"pointer", border:"1px solid currentColor", background:"transparent", borderRadius:6 }, ...extra }, text);
+			return h("div", { "data-dsbot-held-files":"", style:{ margin:"5px 8px", fontSize:12, lineHeight:1.6 },
+				onMouseDown:e => e.stopPropagation(), onClick:e => e.stopPropagation() },
+				button((open ? "收起" : "查看") + "暂存附件（" + files.length + "）", () => setOpen(!open), {"aria-expanded":open}),
+				h("span",{style:{marginLeft:8}},"未附加，不会随消息发送"),
+				open && h("div",{style:{maxHeight:144, overflow:"auto"}},
+					h("div",null,"请先核对归属，再逐个加入本会话。"),
+					files.map((file,i) => h("div",{key:file.id,style:{display:"flex",alignItems:"center",gap:6,marginTop:4}},
+						h("span",{style:{flex:1,minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}},
+							(i+1) + ". " + file.name + " · " + Math.ceil(file.blob.size/1000) + " KB"),
+						button("加入本会话",()=>choose(file,true)), button("移除",()=>choose(file,false))))));
+		}
+		function ownsComposerIntake(card, sessionId) {
+			// 文件拖放监听挂在 document。保留在内存中的旧输入框仍会收到事件，必须在创建附件和上传前复核。
+			if (!card?.isConnected || !sessionId || card.closest('[inert],[aria-hidden="true"],[data-dsbot-deck-inactive="true"]')) return false;
+			const slot = card.closest("[data-dsbot-deck-slot]");
+			if (slot && (slot.getAttribute("data-dsbot-deck-slot") !== sessionId || slot.getAttribute("data-dsbot-deck-active") !== "true")) return false;
+			const deck = globalThis.__DS_BOT_RAM_DECK__?.getSnapshot?.();
+			const selected = globalThis.__DS_BOT_ACTIVE_MAIN_SOURCE__?.getSnapshot?.()?.key;
+			if (deck && ((selected != null && selected !== sessionId) || (deck.botMode && deck.activeMainId !== sessionId))) return false;
+			const root = card.closest("[data-dsbot-ram-deck]");
+			if (root && !card.closest('[data-dsbot-deck-active="true"]')) return false;
+			if (root && root.querySelector('[data-dsbot-deck-active="true"] [data-composer-card]') !== card) return false;
+			return true;
+		}
 		const InputBar = (0, react.memo)(function InputBar({ useSession, useInput, inputActions, keyboard, addFiles, removeAttachment, resolveDraftAttachments, retryFileUpload, toggleCommandMenu, stop, t, renderSlot, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut, useAccess, useProjection, sessionId, variant, disabled: inert = false, blocked, workspacePickerOpen = false, onRequestWorkspace, placeholder, accessory }) {
 			const input = useInput((s) => s);
 			const notice = useNotices((s) => s);
@@ -22734,6 +22812,7 @@ window.__ModuleLoader__.load({
 				return installDraftWheel(scrollRef);
 			}, []);
 			const intakeFiles = (0, react.useCallback)((files, directories) => {
+				if (!ownsComposerIntake(cardRef.current, sessionId)) return;
 				if (uploadDenied || locked || machineBusy || subagent !== null && !continuable || addFiles === void 0 || files.length === 0) return;
 				const rejected = (() => {
 					if (continuable && files.some((file) => directories?.has(file) || !isImageMediaType(file.type))) return t("image.unsupportedType");
@@ -22748,7 +22827,9 @@ window.__ModuleLoader__.load({
 					return addFiles(files, directories);
 				})();
 				if (rejected !== null) showToast(rejected);
+				return rejected === null;
 			}, [
+				sessionId,
 				uploadDenied,
 				locked,
 				machineBusy,
@@ -22890,6 +22971,9 @@ window.__ModuleLoader__.load({
 								className: InputBar_module_css_default.accessory,
 								children: accessory
 							}),
+							input?.heldFileCount > 0 && keyboard && (0, react_jsx_runtime.jsx)(HeldComposerFiles, {
+								shell: keyboard, cardRef, sessionId, intakeFiles, disabled: locked || machineBusy || input.nativeRestorePending
+							},sessionId),
 							renderSlot("conversation.input.attachments", {
 								attachments,
 								canAcceptDrop,

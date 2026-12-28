@@ -17,6 +17,10 @@ For example, a user asks the lead to fix an import failure. The lead assigns a s
 - A refused or stopped offer shows a reason. An unverified local adapter or unavailable registration tool leaves work pending. A receipt write failure after a send is reported separately. The board does not automatically resend tasks.
 - On a normal wake a Bot may inspect unresolved linked work and explicitly confirm backfill. The board never wakes every Bot to reconstruct a team's past. Existing group tasks, group to-dos, background jobs and schedules keep their original controls.
 
+An explicit assignment or child link from the sender takes precedence. For inferred work, a report of completed work, an informational alert or a handoff of an existing verdict has no independent deliverable by itself. A separate instruction can still follow a report. For a multiline user assignment the first instruction can supply the title when the first line is background.
+
+If a submit attempt hits a blocked card, the owner checks its state and explicitly resumes it once the blocker is cleared. A repeated submission during review leaves the current delivery with the issuer. Neither condition grants completion or approval.
+
 ### Shared queues and restarts
 
 A private request may already be in the inbox when the board first starts. If its first normal admission creates a card, the card keeps the original delivery expiry for reference. This date limits delivery only. It cannot set a task due date, extend the original delivery period, or override an existing card.

@@ -237,3 +237,49 @@ test('a receipt, instruction excerpt, routine check or pending approval is not a
     assert.equal(decide('【正式执行令 #12】请修复登录',source).kind,'chat')
   }
 })
+
+test('audit: distinguish status from an actual deliverable in any line', () => {
+  const peer = { kind:'bot', role:'request' }
+  for (const raw of [
+    '材料还在等审批，提交不了。我把另一份材料提交了。\n\n现在能怎样维护权益？',
+    '当前状态，提交失败了。为什么会这样？',
+    '提交不了，怎么处理', '转发箱里有一封通知', '更新日志在哪儿？',
+    '【甲→乙｜A 轮独立终审结论（受丙委托，审单直报你）】\n【结论】通过。检查项见附件。',
+    '【甲→乙｜批次 2 跨组独立终审结论（审单直报你）】\n【须补正】输出的试验计数来自旧报告。',
+    '【甲→乙｜双份报告落产完成】\n1. 执行，已按说明完成。免回。',
+    '测试 B 已完成：未通过，交付：文件见附件。整改建议见正文。',
+    '【告警后另计｜影响增量】时间窗内三笔，合并清单未发现重复项。建议保持观察。',
+    '【核查延期新增影响】监控另两笔是同类请求，合并记录零丢失。',
+    '【增量说明，修正昨日孤立单笔】时间窗共两次，新增一例。建议关注。',
+    '【甲→乙 协同提示｜无需回复】当前短时拥堵，烦请团队侧暂缓给甲派新单。恢复后我会同步。',
+    '【维护窗预告｜无需回复】网关将进行维护，烦请团队侧短时错峰。恢复后我会同步。',
+    '巡邮安全提醒，转发箱里有可疑通知。仅供内部风险识别，不对外操作。',
+  ]) {
+    assert.equal(decide(raw,peer).kind,'chat',raw)
+    assert.equal(decide(raw).kind,'chat',raw)
+    assert.equal(decide(raw,{...peer,assignment:true}).kind,'assign',raw)
+  }
+  for (const raw of [
+    '上一笔是我本人操作\n把第二份提交页面填好，发我链接我来提交',
+    '提交不了，请排查并给出修复方案。', '提交不了，修复这个问题。',
+    '【甲→乙 独立终审】开发已完成。验收项见下。',
+    '【独立终审结论】结果见上。请复核新的附件并提交结论。',
+    '【甲→乙｜独立终审结论】请核查第二版并回传报告。',
+    '【结果回传】已收到旧结论。\n修复第一项缺陷并打包。',
+    '【执行通知｜无需回复】请在窗口内执行切换，留存结果。',
+    '【维护预告｜无需回复】窗口结束后，请验证可用性。',
+    '【协同提示】请暂缓发布并提供评估结论。', '转发报告给团队',
+    '【影响增量】调查告警原因并提交结论。', '【批次收尾】请把页码修正。',
+    '【甲→乙｜告警】当前待核实，需你复核数据并给出结论。',
+    '【甲→乙 正式执行令】团队已完成前序工作。按要求执行切换。',
+  ]) assert.equal(decide(raw,peer).kind,'assign',raw)
+})
+
+test('audit: the title reflects a later user instruction instead of an unrelated preamble', () => {
+  const raw = '那条记录是我本人操作\n把入库表填好，发我链接我来提交'
+  assert.equal(decide(raw).title,'把入库表填好，发我链接我来提交')
+  assert.equal(decide('请修复导出功能\n然后验证两个附件').title,'请修复导出功能')
+  assert.equal(decide('【发布任务】\n请修复导出').title,'【发布任务】')
+  assert.equal(decide('材料暂时提交不了。\n请排查上传失败原因。').title,'请排查上传失败原因。')
+  assert.equal(decide('关于窗口\n> 请回滚\n请验证“发布实例”').title,'请验证“发布实例”')
+})

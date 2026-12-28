@@ -4,7 +4,7 @@
 
 **面向 20+ 长驻智能体、跨多渠道模型 API 与原生本地 CLI 后端的 7×24 生产级多智能体协作桌面平台。**
 
-[**Windows x64 · 下载 v18.45.57**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.57/DS-Bot-Enhanced-18.45.57-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.57/SHA256SUMS.txt) · [安装包被 Defender ASR 拦截时的免安装升级](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
+[**Windows x64 · 下载 v18.45.58**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.58/DS-Bot-Enhanced-18.45.58-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.58/SHA256SUMS.txt) · [安装包被 Defender ASR 拦截时的免安装升级](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
 
 [English](README.md) | 中文 · [修改台账](MODIFICATIONS.md) · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md)
 
@@ -40,6 +40,12 @@
 待接单时，详情里的「未读请求失效时间」表示请求最晚能在收件箱里等到何时，与任务的截止时间分开显示。时间线和历次交付都可以翻页。查看旧交付后，请先回到最新交付再验收或打回。
 
 原派单方验收后任务才完成。打回时填写原因，原负责人在同一卡上继续。暂停和取消只针对选中的任务。若尚不能安全停下，卡片会显示待确认。到期和进展提醒只在界面显示，不主动唤醒 Bot。
+
+## 会话附件
+
+拖入、粘贴或选择文件时，只有当前会话的输入框可以接收。切换会话时如果收件方尚未确定，文件不会附加。等目标会话显示后再添加一次。
+
+升级前保留的普通附件草稿缺少接收时的会话标记，首次打开时放入「暂存附件」。打开列表可逐项选择「加入本会话」或「移除」。留在暂存区的文件不会上传或随正文发送。已提交、等待回执的发送请求保留原来的收件范围和请求编号。
 
 ## 同脑同上下文
 
