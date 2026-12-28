@@ -363,7 +363,14 @@ export function install(rt) {
       const action = args.action === 'submit' ? await submission(rt, store, who, exec.agent, args) : args
       const draft = action.action === 'submit' && action.evidence.includes('message:next')
       const guardReply = draft ? card => canUseReply(run, exec.agent, card) : undefined
-      let result = await store.act(who, action, guardReply)
+      // 手动恢复不新建接单收据，也不把原卡的交付绑定到本轮回复。
+      let continuation
+      if (!exec[internal] && run?.fresh && Number.isSafeInteger(run.turn) && canEnforce(run.provider) &&
+          generations.get(exec.agent.session) === run.id && !rt.taskOwners?.has(exec.agent.id) &&
+          (action.action === 'resume' || (run.continuation && ['plan','step','progress'].includes(action.action)))) {
+        continuation = run.continuation ??= { runId:run.id, turn:run.turn, sessionId:exec.agent.id, ids:new Set() }
+      }
+      let result = await store.act(who, action, guardReply, continuation)
       if (draft && result.proposal) {
         if (!canUseReply(run, exec.agent, result)) throw new Error('message:next reply changed. Leave this result on the original card.')
         remember(who, result, exec.agent.id, run)
@@ -594,11 +601,13 @@ export function install(rt) {
     }
     if (event.type === 'turn/end') {
       const run = runs.get(id)
-      if (run?.turn != null && event.data?.turn != null && run.turn !== event.data.turn) return
+      if (run && (generations.get(session) !== run.id ||
+          (run.turn != null && event.data?.turn != null && run.turn !== event.data.turn))) return
       const answer = run?.answer
       const kind = event.data?.reason?.kind
-      if (run?.cards.size && ['aborted','error'].includes(kind)) {
-        trackWrite('interrupted:' + id, rt.selfOf(id), store.interrupted(run.id, [...run.cards], kind))
+      if (run && (run.cards.size || run.continuation) && ['aborted','error'].includes(kind)) {
+        const resumed = run.turn === event.data?.turn ? run.continuation?.ids : undefined
+        trackWrite('interrupted:' + id, rt.selfOf(id), store.interrupted(run.id, [...run.cards], kind, resumed))
       }
       if (kind === 'completed') {
         const conclusion = answer && answer.turn === event.data?.turn

@@ -111,6 +111,10 @@ When the owner has one active task, a new assignment can create a required child
 
 A previous execution with a known message and turn but no intake receipt, closeout or subsequent owner progress appears as Closeout unverified under Awaiting confirmation. The owner can reconcile it during a normal turn. Opening the board does not wake an agent or change the original record.
 
+When an owner manually resumes a blocked card in a later turn of the same session, the host associates that version of the card with the new turn. An error or abort marks the card blocked and preserves completed steps. Progress from the same turn keeps the association. A later edit, a different session or a linked background job prevents that error from overwriting newer work. The original registration and reply destination stay intact.
+
+After startup, the board also flags an older manual resume for confirmation if it followed a host interruption and left no later activity or linked work. This label is visible to the user. The stored state stays unchanged until there is new evidence.
+
 A workspace file can be referenced with file:reports/result.md, a plain path, or a local file URL. Each entry is checked under the same session and workspace rules. The host records file identity and metadata. A health endpoint alone can support a health check. Other work needs the delivered result, such as a file or a conclusion message. Past submissions remain available for the original issuer to review. The host does not contact links.
 
 ## Verification

@@ -157,12 +157,20 @@ async function readJSON(file) {
 const closed = card => ['done', 'cancelled', 'ended'].includes(card.status)
 const active = card => ['ready', 'doing', 'blocked'].includes(card?.status)
 // 旧卡可能只有开工记录。读视图提示核对，不倒填进度、重发任务或伪造收尾。
-function needsCloseout(card) {
+function needsCloseout(card, bootAt) {
   if (card.status !== 'doing' || card.reportDue || card.control) return false
   const latest = card.runs.at(-1)
   const run = latest?.recovery ?? latest
-  if (!run?.messageId || !Number.isSafeInteger(run.turn) || run.closeout ||
-      run.checkedAt !== undefined || run.eventIndex !== undefined) return false
+  if (!run?.messageId || !Number.isSafeInteger(run.turn)) return false
+  // 上次启动前的手动恢复没有独立的结束收据。仅提示核对，不推断失败或替席位补报。
+  const last = card.events.at(-1)
+  if (last?.action === 'resume' && last.by === card.botId && last.at <= bootAt &&
+      !card.command && !card.proposal && !card.links.length && latest.sessionId === card.sessionId &&
+      Number.isSafeInteger(run.eventIndex) && run.eventIndex < card.events.length && last.at >= run.at) {
+    const block = card.events.findLastIndex(e => e.action === 'block')
+    if (block >= run.eventIndex && card.events[block].by === 'host') return true
+  }
+  if (run.closeout || run.checkedAt !== undefined || run.eventIndex !== undefined) return false
   return !card.events.some(e => e.at >= run.at && e.by === card.botId &&
     ['step','progress','block','resume','submit'].includes(e.action))
 }
@@ -232,7 +240,7 @@ export function createTaskBoard({
         exchange:trigger?.exchangeId, message:nativeHuman?.messageId,
       })
     }
-    if (savedTurns.size && viewEpoch) {
+    if (viewEpoch) {
       viewEpoch = randomUUID()
       revisions.clear()
     }
@@ -398,7 +406,7 @@ export function createTaskBoard({
     const result = { ...card, dueAt:deadline(card), deliveryId: reviewId(card, who), dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
     if (!who.user) delete result.notes
     else if (recoveryPending(card)) result.recoveryPending = true
-    else if (needsCloseout(card)) result.needsCloseout = true
+    else if (needsCloseout(card,bootAt)) result.needsCloseout = true
     else if (noticeReview(db,card)) result.noticeReview = true
     if (card.status === 'review' && healthCheckOnly(card,card.deliveries.at(-1)?.evidence)) {
       result.evidenceWarning = 'Health check only. Verify the actual result before accepting.'
@@ -708,14 +716,16 @@ export function createTaskBoard({
       return results
     })
   }
-  // 仅记录本轮刚获准执行、仍处于进行中的卡。旧轮迟到的结束事件不能覆盖续接和手动操作。
-  function interrupted(runId, ids, kind) {
+  // 只认成功提交的那一版卡。其他回合写入会替换对象，自动使旧关联失效。
+  const resumedBy = new WeakMap()
+  function interrupted(runId, ids, kind, resumed) {
     return command(db => {
-      for (const id of ids) {
+      // 与恢复操作共用串行写队列，等到前序写入落盘后再读取关联。
+      for (const id of resumed ? new Set([...ids,...resumed]) : ids) {
         const previous = find(db, id)
         const latest = previous?.runs.at(-1)
         if (previous?.status !== 'doing' || previous.control || previous.command ||
-            (latest?.recovery?.runId ?? latest?.runId) !== runId) continue
+            (resumedBy.get(previous) ?? latest?.recovery?.runId ?? latest?.runId) !== runId) continue
         const card = mutable(db, id)
         card.status = 'blocked'
         card.reason = kind === 'aborted' ? '执行回合中断，请核对已完成的步骤。' : '执行回合异常结束，请核对失败原因和已完成的步骤。'
@@ -742,8 +752,9 @@ export function createTaskBoard({
       }
     })
   }
-  function act(who, args, guardReply) {
+  function act(who, args, guardReply, continuation) {
     return command(db => {
+      const priorVersion = continuation && find(db,args.id)
       const card = mutable(db, args.id)
       check(visible(card, who), 'Task unavailable')
       const owner = isOwner(card, who), issuer = isIssuer(card, who)
@@ -956,6 +967,16 @@ export function createTaskBoard({
         record(parent, 'child-' + args.action, by, at, card.id)
         if (args.action === 'accept' || args.action === 'waive') checkDelivery(db,parent,at)
       }
+      if (continuation && owner && card.status === 'doing' && card.roomId === who.roomId &&
+          card.sessionId === continuation.sessionId && card.registeredAt !== undefined &&
+          card.delivery === 'delivered' && !card.links.some(ref => ref.kind === 'background')) {
+        const row = card.runs.at(-1), run = row?.recovery ?? row
+        if (row?.sessionId === card.sessionId && run?.runId && Number.isSafeInteger(run.turn) &&
+            continuation.turn > run.turn && (args.action === 'resume' || resumedBy.get(priorVersion) === continuation.runId)) {
+          resumedBy.set(card,continuation.runId)
+          continuation.ids.add(card.id)
+        }
+      }
       return view(db, card, who)
     })
   }
@@ -1020,7 +1041,7 @@ export function createTaskBoard({
         lastProgressAt, updatedAt, createdAt, roomId, reason, command, parentId, lastCommand } = summary(db, card, who)
       cards.push({ id, botId, issuerId, title, status, priority, dueAt, progress, delivery, lastProgressAt, roomId,
         reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
-        ...(recoveryPending(card) ? { recoveryPending:true } : needsCloseout(card) ? { needsCloseout:true } :
+        ...(recoveryPending(card) ? { recoveryPending:true } : needsCloseout(card,bootAt) ? { needsCloseout:true } :
           noticeReview(db,card) ? { noticeReview:true } : {}),
         updatedAt, createdAt, parentId, reason, pendingControl:control?.type, pendingDispatch:command?.type,
         failed:lastCommand?.error, archived:closed(card) })

@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.65 · Track interruptions after a manual resume
+
+- Link a successful manual resume to the current turn in the original session. If that turn fails, mark the affected card blocked and keep the original registration and completed steps.
+- Preserve independent background work and newer updates. A late failure cannot overwrite them.
+- Show an older manual recovery after a host interruption under Awaiting confirmation when no subsequent action is recorded. The check leaves stored cards untouched.
+
 ## v18.45.64 · Identify waived notices and guide task reports
 
 - Deliver independent Bot assignments in their own turn to avoid a second admission when the preceding turn finishes. Confirm priority without promising that another task has been interrupted.
