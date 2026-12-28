@@ -18,7 +18,7 @@ PLUGIN = 'node_modules/ds-bot/'
 SHELL = 'optional-electron-shell-patches/'
 SHELL_VARIANTS = ('host-process.mjs', 'host.mjs', 'main.mjs', 'preload.cjs',
                   'shell.mjs', 'start-window.mjs', 'tray.mjs')
-SHELL_COMMON = ('canonical-path.mjs', 'copy-tree.mjs', 'first-run.mjs', 'legacy.mjs',
+SHELL_COMMON = ('canonical-path.mjs', 'copy-tree.mjs', 'first-run.mjs', 'legacy.mjs', 'logs.mjs',
                 'move-data.mjs', 'place.mjs')
 SOURCE_PATHS = ('app/package.json', 'app/src', 'ds-bot', 'optional-dsh-runtime-patches',
                 SHELL.rstrip('/'), *NOTICES)
