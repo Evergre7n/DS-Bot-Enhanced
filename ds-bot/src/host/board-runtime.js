@@ -21,7 +21,7 @@ const hold = reason => { throw new Error('Task board · 待登记，未执行。
 class Clarify extends Error {}
 
 // 只在宿主发来的恢复消息上核对原始会话。普通消息和历史重放都不扫描旧记录。
-function recoveryRun(agent, run, message, card, inputId) {
+function recoveryRun(agent, run, message, card, inputId, before) {
   const src = message.source
   if (src?.kind !== 'bot' || src.form !== 'relay' || !(src.resumed === true || src.deferred === true)) return
   const prior = card.runs.find(row => row.inputId === inputId)
@@ -32,7 +32,7 @@ function recoveryRun(agent, run, message, card, inputId) {
   if (!(start >= 0)) return
   let found = false
   for (let i = start + 1; i < events.length; i++) {
-    const { type, data } = events[i]
+    const { type, data, time } = events[i]
     if (type === 'turn/start') break
     if (type === 'user/message' && data.id === prior.messageId) {
       const from = data.source
@@ -47,6 +47,8 @@ function recoveryRun(agent, run, message, card, inputId) {
       }
     }
     if (type !== 'turn/end') continue
+    if (before !== undefined && (!Number.isSafeInteger(time) || !Number.isSafeInteger(prior.at) ||
+        time < prior.at || time >= before)) return
     const reason = data.reason
     if (found && data.turn === prior.turn && (reason?.kind === 'interrupted' ||
         (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed'))) return prior.runId
@@ -565,14 +567,18 @@ export function install(rt) {
     if (!row.runId || !Number.isSafeInteger(row.eventIndex) || row.eventIndex < 0 ||
         !Number.isSafeInteger(row.checkedAt) || row.checkedAt > row.at ||
         proof.sessionId !== agent.id || !proof.id || proof.returnedAt || !proof.evidence?.length ||
-        (live.status === 'done') !== Boolean(proof.acceptedAt) ||
-        recoveryRun(agent,run,message,live,src.exchangeId) !== row.runId) return
+        !Number.isSafeInteger(proof.at) || (live.status === 'done') !== Boolean(proof.acceptedAt)) return
     const after = live.events.slice(row.eventIndex)
     const block = after.findLastIndex(e => e.action === 'block')
     const resume = after.findLastIndex(e => e.action === 'resume')
     const submit = after.findLastIndex(e => e.action === 'submit')
-    if (block < 0 || after[block].by !== 'host' || resume <= block || after[resume].by !== who.botId ||
-        submit <= resume || after[submit].by !== who.botId || after[submit].detail !== proof.id) return
+    if (submit < 0 || after[submit].by !== who.botId || after[submit].detail !== proof.id || after[submit].at !== proof.at) return
+    if (live.status === 'done' && !after.slice(submit + 1).some(e => e.action === 'accept' &&
+        e.by === live.issuerId && e.detail === proof.id && e.at === proof.acceptedAt)) return
+    // 旧版若漏写中断标记，必须从原生事件独立核对退出时间严格早于提交。缺时间或同一时刻均不放行。
+    if (block < 0 ? resume >= 0 : after[block].by !== 'host' || resume <= block ||
+        after[resume].by !== who.botId || submit <= resume) return
+    if (recoveryRun(agent,run,message,live,src.exchangeId,block < 0 ? proof.at : undefined) !== row.runId) return
     throw new Clarify('【任务看板】原任务 ' + live.id + (live.status === 'done' ? ' 已验收。' : ' 已提交，请核对原卡。') +
       '本次恢复未重复执行。')
   }

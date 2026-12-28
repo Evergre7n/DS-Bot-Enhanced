@@ -2519,3 +2519,44 @@ test('settled recovery: preserve an unrelated pending input and never replace it
   await assert.rejects(admit('direct-api',other),/Task board/u)
   assert.deepEqual(await read(),prior)
 })
+
+async function legacySubmit(t, when, accepted) {
+  const {rt,agent,begin,admit}=await team(t)
+  const original={...msg('请修复周报','input'),source:{kind:'bot',form:'relay',role:'request',senderSessionId:'peer',exchangeId:'first'}}
+  begin(original,3)
+  await admit(routes[0],original)
+  const store=rt.board.store
+  const read=async()=>(await store.list({user:true}))[0]
+  const first=await read()
+  // 模拟重启前会话已保存退出事件，但旧版看板遗漏了阻塞写入。
+  const end=first.runs[0].at
+  await new Promise(r=>setTimeout(r,20))
+  const done=await store.act({botId:'lead'},{id:first.id,action:'submit',sessionId:'s',summary:'Private report',evidence:['message:proof']})
+  const proof=done.deliveries[0]
+  if(accepted)await store.act({botId:'peer'},{id:first.id,action:'accept',deliveryId:proof.id})
+  const prior=await read()
+  assert.equal(prior.events.some(e=>e.action==='block'),false)
+  const log=[
+    {type:'turn/start',data:{turn:3}},
+    {type:'user/message',data:original},
+    {type:'turn/end',time:when==='before'?end:when==='earlier'?end-1:when==='same'?proof.at:when==='late'?proof.at+1:undefined,data:{turn:3,reason:disposal}},
+    {type:'turn/start',data:{turn:4}},
+  ]
+  agent.session.snapshotEvents=()=>log
+  const next={...original,id:'new',source:{...original.source,resumed:true}}
+  begin(next,4)
+  if(when==='before'){
+    const r=await admit(routes[3],next)
+    assert.match(r.clarification[1].text,accepted?/已验收/u:/已提交/u)
+    assert.doesNotMatch(r.clarification[1].text,/Private|proof/u)
+  }else await assert.rejects(admit(routes[3],next),/Task board/u)
+  assert.deepEqual(await read(),prior)
+}
+
+test('settled recovery: an exact exit before delivery covers an older run missing its block event',async t=>{
+  for (const accepted of [true,false]) await legacySubmit(t,'before',accepted)
+})
+
+test('settled recovery: missing or impossible exit times cannot prove later delivery',async t=>{
+  for (const when of ['missing','earlier','same','late']) await legacySubmit(t,when,true)
+})
