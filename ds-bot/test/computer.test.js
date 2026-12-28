@@ -1086,6 +1086,12 @@ test('browser tools need a resolvable target, and the driver-refused methods den
   // get_browser_state and the browser_* tools are no longer global: no target, no call
   assert.match((await call('cua_driver_native__get_browser_state', {})).reason, /list_windows/)
   assert.match((await call('cua_driver_native__browser_navigate', { url: 'https://example.com' })).reason, /list_windows/)
+  for (const args of [{}, { allow_launch: true, profile: { mode: 'isolated_new' } }]) {
+    const result = await call('cua_driver_native__browser_prepare', args)
+    assert.equal(result.kind, 'deny')
+    assert.match(result.reason, /allow_launch.*list_windows.*window_id or pid/)
+  }
+  assert.equal(Object.keys(rt.computerLive().asks).length, 0)
   // with a recorded window they resolve their app and reach consent like any target
   await track({ name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'list-b' },
     async () => ({ windows: [{ window_id: 5, pid: 44, name: 'Browser', path: '/Applications/Browser.app' }] }))
