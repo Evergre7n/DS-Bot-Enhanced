@@ -2560,3 +2560,202 @@ test('settled recovery: an exact exit before delivery covers an older run missin
 test('settled recovery: missing or impossible exit times cannot prove later delivery',async t=>{
   for (const when of ['missing','earlier','same','late']) await legacySubmit(t,when,true)
 })
+
+async function submissionAtExit(t, provider, change, accept = false) {
+  const { rt, agent, begin, admit } = await team(t)
+  const input = { ...msg('请复核周报', 'first'), source: { kind:'bot', form:'relay', role:'request', senderSessionId:'peer', exchangeId:'work' } }
+  begin(input, 3)
+  await admit(routes[0], input)
+  const store = rt.board.store
+  const read = async () => (await store.list({ user:true }))[0]
+  const { id } = await read()
+  const args = { action:'submit', id, summary:'Private report', evidence:['message:proof'] }
+  const saved = await store.act({ botId:'lead' }, { ...args, sessionId:'s' })
+  const proof = saved.deliveries[0]
+  if (accept) await store.act({ botId:'peer' }, { id, action:'accept', deliveryId:proof.id })
+  const before = await read()
+  const callId = 'submit-call'
+  const receipt = { id, status:'review', deliveryId:proof.id }
+  const call = { type:'tool/call', time:proof.at, data:{ turn:3, name:'task_board', callId, arguments:JSON.stringify(args) } }
+  const answer = { role:'tool', source:{ kind:'tool', callId }, toolCallId:callId, isError:false,
+    content:[{ type:'text', text:JSON.stringify(receipt) }] }
+  const result = { type:'tool/result', time:proof.at + 1, data:{ turn:3, message:answer } }
+  const end = { type:'turn/end', time:proof.at + 2, data:{ turn:3, reason:disposal } }
+  const events = [{ type:'turn/start', data:{ turn:3 } }, { type:'user/message', data:input }, call, result, end,
+    { type:'turn/start', data:{ turn:4 } }]
+  if (change) change({ events, call, result, answer, end, args, receipt, proof })
+  agent.session.snapshotEvents = () => events
+  const next = { ...input, id:'next', source:{ ...input.source, resumed:true } }
+  begin(next, 4)
+  if (change) await assert.rejects(admit(provider, next), /Task board/u)
+  else {
+    const r = await admit(provider, next)
+    assert.match(r.clarification[1].text, accept ? /已验收/u : /已提交/u)
+    assert.ok(r.clarification[1].text.includes(id))
+    assert.doesNotMatch(r.clarification[1].text, /Private|proof/u)
+  }
+  assert.deepEqual(await read(), before)
+}
+for (const route of routes) test('same turn recovery: verified submit before disposal on ' + route,
+  async t => submissionAtExit(t, route))
+
+test('same turn recovery: a later acceptance preserves the original result', async t => {
+  await submissionAtExit(t, routes[0], undefined, true)
+})
+
+test('same turn recovery: require a matching successful call, receipt and chronology', async t => {
+  for (const change of [
+    o => o.events.splice(2, 1),
+    o => o.events.splice(3, 1),
+    o => o.events.splice(2, 0, o.call),
+    o => o.events.splice(4, 0, o.result),
+    o => o.events.splice(2, 2, o.result, o.call),
+    o => { o.call.data.name = 'other' },
+    o => { o.call.data.turn++ },
+    o => { o.call.data.callId = 'foreign' },
+    o => { o.call.data.arguments = JSON.stringify({ ...o.args, action:'get' }) },
+    o => { o.call.data.arguments = JSON.stringify({ ...o.args, id:'other' }) },
+    o => { o.call.data.arguments = '{' },
+    o => { o.answer.toolCallId = 'other' },
+    o => { o.answer.source.callId = 'other' },
+    o => { o.answer.role = 'assistant' },
+    o => { o.answer.isError = true },
+    o => { o.result.data.turn++ },
+    o => { o.result.data.error = 'failed' },
+    o => { o.answer.content[0].text = '{' },
+    o => { o.answer.content[0].text = JSON.stringify({ ...o.receipt, status:'doing' }) },
+    o => { o.answer.content[0].text = JSON.stringify({ ...o.receipt, id:'other' }) },
+    o => { o.answer.content[0].text = JSON.stringify({ ...o.receipt, deliveryId:'other' }) },
+    o => { o.end.time = o.proof.at },
+    o => { o.result.time = o.end.time + 1 },
+    o => { o.call.time = o.proof.at + 1 },
+    o => { o.result.time = o.proof.at - 1 },
+    o => { delete o.call.time },
+    o => { delete o.result.time },
+    o => { o.end.data.reason = { kind:'completed' } },
+  ]) await submissionAtExit(t, routes[0], change)
+})
+
+test('boot review: show the interrupted assignment while its session is still in the restart queue', async t => {
+  const first = await team(t)
+  const input = oldRequest(Date.now()+60000)
+  const since = Date.now()
+  first.begin(input, 3)
+  await first.admit(routes[3],input)
+  const who = { botId:'lead' }, user = { user:true }
+  const [card] = await first.rt.board.store.list(user)
+  await first.rt.board.store.act(who,{ action:'plan', id:card.id, steps:['a','b'] })
+  const raw = await onlySaved(first.home)
+  const { rt } = await team(t,first.home)
+  const store = rt.board.store
+  const record = { botId:'lead', turn:3, since, startSeq:30,
+    trigger:{ role:'request', senderSessionId:'peer', exchangeId:'original' } }
+  store.noteInterrupted([{ sessionId:'s', record }])
+  const { cards, version } = await store.workspace(user,{})
+  assert.equal(cards.length,1)
+  assert.equal(cards[0].status,'doing')
+  assert.equal(cards[0].recoveryPending,true)
+  assert.equal((await store.get(user,card.id)).recoveryPending,true)
+  assert.equal((await store.get(who,card.id)).recoveryPending,undefined)
+  assert.deepEqual(await onlySaved(first.home),raw)
+  assert.equal((await store.workspace(user,{ since:version })).unchanged,true)
+  await store.interrupted(card.runs[0].runId,[card.id],'aborted')
+  const next = await store.workspace(user,{ since:version, incremental:true })
+  assert.equal(next.base,version)
+  assert.equal(next.patch.length,1)
+  assert.equal(next.patch[0].status,'blocked')
+  assert.equal(next.patch[0].recoveryPending,undefined)
+  assert.equal((await store.get(user,card.id)).recoveryPending,undefined)
+})
+
+test('boot review: do not guess the session, owner, turn, scope or assignment', async t => {
+  const first = await team(t)
+  const since = Date.now()
+  const request = oldRequest()
+  first.begin(request, 7)
+  await first.admit(routes[0],request)
+  const before = await onlySaved(first.home)
+  const trigger = { role:'request', senderSessionId:'peer', exchangeId:'original' }
+  const record = { botId:'lead', since, turn:7, startSeq:1, trigger }
+  const note = { sessionId:'s', record }
+  for (const changes of [
+    { botId:'other' }, { since:Date.now()+3600000 }, { turn:8 }, { startSeq:null }, { roomId:'other' },
+    { scheduleOrigin:{} }, { scheduleInputId:'scheduled' }, { trigger:undefined },
+    { trigger:{ ...trigger, senderSessionId:'other' } }, { trigger:{ ...trigger, exchangeId:'other' } },
+    { trigger:{ ...trigger, role:'reply' } }, { wrongSession:true }, { ambiguous:true },
+  ]) {
+    const { rt } = await team(t,first.home)
+    const row = { sessionId:changes.wrongSession ? 'different' : 's', record:{ ...record, ...changes } }
+    rt.board.store.noteInterrupted(changes.ambiguous ? [note,row] : [row])
+    const { cards } = await rt.board.store.workspace({ user:true },{})
+    assert.equal(cards.length,1)
+    assert.equal(cards[0].recoveryPending,undefined)
+    assert.equal(cards[0].status,'doing')
+  }
+  assert.deepEqual(await onlySaved(first.home),before)
+})
+
+test('boot review: retain evidence and restore the live lane only after admission of the next run', async t => {
+  const { rt, read, ref, check, begin, admit } = await missedExit(t)
+  rt.board.store.noteInterrupted([{ sessionId:'s', record:ref }])
+  assert.equal((await read()).recoveryPending,true)
+  await check()
+  assert.equal((await read()).recoveryPending,undefined)
+  const resume = { ...msg('Resume','r'), source:{ kind:'bot', form:'relay', role:'resume', resumed:true, exchangeId:'resume:s:7', audience:'user' } }
+  begin(resume,8)
+  await admit(routes[0],resume)
+  const after = await read()
+  assert.equal(after.status,'doing')
+  assert.equal(after.runs[0].recovery.turn,8)
+  assert.equal(after.recoveryPending,undefined)
+  assert.equal(after.progress.done,1)
+})
+
+test('receipt warning: preserve failures across unrelated work and retire only the matching verified recovery',async t=>{
+  const { rt, log, emit, admit, read, next } = await laterDelivery(t)
+  const prior = await read()
+  const start = (turn,input) => {
+    emit('turn/start',{ turn })
+    emit('user/message',input)
+    return admit(routes[0],input)
+  }
+  const original = log[1].data
+  log[1].data = { ...original,id:'does-not-match' }
+  await assert.rejects(start(8,next),/A registration receipt is required/u)
+  emit('turn/end',{turn:8,reason:{kind:'error'}})
+  const warning = () => Array.from(rt.board.warnings.values())
+  assert.equal(warning().length,1)
+  assert.equal(warning()[0].reason,'Recovery could not be verified for a submitted task. Check the original delivery.')
+  await start(9,msg('你好','unrelated'))
+  emit('turn/end',{turn:9,reason:{kind:'completed'}})
+  assert.equal(warning().length,1)
+  rt.board.warnings.set('another',{botId:'lead',reason:'disk offline'})
+  log[1].data=original
+  const result = await start(10,{ ...next, id:'verified-retry' })
+  assert.ok(result.clarification[1].text.includes(prior.id))
+  assert.deepEqual(warning().map(w=>w.reason),['disk offline'])
+  assert.deepEqual(await read(),prior)
+})
+
+test('boot review: consume the existing restart file without dispatch, chatter or ledger writes', async t => {
+  const { install:resume } = await import('../src/host/resume.js')
+  for (const current of [true, false]) {
+    const { home, ref, rt, ctx, read, before } = await missedExit(t)
+    const filename = join(home,'inflight.json')
+    const body = JSON.stringify(current ? { turns:{ s:ref } } : { recoveryTurns:[{ sessionId:'s', record:ref }] })
+    await writeFile(filename,body)
+    let sent = 0
+    rt.deliver = async () => { sent++ }
+    resume(rt)
+    try {
+      const card = await read()
+      assert.equal(card.recoveryPending,true)
+      assert.deepEqual(card.events,before.events)
+      assert.deepEqual(card.progress,before.progress)
+      assert.equal(await readFile(filename,'utf8'),body)
+      assert.equal(sent,0)
+    } finally {
+      assert.ok((await ctx.dispose()).every(x => x.status === 'fulfilled'))
+    }
+  }
+})

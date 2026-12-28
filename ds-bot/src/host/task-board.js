@@ -160,6 +160,41 @@ export function createTaskBoard({
   // 窗口只记行号，每次从已提交快照重新检查可见范围。跨锁代、重启或落后太多时改取全量。
   let viewEpoch
   const revisions = new Map()
+  // 启动时只保留恢复记录的定位字段。会话尚未完成对账时，不把上一进程的回合当作正在执行。
+  // 只影响用户视图，不替代实际的阻塞写入、登记校验或消息投递。
+  const savedTurns = new Map()
+  let bootAt
+  function noteInterrupted(rows) {
+    if (bootAt !== undefined) return
+    bootAt = now()
+    for (const { sessionId, record } of rows) {
+      if (!sessionId || !record?.botId || !Number.isSafeInteger(record.turn) ||
+          !Number.isSafeInteger(record.since) || !Number.isSafeInteger(record.startSeq)) continue
+      const key = JSON.stringify([sessionId,record.turn])
+      const { botId, roomId, since, trigger, nativeHuman } = record
+      savedTurns.set(key, savedTurns.has(key) || record.scheduleOrigin || record.scheduleInputId ? null : {
+        botId, roomId, since, role:trigger?.role, sender:trigger?.senderSessionId,
+        exchange:trigger?.exchangeId, message:nativeHuman?.messageId,
+      })
+    }
+    if (savedTurns.size && viewEpoch) {
+      viewEpoch = randomUUID()
+      revisions.clear()
+    }
+  }
+  function recoveryPending(card) {
+    if (!savedTurns.size || card.status !== 'doing' || card.control || card.command || card.reportDue) return false
+    const row = card.runs.at(-1), run = row?.recovery ?? row
+    if (!run?.messageId || run.closeout || !Number.isSafeInteger(run.turn) || !Number.isSafeInteger(run.at) ||
+        run.at > bootAt || !row.sessionId || row.sessionId !== card.sessionId) return false
+    const past = savedTurns.get(JSON.stringify([row.sessionId,run.turn]))
+    if (!past || past.botId !== card.botId || past.roomId !== card.roomId || past.since > run.at) return false
+    if (card.roomId) return card.source === 'room' && past.role === 'room'
+    if (card.source === 'user' && !card.issuerId) return (!past.role && (!past.message || past.message === run.messageId)) ||
+      (Boolean(row.recovery) && past.role === 'resume' && past.exchange === 'resume:' + row.sessionId + ':' + row.turn)
+    return card.source === 'bot' && past.role === 'request' && past.sender === card.issuerId &&
+      Boolean(row.inputId) && past.exchange === row.inputId
+  }
   function remember(base, draft, edits) {
     for (let i = base.cards.length; i < draft.cards.length; i++) edits.add(i)
     const byId = index(base).byId
@@ -307,6 +342,7 @@ export function createTaskBoard({
     const items = [...card.steps, ...dependencies.filter(row => row.required)]
     const result = { ...card, deliveryId: reviewId(card, who), dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
     if (!who.user) delete result.notes
+    else if (recoveryPending(card)) result.recoveryPending = true
     else if (needsCloseout(card)) result.needsCloseout = true
     if (card.status === 'review' && healthCheckOnly(card,card.deliveries.at(-1)?.evidence)) {
       result.evidenceWarning = 'Health check only. Verify the actual result before accepting.'
@@ -928,7 +964,7 @@ export function createTaskBoard({
         lastProgressAt, updatedAt, createdAt, roomId, reason, command, parentId, lastCommand } = summary(db, card, who)
       cards.push({ id, botId, issuerId, title, status, priority, dueAt, progress, delivery, lastProgressAt, roomId,
         reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
-        ...(needsCloseout(card) ? { needsCloseout:true } : {}),
+        ...(recoveryPending(card) ? { recoveryPending:true } : needsCloseout(card) ? { needsCloseout:true } : {}),
         updatedAt, createdAt, parentId, reason, pendingControl:control?.type, pendingDispatch:command?.type,
         failed:lastCommand?.error, archived:closed(card) })
     }
@@ -991,6 +1027,6 @@ export function createTaskBoard({
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
   }
-  return { offer, delivery, extend, admit, interrupted, reconcileExits, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, readReceipt,
+  return { offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

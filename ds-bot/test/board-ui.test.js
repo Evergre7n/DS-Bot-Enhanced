@@ -65,3 +65,42 @@ test('card audit: an unverified closeout cannot appear as ongoing, accepted or a
     assert.doesNotMatch(html,/Never on face/)
   }
 })
+
+test('boot review: pending recovery is not ongoing work in either view', () => {
+  const card = { ...row, status:'doing', reportDue:undefined, progress:{done:0,total:0}, recoveryPending:true }
+  const live = { ...card, id:'live', recoveryPending:undefined }
+  const { lanes, count } = groupRows([card,live],{},roster,Date.now())
+  assert.equal(count,2)
+  assert.deepEqual(lanes.get('doing'),[live])
+  assert.deepEqual(lanes.get('confirm'),[card])
+  for (const compact of [false,true]) {
+    const html = renderToStaticMarkup(h(TaskColumns,{ lanes, roster, compact }))
+    assert.match(html,/Recovery unverified/)
+    assert.doesNotMatch(html,/Closeout unverified/)
+  }
+})
+
+test('receipt warning: localize recovery and genuine registration failures separately', async () => {
+  const { DICTIONARY } = await import('../src/client/i18n.js')
+  assert.match(DICTIONARY.zh['A registration receipt is required'],/登记/u)
+  assert.match(DICTIONARY.zh['Recovery could not be verified for a submitted task. Check the original delivery.'],/已提交.*核对/u)
+})
+
+test('receipt warning: a Chinese page can translate both reasons before the shell connects', async () => {
+  const { boardWarning } = await import('../src/client/board-view.js')
+  const saved = ['window','document'].map(k => [k,Object.getOwnPropertyDescriptor(globalThis,k)])
+  try {
+    globalThis.window = {}
+    globalThis.document = { documentElement:{lang:'zh'} }
+    assert.match(boardWarning('A registration receipt is required'),/尚未确认登记/u)
+    assert.match(boardWarning('Recovery could not be verified for a submitted task. Check the original delivery.'),/任务已提交/u)
+    assert.equal(boardWarning('Other failure'), 'Other failure')
+    globalThis.document.documentElement.lang = 'en'
+    assert.equal(boardWarning('A registration receipt is required'),'A registration receipt is required')
+  } finally {
+    for (const [key,entry] of saved) {
+      if (entry) Object.defineProperty(globalThis,key,entry)
+      else delete globalThis[key]
+    }
+  }
+})

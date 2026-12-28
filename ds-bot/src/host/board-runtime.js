@@ -20,8 +20,41 @@ const rejected = value => value === false || value?.ok === false || value?.accep
 const hold = reason => { throw new Error('Task board · 待登记，未执行。' + reason) }
 class Clarify extends Error {}
 
+// 提交成功后、发出回信前也可能退出。只认原回合同一工具调用的结构化成功回执，不能从聊天正文推断。
+function submittedBeforeExit(events, input, end, card, prior, proof) {
+  if (input < 0 || prior.at > proof.at) return false
+  let call, answered = false
+  for (let i = input + 1; i < end; i++) {
+    const { type, data, time } = events[i]
+    if (type === 'tool/call' && data?.name === 'task_board') {
+      const raw = data.arguments
+      if (typeof raw !== 'string' || raw.length > 65536) return false
+      let args
+      try { args = JSON.parse(raw) } catch { return false }
+      if (args?.action !== 'submit' || args.id !== card.id) continue
+      if (call || data.turn !== prior.turn || typeof data.callId !== 'string' || !data.callId ||
+          !Number.isSafeInteger(time) || time < prior.at || time > proof.at) return false
+      call = data.callId
+    } else if (call && type === 'tool/result') {
+      const m = data?.message
+      if (m?.toolCallId !== call && m?.source?.callId !== call) continue
+      if (answered || data.turn !== prior.turn || data.error || m.role !== 'tool' || m.isError !== false ||
+          m.toolCallId !== call || m.source?.kind !== 'tool' || m.source.callId !== call ||
+          !Number.isSafeInteger(time) || time < proof.at || time > events[end].time ||
+          !Array.isArray(m.content) || m.content.length !== 1 || m.content[0]?.type !== 'text') return false
+      const text = m.content[0].text
+      if (typeof text !== 'string' || text.length > 4096) return false
+      let result
+      try { result = JSON.parse(text) } catch { return false }
+      if (result?.status !== 'review' || result.id !== card.id || result.deliveryId !== proof.id) return false
+      answered = true
+    }
+  }
+  return answered
+}
+
 // 只在宿主发来的恢复消息上核对原始会话。普通消息和历史重放都不扫描旧记录。
-function recoveryRun(agent, run, message, card, inputId, before) {
+function recoveryRun(agent, run, message, card, inputId, proof) {
   const src = message.source
   if (src?.kind !== 'bot' || src.form !== 'relay' || !(src.resumed === true || src.deferred === true)) return
   const prior = card.runs.find(row => row.inputId === inputId)
@@ -30,11 +63,13 @@ function recoveryRun(agent, run, message, card, inputId, before) {
   const events = agent.session.snapshotEvents?.()
   const start = events?.findLastIndex(e => e.type === 'turn/start' && e.data.turn === prior.turn)
   if (!(start >= 0)) return
-  let found = false
+  let found = false, input = -1
   for (let i = start + 1; i < events.length; i++) {
     const { type, data, time } = events[i]
     if (type === 'turn/start') break
     if (type === 'user/message' && data.id === prior.messageId) {
+      if (proof && input >= 0) return
+      input = i
       const from = data.source
       if (src.role === 'request') {
         found = from?.kind === 'bot' && from.role === 'request' && from.exchangeId === inputId &&
@@ -47,12 +82,15 @@ function recoveryRun(agent, run, message, card, inputId, before) {
       }
     }
     if (type !== 'turn/end') continue
-    if (before !== undefined && (!Number.isSafeInteger(time) || !Number.isSafeInteger(prior.at) ||
-        time < prior.at || time >= before)) return
     const reason = data.reason
-    if (found && data.turn === prior.turn && (reason?.kind === 'interrupted' ||
-        (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed'))) return prior.runId
-    break
+    const disposed = reason?.kind === 'aborted' && reason.reason?.kind === 'disposed'
+    if (!found || data.turn !== prior.turn || (!disposed && reason?.kind !== 'interrupted')) return
+    if (proof) {
+      if (!Number.isSafeInteger(time) || !Number.isSafeInteger(prior.at) ||
+          time < prior.at || time === proof.at) return
+      if (time > proof.at && (!disposed || !submittedBeforeExit(events,input,i,card,prior,proof))) return
+    }
+    return prior.runId
   }
 }
 
@@ -575,15 +613,16 @@ export function install(rt) {
     if (submit < 0 || after[submit].by !== who.botId || after[submit].detail !== proof.id || after[submit].at !== proof.at) return
     if (live.status === 'done' && !after.slice(submit + 1).some(e => e.action === 'accept' &&
         e.by === live.issuerId && e.detail === proof.id && e.at === proof.acceptedAt)) return
-    // 旧版若漏写中断标记，必须从原生事件独立核对退出时间严格早于提交。缺时间或同一时刻均不放行。
+    // 未留下阻塞和恢复记录时，核对原生退出时刻。回合结束前已提交还必须有工具成功回执。
     if (block < 0 ? resume >= 0 : after[block].by !== 'host' || resume <= block ||
         after[resume].by !== who.botId || submit <= resume) return
-    if (recoveryRun(agent,run,message,live,src.exchangeId,block < 0 ? proof.at : undefined) !== row.runId) return
+    if (recoveryRun(agent,run,message,live,src.exchangeId,block < 0 ? proof : undefined) !== row.runId) return
+    warnings.delete('recovery:' + live.id)
     throw new Clarify('【任务看板】原任务 ' + live.id + (live.status === 'done' ? ' 已验收。' : ' 已提交，请核对原卡。') +
       '本次恢复未重复执行。')
   }
 
-  async function receive(agent, run, message, provider, waiting, single) {
+  async function receive(agent, run, message, provider, waiting, single, diagnostic) {
     const source = message.source
     const inputId = inputOf(message)
     const roomId = source.roomId
@@ -670,7 +709,12 @@ export function install(rt) {
       await store.delivery(known.map(card => card.id), 'unsupported', { reason:'接入端尚未通过登记验证' })
       hold('接入端尚未通过登记验证。')
     }
-    if (single && known.length === 1 && source.resumed) await settledRecovery(agent,run,message,who,known[0])
+    if (single && known.length === 1 && source.resumed) {
+      const [card] = known
+      await settledRecovery(agent,run,message,who,card)
+      if (!roomId && !source.senderRoomId && source.role === 'request' && card.status === 'review' &&
+          card.source === 'bot' && card.inputId === inputId && card.issuerId === issuerId) diagnostic.submitted = card.id
+    }
     const batch = []
     for (let card of known) {
       const actions = groupInput && refMap.get(card.id).filter(entry => !entry.remind)
@@ -875,13 +919,14 @@ export function install(rt) {
     }
     if (run.preparing) return run.preparing
     run.preparing = (async () => {
+      const diagnostic = {}
       try {
         const batch = []
         const inputs = [...run.pending.values()]
         // 催办可能先于原派单进入同一批次。只有当接单工具已为对应卡写入收据，才放行原派单一次。
         const waiting = new Set()
         const single = inputs.length === 1 && inputs[0].id === last?.id && !options.signal?.aborted
-        for (const message of inputs) batch.push(...await receive(agent, run, message, options.provider, waiting, single))
+        for (const message of inputs) batch.push(...await receive(agent, run, message, options.provider, waiting, single, diagnostic))
         for (const item of batch) waiting.delete(item.id)
         if (waiting.size) throw new Clarify('原任务尚未登记。已记录操作，等原派单到达后再执行。')
         if (runs.get(id) !== run || options.signal?.aborted) hold('接单轮次已变更。')
@@ -893,7 +938,10 @@ export function install(rt) {
         }
         if (runs.get(id) !== run || options.signal?.aborted) hold('接单轮次已变更。')
         const cards = batch.length ? await store.admit(principal(agent), batch) : []
-        for (const card of cards) rememberRun(agent,run,card)
+        for (const card of cards) {
+          rememberRun(agent,run,card)
+          warnings.delete('recovery:' + card.id)
+        }
         for (const message of inputs) {
           run.consumed.add(message.id)
           run.pending.delete(message.id)
@@ -925,7 +973,11 @@ export function install(rt) {
       } catch (error) {
         if (error instanceof Clarify) return question(error.message)
         const reason = String(error?.message ?? error)
-        warnings.set(id, { botId: rt.selfOf(id), at: Date.now(), reason })
+        // 已提交卡的续办核对不能覆盖同席的登记错误，也不能被无关问答清除。
+        if (diagnostic.submitted && reason === 'A registration receipt is required') {
+          warnings.set('recovery:' + diagnostic.submitted, { botId:rt.selfOf(id), at:Date.now(),
+            reason:'Recovery could not be verified for a submitted task. Check the original delivery.' })
+        } else warnings.set(id, { botId: rt.selfOf(id), at: Date.now(), reason })
         if (reason.startsWith('Task board')) throw error
         hold('登记失败。' + reason)
       } finally { delete run.preparing }

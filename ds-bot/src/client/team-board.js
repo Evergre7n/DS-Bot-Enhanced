@@ -4,7 +4,7 @@ import { call } from './api.js'
 import { observeBoard } from './board-poll.js'
 import { t } from './i18n.js'
 import { BotMark } from './mark.js'
-import { boardStats, bucket, dueNames, duration, filtered, phaseNames, priorityNames, progressText } from './board-view.js'
+import { boardStats, boardWarning, bucket, dueNames, duration, filtered, phaseNames, priorityNames, progressText } from './board-view.js'
 import { BoardSheet } from './board-sheet.js'
 
 const icons = {
@@ -223,7 +223,7 @@ function ScopedWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraf
       statsBar(stats, filter, setFilter),
       error ? h('div', { className: 'bt-board-alert', role: 'alert' }, error,
         h('button', { type: 'button', onClick: signalChange }, t('Retry'))) : null,
-      ...value.warnings.map((item,i) => h('div', { className: 'bt-board-alert', role: 'status', key: i }, roster.byId[item.botId]?.name, ' · ', item.reason)),
+      ...value.warnings.map((item,i) => h('div', { className: 'bt-board-alert', role: 'status', key: i }, roster.byId[item.botId]?.name, ' · ', boardWarning(item.reason))),
       value.unsupported.length ? h('div', { className: 'bt-board-alert' }, t('Unsupported'), ' · ', value.unsupported.map(id => roster.byId[id]?.name).filter(Boolean).join(', ')) : null,
       h('div', { className: 'bt-board-body' },
         waiting ? h('div', { className: 'bt-board-placeholder', role: 'status' }, t('Loading…')) : null,

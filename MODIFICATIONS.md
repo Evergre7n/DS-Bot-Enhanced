@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.62 · Verify submissions made before shutdown
+
+- Match a successful submit call and its structured result to the original card, turn and delivery before returning a status receipt. Preserve the registration guard on missing or inconsistent evidence.
+- Show saved work awaiting startup checks in the confirmation column. Reuse existing recovery records without waking a Bot or scanning conversation history from the user interface.
+- Separate recovery warnings from registration failures. Translate both in the task board and retire a verified recovery warning for that card only.
+
 ## v18.45.61 · Track direct assignments and verify follow-up work
 
 - A private restart request that was interrupted and then completed by its owner in a later turn can report the existing delivery status without launching the model again. Mixed, unverified and cross-session inputs cannot return this receipt.

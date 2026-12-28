@@ -1,6 +1,6 @@
-# DS Bot Enhanced 18.45.61 for Windows x64
+# DS Bot Enhanced 18.45.62 for Windows x64
 
-[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.61/DS-Bot-Enhanced-18.45.61-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.61/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
+[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.62/DS-Bot-Enhanced-18.45.62-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.62/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
 
 ## Working during an update
 
@@ -40,6 +40,8 @@ Open **Task board** in the sidebar for the whole team or use the task shortcut i
 
 Use **Report needed** to find an unfinished report. The card shows when the receiving Bot read the task and checked its work. On upgrade, the Bot checks older open work at its next normal turn if the original session, message and completed turn are still available. No timer wakes the Bot.
 
+After a restart, check **Awaiting confirmation** for a saved turn marked **Recovery unverified**. If the task was already submitted, verify its original delivery on the card. An unrelated conversation cannot dismiss a warning about that recovery.
+
 For a backup, close the app normally and keep the Bot data directory and session history together. Include both the board snapshot and its matching delta when present. Read the [task board design](plans/bot-task-board.md) for details.
 
 Task board updates include only changed cards when the client has a recent version of the same view. The app reloads the list on restart or after a gap. Inactive tabs stop refreshing the board. Large timelines and delivery histories are paged.
@@ -76,7 +78,7 @@ Check that both the desktop and host have exited before restarting the computer.
 
 This is an unsigned, per-user Windows x64 installer. Download both files from the release and use Windows PowerShell to check the file before opening it.
 
-    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.61-win-x64-Setup.exe
+    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.62-win-x64-Setup.exe
 
 Check the result against the installer entry in the SHA256SUMS.txt file from the same release. Stop if it differs. The installed files require about 1.24 GB plus space for user data. Launch **DS Bot Enhanced** from the Start menu and configure a model under Settings.
 
@@ -98,13 +100,13 @@ Some devices enforce the Defender attack surface reduction rule *Block executabl
 1. This path requires DS Bot Enhanced to be installed already. A first installation still needs the Setup.exe.
 2. Check the archive against `SHA256SUMS.txt` from the same release:
 
-       Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.61-win-x64-overlay.zip
+       Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.62-win-x64-overlay.zip
 
 3. Choose **Quit after current turns** in the tray and wait until the desktop and host processes have exited.
 4. Extract over the installation and remove the archive manifest so a later uninstall leaves an empty folder:
 
        $app = "$env:LOCALAPPDATA\Programs\DS Bot Enhanced"
-       Expand-Archive -LiteralPath .\DS-Bot-Enhanced-18.45.61-win-x64-overlay.zip -DestinationPath $app -Force
+       Expand-Archive -LiteralPath .\DS-Bot-Enhanced-18.45.62-win-x64-overlay.zip -DestinationPath $app -Force
        Remove-Item -LiteralPath "$app\Enhanced-overlay.json"
 
 5. Start **DS Bot Enhanced**. `Enhanced.json` in the installation folder shows the new version.

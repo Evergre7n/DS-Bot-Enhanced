@@ -13,9 +13,16 @@ export const deliveryNames = {
 }
 export const priorityNames = { urgent: 'Urgent', high: 'High', normal: 'Normal', low: 'Low' }
 export const dueNames = { overdue: 'Overdue', today: 'Today', week: 'Next 7 days', set: 'Has a due date', none: 'No due date' }
+// 仅翻译平台固定提示。沿用看板的语言回退，保留其他错误和用户输入的原文。
+export function boardWarning(reason) {
+  if (reason === 'A registration receipt is required' ||
+      reason === 'Recovery could not be verified for a submitted task. Check the original delivery.') return t(reason)
+  return reason
+}
 export function phase(card) {
   const lane = bucket(card)
-  if (lane === 'confirm') return t(card.control || card.pendingControl ? phaseNames.confirm : 'Closeout unverified')
+  if (lane === 'confirm') return t(card.control || card.pendingControl ? phaseNames.confirm :
+    card.recoveryPending ? 'Recovery unverified' : 'Closeout unverified')
   if (lane === 'report') return t(card.reportDue === 'delivery' ? 'Delivery needed' : 'Progress needed')
   if (card.status === 'pending') return t(deliveryNames[card.delivery] ?? phaseNames.pending)
   return t(phaseNames[card.status] ?? card.status)

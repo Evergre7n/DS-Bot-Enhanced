@@ -8,7 +8,7 @@ export function bucket(card) {
   if (['done','ended','cancelled'].includes(card.status)) return 'archive'
   if (pending(card)) return 'confirm'
   if (report(card)) return 'report'
-  if (card.status === 'doing' && card.needsCloseout) return 'confirm'
+  if (card.status === 'doing' && (card.needsCloseout || card.recoveryPending)) return 'confirm'
   return card.status
 }
 export const alerts = {

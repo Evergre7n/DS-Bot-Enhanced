@@ -14675,6 +14675,10 @@ var DSH_DE = {
 // src/client/locales/board.js
 var rows = [
   ["Health check only. Verify the actual result before accepting.", "仅附服务健康检查链接。请核对实际交付内容后再验收。", "正常性確認用リンクのみです。実際の成果を確認してから承認してください。", "상태 확인 링크만 있습니다. 승인 전에 실제 결과를 확인하세요.", "Solo se adjunta un enlace de estado. Compruebe el resultado antes de aceptarlo.", "Seul un lien de contrôle du service est fourni. Vérifiez le résultat avant de valider.", "Nur ein Link zum Dienststatus. Bitte vor der Abnahme das tatsächliche Ergebnis prüfen."],
+  ["A registration receipt is required", "尚未确认登记，请核对原卡。", "登録を確認できません。元のカードを確認してください。", "등록을 확인할 수 없습니다. 원래 카드를 확인하세요.", "Registro sin confirmar. Revisa la tarjeta original.", "Enregistrement non confirmé. Vérifiez la fiche initiale.", "Registrierung nicht bestätigt. Bitte die ursprüngliche Karte prüfen."],
+  ["Recovery could not be verified for a submitted task. Check the original delivery.", "任务已提交，恢复请求未能核实。请核对原卡交付。", "提出済みのタスクです。再開を確認できないため、元の提出を確認してください。", "이미 제출된 작업입니다. 재개 여부를 확인할 수 없으니 원래 제출 내용을 확인하세요.", "La tarea ya se entregó. No se pudo verificar la reanudación. Revisa la entrega original.", "Tâche déjà soumise. Reprise non vérifiée. Vérifiez la soumission initiale.", "Aufgabe bereits eingereicht. Fortsetzung nicht bestätigt. Bitte die ursprüngliche Abgabe prüfen."],
+  ["Recovery unverified", "恢复待核", "再開の確認待ち", "재개 확인 필요", "Reanudación sin verificar", "Reprise à vérifier", "Fortsetzung ungeprüft"],
+  ["The previous turn was saved at restart. Resumption has not been verified.", "重启时已保存上个回合，尚未确认恢复执行。", "再起動時に前のターンを保存しました。再開は未確認です。", "다시 시작할 때 이전 턴을 저장했습니다. 재개 여부는 아직 확인되지 않았습니다.", "Se guardó el turno anterior al reiniciar. Aún no se ha verificado la reanudación.", "Le tour précédent a été enregistré au redémarrage. La reprise reste à vérifier.", "Der vorherige Durchgang wurde beim Neustart gespeichert. Die Fortsetzung ist noch nicht bestätigt."],
   ["Closeout unverified", "收尾待核", "終了記録の確認待ち", "종료 기록 확인 필요", "Cierre sin verificar", "Clôture à vérifier", "Abschluss ungeprüft"],
   ["No closeout record for this older turn. The owner can verify it on the next normal turn.", "旧回合缺少收尾记录，无法确认是否仍在执行。负责人下次正常接收消息时可核对。", "以前の実行の終了記録がありません。担当者が次の通常実行で確認できます。", "이전 실행의 종료 기록이 없습니다. 담당자가 다음 정상 실행에서 확인할 수 있습니다.", "Falta el registro de cierre del turno anterior. El responsable podrá comprobarlo en su próximo turno normal.", "La clôture de cet ancien tour reste à vérifier. Le responsable pourra la vérifier au prochain tour normal.", "Für diesen früheren Durchlauf fehlt der Abschluss. Die zuständige Person kann ihn im nächsten regulären Durchlauf prüfen."],
   ["Report needed", "待补报", "報告待ち", "보고 필요", "Informe pendiente", "Rapport attendu", "Bericht fehlt"],
@@ -38514,7 +38518,7 @@ function bucket(card) {
   if (["done", "ended", "cancelled"].includes(card.status)) return "archive";
   if (pending(card)) return "confirm";
   if (report(card)) return "report";
-  if (card.status === "doing" && card.needsCloseout) return "confirm";
+  if (card.status === "doing" && (card.needsCloseout || card.recoveryPending)) return "confirm";
   return card.status;
 }
 var alerts = {
@@ -38563,9 +38567,13 @@ var deliveryNames = {
 };
 var priorityNames = { urgent: "Urgent", high: "High", normal: "Normal", low: "Low" };
 var dueNames = { overdue: "Overdue", today: "Today", week: "Next 7 days", set: "Has a due date", none: "No due date" };
+function boardWarning(reason) {
+  if (reason === "A registration receipt is required" || reason === "Recovery could not be verified for a submitted task. Check the original delivery.") return t(reason);
+  return reason;
+}
 function phase(card) {
   const lane = bucket(card);
-  if (lane === "confirm") return t(card.control || card.pendingControl ? phaseNames.confirm : "Closeout unverified");
+  if (lane === "confirm") return t(card.control || card.pendingControl ? phaseNames.confirm : card.recoveryPending ? "Recovery unverified" : "Closeout unverified");
   if (lane === "report") return t(card.reportDue === "delivery" ? "Delivery needed" : "Progress needed");
   if (card.status === "pending") return t(deliveryNames[card.delivery] ?? phaseNames.pending);
   return t(phaseNames[card.status] ?? card.status);
@@ -38878,6 +38886,11 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
     live && now - card.lastProgressAt >= staleAfter ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("No progress in 24 hr"), " · ", duration(now - card.lastProgressAt)) : null,
     due ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("Overdue"), " · ", duration(now - card.dueAt)) : null,
     card.evidenceWarning ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t(card.evidenceWarning)) : null,
+    card.recoveryPending && !card.control && !report2 && card.status === "doing" ? (0, import_react37.createElement)(
+      "p",
+      { className: "bt-board-alert" },
+      t("The previous turn was saved at restart. Resumption has not been verified.")
+    ) : null,
     card.needsCloseout && !card.control && !report2 && card.status === "doing" ? (0, import_react37.createElement)(
       "p",
       { className: "bt-board-alert" },
@@ -39411,7 +39424,7 @@ function ScopedWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraf
         error,
         (0, import_react38.createElement)("button", { type: "button", onClick: signalChange }, t("Retry"))
       ) : null,
-      ...value.warnings.map((item2, i) => (0, import_react38.createElement)("div", { className: "bt-board-alert", role: "status", key: i }, roster.byId[item2.botId]?.name, " · ", item2.reason)),
+      ...value.warnings.map((item2, i) => (0, import_react38.createElement)("div", { className: "bt-board-alert", role: "status", key: i }, roster.byId[item2.botId]?.name, " · ", boardWarning(item2.reason))),
       value.unsupported.length ? (0, import_react38.createElement)("div", { className: "bt-board-alert" }, t("Unsupported"), " · ", value.unsupported.map((id) => roster.byId[id]?.name).filter(Boolean).join(", ")) : null,
       (0, import_react38.createElement)(
         "div",

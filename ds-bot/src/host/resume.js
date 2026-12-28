@@ -601,6 +601,7 @@ export function install(rt) {
     }
     pendingRecoveryTurns.set(JSON.stringify([row.sessionId, row.record]), row)
   }
+  rt.board?.store?.noteInterrupted?.(pendingRecoveryTurns.values())
   const scheduleRecoveries = interrupted.scheduleRecoveries ?? {}
   const scheduleReviews = interrupted.scheduleReviews ?? {}
   let confirmedInterrupted = {}
