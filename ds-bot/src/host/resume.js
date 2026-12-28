@@ -220,7 +220,11 @@ const readNotes = (file) => {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'))
     const object = value => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {})
-    return { turns: object(parsed?.turns), queued: object(parsed?.queued), scheduleReviews: object(parsed?.scheduleReviews), scheduleRecoveries: object(parsed?.scheduleRecoveries), recoveryTurns: Array.isArray(parsed?.recoveryTurns) ? parsed.recoveryTurns : [] }
+    // 读取时就跳过无法定位的队列项，避免一条空记录阻断其余席位的启动恢复。
+    const queued = Object.fromEntries(Object.entries(object(parsed?.queued))
+      .filter(([, list]) => Array.isArray(list))
+      .map(([id, list]) => [id, list.filter(item => item?.args?.exchangeId !== undefined)]))
+    return { turns: object(parsed?.turns), queued, scheduleReviews: object(parsed?.scheduleReviews), scheduleRecoveries: object(parsed?.scheduleRecoveries), recoveryTurns: Array.isArray(parsed?.recoveryTurns) ? parsed.recoveryTurns : [] }
   } catch {
     return { turns: {}, queued: {}, scheduleRecoveries: {}, recoveryTurns: [] }
   }
@@ -1603,9 +1607,10 @@ export function install(rt) {
     const pendingExchange = record.trigger?.exchangeId
     if (pendingExchange && [...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])]
       .some(message => message.source?.kind === SOURCE_KIND && message.source.resumed === true && message.source.exchangeId === pendingExchange)) return false
-    record = await restorePeerTrigger(sessionId, record)
+    const peer = await restorePeerTrigger(sessionId, record)
+    record = peer.record
     if (record.trigger?.peerRequest === true && record.trigger.role === 'request' && record.trigger.work === undefined) {
-      const evs = await logOf(sessionId, { exchangeId: record.trigger.exchangeId })
+      const evs = peer.events ?? await logOf(sessionId, { exchangeId: record.trigger.exchangeId })
       const turn = evs === undefined ? undefined : turnOf(evs, record.trigger.exchangeId)
       if (turn?.reason !== undefined && turn.reason.kind !== 'interrupted' && !(turn.reason.kind === 'aborted' && turn.reason.reason?.kind === 'disposed')) {
         return await reconcilePeerEnded(sessionId, record, { reason: turn.reason })
@@ -1986,13 +1991,16 @@ export function install(rt) {
     }
   }
 
-  async function restorePeerTrigger(sessionId, record) {
+  // 同一次核对复用当前交换的日志。跨回合或切换收发方时重新读取。
+  async function restorePeerTrigger(sessionId, record, prefetchedEvents) {
     const trigger = record.trigger
-    if (trigger?.role !== 'request' || trigger.work !== undefined || trigger.peerRequest === true || !trigger.exchangeId) return record
-    const events = await logOf(sessionId, { exchangeId: trigger.exchangeId })
+    if (trigger?.role !== 'request' || trigger.work !== undefined || trigger.peerRequest === true || !trigger.exchangeId) {
+      return { record, events: prefetchedEvents }
+    }
+    const events = prefetchedEvents ?? await logOf(sessionId, { exchangeId: trigger.exchangeId })
     const source = events?.findLast(event => event.type === 'user/message'
       && event.data?.source?.exchangeId === trigger.exchangeId && event.data.source.peerRequest === true)?.data.source
-    return source === undefined ? record : { ...record, trigger: { ...trigger, ...triggerOf(source) } }
+    return { record: source === undefined ? record : { ...record, trigger: { ...trigger, ...triggerOf(source) } }, events }
   }
 
   async function reconcilePeerEnded(sessionId, record, ended) {
@@ -2100,7 +2108,8 @@ export function install(rt) {
   // the work it was for is settled once, the way a finished turn settles it.
   async function reconcileEnded(sessionId, record, ended, prefetchedEvents) {
     if (ended.reason?.kind === 'yielded') return false
-    record = await restorePeerTrigger(sessionId, record)
+    const peer = await restorePeerTrigger(sessionId, record, prefetchedEvents)
+    record = peer.record
     const trigger = record.trigger
     if (trigger === undefined) return true
     if (trigger.role === 'request' && trigger.peerRequest === true && trigger.work === undefined && trigger.audience !== 'user') {
@@ -2121,7 +2130,7 @@ export function install(rt) {
       update(sessionId, () => record)
       return false
     }
-    const events = prefetchedEvents ?? await logOf(sessionId, { exchangeId })
+    const events = peer.events ?? await logOf(sessionId, { exchangeId })
     if (events === undefined) {
       if (!canSettlePrimary) return
       const delivered = await deliveredAnswer(record.botId, primarySender, workId)
@@ -2567,6 +2576,8 @@ export function install(rt) {
       if (startupRecoveryStarted) return true
     }
     startupRecoveryStarted = true
+    // 区分上次退出时仍在执行的回合与更早保留的恢复记录。两者都要核对。
+    const justInterrupted = new Set(Object.keys(interrupted.turns))
     const { queued: dropped } = interrupted
     interrupted = { turns: {}, queued: {}, scheduleRecoveries: {}, recoveryTurns: [] }
     const pending = queued
@@ -2590,10 +2601,8 @@ export function install(rt) {
     const seenDroppedExchanges = new Set()
     for (const [oldId, list] of Object.entries(dropped)) for (const item of Array.isArray(list) ? list : []) {
       const exId = item?.args?.exchangeId
-      if (exId !== undefined) {
-        if (seenDroppedExchanges.has(exId)) continue
-        seenDroppedExchanges.add(exId)
-      }
+      if (!exId || seenDroppedExchanges.has(exId) || taken?.has(exId) || rt.botOf(item.args.toId) === undefined) continue
+      seenDroppedExchanges.add(exId)
       const target = sessionFor(oldId, item.args) ?? oldId
       const group = deliveries.get(target) ?? []
       group.push(item); deliveries.set(target, group)
@@ -2606,8 +2615,7 @@ export function install(rt) {
       ...rt.groupOwners.keys(),
       ...(rt.taskOwners ? rt.taskOwners.keys() : []),
     ])]
-    // 第一梯队（4 路并发）：所有主 Bot、21 席当前会话、现役群聊席位及有未结恢复项的热会话，秒级率先唤醒；
-    // 第二梯队（2 路并发）：历史归档对话与旧任务线程后台扫尾，绝不阻塞现役席位恢复。
+    // 先处理现役会话和未决恢复项，再核对其余会话。生产桌面分别使用 2 路和 1 路。
     const hotSessionIds = new Set()
     for (const row of pendingRecoveryTurns.values()) if (row?.sessionId) hotSessionIds.add(row.sessionId)
     for (const key of deliveries.keys()) hotSessionIds.add(key)
@@ -2630,6 +2638,7 @@ export function install(rt) {
     )
     const isHumanRecoveryRecord = rec => Boolean(rec?.nativeHuman || (rec?.trigger === undefined && !rec?.scheduleOrigin && rec?.roomId === undefined))
     const hasHumanRecovery = sid => recordsOf(sid).some(([, row]) => isHumanRecoveryRecord(row?.record))
+    const hasCurrentWork = id => justInterrupted.has(id) || deliveries.has(id)
     const tier1 = ids.filter(isHot)
     tier1.sort((a, b) => {
       const aHum = Number(hasHumanRecovery(a))
@@ -2642,6 +2651,9 @@ export function install(rt) {
       const aCur = Number(currentBotChats.has(a))
       const bCur = Number(currentBotChats.has(b))
       if (bCur !== aCur) return bCur - aCur
+      // 同一优先级下，旧记录多的会话不应挡住刚中断的工作或未收取的派单。
+      const work = Number(hasCurrentWork(b)) - Number(hasCurrentWork(a))
+      if (work) return work
       const aLive = Number(Boolean(ctx.get('agents').get(a)))
       const bLive = Number(Boolean(ctx.get('agents').get(b)))
       if (bLive !== aLive) return bLive - aLive
@@ -2680,9 +2692,9 @@ export function install(rt) {
             keepTaskSessions.add(sessionId)
             continue
           } else if (first === undefined && record.roomId === undefined && record.trigger !== undefined) {
-            const restored = await restorePeerTrigger(sessionId, record)
+            const { record: restored, events: peerEvents } = await restorePeerTrigger(sessionId, record)
             const trigger = restored.trigger
-            const events = trigger.exchangeId !== undefined ? await logOf(sessionId, { exchangeId: trigger.exchangeId }) : undefined
+            const events = peerEvents ?? (trigger.exchangeId !== undefined ? await logOf(sessionId, { exchangeId: trigger.exchangeId }) : undefined)
             const turn = events === undefined ? undefined : turnOf(events, trigger.exchangeId)
             if (isTerminalReason(turn?.reason) && turn.reason?.kind !== 'yielded') {
               if (await settleEnded(sessionId, restored, { reason: turn.reason }, events) === true) {
@@ -2748,7 +2760,8 @@ export function install(rt) {
           } else {
             await new Promise(resolve => setImmediate(resolve))
           }
-          if (stopped || rt.readOnly() !== undefined) break
+          // 让出事件循环期间，其他执行者可能已取走最后一项。
+          if (idx >= bucket.length || stopped || rt.readOnly() !== undefined) break
           const sid = bucket[idx++]
           await processOne(sid)
         }

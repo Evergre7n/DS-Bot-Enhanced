@@ -1,0 +1,110 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { fakeContext } from './fake-ctx.js'
+import { install } from '../src/host/resume.js'
+
+// 运行真正的恢复入口。模拟繁忙席位和已经结束的回合，不向模型发起请求。
+async function startup(t,{queue=false,damaged=false,finished=false,peer=false}={}) {
+  const home = await mkdtemp(join(tmpdir(), 'board-resume-order-'))
+  const record = (botId,turn) => ({ botId,turn,startSeq:turn*100,since:Date.now()-1000,
+    ...(botId==='human'?{}:{trigger:{role:'request',exchangeId:botId+'-'+turn,senderSessionId:'lead'}}) })
+  const recoveryTurns = []
+  for (const [id,count] of [['history',7],['old',5],['other',4],['main',1],['human',1],['small',1]]) {
+    for (let turn=1;turn<=count;turn++) recoveryTurns.push({sessionId:id,record:record(id,turn)})
+  }
+  const turns = { working:record('working',101), active:record('active',102) }
+  const file = join(home,'inflight.json')
+  const queued=queue?{waiting:[{at:Date.now(),args:{fromId:'main',toId:'waiting',sessionId:'waiting',
+    exchangeId:'in-progress',role:'request',text:'Review the change'}}]}:{}
+  const input=damaged ? {old:[null,{}, {args:{exchangeId:'removed',toId:'gone'}}],...queued} : queued
+  await writeFile(file,JSON.stringify({turns,recoveryTurns,queued:input,scheduleRecoveries:{}}))
+  const ids = [...new Set([...recoveryTurns.map(x=>x.sessionId),...Object.keys(turns),...Object.keys(queued)])]
+  const bots = Object.fromEntries(ids.map(id=>[id,{id,sessionId:id,name:id}]))
+  const live = new Map(ids.map(id=>[id,{id,status:'running',session:{id,snapshotEvents:()=>[]},
+    inbox:{nextTurn:[],nextStep:[],hasPending:false}}]))
+  if (queue) live.get('waiting').inbox.nextTurn.push({id:'delivery',source:{kind:'bot',exchangeId:'in-progress'}})
+  let reads=0, lookups=0
+  if (finished) {
+    const done=live.get('working')
+    done.status='idle'
+    const source={kind:'bot', ...turns.working.trigger, peerRequest:peer}
+    const log=[
+      {seq:0,type:'turn/start',data:{turn:101}},
+      {seq:1,type:'user/message',data:{source,id:'input',text:'Review'}},
+      {seq:2,type:'turn/end',data:{turn:101,reason:{kind:'completed'}}}
+    ]
+    done.session.snapshotEvents=()=>{reads++;return log}
+  }
+  const ctx = fakeContext({services:{agents:live,sessions:{get:id=>live.get(id)?.session},sessionQuery:{}}})
+  const failures = [], seen = new Set(), invalid = []
+  const done = Promise.withResolvers()
+  const rt = {ctx,home,state:{bots,rooms:{}},groupOwners:new Map(),chatOwners:new Map(ids.map(id=>[id,id])),
+    workOf:()=>{lookups++;return 'done'}, ownsWork:()=>false,
+    taskOwners:new Map(),live,load:async()=>{},save:async()=>{},readOnly:()=>undefined,
+    warn:(...args)=>{failures.push(args);if(args[0]?.includes('picking up interrupted work failed'))done.reject(new Error(String(args[1])))},
+    noteFailure:issue=>failures.push(issue),
+    isLegacyGroupContext:id=>{if(!id)invalid.push(id);return false},
+    chatOf:id=>id, selfOf:id=>id, isMain:id=>id==='main', isBotSession:id=>live.has(id),botOf:id=>bots[id],
+    resolveAgent:async id=>{seen.add(id);return live.get(id)},
+    deliver:async()=>failures.push('unexpected delivery'),reconcileTasksAfterRestart:async()=>{},
+    settleRoomBatches:async()=>{},reconcileCanceledDirectWorks:async()=>{},recoverStagedPrivateReplies:async()=>{},
+    reconcileLostWorks:()=>done.resolve()}
+  const timer=setTimeout(()=>done.reject(new Error('startup did not finish')),8000)
+  t.after(async()=>{clearTimeout(timer);await ctx.dispose();await rm(home,{force:true,recursive:true})})
+  if (finished) rt.state.views={working:{}}
+  install(rt)
+  await done.promise
+  await ctx.dispose()
+  assert.deepEqual(failures,[])
+  const saved=JSON.parse(await readFile(file,'utf8'))
+  if (finished) {
+    assert.ok(!saved.recoveryTurns.some(x=>x.sessionId==='working'))
+    assert.equal(lookups,peer?0:1)
+    delete turns.working
+  }
+  assert.equal(saved.recoveryTurns.length,recoveryTurns.length+Object.keys(turns).length)
+  for(const row of recoveryTurns) assert.ok(saved.recoveryTurns.some(x=>x.sessionId===row.sessionId&&x.record.turn===row.record.turn))
+  for(const [id,value]of Object.entries(turns))assert.deepEqual(saved.recoveryTurns.find(x=>x.sessionId===id).record,value)
+  if (queue) {
+    assert.deepEqual(saved.queued,queued)
+    assert.deepEqual(live.get('waiting').inbox.nextTurn.map(m=>m.id),['delivery'])
+  }
+  return {order:[...seen],invalid,reads}
+}
+
+test('resume priority: current interruptions precede retained history after human and main sessions',async t=>{
+  const {order}=await startup(t)
+  assert.deepEqual(order.slice(0,2),['human','main'])
+  assert.deepEqual(new Set(order.slice(2,4)),new Set(['working','active']))
+  assert.deepEqual(order.slice(4),['history','old','other','small'])
+})
+test('resume priority: existing inbox items and queued work are preserved ahead of historical sessions',async t=>{
+  const {order,invalid}=await startup(t,{queue:true})
+  assert.deepEqual(order.slice(0,2),['human','main'])
+  assert.deepEqual(new Set(order.slice(2,5)),new Set(['working','active','waiting']))
+  assert.deepEqual(order.slice(5),['history','old','other','small'])
+  assert.deepEqual(invalid,[])
+})
+
+test('resume priority: invalid queue entries cannot stop recovery or jump the line',async t=>{
+  const {order,invalid}=await startup(t,{queue:true,damaged:true})
+  assert.deepEqual(new Set(order.slice(2,5)),new Set(['working','active','waiting']))
+  assert.deepEqual(order.slice(5),['history','old','other','small'])
+  assert.deepEqual(invalid,[])
+})
+
+for (const peer of [false,true]) {
+  test('resume priority: one snapshot settles a completed request, peer='+peer,async t=>{
+    const {reads}=await startup(t,{finished:true,peer})
+    assert.equal(reads,1)
+  })
+}
+
+test('resume priority: every worker must claim a real session after yielding',async t=>{
+  const {order,invalid}=await startup(t)
+  assert.equal(order.length,8)
+  assert.deepEqual(invalid,[])
+})

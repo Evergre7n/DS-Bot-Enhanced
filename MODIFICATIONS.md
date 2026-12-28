@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.70 · Pick up interrupted work earlier after a restart
+
+- Keep human requests, main Bots and current chats in their existing priority order. Within each priority level, check interrupted work and queued messages before sessions with only older records.
+- Recheck the queue after each worker yields. A malformed entry can no longer stop recovery of the remaining sessions.
+- Use the same session history for matching the sender and checking the outcome of an exchange. A different exchange or a later recovery attempt still reads its own history.
+- [Startup tests](ds-bot/test/resume-startup.test.js) cover ordering, retained records, delivery deduplication, malformed entries and repeated history reads.
+
 ## v18.45.69 · Preserve unread requests until their replacements enter the queue
 
 - Keep unread orders available if preparing or enqueuing the replacement fails. Preserve requests that arrive during preparation. If the recipient reads an earlier message while the host is combining replies, prepare the new content separately.

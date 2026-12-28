@@ -98,6 +98,8 @@ The tray's optional wait for idle yields to a user message or a question reply u
 
 ## Interaction and performance
 
+Startup workers check whether a session is still available after yielding to the UI. For sessions at the same priority, work interrupted by the last exit and pending deliveries take precedence over the number of retained records. The Host can use one history read to identify a request and check its outcome. This ordering leaves the task status and the authority to accept results unchanged.
+
 The intake parser trims separators from the ends of a message. When it splits goals and steps, it checks for a delimiter at the line or word boundary. This avoids repeatedly searching the same whitespace when a long paste contains blank lines.
 
 The sidebar opens a team board or compact list. Conversation shortcuts narrow the scope. Faces contain only title, owner and progress. Filters, details and review controls carry the remaining information. Overdue, stalled, blocked and review counts are passive. They produce no messages or model calls.
