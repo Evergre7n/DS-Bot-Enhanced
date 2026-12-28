@@ -3343,3 +3343,404 @@ test('prior receipt: a previous question and a linked order are excluded',async 
   assert.match(note,/issuer review/)
   assert.doesNotMatch(note,/prior handoff|m-timed-original|m-status|m-example/)
 })
+
+const sameKey = 'peer-2026-asset-stage3'
+const priorGoal = '【B→A｜请复核 `SET-3B` 并交付验收报告｜req=' + sameKey + '】'
+const resumeGoal = '【B→A｜轻询续接：`SET-3B`】若中断请接续完成第 2 项并交卡（`req=' + sameKey + '`）。'
+const sendShape = (text, inputId) => ({
+  source:'bot', role:'request', botId:'lead', sessionId:'s', issuerId:'peer', senderSessionId:'p',
+  inputId, text, messageId:'m-'+inputId,
+})
+function incomingGoal(text, inputId) {
+  return { ...msg('[B] forwarded\n'+text,inputId),source:{...assignedMessage(inputId).source, senderChatSessionId:'p',independentRequest:true} }
+}
+async function goalPair(t, provider = routes[0], options = {}) {
+  const env = await team(t)
+  const {rt, agent, ctx, begin, admit, emit} = env
+  const book = [], store = rt.board.store, user = {user:true}
+  let lookups = 0
+  const lookup = (from,to) => {
+    assert.deepEqual(new Set([from,to]),new Set(['lead','peer']))
+    lookups++
+    return book
+  }
+  rt.exchangesOf = lookup
+  const put = (text,id) => book.push({id,from:'peer',to:'lead',role:'request',text})
+  const tool = ctx.registeredTools.get('task_board')
+  const finish = async (turn,kind) => {
+    emit('turn/end',{turn,reason:{kind}})
+    await rt.board.settled()
+  }
+  const list = () => store.list(user)
+  const original = options.original || priorGoal
+  await rt.board.transmit({...sendShape(original,'a'), assignment:true}, async()=>put(original,'a'))
+  const input = incomingGoal(original,'a')
+  begin(input,11)
+  await admit(provider,input)
+  const [first] = await list()
+  const call = (action,args={})=>tool.execute({action,id:first.id,...args},{agent})
+  await call('plan',{steps:['one','two']})
+  await call('step',{index:0,outcome:'first result'})
+  if (options.block) await call('block',{reason:'waiting for evidence'})
+  await finish(11,options.error?'error':'completed')
+  const send = (text=resumeGoal,patch={}) => rt.board.transmit({...sendShape(text,'b'),...patch},async()=>{put(text,'b');return 'queued'})
+  const take = async (text=resumeGoal, patch={}) => {
+    const next=incomingGoal(text,'b')
+    Object.assign(next.source,patch)
+    begin(next,12)
+    return admit(provider,next)
+  }
+  return {...env,store,user,first,call,finish,send,take,book,lookup,put,list,lookups:()=>lookups}
+}
+
+for (const provider of routes) test('private continuation: reuses the verified original on '+provider,async t=>{
+  const {agent,ctx,call,first,finish,send,take,lookups,list,store} = await goalPair(t,provider)
+  assert.equal(lookups(),0)
+  assert.equal(await send(),'queued')
+  assert.equal((await list()).length,1)
+  const before=(await list())[0]
+  assert.equal(before.additions.length,0)
+  const reads=[]
+  const tool=ctx.registeredTools.get('task_board')
+  const actual=tool.execute
+  tool.execute=async(args,exec)=>{
+    assert.equal(exec.agent,agent)
+    reads.push([args.action,args.id])
+    return actual(args,exec)
+  }
+  const note=await take()
+  assert.ok(note.includes(first.id))
+  assert.deepEqual(reads,[['get',first.id]])
+  const [c]=await list()
+  assert.equal(c.id,first.id)
+  assert.equal(c.inputId,'a')
+  assert.equal(c.issuerId,'peer')
+  assert.deepEqual(c.additions.map(r=>[r.inputId,r.messageId,r.text]),[['b','m-b',resumeGoal]])
+  assert.deepEqual(c.runs.map(r=>[r.turn,r.inputId]),[[11,'a'],[12,'b']])
+  assert.ok(c.runs[1].checkedAt<=c.runs[1].at)
+  assert.deepEqual(c.progress,{done:1,total:2})
+  assert.equal(c.events.filter(e=>e.action==='register').length,1)
+  await call('step',{index:1,outcome:'second result'})
+  await call('submit',{summary:'done',evidence:['https://example.test/report']})
+  await finish(12,'completed')
+  const [after]=await list()
+  assert.equal(after.status,'review')
+  assert.equal(after.runs[1].closeout.result,'review')
+  assert.equal(store.reviewForReply({botId:'peer'},'lead','s','b',Date.now()+1),first.id)
+  assert.equal(store.reviewForReply({botId:'peer'},'lead','s','a',Date.now()+1),undefined)
+  assert.equal(store.reviewForReply({botId:'lead'},'lead','s','b',Date.now()+1),undefined)
+  assert.equal((await list()).length,1)
+})
+
+test('private continuation: no duplicate slot even when restarting between delivery and intake',async t=>{
+  const original='【B→A｜请复核 `SET-3B` '+ '单'.repeat(110)+' 并交付验收报告｜req='+sameKey+'】'
+  const {home,send,lookup,first}=await goalPair(t,routes[0],{original,error:true})
+  assert.ok(!first.title.includes(sameKey))
+  await send()
+  const {rt,begin,admit,emit}=await team(t,home)
+  rt.exchangesOf=lookup
+  const input=incomingGoal(resumeGoal,'b')
+  begin(input,12)
+  assert.ok((await admit('direct-api',input)).includes(first.id))
+  const card=await onlySaved(home)
+  assert.equal(card.status,'blocked')
+  assert.equal(card.additions[0].inputId,'b')
+  assert.equal(card.steps[0].done,true)
+  emit('turn/end',{turn:12,reason:{kind:'error'}})
+  await rt.board.settled()
+  begin(input,13)
+  await assert.rejects(admit('direct-api',input),/replay/)
+  const again=await onlySaved(home)
+  assert.equal(again.additions.length,1)
+  assert.equal(again.runs.length,2)
+})
+
+test('private continuation: a failed send leaves no extra work or edit',async t=>{
+  const {rt,list}=await goalPair(t)
+  const before=await list()
+  await assert.rejects(rt.board.transmit(sendShape(resumeGoal,'b'),async()=>{throw new Error('offline')}),/offline/)
+  assert.deepEqual(await list(),before)
+})
+test('private continuation: a completed delivery cannot be reopened by a delayed reminder',async t=>{
+  const {send,take,first,store,list}=await goalPair(t)
+  await send()
+  const owner={botId:'lead'}
+  await store.act(owner,{action:'step',id:first.id,index:1,outcome:'resolved'})
+  await store.act(owner,{action:'submit',id:first.id,sessionId:'s',summary:'ok',evidence:['https://example.test/file']})
+  const before=await list()
+  const reply=await take()
+  assert.ok(reply.clarification)
+  assert.ok(JSON.stringify(reply).includes(first.id))
+  assert.deepEqual(await list(),before)
+  assert.equal(before.length,1)
+  assert.equal(before[0].status,'review')
+})
+test('private continuation: keep the original owner blocker untouched until an explicit resume',async t=>{
+  const {send,take,call,finish,list}=await goalPair(t,routes[0],{block:true})
+  await send()
+  await take()
+  assert.equal((await list())[0].reason,'waiting for evidence')
+  await call('resume')
+  await finish(12,'error')
+  const [c]=await list()
+  assert.equal(c.status,'blocked')
+  assert.equal(c.runs.length,2)
+  assert.equal(c.events.at(-1).by,'host')
+})
+for (const [key,text] of [
+  ['different reference',resumeGoal.replace(sameKey,'peer-2026-asset-stage30')],
+  ['different deliverable',resumeGoal.replace('SET-3B','SET-3C')],
+  ['new assignment',resumeGoal.replace('轻询续接','请执行独立复核')],
+  ['independent handoff',resumeGoal.replace('】','｜req=peer-2026-asset-stage4】')],
+  ['explicit additional result',resumeGoal.replace('若中断','另建一张卡。若中断')],
+  ['quoted request',resumeGoal.replace('若中断','若中断请接续完成并交卡。\n> 若中断')],
+  ['second request in body',resumeGoal+'\n（`req=some-other-link`）'],
+  ['unmarked work',resumeGoal.replace('轻询续接','紧急安排')],
+]) test('private continuation: exclude '+key,async t=>{
+  const {send,list,first}=await goalPair(t)
+  await send(text)
+  const [old,added]=await list()
+  assert.equal(old.id,first.id)
+  assert.equal(old.additions.length,0)
+  assert.equal(added?.inputId,'b')
+})
+test('private continuation: a stale sender session cannot suppress registration',async t=>{
+  const {send,list}=await goalPair(t)
+  await send(resumeGoal,{senderSessionId:'old-peer-session'})
+  assert.equal((await list()).length,2)
+})
+test('private continuation: duplicate ledger targets must not decide which card to use',async t=>{
+  const {send,list,put}=await goalPair(t)
+  put(priorGoal,'another')
+  await send()
+  assert.equal((await list()).length,2)
+})
+test('private continuation: an explicit separate assignment still registers',async t=>{
+  const {send,list}=await goalPair(t)
+  await send(resumeGoal,{assignment:true})
+  assert.equal((await list()).length,2)
+})
+test('private continuation: losing the submitting receipt during intake cannot reopen review',async t=>{
+  const {store,first}=await goalPair(t)
+  const owner={botId:'lead'}
+  await store.act(owner,{action:'step',id:first.id,index:1,outcome:'done'})
+  await store.act(owner,{action:'submit',id:first.id,sessionId:'s',summary:'ok',evidence:['https://example.test/file']})
+  const prior=await store.get(owner,first.id)
+  await assert.rejects(store.extend(owner,{...sendShape(resumeGoal,'b'),reference:first.id,continuing:'a'}))
+  assert.deepEqual(await store.get(owner,first.id),prior)
+})
+test('private continuation: owner block and unconfirmed manual resume before exit need verification',async t=>{
+  const {rt,home,call,first,begin,admit}=await goalPair(t,routes[0],{block:true})
+  const later=msg('你好','ordinary')
+  begin(later,12)
+  await admit('direct-api',later)
+  await call('get')
+  await call('resume')
+  const prior=await onlySaved(home)
+  assert.equal(prior.runs[0].closeout.result,'blocked')
+  assert.equal((await rt.board.store.get({user:true},first.id)).needsCloseout,undefined)
+  const fresh=await team(t,home)
+  const store=fresh.rt.board.store
+  store.noteInterrupted([])
+  assert.equal((await store.get({user:true},first.id)).needsCloseout,true)
+  assert.equal((await store.workspace({user:true},{})).cards[0].needsCloseout,true)
+  assert.equal((await store.get({botId:'lead'},first.id)).needsCloseout,undefined)
+  assert.deepEqual(await onlySaved(home),prior)
+  await store.act({botId:'lead'},{action:'progress',id:first.id,outcome:'verified later'})
+  assert.equal((await store.get({user:true},first.id)).needsCloseout,undefined)
+})
+
+async function historicalPair(t,{blocked=false,stale=false,own=false}={}) {
+  const env=await goalPair(t,routes[0],{error:blocked,block:own})
+  const {rt,send,take,home,store,first,finish,list,lookup,user}=env
+  delete rt.exchangesOf
+  await send()
+  await take()
+  const [a,b]=await list()
+  assert.equal(a.id,first.id)
+  assert.equal(b.inputId,'b')
+  const owner={botId:'lead'},issuer={botId:'peer'}
+  const deliver=async c=>{
+    await store.act(owner,{id:c.id,action:'submit',summary:'summary',sessionId:'s',evidence:['file:one','file:two'],
+      files:[{index:0,location:'one',stamp:'file-0'},{index:1,location:'two',stamp:stale && c===b?'diff':'file-1'}]})
+  }
+  if (!blocked && !own) {
+    await store.act(owner,{action:'step',id:a.id,index:1,outcome:'second result'})
+    await deliver(a)
+  }
+  await deliver(b)
+  await finish(12,'completed')
+  const file=join(home,'task-board-v1.json')
+  const before=await readFile(file)
+  const fresh=await team(t,home)
+  const saved=await fresh.rt.board.store.list(user)
+  assert.equal(saved.length,2)
+  assert.equal(saved[0].id,first.id)
+  assert.deepEqual(JSON.parse(JSON.stringify(await list())),JSON.parse(JSON.stringify(saved)))
+  const unchanged=async()=>assert.deepEqual(await readFile(file),before)
+  fresh.rt.exchangesOf=lookup
+  fresh.rt.board.store.noteInterrupted([])
+  return {...env,saved,a,b,issuer,owner,user,live:fresh.rt.board.store,fresh,unchanged}
+}
+test('historical goal: two versions stay accessible with one count and independent reviews',async t=>{
+  const {saved,a,b,owner,issuer,user,live,lookups,unchanged}=await historicalPair(t)
+  const all=await live.workspace(user,{})
+  assert.equal(all.cards.length,2)
+  assert.equal(all.cards[1].foldedInto,a.id)
+  assert.equal(all.cards[0].foldedInto,undefined)
+  assert.equal((await live.get(user,a.id)).sameGoal,b.id)
+  assert.equal((await live.get(user,b.id)).sameGoal,a.id)
+  assert.equal((await live.get(owner,a.id)).sameGoal,undefined)
+  const count=async()=> (await live.workspace(user,{countsOnly:true})).stats
+  assert.equal((await count()).review,1)
+  assert.equal((await count()).open,1)
+  assert.equal(lookups(),1)
+  await unchanged()
+  assert.deepEqual(await live.list(user),saved)
+  await assert.rejects(live.act(user,{action:'accept',id:a.id,deliveryId:saved[0].deliveries[0].id}),/issuer/)
+  await live.act(issuer,{action:'accept',id:a.id,deliveryId:saved[0].deliveries[0].id})
+  const update=await live.workspace(user,{since:all.version,incremental:true})
+  assert.equal(update.patch.length,2)
+  assert.equal(update.patch[0].foldedInto,b.id)
+  assert.equal(update.patch[1].foldedInto,undefined)
+  assert.equal((await live.get(issuer,b.id)).status,'review')
+  assert.equal((await count()).review,1)
+  await live.act(issuer,{action:'accept',id:b.id,deliveryId:saved[1].deliveries[0].id})
+  const last=await live.workspace(user,{})
+  assert.equal(last.cards[0].foldedInto,undefined)
+  assert.equal(last.cards[1].foldedInto,a.id)
+  assert.equal((await count()).open,0)
+  assert.equal(lookups(),1)
+})
+test('historical goal: a host interruption followed by a submitted continuation counts once',async t=>{
+  const {a,b,live,user,saved}=await historicalPair(t,{blocked:true})
+  const page=await live.workspace(user,{botId:'peer'})
+  assert.equal(page.cards[0].foldedInto,b.id)
+  const stats=(await live.workspace(user,{countsOnly:true})).stats
+  assert.equal(stats.review,1)
+  assert.equal(stats.blocked,0)
+  assert.equal(stats.open,1)
+  assert.equal((await live.get(user,a.id)).status,'blocked')
+  assert.deepEqual(await live.list(user),saved)
+  assert.equal((await live.workspace({...user,roomId:'r'},{})).cards.length,0)
+  await live.act(user,{action:'edit',id:a.id,notes:'investigate separately'})
+  const changes=await live.workspace(user,{botId:'peer',since:page.version,incremental:true})
+  assert.equal(changes.patch.length,2)
+  assert.equal(changes.patch.some(c=>c.foldedInto),false)
+  assert.equal((await live.workspace(user,{countsOnly:true})).stats.blocked,1)
+})
+for (const [name,options] of [['a different file version',{stale:true}],['owner blocker',{own:true}]]) {
+  test('historical goal: keep separate for '+name,async t=>{
+    const {a,live,user}=await historicalPair(t,options)
+    const page=await live.workspace(user,{})
+    assert.equal(page.cards.length,2)
+    assert.equal(page.cards.some(c=>c.foldedInto),false)
+    assert.equal((await live.get(user,a.id)).sameGoal,undefined)
+    assert.equal((await live.workspace(user,{countsOnly:true})).stats.open,2)
+  })
+}
+test('historical goal: private participants and missing ledger records keep independent rows',async t=>{
+  for (const hidden of [true,false]) {
+    const {fresh,live,user,book,lookups}=await historicalPair(t)
+    if (hidden) fresh.rt.isPrivate=id=>id==='peer'
+    else book.splice(0)
+    const page=await live.workspace(user,{})
+    assert.equal(page.cards.some(c=>c.foldedInto),false)
+    assert.equal((await live.workspace(user,{countsOnly:true})).stats.open,2)
+    if (hidden) assert.equal(lookups(),0)
+  }
+})
+
+for (const afterDelivery of [false,true]) for (const firstInBatch of [false,true]) {
+  test('continuation batch: preserve unrelated work, original already submitted=' + afterDelivery + ' first=' + firstInBatch, async t=>{
+    const {rt,agent,send,list,begin,emit,first,store,ctx}=await goalPair(t)
+    await send()
+    if (afterDelivery) {
+      const owner={botId:'lead'}
+      await store.act(owner,{action:'step',id:first.id,index:1,outcome:'resolved'})
+      await store.act(owner,{action:'submit',id:first.id,sessionId:'s',summary:'ok',evidence:['https://example.test/file']})
+    }
+    const before=await list()
+    const tool=ctx.registeredTools.get('task_board')
+    const actual=tool.execute, reads=[]
+    tool.execute=async(args,exec)=>{
+      if (args.action === 'get') reads.push(args.id)
+      return actual(args,exec)
+    }
+    const messages=[incomingGoal(resumeGoal,'b'),msg('请修复独立的导出错误并交付测试结果','other')]
+    if (!firstInBatch) messages.reverse()
+    begin(messages[0],12)
+    emit('user/message',messages[1])
+    const note=await rt.board.beforeModel(agent,{provider:'direct-api',sessionId:agent.id,messages})
+    const cards=await list()
+    assert.equal(cards.length,2)
+    const [a,b]=cards
+    assert.equal(a.id,first.id)
+    assert.equal(b.inputId,'other')
+    assert.equal(b.status,'doing')
+    assert.ok(note.includes(first.id) && note.includes(b.id))
+    assert.deepEqual(reads.sort(),[a.id,b.id].sort())
+    if (afterDelivery) {
+      assert.deepEqual(a,before[0])
+      assert.match(note,/Do not repeat the continuation/)
+    } else {
+      assert.equal(a.runs.at(-1).inputId,'b')
+      assert.equal(a.additions.length,1)
+    }
+  })
+}
+test('continuation batch: no partial history rendering when the exchange ledger is unavailable',async t=>{
+  const {live,fresh,user}=await historicalPair(t)
+  const messages=[]
+  fresh.rt.warn=(...args)=>messages.push(args.join(' '))
+  fresh.rt.exchangesOf=()=>{throw new Error('sensitive-identifier')}
+  for (const countsOnly of [false,true]) {
+    const result=await live.workspace(user,{countsOnly})
+    if (countsOnly) assert.equal(result.stats.review,2)
+    else {
+      assert.equal(result.cards.length,2)
+      assert.ok(result.cards.every(c=>!c.foldedInto && !c.sameGoal))
+    }
+  }
+  assert.equal(messages.length,1)
+  assert.ok(!messages[0].includes('sensitive-identifier'))
+})
+test('continuation batch: if ledger fails before sending do not enqueue or expose exception details',async t=>{
+  const {rt,list,send,book}=await goalPair(t)
+  rt.exchangesOf=()=>{ throw new Error('sensitive-identifier') }
+  await assert.rejects(send(),error=> error.code==='BOARD_DELIVERY_REFUSED' && !String(error).includes('sensitive-identifier'))
+  assert.equal(book.length,1)
+  assert.equal((await list()).length,1)
+})
+
+for (const relay of ['retried','deferred','resumed','live']) {
+  test('continuation replay: preserve an addition after restart before first admission, ' + relay, async t=>{
+    const {first,send,home,store}=await goalPair(t)
+    await send()
+    await store.extend({botId:'lead'},{...sendShape(resumeGoal,'b'),reference:first.id,continuing:'a'})
+    const {rt,begin,admit}=await team(t,home)
+    const input=incomingGoal(resumeGoal,'b')
+    delete input.source.senderChatSessionId
+    if (relay!=='live') input.source[relay]=true
+    begin(input,12)
+    const result=await admit('direct-api',input)
+    const all=await rt.board.store.list({user:true})
+    assert.equal(all.length,1)
+    assert.ok(result.includes(first.id))
+    assert.equal(all[0].additions.length,1)
+    assert.deepEqual(all[0].runs.map(r=>r.inputId),['a','b'])
+  })
+}
+test('continuation replay: do not turn a changed message into a new task using the same id', async t=>{
+  const {first,send,home,store}=await goalPair(t)
+  await send()
+  await store.extend({botId:'lead'},{...sendShape(resumeGoal,'b'),reference:first.id,continuing:'a'})
+  const {rt,begin,admit}=await team(t,home)
+  const input=incomingGoal(resumeGoal.replace('SET-3B','SET-3C'),'b')
+  begin(input,12)
+  await assert.rejects(admit('direct-api',input),/原始补充/)
+  const card=await onlySaved(home)
+  assert.equal(card.runs.length,1)
+  assert.equal(card.additions[0].text,resumeGoal)
+  await assert.rejects(rt.board.store.offer([sendShape(resumeGoal,'b')].map(row=>({...row,title:row.text}))),/replay/)
+})

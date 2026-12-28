@@ -121,3 +121,17 @@ test('notice review: both layouts show a waived notice once in confirmation with
   const {DICTIONARY}=await import('../src/client/i18n.js')
   assert.equal(DICTIONARY.zh['Verify notice'],'通知待核')
 })
+
+test('historical goal: fold a verified duplicate in both layouts and keep exact search available',async()=>{
+  const {boardStats}=await import('../src/client/board-view.js')
+  const a={botId:'a',issuerId:'b',status:'review',id:'card-a',title:'Report',progress:{done:1,total:1},lastProgressAt:8}
+  const b={...a,id:'card-b',title:'Follow up',foldedInto:a.id}
+  const list=[a,b]
+  assert.equal(groupRows(list,{},roster,10).count,1)
+  assert.equal(groupRows(list,{alert:'review'},roster,10).count,1)
+  assert.equal(groupRows(list,{query:'Alpha'},roster,10).count,1)
+  assert.deepEqual(groupRows(list,{query:'card-b'},roster,10).lanes.get('review').map(c=>c.id),['card-b'])
+  assert.equal(groupRows(list,{query:'Follow up'},roster,10).count,1)
+  assert.equal(boardStats(list,10).open,1)
+  assert.equal(boardStats(list,10).review,1)
+})

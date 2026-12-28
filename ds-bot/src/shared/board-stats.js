@@ -23,7 +23,7 @@ const names = Object.keys(alerts)
 export function boardStats(cards, now, include) {
   const counts = { open: 0, report: 0, blocked: 0, review: 0, mine: 0, overdue: 0, oldest: 0, stale: 0 }
   for (const card of cards) {
-    if (bucket(card) === 'archive' || (include && !include(card))) continue
+    if (card.foldedInto || bucket(card) === 'archive' || (include && !include(card))) continue
     counts.open++
     for (const k of names) if (alerts[k](card, now)) counts[k]++
     if (card.dueAt) counts.oldest = Math.max(counts.oldest, now - card.dueAt)

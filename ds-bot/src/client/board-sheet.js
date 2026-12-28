@@ -173,6 +173,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       item('Last progress', dateLabel(card.lastProgressAt)),
       run?.checkedAt ? item('Task read',dateLabel(run.checkedAt)) : null,
       run?.closeout ? item('Turn checked',dateLabel(run.closeout.at)) : null,
+      card.sameGoal ? item('Same deliverable', cssButton(card.sameGoal, () => choose(card.sameGoal), 'bt-board-link')) : null,
       parent ? item('Parent task', cssButton(parent, () => choose(parent), 'bt-board-link')) : null),
     live && now - card.lastProgressAt >= staleAfter ? h('p', { className: 'bt-board-alert' }, t('No progress in 24 hr'), ' · ', duration(now - card.lastProgressAt)) : null,
     due ? h('p', { className: 'bt-board-alert' }, t('Overdue'), ' · ', duration(now - card.dueAt)) : null,

@@ -14674,6 +14674,7 @@ var DSH_DE = {
 
 // src/client/locales/board.js
 var rows = [
+  ["Same deliverable", "同一目标的历史记录", "同じ成果物の履歴", "같은 결과물의 기록", "Misma entrega", "Même livrable", "Gleiche Lieferung"],
   ["Verify notice", "通知待核", "通知の確認待ち", "공지 확인 필요", "Verificar aviso", "Vérifier la notification", "Hinweis prüfen"],
   ["The issuer waived submission for this notice and the owner confirmed. Check the source. The card remains open.", "派单方说明这是通知并免交，负责人也已确认。请核对原消息，卡片仍未结案。", "依頼者が通知のため提出は不要と明記し、担当者も確認しました。元のメッセージを確認してください。カードは未完了です。", "요청자가 공지이므로 제출할 필요가 없다고 밝혔고 담당자도 확인했습니다. 원문을 확인하세요. 카드는 아직 열려 있습니다.", "El emisor eximió de la entrega por tratarse de un aviso y el responsable lo confirmó. Comprueba el mensaje original. La tarjeta sigue abierta.", "Pour cette notification, le demandeur a dispensé le responsable de remise et ce dernier a confirmé. Vérifiez le message initial. La fiche reste ouverte.", "Der Auftraggeber hat für diesen Hinweis auf die Abgabe verzichtet. Die zuständige Person hat dies bestätigt. Bitte die ursprüngliche Nachricht prüfen. Die Karte bleibt offen."],
   ["Health check only. Verify the actual result before accepting.", "仅附服务健康检查链接。请核对实际交付内容后再验收。", "正常性確認用リンクのみです。実際の成果を確認してから承認してください。", "상태 확인 링크만 있습니다. 승인 전에 실제 결과를 확인하세요.", "Solo se adjunta un enlace de estado. Compruebe el resultado antes de aceptarlo.", "Seul un lien de contrôle du service est fourni. Vérifiez le résultat avant de valider.", "Nur ein Link zum Dienststatus. Bitte vor der Abnahme das tatsächliche Ergebnis prüfen."],
@@ -38535,7 +38536,7 @@ var names = Object.keys(alerts);
 function boardStats(cards, now, include) {
   const counts2 = { open: 0, report: 0, blocked: 0, review: 0, mine: 0, overdue: 0, oldest: 0, stale: 0 };
   for (const card of cards) {
-    if (bucket(card) === "archive" || include && !include(card)) continue;
+    if (card.foldedInto || bucket(card) === "archive" || include && !include(card)) continue;
     counts2.open++;
     for (const k of names) if (alerts[k](card, now)) counts2[k]++;
     if (card.dueAt) counts2.oldest = Math.max(counts2.oldest, now - card.dueAt);
@@ -38595,7 +38596,8 @@ function filtered(cards, filter, roster, now) {
   start.setHours(0, 0, 0, 0);
   const week = new Date(end);
   week.setDate(week.getDate() + 6);
-  return cards.filter((card) => {
+  const matches3 = cards.filter((card) => {
+    if (card.foldedInto && !query) return false;
     const bot = roster.byId[card.botId];
     if (filter.botId && filter.botId !== card.botId) return false;
     if (filter.roomId && filter.roomId !== card.roomId) return false;
@@ -38610,6 +38612,9 @@ function filtered(cards, filter, roster, now) {
     if (filter.due) return card.dueAt >= +start && card.dueAt <= +(filter.due === "today" ? end : week);
     return true;
   });
+  if (!query || !matches3.some((card) => card.foldedInto)) return matches3;
+  const ids = new Set(matches3.map((card) => card.id));
+  return matches3.filter((card) => !card.foldedInto || !ids.has(card.foldedInto));
 }
 
 // src/client/board-sheet.js
@@ -38883,6 +38888,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       item("Last progress", dateLabel(card.lastProgressAt)),
       run2?.checkedAt ? item("Task read", dateLabel(run2.checkedAt)) : null,
       run2?.closeout ? item("Turn checked", dateLabel(run2.closeout.at)) : null,
+      card.sameGoal ? item("Same deliverable", cssButton(card.sameGoal, () => choose(card.sameGoal), "bt-board-link")) : null,
       parent ? item("Parent task", cssButton(parent, () => choose(parent), "bt-board-link")) : null
     ),
     live && now - card.lastProgressAt >= staleAfter ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("No progress in 24 hr"), " · ", duration(now - card.lastProgressAt)) : null,

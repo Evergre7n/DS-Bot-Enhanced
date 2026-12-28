@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.66 · Keep private continuations on the original task
+
+- Verify the original request key, work label and private conversation before continuing a task. Keep the original registration, checklist, evidence and approval rights. A delayed continuation cannot reopen a submitted task.
+- Check saved additions when delivery resumes. Preserve other assignments arriving in the same batch.
+- Count older verified pairs once in the user view. Keep each record searchable by ID and link both histories from task details.
+- Flag an unconfirmed manual resume after an owner-reported blocker for review when its recorded closeout still matches.
+
 ## v18.45.65 · Track interruptions after a manual resume
 
 - Let an issuer handling a verified private delivery check for missed user assignments in the current conversation. Keep the reminder private. Backfill requires confirmation that the original task remains open.

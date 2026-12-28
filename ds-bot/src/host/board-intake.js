@@ -233,6 +233,30 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
   return { kind: 'assign', title, steps }
 }
 
+// “续接”只引用原目标。只能在同一对私聊已投递的请求中核对，不能从正文引用或相似标题猜测。
+const resumeHeading = /^【[^｜】\r\n]{1,104}｜(?:轻询)?续接[：:]([^】\r\n]{1,160})】/u
+const stableLabel = /\x60([A-Z][A-Z0-9]{1,15}-[A-Z0-9][A-Z0-9-]{0,40})\x60/gu
+const wing = /\bWing\s+([A-Z])\b/u
+export function continuationSource(text, delivered) {
+  if (typeof text !== 'string' || text.length > 1600 || /[\r\n]|另建|另开|单独交付|独立交付|分别交付|另一个|另一项|新任务|撤回|取消原|不再续|不要续|示例|样例|引用|转述|[「」“”"『』]/u.test(text)) return
+  const head = resumeHeading.exec(text)
+  if (!head || !/接续完成/u.test(text.slice(head[0].length)) || text.match(/\breq\s*=/giu)?.length !== 1) return
+  const key = /[（(]\s*\x60req=([A-Za-z0-9][A-Za-z0-9._-]{7,95})\x60(?:[，,][^（）()\r\n]{1,120})?[）)][。.]?$/u.exec(text)
+  const labels = [...head[1].matchAll(stableLabel)]
+  if (!key || labels.length !== 1) return
+  let found
+  for (const row of delivered()) {
+    if (row.role !== 'request' || typeof row.text !== 'string') continue
+    const prior = /^【([^】\r\n]{1,380})｜req=([A-Za-z0-9][A-Za-z0-9._-]{7,95})】/u.exec(row.text)
+    if (!prior || prior[2] !== key[1]) continue
+    if (found || !row.id || !prior[1].includes(labels[0][0]) ||
+        wing.exec(prior[1])?.[1] !== wing.exec(head[1])?.[1]) return
+    found = row
+  }
+  return found
+}
+export const potentialContinuation = title => resumeHeading.test(title)
+
 export function verdictText(raw) {
   const text = String(raw ?? '').trim().replace(/[。.！!\s]+$/u, '')
   const named = taskReference(text)

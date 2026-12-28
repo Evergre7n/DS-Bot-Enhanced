@@ -42,7 +42,8 @@ export function filtered(cards, filter, roster, now) {
   start.setHours(0,0,0,0)
   const week = new Date(end)
   week.setDate(week.getDate() + 6)
-  return cards.filter(card => {
+  const matches = cards.filter(card => {
+    if (card.foldedInto && !query) return false
     const bot = roster.byId[card.botId]
     if (filter.botId && filter.botId !== card.botId) return false
     if (filter.roomId && filter.roomId !== card.roomId) return false
@@ -57,4 +58,7 @@ export function filtered(cards, filter, roster, now) {
     if (filter.due) return card.dueAt >= +start && card.dueAt <= +(filter.due === 'today' ? end : week)
     return true
   })
+  if (!query || !matches.some(card => card.foldedInto)) return matches
+  const ids = new Set(matches.map(card => card.id))
+  return matches.filter(card => !card.foldedInto || !ids.has(card.foldedInto))
 }

@@ -168,7 +168,11 @@ function needsCloseout(card, bootAt) {
       !card.command && !card.proposal && !card.links.length && latest.sessionId === card.sessionId &&
       Number.isSafeInteger(run.eventIndex) && run.eventIndex < card.events.length && last.at >= run.at) {
     const block = card.events.findLastIndex(e => e.action === 'block')
-    if (block >= run.eventIndex && card.events[block].by === 'host') return true
+    if (block >= run.eventIndex) {
+      const stop = card.events[block]
+      if (stop.by === 'host' || (stop.by === card.botId && run.closeout?.result === 'blocked' &&
+          stop.at <= run.closeout.at && run.closeout.at <= last.at)) return true
+    }
   }
   if (run.closeout || run.checkedAt !== undefined || run.eventIndex !== undefined) return false
   return !card.events.some(e => e.at >= run.at && e.by === card.botId &&
@@ -215,7 +219,7 @@ function record(card, action, by, at, detail = '', progress = true) {
 }
 
 export function createTaskBoard({
-  home, bot, now = Date.now, writable = () => true, changed = () => {},
+  home, bot, now = Date.now, writable = () => true, changed = () => {}, previousRequest,
   inRoom = () => false, isolated = () => false, generation = () => 0, owns = writable,
 }) {
   // 允许仅构造工具清单的客户端，没有工作目录时拒绝实际读写。
@@ -258,11 +262,70 @@ export function createTaskBoard({
     return card.source === 'bot' && past.role === 'request' && past.sender === card.issuerId &&
       Boolean(row.inputId) && past.exchange === row.inputId
   }
+  // 旧版可能已把续接另存为第二张卡。只在用户视图叠放可证明同一交付的两份记录。
+  // 仅缓存本次读取的历史行号，任何操作都保留两份独立的事件、交付、控制与验收权。
+  let initialRows = 0, companions
+  function historicalPairs(db) {
+    if (companions) return companions
+    companions = new Map()
+    if (!previousRequest) return companions
+    const links = new Map(), occupied = new Set()
+    for (let i = 0; i < initialRows; i++) {
+      const next = db.cards[i]
+      if (next.roomId || next.source !== 'bot' || !next.issuerId || !next.sessionId) continue
+      const request = previousRequest(next)
+      if (!request) continue
+      const found = index(db).byOwner.get(next.botId).filter(j => {
+        const prior = db.cards[j]
+        return j < i && prior.inputId === request.id && prior.issuerId === next.issuerId &&
+          prior.sessionId === next.sessionId && !prior.roomId && prior.source === 'bot' && request.text.startsWith(prior.title)
+      })
+      if (found.length !== 1) continue
+      const [j] = found
+      if (links.has(j)) occupied.add(j)
+      if (links.has(i)) occupied.add(i)
+      links.set(j,i)
+      links.set(i,j)
+    }
+    for (const [i,j] of links) if (!occupied.has(i) && !occupied.has(j) && links.get(j) === i) companions.set(i,j)
+    return companions
+  }
+  function related(db, card, who) {
+    if (!who.user || who.roomId || card.roomId) return
+    const i = index(db).byId.get(card.id), j = historicalPairs(db).get(i)
+    if (j === undefined) return
+    const other = db.cards[j]
+    const [prior,next] = i < j ? [card,other] : [other,card]
+    if (!bot(card.botId) || !bot(card.issuerId) || isolated(card.botId) || isolated(card.issuerId) ||
+        !visible(other,who) || prior.createdAt > next.createdAt) return
+    for (const row of [prior,next]) {
+      if (row.control || row.command || row.lastCommand || row.proposal || row.reportDue || row.notes || deadline(row) ||
+          row.goalKey !== 'primary' || row.priority !== 'normal' || row.criteria || row.parentId || deps(db,row).length ||
+          row.links.length || row.additions.length || row.delivery !== 'delivered' || row.runs.length !== 1) return
+    }
+    const delivered = row => ['review','done'].includes(row.status) && row.deliveries.length === 1 &&
+      row.deliveries[0].sessionId === row.sessionId && !row.deliveries[0].returnedAt &&
+      (row.status === 'done') === Boolean(row.deliveries[0].acceptedAt)
+    if (!delivered(next)) return
+    let main
+    if (prior.status === 'blocked' && !prior.deliveries.length && prior.updatedAt <= next.createdAt &&
+        prior.events.at(-1)?.action === 'block' && prior.events.at(-1).by === 'host') main = next
+    else if (delivered(prior)) {
+      const a = prior.deliveries[0], b = next.deliveries[0]
+      if (!a.files?.length || !b.files?.length || b.files.length !== b.evidence.length ||
+          !b.files.every(p => p.location && p.stamp && a.files.some(q => q.location === p.location &&
+            q.stamp === p.stamp && a.evidence[q.index] === b.evidence[p.index] && b.evidence[p.index]?.startsWith('file:')))) return
+      main = prior.status === 'done' && next.status === 'review' ? next : prior
+    } else return
+    return { sameGoal:other.id, ...(card.id !== main.id ? {foldedInto:main.id} : {}) }
+  }
   function remember(base, draft, edits) {
     for (let i = base.cards.length; i < draft.cards.length; i++) edits.add(i)
     const byId = index(base).byId
     for (const i of edits) {
       if (edits.size > 64) return revisions.clear()
+      const companion = companions?.get(i)
+      if (companion !== undefined) edits.add(companion)
       const parent = byId.get(draft.cards[i].parentId)
       if (parent !== undefined) edits.add(parent)
     }
@@ -321,6 +384,8 @@ export function createTaskBoard({
     if (patch !== undefined) recoverDelta(data, patch, dirty)
     index(data)
     changedRows = dirty
+    initialRows = data.cards.length
+    companions = undefined
     revisions.clear()
     viewEpoch = randomUUID()
     if (writer && writable() && epoch === generation()) {
@@ -430,9 +495,14 @@ export function createTaskBoard({
       const { botId, source, issuerId, sessionId, roomId, inferredParentId } = input
       const inputId = required(input.inputId, 512)
       const goalKey = required(input.goalKey ?? 'primary', 160)
-      const prior = db.cards.find(c => c.botId === botId && c.source === source && c.inputId === inputId
-        && c.roomId === roomId && c.goalKey === goalKey && c.issuerId === issuerId)
-      if (prior) return view(db, prior, { user: true })
+      for (const i of index(db).byOwner.get(botId) ?? []) {
+        const item = db.cards[i]
+        if (item.roomId !== roomId || item.issuerId !== issuerId) continue
+        if (item.source === source && item.inputId === inputId && item.goalKey === goalKey) return view(db,item,{user:true})
+        if (source === 'bot' && !roomId && item.additions.length) {
+          check(!item.additions.some(row => row.inputId === inputId), 'Task replay prevented')
+        }
+      }
       for (const ref of input.links ?? []) uniqueLink(db, input, ref)
       if (issuerId) check(bot(issuerId) && issuerId !== botId && !isolated(issuerId) && !isolated(botId), 'Invalid issuer')
       if (roomId) check(inRoom(roomId, botId) && (!issuerId || inRoom(roomId, issuerId)), 'Not a room participant')
@@ -520,6 +590,13 @@ export function createTaskBoard({
       }
       const card = mutable(db, id)
       check(visible(card, who) && isOwner(card, who) && !closed(card) && !card.command && !card.control, 'Task unavailable')
+      if (args.continuing) {
+        // 续接不等于打回。前面读卡之后可能已提交，写入队列内再次核对原始派单与当前状态。
+        check(!who.roomId && !card.roomId && card.source === 'bot' && card.issuerId && card.issuerId === args.issuerId &&
+          card.botId === args.botId && card.sessionId === args.sessionId && card.id === args.reference &&
+          card.inputId === args.continuing && !card.links.length && !card.parentId && !card.proposal &&
+          (active(card) || card.status === 'pending'), 'Task unavailable')
+      }
       if (card.inputId !== inputId && !card.additions.some(row => row.inputId === inputId)) {
         const at = now()
         const text = required(args.text, 6000)
@@ -628,7 +705,9 @@ export function createTaskBoard({
     let match
     for (const i of index(db).byOwner.get(sender) ?? []) {
       const card = db.cards[i]
-      if (card.inputId !== inputId || card.issuerId !== who.botId || card.source !== 'bot' || card.roomId) continue
+      if (card.issuerId !== who.botId || card.source !== 'bot' || card.roomId) continue
+      if (card.inputId !== inputId && !card.additions.some(item => item.inputId === inputId &&
+          item.sessionId === sessionId && item.messageId && item.messageId === card.runs.at(-1)?.messageId)) continue
       if (match) return
       match = card
     }
@@ -1030,7 +1109,8 @@ export function createTaskBoard({
     await tail
     const db = await load()
     const include = card => visible(card, who) && (!botId || card.botId === botId || card.issuerId === botId)
-    if (countsOnly === true) return { stats: boardStats(withDeadlines(db.cards), now(), include) }
+    if (countsOnly === true) return { stats: boardStats(withDeadlines(db.cards), now(),
+      card => include(card) && !related(db,card,who)?.foldedInto) }
     const stamp = seq => JSON.stringify([viewEpoch, seq, who.roomId || '', botId || ''])
     const version = stamp(db.revision)
     if (version === since) return { version, unchanged:true }
@@ -1043,6 +1123,7 @@ export function createTaskBoard({
         reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
         ...(recoveryPending(card) ? { recoveryPending:true } : needsCloseout(card,bootAt) ? { needsCloseout:true } :
           noticeReview(db,card) ? { noticeReview:true } : {}),
+        ...related(db,card,who),
         updatedAt, createdAt, parentId, reason, pendingControl:control?.type, pendingDispatch:command?.type,
         failed:lastCommand?.error, archived:closed(card) })
     }
@@ -1071,6 +1152,7 @@ export function createTaskBoard({
     const db = await load(), card = find(db, id)
     if (!visible(card, who)) return
     const visibleCard = view(db, card, who)
+    Object.assign(visibleCard,related(db,card,who))
     // 先按可见范围过滤，再按已展示记录的位置向前取。追加事件不会挤走上次翻页的边界。
     // 详情只需最后一次执行。证据核对和写入仍然使用完整原卡和原始交付编号。
     if (history && typeof history === 'object') {

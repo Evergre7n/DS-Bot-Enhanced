@@ -6,7 +6,7 @@ import { createBoardApi, commandText } from './board-api.js'
 import { createTaskLinks, resolveLinks } from './board-links.js'
 import { boardFile } from './board-files.js'
 import { matchesConclusion, pinReview, reviewIntent, submission, verifiedHeadings } from './board-evidence.js'
-import { boardIsolated, canEnforce, decide, priorHandoff, requestText, taskReference, roomAssignments } from './board-intake.js'
+import { boardIsolated, canEnforce, continuationSource, decide, potentialContinuation, priorHandoff, requestText, taskReference, roomAssignments } from './board-intake.js'
 
 // 部分原生工具目录压缩了字段说明，接单和补报时也要给出同一组限制。
 const reportLimits = 'Use a few short sentences. Limits: outcome ' + OUTCOME_LIMIT +
@@ -147,7 +147,7 @@ export function install(rt) {
     inRoom: (roomId, id) => rt.roomOf(roomId)?.members?.includes(id),
     isolated: id => boardIsolated(rt, id),
     writable: () => rt.readOnly() === undefined,
-    generation: rt.boardGeneration, owns: rt.ownsBoardStorage,
+    generation: rt.boardGeneration, owns: rt.ownsBoardStorage, previousRequest,
     changed: () => rt.changed?.(),
   })
   const api = createBoardApi(rt, store, warnings)
@@ -715,12 +715,15 @@ export function install(rt) {
     }
     const plan = groupInput ? { kind: 'chat' } : decide(text, source)
     const named = !groupInput && taskReference(text.split('\n',1)[0])
+    // 补充落盘与首次放行之间可能重启。只认本席已保存的原文和来源，不再依赖旧私聊账本。
+    const relay = issuerId && source.role === 'request' && !roomId && !source.senderRoomId && source.form === 'relay'
+    const addition = c => relay && c.additions.find(item => item.inputId === inputId)
     const mine = await store.list(who, { ownerId:botId, filter: c => c.roomId === roomId &&
       (groupInput ? refMap.has(c.id) : c.inputId === inputId || c.command?.id === inputId
-        || c.lastCommand?.inputId === inputId || named === c.id
+        || c.lastCommand?.inputId === inputId || named === c.id || addition(c)
         || (source.resumed && c.runs.some(r => r.inputId === inputId))) })
     if (source.kind === 'bot' && source.role === 'request' && mine.some(c =>
-      (c.inputId === inputId || c.runs.some(r => r.inputId === inputId)) && c.issuerId !== issuerId)) hold('派单身份不符。')
+      (c.inputId === inputId || addition(c) || c.runs.some(r => r.inputId === inputId)) && c.issuerId !== issuerId)) hold('派单身份不符。')
     let follow, cmd
     if (!groupInput) for (const card of mine) {
       if (card.id !== named && card.command?.id !== inputId && card.lastCommand?.inputId !== inputId) continue
@@ -741,10 +744,44 @@ export function install(rt) {
       if (refs.length) hold('未找到本群派发记录。')
       return []
     }
+    if (!known.length && relay) {
+      const saved = mine.filter(addition)
+      if (saved.length) {
+        const [card] = saved, item = addition(card)
+        if (saved.length !== 1 || card.source !== 'bot' || card.sessionId !== agent.id ||
+            item.sessionId !== agent.id || item.text !== text) hold('无法核对原始补充消息。')
+        if (!isOpen(card) || card.status === 'review') throw new Clarify('原任务已提交或结束，无需再次执行。')
+        known.push(card)
+      }
+    }
     if (!known.length && plan.kind === 'chat') return []
     if (!known.length && plan.kind === 'clarify') throw new Clarify(/[一-鿿]/u.test(text)
       ? '你希望我解释一下现象、调查后给出结论，还是直接修复并验证？请明确期望的交付结果。'
       : 'Would you like an explanation, an investigation with findings, or a fix with verification?')
+    if (!known.length && plan.kind === 'assign' && !plan.goals && source.form === 'relay' &&
+        source.role === 'request' && !source.resumed && !source.deferred && !source.retried &&
+        !source.senderRoomId && !source.work && !source.audience && !source.assignment) {
+      const original = await continuing(origin,text,source.senderChatSessionId)
+      if (original) {
+        if (!canEnforce(provider)) hold('接入端尚未通过登记验证。')
+        if (original.status !== 'pending' && original.delivery === 'delivered') await checkIn(agent,run,original.id)
+        if (!isOpen(original) || original.status === 'review') {
+          // 同一批中仍可能有独立交办，已交付的续接不占用它的执行资格。
+          if (!single) {
+            run.settledContinuations ??= new Set()
+            run.settledContinuations.add(original.id)
+            return []
+          }
+          throw new Clarify('【任务看板】原任务 ' + original.id + ' 已提交或结束，请核对原卡。本次续接未重复执行。')
+        }
+        if (original.control || original.command || original.status === 'paused' || original.proposal) {
+          throw new Clarify('【任务看板】请先核对原任务 ' + original.id + ' 的当前状态。本次续接未执行。')
+        }
+        const same = await store.extend(who,{...origin,text,reference:original.id,continuing:original.inputId})
+        if (same?.id !== original.id) hold('无法确认原任务编号，请核对后继续。')
+        known.push(same)
+      }
+    }
     if (!known.length && plan.kind === 'append') {
       const ref = taskReference(requestText(text))?.toLowerCase()
       const card = await store.extend(who, { ...origin, reference: ref, text })
@@ -800,6 +837,8 @@ export function install(rt) {
 
   function context(run,agent) {
     let notice = reportNotice(run,agent) + (run?.notice ?? '')
+    if (run?.settledContinuations?.size) notice += '[task_board] Do not repeat the continuation for ' +
+      [...run.settledContinuations].join(', ') + '. Already submitted or closed. Handle other assigned tasks only.\n'
     // 只在接单席原本就要收到消息时带上暂停或取消请求。卡片状态变化后旧编号立即失效。
     const waiting = []
     for (const id of new Set([...(run?.controls ?? []), ...(run?.cards ?? [])])) {
@@ -1046,6 +1085,52 @@ export function install(rt) {
     })()
     return run.preparing
   }
+  // 只核对两名实际参与者的投递记录。旧标题曾在第 120 个字符处截断，不能靠它匹配编号。
+  function originalRequest({ botId, issuerId, sessionId, inputId }, text) {
+    if (!issuerId || issuerId === botId || !sessionId || rt.chatOf(botId) !== sessionId ||
+        !rt.botOf(issuerId) || boardIsolated(rt,issuerId) || boardIsolated(rt,botId)) return
+    const prior = continuationSource(text, () => (rt.exchangesOf?.(issuerId,botId) ?? [])
+      .filter(item => item.from === issuerId && item.to === botId && item.id !== inputId))
+    if (prior && !rt.state.canceledDirectReplies?.[prior.id]) return prior
+  }
+  let warnedHistory = false
+  function previousRequest(card) {
+    const { issuerId, botId, inputId } = card
+    if (!potentialContinuation(card.title) || !issuerId || issuerId === botId ||
+        !rt.botOf(issuerId) || !rt.botOf(botId) || boardIsolated(rt,issuerId) || boardIsolated(rt,botId)) return
+    let rows
+    try {
+      rows = rt.exchangesOf?.(issuerId,botId)?.filter(r => r.from === issuerId && r.to === botId && r.role === 'request')
+    } catch {
+      if (!warnedHistory) rt.warn?.('ds-bot: task board: 历史续接未核实，保留独立记录。')
+      warnedHistory = true
+      return
+    }
+    if (!rows) return
+    const matches = rows.filter(r => r.id === inputId)
+    if (matches.length !== 1 || !matches[0].text?.startsWith(card.title) || matches[0].files?.length ||
+        rt.state.canceledDirectReplies?.[inputId]) return
+    const prior = continuationSource(matches[0].text, () => rows.filter(item => item.id !== inputId))
+    if (prior && !rt.state.canceledDirectReplies?.[prior.id]) return prior
+  }
+  async function continuing(input, text, senderSessionId) {
+    if (input.source !== 'bot' || input.roomId || !input.issuerId || !potentialContinuation(text) ||
+        !senderSessionId || senderSessionId !== rt.chatOf(input.issuerId) ||
+        rt.taskOwners?.has(senderSessionId) || rt.groupOwners?.has(senderSessionId) ||
+        rt.taskOwners?.has(input.sessionId) || rt.groupOwners?.has(input.sessionId)) return
+    let prior
+    try { prior = originalRequest(input,text) }
+    catch { throw refused('无法核对原派单，请检查私聊投递记录。') }
+    if (!prior) return
+    const cards = await store.list({botId:input.botId}, { ownerId:input.botId, limit:2,
+      filter:card => !card.roomId && card.source === 'bot' && card.inputId === prior.id &&
+        card.issuerId === input.issuerId })
+    if (cards.length !== 1) return
+    const [card] = cards
+    if (card.sessionId === input.sessionId && card.goalKey === 'primary' && !card.links.length &&
+        !card.parentId && prior.text.startsWith(card.title)) return card
+  }
+
   // 传输仍由原通道完成。此处只为目标保留待接单记录，不发重试，不冒充收件人登记。
   async function transmit(input, send) {
     const { source, role, botId, issuerId, sessionId, inputId, criteria } = input
@@ -1064,6 +1149,12 @@ export function install(rt) {
     if (issuerId && (boardIsolated(rt, issuerId) || boardIsolated(rt, botId))) {
       if (input.assignment || input.parentId) throw refused('Cannot link an assignment across isolated seats')
       return send()
+    }
+    // 先发后接。未成功投递的续接不改原卡，收件端再核实当前状态并记录原文。
+    if (role === 'request' && !plan.goals && !input.assignment && !input.parentId && potentialContinuation(input.text)) {
+      try {
+        if (await continuing(input,input.text,input.senderSessionId)) return await send()
+      } catch (error) { throw refused(error) }
     }
     const current = runs.get(input.senderSessionId)
     const inferredParentId = input.parentId == null && issuerId && current?.cards.size === 1 ? [...current.cards][0] : undefined

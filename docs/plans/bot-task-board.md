@@ -115,7 +115,13 @@ A Bot may receive many delivery replies without a new user message. During a pri
 
 When an owner manually resumes a blocked card in a later turn of the same session, the host associates that version of the card with the new turn. An error or abort marks the card blocked and preserves completed steps. Progress from the same turn keeps the association. A later edit, a different session or a linked background job prevents that error from overwriting newer work. The original registration and reply destination stay intact.
 
-After startup, the board also flags an older manual resume for confirmation if it followed a host interruption and left no later activity or linked work. This label is visible to the user. The stored state stays unchanged until there is new evidence.
+After startup, the board also flags an older manual resume for confirmation if it followed a host interruption or a recorded owner blocker with a matching closeout and left no later activity or linked work. This label is visible to the user. The stored state stays unchanged until there is new evidence.
+
+A private continuation can name an interrupted delivery by its original request key. The host checks the current sender and recipient sessions, the exact request heading, the work label and any branch marker. It requires one earlier request and one eligible primary card. A reference elsewhere in the message or a similar title is insufficient. An explicit new assignment or an explicit parent keeps its own reservation.
+
+The receiving Bot checks the original card with its own tool before continuing. A successful handoff adds the new message to that card. Replaying the saved message retains the first registration, including after a restart between recording the addition and starting work. An existing blocker still needs an explicit resume. A delayed request for work already submitted or closed cannot reopen the delivery. Other eligible assignments in the same batch can proceed.
+
+In the user view, a pair of older private cards with the same verified handoff may share one place on the board. This requires an earlier host interruption superseded by a submission or matching evidence files from the same workspace. Both records remain accessible by ID and in task details. They keep their own histories and issuer decisions. A conflicting change such as a return, a separate deadline or a new dependency brings both back into view. If the host cannot check the original exchange, it displays both records separately.
 
 A workspace file can be referenced with file:reports/result.md, a plain path, or a local file URL. Each entry is checked under the same session and workspace rules. The host records file identity and metadata. A health endpoint alone can support a health check. Other work needs the delivered result, such as a file or a conclusion message. Past submissions remain available for the original issuer to review. The host does not contact links.
 
