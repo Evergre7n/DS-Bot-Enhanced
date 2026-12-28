@@ -251,6 +251,8 @@ export function createTaskBoard({
   }
   function recoveryPending(card) {
     if (!savedTurns.size || card.status !== 'doing' || card.control || card.command || card.reportDue) return false
+    // 同席新回合已在本版卡上成功恢复。旧队列仍单独核对，不作第二次登记。
+    if (resumedBy.has(card)) return false
     const row = card.runs.at(-1), run = row?.recovery ?? row
     if (!run?.messageId || run.closeout || !Number.isSafeInteger(run.turn) || !Number.isSafeInteger(run.at) ||
         run.at > bootAt || !row.sessionId || row.sessionId !== card.sessionId) return false

@@ -235,11 +235,16 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
 
 // “续接”只引用原目标。只能在同一对私聊已投递的请求中核对，不能从正文引用或相似标题猜测。
 const resumeHeading = /^【[^｜】\r\n]{1,104}｜(?:轻询)?续接[：:]([^】\r\n]{1,160})】/u
+// 重启后的续接有时附带时刻和同一批次的起止数量。只有原请求号、首个目标和两端数量都吻合才沿用。
+const restartHeading = /^【[^｜】\r\n]{1,104}｜\x60(?:[01]\d|2[0-3]):[0-5]\d\x60 (?:服务)?重启后接续[：:]\*\*(\x60[A-Z][A-Z0-9]{1,15}-[A-Z0-9][A-Z0-9-]{0,40}\x60（\x60\d{1,9} *→ *\d{1,9}\x60）)\*\*】/u
 const stableLabel = /\x60([A-Z][A-Z0-9]{1,15}-[A-Z0-9][A-Z0-9-]{0,40})\x60/gu
 const wing = /\bWing\s+([A-Z])\b/u
 export function continuationSource(text, delivered) {
   if (typeof text !== 'string' || text.length > 1600 || /[\r\n]|另建|另开|单独交付|独立交付|分别交付|另一个|另一项|新任务|撤回|取消原|不再续|不要续|示例|样例|引用|转述|[「」“”"『』]/u.test(text)) return
-  const head = resumeHeading.exec(text)
+  const restart = restartHeading.exec(text)
+  if (restart && (/再做|另做|另派|顺接|再交|再加|另审|另外|独立处理|追加任务|新增任务/u.test(text) ||
+      text.match(stableLabel)?.length !== 1)) return
+  const head = restart ?? resumeHeading.exec(text)
   if (!head || !/接续完成/u.test(text.slice(head[0].length)) || text.match(/\breq\s*=/giu)?.length !== 1) return
   const key = /[（(]\s*\x60req=([A-Za-z0-9][A-Za-z0-9._-]{7,95})\x60(?:[，,][^（）()\r\n]{1,120})?[）)][。.]?$/u.exec(text)
   const labels = [...head[1].matchAll(stableLabel)]
@@ -251,11 +256,18 @@ export function continuationSource(text, delivered) {
     if (!prior || prior[2] !== key[1]) continue
     if (found || !row.id || !prior[1].includes(labels[0][0]) ||
         wing.exec(prior[1])?.[1] !== wing.exec(head[1])?.[1]) return
+    if (restart) {
+      const targets = prior[1].match(stableLabel)
+      const [label] = labels[0]
+      if (targets?.[0] !== label || targets.lastIndexOf(label) !== 0) return
+      const batch = restart[1].slice(0,-1).replaceAll(' ','')
+      if (!prior[1].slice(prior[1].indexOf(label)).replaceAll(' ','').startsWith(batch)) return
+    }
     found = row
   }
   return found
 }
-export const potentialContinuation = title => resumeHeading.test(title)
+export const potentialContinuation = title => resumeHeading.test(title) || restartHeading.test(title)
 
 export function verdictText(raw) {
   const text = String(raw ?? '').trim().replace(/[。.！!\s]+$/u, '')

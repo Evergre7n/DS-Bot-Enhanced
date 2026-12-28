@@ -3744,3 +3744,156 @@ test('continuation replay: do not turn a changed message into a new task using t
   assert.equal(card.additions[0].text,resumeGoal)
   await assert.rejects(rt.board.store.offer([sendShape(resumeGoal,'b')].map(row=>({...row,title:row.text}))),/replay/)
 })
+
+async function retryBeforeExit(t, provider, change, accepted = false) {
+  const { rt, agent, begin, admit, home } = await team(t)
+  const input = oldRequest(Date.now()+60000)
+  begin(input,3)
+  await admit(provider,input)
+  const who = { botId:'lead' }, store = rt.board.store
+  const { id } = await onlySaved(home)
+  await store.act(who,{ action:'plan', id, steps:['a','b'] })
+  await store.act(who,{ action:'step', id, index:0, outcome:'a' })
+  const args = { action:'submit', id, sessionId:'s', summary:'Private report', evidence:['message:proof'] }
+  const events = [{ type:'turn/start', data:{ turn:3 } }, { type:'user/message', data:input }]
+  const call = (callId, action) => ({ type:'tool/call', time:Date.now(),
+    data:{ turn:3, name:'task_board', callId, arguments:JSON.stringify(action) } })
+  const reply = (callId, text, isError) => ({ type:'tool/result', time:Date.now(), data:{ turn:3, message:{
+    role:'tool', toolCallId:callId, source:{ kind:'tool', callId }, isError, content:[{ type:'text',text }] } } })
+  const first = call('attempt',args)
+  let failure
+  await assert.rejects(store.act(who,args),e => {
+    failure = reply('attempt', String(e),true)
+    return /Checklist incomplete/u.test(e.message)
+  })
+  const step = { action:'step', id, index:1, outcome:'b' }
+  const checked = call('step',step)
+  const completed = await store.act(who,step)
+  const outcome = reply('step',JSON.stringify({ id, status:completed.status }),false)
+  await new Promise(resolve => setTimeout(resolve,10))
+  const second = call('corrected',args)
+  const saved = await store.act(who,args)
+  const [proof] = saved.deliveries
+  assert.ok(proof.at > failure.time)
+  const ok = reply('corrected',JSON.stringify({ id, status:'review', deliveryId:proof.id }),false)
+  const end = { type:'turn/end', time:ok.time+2, data:{ turn:3, reason:disposal } }
+  events.push(first,failure,checked,outcome,second,ok,end,{ type:'turn/start',data:{ turn:4 } })
+  if (accepted) await store.act({botId:'peer'},{action:'accept',id,deliveryId:proof.id})
+  const before=await onlySaved(home)
+  if (change) change({ events,first,failure,second,ok,proof })
+  agent.session.snapshotEvents = () => events
+  const next = { ...input,id:'after',source:{ ...input.source,resumed:true } }
+  begin(next,4)
+  if (change) {
+    await assert.rejects(admit(provider,next),/Task board/u)
+    assert.equal(rt.board.warnings.size,1)
+  } else {
+    const x=await admit(provider,next)
+    const text=x.clarification[1].text
+    assert.match(text,accepted ? /已验收/u : /已提交/u)
+    assert.ok(text.includes(id))
+    assert.doesNotMatch(text,/Private|proof|Checklist/u)
+    assert.equal(rt.board.warnings.size,0)
+  }
+  assert.deepEqual(await onlySaved(home),before)
+}
+
+for (const route of routes) test('retry before exit: original receipt survives a failed attempt on '+route,
+  async t=>retryBeforeExit(t,route))
+test('retry before exit: never reopen a delivery after acceptance',async t=>{
+  await retryBeforeExit(t,routes[0],undefined,true)
+})
+test('retry before exit: ambiguous, conflicting and partial results still require verification',async t=>{
+  for (const change of [
+    o=>o.events.splice(3,1),
+    o=>o.events.splice(3,0,o.failure),
+    o=>o.events.splice(7,0,o.failure),
+    o=>o.events.splice(8,0,o.first),
+    o=>o.events.splice(7,1),
+    o=>{o.failure.data.message.isError=false},
+    o=>{delete o.failure.data.message.isError},
+    o=>{o.failure.data.message.source.callId='other'},
+    o=>{o.failure.data.message.toolCallId='other'},
+    o=>{o.failure.data.message.role='assistant'},
+    o=>{o.failure.data.turn++},
+    o=>{o.failure.data.error='bad result'},
+    o=>{o.failure.time=o.proof.at},
+    o=>{o.failure.time=o.second.time+1},
+    o=>{o.failure.time=o.first.time-1},
+    o=>{o.second.data.callId=o.first.data.callId
+        o.ok.data.message.toolCallId=o.first.data.callId
+        o.ok.data.message.source.callId=o.first.data.callId},
+    o=>{o.ok.data.message.isError=true},
+    o=>{o.ok.data.message.content[0].text='{}'},
+    o=>{o.ok.data.message.content[0].text=o.failure.data.message.content[0].text},
+  ]) await retryBeforeExit(t,routes[0],change)
+})
+
+for (const provider of routes) test('manual progress after boot: new owner step supersedes the saved turn on '+provider,async t=>{
+  const {rt,first,call,read,finish,home}=await manualHandoff(t,provider)
+  const run=first.runs[0]
+  const store=rt.board.store, user={ user:true }
+  store.noteInterrupted([{sessionId:'s',record:{botId:'lead',turn:4,since:run.at,startSeq:2,
+    trigger:{role:'request',senderSessionId:'peer',exchangeId:first.inputId}}}])
+  const before=await store.workspace(user,{})
+  assert.equal(before.cards[0].status,'blocked')
+  await call('resume')
+  await call('step',{index:0,outcome:'verified first item'})
+  const next=await store.workspace(user,{ since:before.version,incremental:true })
+  assert.equal(next.patch.length,1)
+  assert.equal(next.patch[0].status,'doing')
+  assert.equal(next.patch[0].recoveryPending,undefined)
+  const actual=await read()
+  assert.equal(actual.recoveryPending,undefined)
+  assert.equal(actual.needsCloseout,undefined)
+  assert.equal(actual.progress.done,1)
+  assert.deepEqual((await onlySaved(home)).runs,first.runs)
+  await finish(6,'error')
+  assert.equal((await read()).status,'blocked')
+})
+
+const startedGoal = '【B→A｜交付：**`BOX-4A`（`8 → 14`，限定样例包 `SET-2`）** 按旧版 `BOX-3A` 核对｜req='+sameKey+'】请整理并交付。'
+const stampedGoal = '【B→A｜`03:36` 重启后接续：**`BOX-4A`（`8→14`）**】实核已有部分成果，请勿重做已完成件，直接接续完成剩余核对并交卡（`req='+sameKey+'`）。'
+for (const provider of routes) test('stamped continuation: keep original ledger and steps on '+provider,async t=>{
+  const {send,take,first,list,lookups}=await goalPair(t,provider,{original:startedGoal})
+  assert.equal(await send(stampedGoal,{assignment:false}),'queued')
+  assert.equal((await list()).length,1)
+  assert.equal((await list())[0].additions.length,0)
+  const result=await take(stampedGoal,{assignment:false})
+  assert.ok(result.includes(first.id))
+  const rows=await list()
+  assert.equal(rows.length,1)
+  assert.equal(rows[0].id,first.id)
+  assert.equal(rows[0].steps[0].done,true)
+  assert.equal(rows[0].runs.length,2)
+  assert.equal(rows[0].additions.length,1)
+  assert.equal(rows[0].additions[0].text,stampedGoal)
+  assert.ok(lookups()>0)
+})
+for(const [key,text,override] of [
+  ['different first target',stampedGoal.replace('BOX-4A','BOX-3A')],
+  ['different range',stampedGoal.replace('8→14','8→18')],
+  ['ambiguous original target',stampedGoal,startedGoal.replace('交付：','`BOX-4A`（`4→10`）及交付：')],
+  ['other request in details',stampedGoal.replace('实核','同时独立处理 `BOX-9`。实核')],
+  ['same final number only',stampedGoal.replace('8→14','9→14')],
+  ['missing range in prior',stampedGoal,startedGoal.replace('`8 → 14`','旧版')],
+  ['request in heading',stampedGoal.replace('】','｜req=new-second-request】')],
+  ['separate assignment',stampedGoal.replace('实核','另建一张卡。实核')],
+  ['two outputs',stampedGoal.replace('实核','再做一项独立复核。实核')],
+  ['different id',stampedGoal.replace(sameKey,'priority-new-asset')],
+  ['second target',stampedGoal.replace('】','＋ 顺接 **`BOX-3A` 核对**】')],
+  ['invalid time',stampedGoal.replace('03:36','28:61')],
+  ['new owner work',stampedGoal.replace('重启后接续','重启后任务')],
+]) test('stamped continuation: exclude '+key,async t=>{
+  const {send,list}=await goalPair(t,routes[0],{original:override||startedGoal})
+  await send(text,{assignment:false})
+  const rows=await list()
+  assert.equal(rows.length,2)
+  assert.equal(rows[0].additions.length,0)
+  assert.equal(rows[1].inputId,'b')
+})
+test('stamped continuation: an explicit formal assignment keeps its own receipt',async t=>{
+  const {send,list}=await goalPair(t,routes[0],{original:startedGoal})
+  await send(stampedGoal,{assignment:true})
+  assert.equal((await list()).length,2)
+})

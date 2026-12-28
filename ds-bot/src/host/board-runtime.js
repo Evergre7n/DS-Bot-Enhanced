@@ -26,9 +26,12 @@ class Clarify extends Error {}
 // 提交成功后、发出回信前也可能退出。只认原回合同一工具调用的结构化成功回执，不能从聊天正文推断。
 function submittedBeforeExit(events, input, end, card, prior, proof) {
   if (input < 0 || prior.at > proof.at) return false
-  let call, answered = false
+  // 先前被工具明确拒绝的提交可以纠正。只认同轮、严格早于交付且调用编号不再复用的失败回执。
+  const rejectedCalls = new Set()
+  let call, started, failedAt, answered = false
   for (let i = input + 1; i < end; i++) {
     const { type, data, time } = events[i]
+    if (type === 'tool/call' && (rejectedCalls.has(data?.callId) || (call && data?.callId === call))) return false
     if (type === 'tool/call' && data?.name === 'task_board') {
       const raw = data.arguments
       if (typeof raw !== 'string' || raw.length > 65536) return false
@@ -36,17 +39,27 @@ function submittedBeforeExit(events, input, end, card, prior, proof) {
       try { args = JSON.parse(raw) } catch { return false }
       if (args?.action !== 'submit' || args.id !== card.id) continue
       if (call || data.turn !== prior.turn || typeof data.callId !== 'string' || !data.callId ||
-          !Number.isSafeInteger(time) || time < prior.at || time > proof.at) return false
+          !Number.isSafeInteger(time) || time < (failedAt ?? prior.at) || time > proof.at) return false
       call = data.callId
-    } else if (call && type === 'tool/result') {
+      started = time
+    } else if (type === 'tool/result') {
       const m = data?.message
-      if (m?.toolCallId !== call && m?.source?.callId !== call) continue
-      if (answered || data.turn !== prior.turn || data.error || m.role !== 'tool' || m.isError !== false ||
+      if (rejectedCalls.has(m?.toolCallId) || rejectedCalls.has(m?.source?.callId)) return false
+      if (!call || (m?.toolCallId !== call && m?.source?.callId !== call)) continue
+      if (answered || data.turn !== prior.turn || data.error || m.role !== 'tool' || typeof m.isError !== 'boolean' ||
           m.toolCallId !== call || m.source?.kind !== 'tool' || m.source.callId !== call ||
-          !Number.isSafeInteger(time) || time < proof.at || time > events[end].time ||
+          !Number.isSafeInteger(time) || time < started || time > events[end].time ||
           !Array.isArray(m.content) || m.content.length !== 1 || m.content[0]?.type !== 'text') return false
       const text = m.content[0].text
-      if (typeof text !== 'string' || text.length > 4096) return false
+      if (typeof text !== 'string' || !text || text.length > 4096) return false
+      if (m.isError) {
+        if (time >= proof.at) return false
+        rejectedCalls.add(call)
+        failedAt = time
+        call = undefined
+        continue
+      }
+      if (time < proof.at) return false
       let result
       try { result = JSON.parse(text) } catch { return false }
       if (result?.status !== 'review' || result.id !== card.id || result.deliveryId !== proof.id) return false
