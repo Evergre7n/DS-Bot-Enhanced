@@ -377,3 +377,165 @@ test('accountable order: questions, quotes and examples cannot authorize the wor
     assert.equal(priorHandoff(example,source),false)
   }
 })
+
+for (const [kind, samples] of Object.entries({
+  assign: [
+    '【A→B｜补齐报表】本周滚单令高优派单！\n1. 归档器含六个分组。\n2. 每组一份校核表。\n3. 交付：`核验.zip`。',
+    '【A→B｜标准中文同义词】`上级` 纠偏令高优派单！\n1. 中文入口与别称合流。\n2. 以离线变更集交回。',
+    '【A→B｜数据补全】样本就绪。\n1. 限候选目录。\n2. 两组对照，各跑一遍。\n3. 交付：`result.zip`。\n回执写明完整目录路径。',
+    '【A→B｜候选档校验】预演只读，现盘前像重算。\n1. 每份一组对照。\n2. 全程保留原始记录。\n3. 交付：差异表及候选清单。',
+    '【A→B｜样本二版】请原地更新 `资料包`，保留昨日的原始数据。',
+    '【A→B｜第一批】请顺手接力收尾 `样例包`，两项校核一起做完。',
+    '【A→B｜名单变更】三份样本已验。请在 `新目录` 构建最小候选包。',
+    '【A→B｜双路增量】已验收旧包。请顺排接入 `本批` 并行实测并回传单维评判卡。',
+    '【A→B｜末批已全部验收就绪】请顺排纳入双路实测队列，每完一组即刻回传评判卡。',
+    '【A→B｜多路排程】背景不变。\n### 请你即刻调整当前实测优先级。\n1. 新版优先。',
+    '【A→B｜重判依据】\n- 旧卷已齐。\n- 请对 `本批次` 原始答卷直接用 `新版` 纯离线重判出卡。',
+    '【A→B｜派发修订】\n1. 原始表封存。\n2. 请立刻把全部并发集中跑完其余维度。',
+    '【A→B｜短时止损】\n1. 立刻停跑 `当前批次` 剩余未发题位。\n2. 保全结果。',
+    '【A→B｜更新批次】• 请立即新开冻结目录 `目标` 推进样本补充。',
+    '【A→B｜补做作业】沿用基线，现有输出勿动。请纯只读起草上次遗留的三处差异表。',
+    '【A→B｜两批对照】\n1. 历史包已保留。\n2. 请推进 `下批` 隔离预演，附上各项记录。',
+    '【A→B｜数据窗口】回执另存。\n1. 请用新样本复核第一批。\n2. 交付：对比表和结论。',
+    '【A→B｜前序已通过】1. 请立刻在候选目录修正两处格式错误。\n2. 交付：样本和说明。',
+    '【A→B｜补做只读草案】先行版本已就绪！趁机请纯只读起草遗漏的三处改动。',
+    '请原地更新样例库，保留修改前的对照组。',
+    '请立即新开冻结目录推进余下两组预演。',
+    '【A→B｜末批复核】1. 保留原始版本。\n2. 请把当前样本指向刚验收的改版，实测结束立即回传我单维评判卡。',
+    '【A→B｜置换确认】请待各维满 20 份后立刻把完整评判卡回传我逐维裁定。',
+    '【A→B｜换卷】原始卷已归档。1. 置换当前卷：请把原目录指向刚验收的加固版。\n2. 双路实测满额后立即回传我单维评判卡。',
+    '【A→B｜接力】\n**1.** 预演不动基础数据。\n**2. 交付物：** 两版对照表。',
+    '【A→B｜紧急】正式派单！请原地更新两份配置，完成后交回校核表。'
+  ],
+  chat: [
+    '【A→B｜通知】上周高优派单已完成，今天没有新任务。',
+    '【A→B｜抄送】高优派单！\n1. 旧版本归档。\n2. 交付：`旧包.zip`。',
+    '【A→B｜样例】例如，高优派单！\n1. 一份样例。\n2. 交付：`旧包.zip`。',
+    '【A→B｜旧记录】高优派单是什么？',
+    '【A→B｜请问】请问能否原地更新后再接入？',
+    '【A→B｜已通过】已原地更新 `资料包`，保留了上一版。',
+    '【A→B｜候选包】不要原地更新 `资料包`，无需处理。',
+    '【A→B｜说明】原文是“请原地更新候选包”。',
+    '【A→B｜回执】1. 之前两处都已改完。\n2. 交付：最终版。',
+    '【A→B｜进度汇报】1. 已收到两份数据。\n2. 交付：`旧表`。',
+    '【A→B｜阶段清单】1. 入口说明。\n2. 交付：未定。',
+    '【A→B｜请核准】1. 预算不变。\n2. 交付：能否稍后？',
+    '【A→B｜交付回传】已完成。1. 原稿。\n2. 交付：`终稿`。\n回执写明了完整目录路径。',
+    '【A→B｜考场】请核定是否允许此类中断补测，未获批不重发。',
+    '【A→B｜联调】请勿调整优先级，等待审批。',
+    '【A→B｜联调】请你即刻调整当前优先级吗？',
+    '【A→B｜联调】如果发生错误，请原地更新缓存。',
+    '【A→B｜联调】仅供参考，请立刻停跑这批数据。',
+    '【A→B｜通知】`请新开冻结目录推进样本`。',
+    '【A→B｜答复】\n> 1. 立刻停跑后续订单。\n> 2. 交付：记录。\n收到。',
+    '【A→B｜答复】\n~~~\n1. 高优派单！\n2. 交付：记录。\n~~~\n仅核阅。',
+    '【A→B｜考场】若仍在跑请直接继续，若中断请补齐第 2 项并交卡。',
+    '【A→B｜协同提示】请顺排纳入考虑，无需回复。',
+    '【A→B｜评审反馈】1. 旧卡进展可查。\n2. 我已把资料交付：清单另附。',
+    '【A→B｜考场】排入本轮的候选第一组就绪。过审后我即发放行令供你重判。',
+    '【A→B｜审单直报】通过。\n1. 一处样例变化。\n2. 交付：记录见附表。',
+    '【A→B｜回执】我已记录，后续按原约定执行。无需回复。',
+    '【A→B｜试验】1. 方案还在讨论。\n2. 交付：待确认。',
+    '【A→B｜通知】高优派单已撤回，请勿执行。',
+    '【A→B｜联调】请原地更新是什么意思？',
+    '【A→B｜乙组】高优派单！已撤回，无需执行。',
+    '【A→B｜乙组】高优派单！审批结果尚未出来，请等候。',
+    '【A→B｜历史】高优派单！这是上次的提醒，仅供参考。',
+    '【A→B｜乙组】高优派单！我已提交替代版，原单关闭。',
+    '【A→B｜旧档】仅同步历史清单。\n1. 来源说明。\n2. 交付：旧表。',
+    '【A→B｜说明】以下是样例。\n1. 轻量预演。\n2. 交付：校核表。',
+    '【A→B｜讨论】建议后续考虑。\n1. 样本处理。\n2. 交付：校核表。',
+    '【A→B｜复盘】上次的要求如下。\n1. 缺项补齐。\n2. 交付：对照表。',
+    '【A→B｜阶段清单】1. 示意。\n2. 交付：暂无。',
+    '【A→B｜阶段清单】1. 预备。\n2. 交付：无。',
+    '【A→B｜阶段清单】1. 卷面就绪。\n2. 交付：取消。',
+    '【A→B｜阶段清单】1. 未执行。\n2. 交付：待审批。',
+    '【A→B｜排查】1. 历史处理记录。\n2. 交付：已发给负责人。',
+    '【A→B｜交接】1. 原版本说明。\n2. 交付：两张差异表已发出。',
+    '【A→B｜仅供参考】1. 第三方示意。\n2. 请立刻停跑本轮。',
+    '【A→B｜解释】请勿停跑，原计划不变。',
+    '【A→B｜解释】请立刻停跑其他计划吗？',
+    '【A→B｜说明】背景是旧版。比如，请顺手接力收尾这份文件。',
+    '【A→B｜同步】已完成原始数据更新。请问可以原地更新了吗？',
+    '【A→B｜回顾】上一次的流程如下。请原地更新基线。',
+    '【A→B｜检查】请在候选包中核实是否需要复核？',
+    '【A→B｜咨询】正式派单！能否先确认谁来接？',
+    '【A→B｜通知】请待审批通过后再考虑是否回传评判卡。',
+    '【A→B｜讨论】请顺排纳入当前实测是否可行？',
+    '【A→B｜新采购】请原地更新的意思是沿用目录吗？'
+  ]
+})) {
+  for (const [i,text] of samples.entries()) test('structured request: ' + kind + ' ' + (i + 1) + ' ' + text.split('\n')[0].slice(0,30), () => {
+    assert.equal(decide(text,{kind:'bot',role:'request',assignment:false}).kind,kind)
+    for (const route of [{kind:'schedule'},{kind:'bot',role:'reply'},{kind:'bot',role:'request',handoff:true}]) {
+      assert.equal(decide(text,route).kind,'chat')
+    }
+  })
+}
+
+const numberedPlan = '样本就绪。\n1. 只计算新批次。\n2. 每份计算两次。\n3. 交付：原始记录与差异表。'
+for (const [name,kind,text] of [
+  ['明确处置', 'assign', '【甲→乙｜正式裁定停发旧版】现下达明确处置令：\n1. 正式停发旧卷，保留旧版汇总。\n2. 立即释放余量，优先跑完新卷。'],
+  ['改派优先级', 'assign', '【甲→乙｜关键排程提效令】余量允许。\n1. 第 0 优（立即收尾）：继续收齐原件并交回评判卡。\n2. 第 1 波新样本并行。满一维立即回传完整评判卡。'],
+  ['无标题', 'assign', numberedPlan],
+  ['结论清单', 'assign', '【甲→乙｜备选方案】（1）核对旧档。\n（2）交付物：变更记录。'],
+  ['分条不拆卡', 'assign', '【甲→乙｜增量说明】全程保留样本。\n1. 归档准备。\n2. 请立刻在隔离区修正清单。'],
+  ['正文内的例子', 'chat', '例如，下达处置令：\n1. 正式停发旧卷。\n2. 请原地更新数据。'],
+  ['撤单不执行', 'chat', '【甲→乙｜候选袋】原派单已撤回，请勿执行。\n1. 正式停发。\n2. 交付：差异表。'],
+  ['存量记录', 'chat', '【甲→乙｜历史资料】1. 原要求。\n2. 交付：旧版。'],
+  ['仅有调度标题', 'chat', '【甲→乙｜排程提效令】1. 准备开始讨论。\n2. 列席者待定。'],
+  ['结果转述', 'chat', '【甲→乙｜验收报告】1. 只计算新批次。\n2. 交付：差异表。'],
+  ['不具备执行条件', 'chat', '【甲→乙｜处理】暂不执行。\n1. 保留用户版本。\n2. 交付：变更表。'],
+  ['无关任务引用', 'chat', '【甲→乙｜提示】这是历史派单，禁止执行。\n1. 旧版修订。\n2. 交付：差异表。'],
+  ['过早安排', 'chat', '【甲→乙｜安排】尚待审批。\n1. 正式停发旧版。\n2. 交付：差异表。'],
+  ['纯问题', 'chat', '【甲→乙｜复核说明】请在新样本中复核有什么风险吗？'],
+  ['建议', 'chat', '【甲→乙｜方案】仅供参考，尚未下达处置令。\n1. 停发旧版。\n2. 立即释放余量。'],
+  ['强提示无任务', 'chat', '【甲→乙｜候选批次】高优派单！目前只做说明。\n1. 仍待授权。\n2. 还没有排期。'],
+  ['编号版本', 'chat', '【甲→乙｜快讯】1.2 版已发布。\n2. 交付：旧版。'],
+  ['转述历史', 'chat', '【甲→乙｜参考】原文如下。\n1. 请立刻停跑旧卷。\n2. 交付：清单。'],
+]) test('structured routing: ' + name, () => {
+  for (const source of [{kind:'user'},{kind:'bot',role:'request'},{kind:'bot',role:'room'}]) {
+    const answer = decide(text,source)
+    assert.equal(answer.kind,kind)
+    assert.equal(answer.goals,undefined)
+  }
+  assert.equal(decide(text,{kind:'bot',role:'request',assignment:true}).kind,'assign')
+  assert.deepEqual(roomAssignments('@乙 ' + text,[{id:'dest',name:'乙'}]).map(x=>x.botId),kind==='assign'?['dest']:[])
+})
+
+test('structured routing: one lead and one assistant, no inferred identity from headers', () => {
+  const people=[{id:'a',name:'甲'},{id:'b',name:'乙'}]
+  const text='【丙→丁｜核算】' + numberedPlan
+  assert.deepEqual(roomAssignments(text,people),[])
+  const lead=roomAssignments('@甲 牵头' + text + '，@乙 协助',people)
+  assert.deepEqual(lead.map(x=>[x.botId,x.parentBotId]),[['a',undefined],['b','a']])
+  assert.deepEqual(roomAssignments('@甲 @乙 ' + text,people).map(x=>x.kind),['clarify','clarify'])
+  assert.deepEqual(roomAssignments('> @甲 ' + text,people),[])
+  assert.equal(decide('补充 T-abcdef123456 的要求，' + text).kind,'append')
+})
+
+for (const [name,space] of [['space',' '],['line','\n'],['both','\t\n '],['full width','　']]) {
+  test('bounded intake: preserve review scope, punctuation, assignments and mentions with ' + name, () => {
+    const gap = space.repeat(Math.floor(5000/space.length))
+    const id = 'T-0123456789ab'
+    const card = { id, status:'review', deliveries:[{id:'d', messageId:'r', evidence:[]}] }
+    assert.equal(approval([card],'同意' + gap + '，' + id + '：通过。！')?.deliveryId,'d')
+    assert.equal(approval([card],id + '：' + gap + '通过吗？'),undefined)
+    assert.equal(approval([card],'通过！' + gap + '。','r')?.deliveryId,'d')
+    assert.equal(approval([card],'通过' + gap + '未确认','r'),undefined)
+    assert.equal(decide('观察第一组。' + gap + '另一个独立任务：核查第二组').goals?.length,2)
+    const order = '【甲→乙｜当批】' + gap + '1. 所有分组单列。\n2. 交付：分组差异表。'
+    const [assigned] = roomAssignments('@乙：' + order + '；',[{id:'seat',name:'乙'}])
+    assert.equal(assigned?.botId,'seat')
+    assert.equal(assigned?.kind,'assign')
+    assert.equal(decide('请问' + gap + '原地更新是什么意思？').kind,'chat')
+    assert.deepEqual(decide('核查当前样本' + gap + '然后修复错误').steps,['核查当前样本','修复错误'])
+  })
+}
+test('bounded intake: retain English steps without splitting ordinary words', () => {
+  for (const word of ['then','and then','AND THEN']) {
+    assert.deepEqual(decide('Fix the log' + ' '.repeat(5100) + word + ' verify the log').steps,['Fix the log','verify the log'])
+  }
+  assert.equal(decide('Fix the logthenship this').steps.length,0)
+  assert.equal(decide('Fix a   b   c').steps.length,0)
+})

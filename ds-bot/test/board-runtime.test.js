@@ -3897,3 +3897,22 @@ test('stamped continuation: an explicit formal assignment keeps its own receipt'
   await send(stampedGoal,{assignment:true})
   assert.equal((await list()).length,2)
 })
+
+for (const provider of routes) test('structured intake: reserve, read and start one numbered request on '+provider,async t=>{
+  const {send,take,list} = await goalPair(t,provider)
+  const text = '【B→A｜本轮候选目录】样本就绪。\n1. 先保留原始样本。\n2. 输入两组数据。\n3. 交付：对照表和说明。'
+  assert.equal(await send(text,{assignment:false}),'queued')
+  const before=await list()
+  assert.equal(before.length,2)
+  const ticket=before.find(c=>c.inputId==='b')
+  assert.equal(ticket.status,'pending')
+  assert.equal(ticket.delivery,'sent')
+  const result=await take(text,{assignment:false})
+  assert.ok(result.includes(ticket.id))
+  const row=(await list()).find(c=>c.id===ticket.id)
+  assert.equal(row.status,'doing')
+  assert.equal(row.runs.length,1)
+  assert.ok(row.runs[0].checkedAt<=row.registeredAt && row.registeredAt<=row.runs[0].at)
+  assert.deepEqual(row.events.slice(0,5).map(e=>e.action),['offer','sent','delivered','register','start'])
+  assert.equal((await list()).length,2)
+})

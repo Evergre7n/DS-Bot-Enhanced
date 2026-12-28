@@ -51,7 +51,8 @@ export function taskReference(text) {
 // 普通编号或执行步骤不足以拆卡。派单方明确要求独立交付时才生成多个目标。
 function independentGoals(text, source) {
   const intro = /^(?:(?:请|麻烦|给你|以下|有|这|完成|处理|负责|我有|[0-9一二三四五六七八九十两个项份件张条]|please|the\s+following|\s){1,40})?(?:(?:独立(?:任务|目标|交付物|工单)|分开交付|分别交付|分别建卡|分开验收|分别验收)(?:[，,]\s*分别验收)?|independent (?:tasks|goals|deliverables))\s*[：:\n]/iu
-  const next = /(?:[。；;\n]\s*|[，,]\s*)(?:另一个独立(?:任务|目标)|另一项独立(?:任务|目标)|另建(?:一张)?卡|另开(?:一个)?(?:独立)?任务|separate task)\s*[：:]\s*/iu
+  // 换行后只向前匹配同一行的空白，避免长空行逐次重扫到文尾。
+  const next = /(?:[。；;，,]\s*|\n[^\S\n]*)(?:另一个独立(?:任务|目标)|另一项独立(?:任务|目标)|另建(?:一张)?卡|另开(?:一个)?(?:独立)?任务|separate task)\s*[：:]\s*/iu
   const prefix = text.slice(0, 96).match(intro)?.[0]
   const parts = prefix ? text.slice(prefix.length).split(/(?:\n|[；;]|[，,]\s*(?=\d{1,2}[、.)）]))/u) : text.split(next)
   if (parts.length < 2 || parts.length > 26) return
@@ -153,16 +154,61 @@ function taskTitle(text, source) {
   return first
 }
 
+// 编号和路由标题本身不能派单。只认正文中的直接要求，或有实质内容的分项交付清单。
+const itemPrefix = /^(?:[-*•]\s+|#{1,6}\s+|[（(]?([0-9]{1,2})[、.）)](?![0-9])\s*)/u
+const example = /^(?:如果|假如|若|仅供参考|例如|比如|示例|举例|转述|以下是样例|原文如下|上(?:一)?次的|建议|仅同步|仅通知|仅抄送)/u
+const taskVerb = /^(?:原地更新|接力收尾|新开(?:冻结)?目录|(?:纯)?只读起草|停跑|调整当前|把.{1,64}集中跑完|顺排(?:纳入|接入).{0,80}(?:实测|重测)|推进.{0,80}(?:预演|隔离预备)|(?:在|对|用).{1,80}(?:构建|修正|复核|重判出卡)|待.{1,70}满.{1,60}(?:后|时)(?:立即|立刻)把.{0,20}(?:报告|评判卡|结果)回传)/u
+
+function structuredIntent(heading, body) {
+  if (!/(?:请|务必|立即|立刻|派单|交付|交办|处置令)/u.test(body)) return
+  if (/(?:仅供参考|回执|抄送|进度汇报|巡检结果|结案|样例|示例|转述|历史记录|历史资料|验收报告|请问|请核准|审单直报|无需行动|复盘|回顾)/u.test(heading) ||
+      example.test(body) || /^(?:请勿|请不要|无需执行|暂不执行|尚待审批|这是历史派单)/u.test(body)) return
+  const text = body.replaceAll('**','')
+  let first = false, item = false, receipt = false, order = false, redirect = false
+  for (const part of text.split(/[\n。！!；;]+/u)) {
+    const raw = part.trim()
+    const row = raw.replace(itemPrefix,'').trim()
+    if (!row || example.test(row) || /[?？]|是什么|什么意思|了吗|吗$/u.test(row)) continue
+    const index = Number(itemPrefix.exec(raw)?.[1])
+    if (index === 1) first = true
+    if (index > 1 && first && (order || /^交付(?:物)?\s*[：:]\s*\S/u.test(row)) &&
+        !/待定|未定|待确认|待审批|已交付|已提交|已发|另附|见上|见附件|暂停|取消|暂无|[：:]\s*无$/u.test(row)) item = true
+    if (/^(?:我|我们|本席)?已(?:经|把|将|完成|提交|验收|交付)/u.test(row)) receipt = true
+    if (/^(?:(?:\x60\s*)?(?:纠偏令|滚单令)?(?:高优|正式|加急|紧急)(?:派单|交办)|现下达(?:明确)?(?:执行|处置|调度)令[：:]?)$/u.test(row)) order = true
+    if (index && /(?:^|[：:])\s*请把.{1,70}指向刚验收的/u.test(row)) redirect = true
+    for (const piece of row.split(/[，,]/u)) {
+      const s = piece.trim()
+      const request = s.match(/^(?:(?:趁机)?请[你您]?|务必|立即|立刻)(?:即刻|马上|立即|立刻|先|优先|顺手|直接)?/u)
+      if (!request) continue
+      const action = s.slice(request[0].length).trim()
+      if (taskVerb.test(action) && !/取消|作废|不用|不要|不必|无需|暂缓|暂不|不再|是否|能否|想问/u.test(action)) return 'assign'
+    }
+  }
+  if (first && (redirect || /排程.{0,6}令/u.test(heading)) &&
+      /(?:立即|立刻)回传(?:我)?(?:完整)?(?:单维)?(?:评判卡|报告|结果)/u.test(text)) return 'assign'
+  if (item && !receipt && !/(?:已完成|已提交|已通过|回传|通报|总结|反馈|通知|审批|已验收)/u.test(heading) &&
+      !/(?:只做说明|尚未授权|待授权|没有排期|禁止执行|请勿执行|已撤回)/u.test(text)) return 'assign'
+  if (receipt && /(?:评审反馈|交付反馈)/u.test(heading) && !/请|务必/u.test(text)) return 'chat'
+}
+
 // 派单可能把目标放在首行标题里。编号、箭头或独立请求号本身都不能代表派单。
 // 只在当前正文取有界标题，绝不从标题提取身份、验收人或路由。
 function headingIntent(signal, explicitLater) {
   const match = signal.slice(0, 386).match(/^(?:【([^】\n]{1,380})】|\[([^\]\n]{1,380})\])/u)
-  if (!match) return
+  if (!match) {
+    if (/^(?:[-*•]\s+|#{1,6}\s+|请|务必|立即|立刻)/u.test(signal) || /(?:^|\n)[ \t]*[（(]?1[、.）)]/u.test(signal)) return structuredIntent('',signal)
+    return
+  }
   const heading = (match[1] ?? match[2]).trim()
   const body = signal.slice(match[0].length).trim()
   const next = explicitLater || (/^(?:请(?!问|勿|不要|解释)|麻烦|帮我|please\b)/iu.test(body) && ACTION.test(strip(body)))
   const closed = /(?:请勿执行|禁止执行|不得执行|作废|撤回|取消派单|仅供参考|流程示例|转发备查)/u
   if (closed.test(heading) || /^(?:仅转发|仅供参考|不用执行|无需执行|不要执行|请勿执行|此单作废)/u.test(body)) return 'chat'
+  if (!next && /^(?:原文如下|旧单如下|以下是(?:样例|示例)|这是历史派单)[，,。！!：:\s]/u.test(body)) return 'chat'
+  if (!next && /(?:已撤回|已作废|已取消).{0,20}(?:请勿执行|不再执行|无需执行)/u.test(body)) return 'chat'
+  if (!next && /^请[^。；;\n！!？?]{0,90}(?:是否|能否|有什么|什么风险)[^。；;\n！!？?]{1,90}[?？]$/u.test(body)) return 'chat'
+  const structured = structuredIntent(heading,body)
+  if (structured === 'assign' || (structured === 'chat' && !next)) return structured
   const statusBody = /^(?:只想问|仅同步|仅通知|仅抄送|(?:续单|派单|任务|指令)(?:样例|示例)|(?:补充说明[，,：: ]*)?(?:(?:我|我方|本次|本单|任务|原单|更新|审核|终审|复核|检查|执行|修复)?已(?:经|按|完成|提交|收到|通过|签收)|(?:检查|验证|分析|审计|复核|修复|部署|执行|提交|更新)(?:完毕|通过|完成|结果|成功|失败|无异常)))/u
   if (!next && (QUESTION.test(body) || ACK.test(body) || statusBody.test(body) ||
       (/^[^。\n]{1,90}[？?]$/u.test(body) && !/^(?:请|麻烦|帮我|能否|可以|can you|could you)/iu.test(body)))) return 'chat'
@@ -228,7 +274,7 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     if (!outcome && !actionOf(strip(signal)) && !/^(?:任务|正式派发|派单|委托|交办|assignment|task)[：:\s]/iu.test(text)) return chat
     if (!outcome && /(?:如何|怎么|为什么|是吗|了吗|了没|了吗[？?]|了[？?]|的原因[？?])/u.test(text)) return chat
   }
-  const parts = text.split(/(?:[、，；;。\n]|,\s+|(?:然后|接着|再把|之后再|最后)|\s+(?:and then|then)\s+)/iu).map(s => strip(s.trim())).filter(Boolean)
+  const parts = text.split(/(?:[、，；;。\n]|,\s+|(?:然后|接着|再把|之后再|最后)|(?<=\s)(?:and then|then)\s+)/iu).map(s => strip(s.trim())).filter(Boolean)
   const steps = parts.length >= 2 && parts.length <= 20 && parts.every(s => s.length <= 120 && ACTION.test(s)) ? parts : []
   return { kind: 'assign', title, steps }
 }
@@ -269,10 +315,18 @@ export function continuationSource(text, delivered) {
 }
 export const potentialContinuation = title => resumeHeading.test(title) || restartHeading.test(title)
 
+// 仅从两端跳过分隔符。用未锚定的尾部正则会在大段空白上反复回溯。
+function stripEdges(text, mark, both = true) {
+  let start = 0, end = text.length
+  if (both) while (start < end && mark.test(text[start])) start++
+  while (end > start && mark.test(text[end - 1])) end--
+  return text.slice(start,end)
+}
+
 export function verdictText(raw) {
-  const text = String(raw ?? '').trim().replace(/[。.！!\s]+$/u, '')
+  const text = stripEdges(String(raw ?? '').trim(), /[。.！!\s]/u, false)
   const named = taskReference(text)
-  const trim = value => value.replace(/^[，,:：\s]+|[，,:：\s]+$/gu, '')
+  const trim = value => stripEdges(value, /[，,:：\s]/u)
   const parts = named ? text.split(named).map(trim) : [trim(text)]
   if (parts.length > 2 || (parts[0] && parts[1] && parts[0] !== '同意')) return
   const verdict = parts.join('')
@@ -303,7 +357,7 @@ export function roomAssignments(raw, mentioned) {
     if (bot && !people.some(row => row.bot.id === bot.id)) people.push({ bot, pos: at.index })
   }
   if (!people.length) return []
-  const stripPunct = s => s.replace(/^[，,：:、；;。\s]+|[，,：:、；;。\s]+$/gu, '')
+  const stripPunct = s => stripEdges(s, /[，,：:、；;。\s]/u)
   const segments = people.map(({ bot, pos }, i) => ({
     botId: bot.id, part: stripPunct(text.slice(pos + bot.name.length + 1, people[i + 1]?.pos)),
   }))

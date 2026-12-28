@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.68 · Identify numbered assignments and handle long messages efficiently
+
+- Recognize direct requests embedded in lists and explicit handoffs with numbered deliverables. Preserve one card per goal.
+- Keep historical examples, withdrawn orders and progress receipts out of the assignment flow. A message heading never sets the assignee.
+- Process long runs of spaces or blank lines without repeated scans during approval, task splitting and group mention checks.
+
 ## v18.45.67 · Reconcile corrected submissions and manual progress after a restart
 
 - Verify a corrected submission even if the same Bot received an earlier tool rejection. Check both calls and their results in order. Preserve the original acceptance decision.
