@@ -2,6 +2,12 @@
 
 [Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.57/DS-Bot-Enhanced-18.45.57-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.57/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
 
+## Working during an update
+
+A normal quit saves current work and closes the app directly. If you choose the separate tray option to wait for idle, sending a message or answering a question cancels that wait while the Host is still accepting input. Once the Host confirms it is ready to exit, it stays closed to new work.
+
+If another process briefly holds the board file open, the Host retries the same save. A persistent conflict leaves the original revision in place and reports a busy file.
+
 ## Follow-up reminders
 
 Each normal turn shows up to six outstanding reports. The next turn in the same scope starts with the first one left out. Routine checks do not advance the list or trigger a separate wake.

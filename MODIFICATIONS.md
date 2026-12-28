@@ -6,6 +6,9 @@ Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
 ## v18.45.57 · Keep queued work visible across restarts
 
+- Release a pending tray wait when the user sends input or answers a question before shutdown is sealed. Resume deferred drivers once. The desktop checks the request and live Host before clearing the wait.
+- Retry short Windows sharing conflicts on the board snapshot or delta for about one second. Recheck ownership before each replacement and publish the saved revision only once.
+
 - Keep a shared-session group batch open while the assigned Bot is still waiting to read its group call. Check the room, the recipient and the current round before suppressing a duplicate report.
 - Distinguish an interrupted request's original receipt from its later continuation. Count an older queued continuation from the inbox only when the sender, session and saved recovery record agree. This check never dispatches work.
 - When a private peer reply arrives after submission, link the original issuer to the matching card. Verify the current session, reply and submission before showing the link. Acceptance still requires the exact delivery ID.

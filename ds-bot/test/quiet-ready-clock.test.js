@@ -15,6 +15,22 @@ const persisted = { state: 'ready', remaining: 0, reason: 'persisted' }
 const stale = { state: 'blocked', remaining: null, reason: 'stale-ready' }
 const interrupted = { state: 'interrupted', remaining: null, reason: 'host-disconnected' }
 
+test('human priority: only the current request can release a tray pause for user input', t => {
+  const f = fixture(t)
+  const msg = { state: 'cancelled', reason: 'user-input' }
+  f.ready(desktopNow, { ...msg, id: randomUUID() })
+  f.ready(desktopNow, { state: 'cancelled' })
+  assert.deepEqual(f.states, [])
+  f.ready(desktopNow, msg)
+  f.ready(desktopNow)
+  assert.deepEqual(f.states, [{ ...msg, remaining: null }])
+  assert.equal(f.child.listenerCount('message'), 0)
+  const other = fixture(t)
+  other.scope.quietHost = new EventEmitter()
+  other.ready(desktopNow, msg)
+  assert.deepEqual(other.states, [interrupted])
+})
+
 function fixture(t) {
   const child = Object.assign(new EventEmitter(), { connected: true, exitCode: null })
   const states = []

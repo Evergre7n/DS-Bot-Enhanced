@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, open as hold, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -42,6 +42,76 @@ async function started(board, input = assignment, steps = []) {
   await board.act(who, { id, action: 'start' })
   return id
 }
+
+// 在隔离目录直接占用替换目标，覆盖 Windows 的实际文件共享语义。
+const windows = { skip: process.platform !== 'win32' }
+for (const delta of [false, true]) {
+  test('board contention: commit a single step once after a short read on ' + (delta ? 'delta' : 'base'), windows, async t => {
+    const { board, home, open } = await bench(t)
+    let id = await started(board, assignment, ['Verify'])
+    const file = join(home, 'task-board-v1.json')
+    if (delta) {
+      const src = JSON.parse(await readFile(file, 'utf8'))
+      src.cards = Array.from({ length: 256 }, (_, i) => ({ ...src.cards[0], id: 'item-' + i, inputId: 'input-' + i }))
+      await writeFile(file, JSON.stringify(src))
+      id = 'item-0'
+      await open().act(human, { id, action: 'edit', notes: 'before' })
+    }
+    const updates = []
+    const live = createTaskBoard({ home, bot: id => ({ id }), changed: r => updates.push(r) })
+    const path = file + (delta ? '.delta' : '')
+    const revision = JSON.parse(await readFile(path, 'utf8')).revision
+    const reader = await hold(path, 'r')
+    const timer = setTimeout(() => void reader.close(), 120)
+    try {
+      await live.act(owner, { id, action: 'step', index: 0, outcome: 'Verified' })
+      await live.settled(true)
+    } finally {
+      clearTimeout(timer)
+      await reader.close()
+    }
+    assert.deepEqual(updates, [revision + 1])
+    assert.equal(JSON.parse(await readFile(path, 'utf8')).revision, revision + 1)
+    assert.deepEqual((await open().get(owner, id)).progress, { done: 1, total: 1 })
+    assert.equal((await readdir(home)).some(name => name.endsWith('.tmp')), false)
+  })
+}
+
+test('board contention: revoked ownership prevents a pending replacement', windows, async t => {
+  const { board, home, open } = await bench(t)
+  const id = await started(board, assignment, ['Verify'])
+  const path = join(home, 'task-board-v1.json')
+  const reader = await hold(path, 'r')
+  let checks = 0
+  const live = createTaskBoard({ home, bot: id => ({ id }), owns: () => ++checks < 3 })
+  try {
+    await assert.rejects(live.act(owner, { id, action: 'step', index: 0, outcome: 'Lost' }), /read-only/)
+    await assert.rejects(live.settled(true), /read-only/)
+  } finally { await reader.close() }
+  assert.equal(checks, 3)
+  assert.equal((await open().get(owner, id)).progress.done, 0)
+  assert.equal((await readdir(home)).some(name => name.endsWith('.tmp')), false)
+})
+
+test('board contention: bounded failure retains original data and allows the next write', windows, async t => {
+  const { board, home, open } = await bench(t)
+  const id = await started(board, assignment, ['Verify'])
+  const path = join(home, 'task-board-v1.json')
+  const old = await readFile(path)
+  const reader = await hold(path, 'r')
+  const args = { id, action: 'step', index: 0, outcome: 'Verified' }
+  const at = performance.now()
+  try {
+    await assert.rejects(board.act(owner, args), /busy/i)
+    await assert.rejects(board.settled(true), /busy/i)
+    assert.ok(performance.now() - at < 3000)
+  } finally { await reader.close() }
+  assert.deepEqual(await readFile(path), old)
+  assert.equal((await readdir(home)).some(name => name.endsWith('.tmp')), false)
+  await board.act(owner, args)
+  await board.settled(true)
+  assert.equal((await open().get(owner, id)).progress.done, 1)
+})
 
 test('a parent waits for the issuing bot to accept each required result, then for its own issuer', async t => {
   const { board } = await bench(t)

@@ -51,6 +51,10 @@ The authenticated owner can see the whole team. Bots see work they participate i
 
 The host serializes writes to `task-board-v1.json` and a matching `task-board-v1.json.delta` file in its Bot data directory. The storage owner is checked again during replacement. The board keeps submission history and original references. Closed cards are collapsed by default and remain searchable. Back up the Bot data directory together with the session store. A downgrade can leave both files in place for a later upgrade.
 
+On Windows both the full snapshot and its delta use the same bounded file replacement path. A retry reuses the flushed draft and checks both ownership and the current generation. If the reader remains active beyond the retry budget, callers see the failure, the last committed revision stays visible, and the next command can retry.
+
+The tray's optional wait for idle yields to a user message or a question reply until the Host seals its exit. Peer work remains queued during the wait. Cancelling reopens the original queues with their retry policies intact.
+
 ## Interaction and performance
 
 The sidebar opens a team board or compact list. Conversation shortcuts narrow the scope. Faces contain only title, owner and progress. Filters, details and review controls carry the remaining information. Overdue, stalled, blocked and review counts are passive. They produce no messages or model calls.

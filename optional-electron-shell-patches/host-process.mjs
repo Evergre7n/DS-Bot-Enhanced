@@ -145,9 +145,9 @@ export function requestQuietExit(onState) {
   function receive(m) {
     if (disposed || m?.type !== 'ds-bot:quiet-state' || m.id !== id) return
     if (!current()) { close(); return }
-    if (m.state === 'cancelled' && cancelAsked) {
+    if (m.state === 'cancelled' && (cancelAsked || m.reason === 'user-input')) {
       dispose()
-      onState({ state: 'cancelled', remaining: null, reason: 'user-cancelled' })
+      onState({ state: 'cancelled', remaining: null, reason: cancelAsked ? 'user-cancelled' : 'user-input' })
     } else if (cancelAsked) {
       return
     } else if (m.state === 'ready') {

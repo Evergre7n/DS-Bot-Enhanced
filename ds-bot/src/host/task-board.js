@@ -1,9 +1,10 @@
 // 看板独立于聊天历史。由现有宿主锁保护，未持久化的修改不发给调用方。
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { boardStats } from '../shared/board-stats.js'
+import { replaceFile } from './files.js'
 
 export const SUMMARY_LIMIT = 6000
 const check = (value, message) => { if (!value) throw new Error(message) }
@@ -222,7 +223,12 @@ export function createTaskBoard({
           length: baseLength, size: draft.cards.length, rows: [...dirty].map(i => [i, draft.cards[i]]) }) : snapshot(draft)
         await writeFile(tmp, bytes, { flush: true, mode: 0o600, flag: 'wx' })
         check(validWriter(), 'Task board is read-only')
-        await rename(tmp, target)
+        // Windows 读取者可暂时阻止替换。仅重试已落盘的同一份草稿，每次重验写权限，限制串行队列等待。
+        const deadline = performance.now() + 900
+        await replaceFile(tmp, target, () => {
+          check(validWriter(), 'Task board is read-only')
+          check(performance.now() < deadline, 'Task board file is busy. Try again after the reader releases it.')
+        })
         saveError = undefined
       } catch (error) {
         saveError = error

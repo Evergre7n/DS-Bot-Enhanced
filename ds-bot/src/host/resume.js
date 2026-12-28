@@ -410,7 +410,9 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
     }
     notify(a.id, state, { remaining, reason })
   }
-  const release = (a, reason, reopen = true) => {
+  const humanWaiting = agent => [agent.inbox?.nextTurn, agent.inbox?.nextStep].some(queue =>
+    queue?.some(item => item?.source?.kind === 'user' || item?.source?.kind === 'user-question-reply'))
+  const release = (a, reason, reopen = true, detail) => {
     if (!current(a)) return
     clearTimeout(a.timer)
     clearTimeout(a.saveWarning)
@@ -425,7 +427,7 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
         } catch { rt.warn('ds-bot: deferred wake failed at maintenance cancellation') }
       }
     }
-    notify(a.id, reason)
+    notify(a.id, reason, detail ? { reason: detail } : undefined)
   }
   // 只排除请求开始时已结段且没有在办义务的历史。当前会话、活动任务和群优先。
   const historical = id => rt.pastOwners?.has(id) === true &&
@@ -450,6 +452,8 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
     const status = (state, reason) => ({ state, reason, remaining: remaining.size, blockers: [...remaining] })
     if (!s.ready) return status('waiting', 'startup')
     const agents = ctx.get('agents').list()
+    // 用户输入优先。活跃回合直接收进下一步时可能没有触发 defer。
+    if (agents.some(humanWaiting)) return { userInput: true }
     let unavailable = false, continuation = false, direct = false
     for (const agent of agents) {
       const id = agent.session?.id ?? agent.id
@@ -491,6 +495,7 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
     let reason = 'check-failed', delay = intervalMs
     try {
       const before = inspect(a)
+      if (before.userInput) return release(a, 'cancelled', true, 'user-input')
       if (!before.agents) {
         progress(a, before.state, before.reason, before.remaining, before.blockers)
         a.stable = undefined
@@ -519,6 +524,7 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
       if (!current(a) || !channel.connected) return
       reason = 'check-failed'
       const after = inspect(a)
+      if (after.userInput) return release(a, 'cancelled', true, 'user-input')
       a.saveFailed = false
       // store.save 成功时本身会推进一代。额外变化说明中途还有写入。
       if (same({ ...before, revision: before.revision + 1 }, after)) {
@@ -558,6 +564,12 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
       defer(agent, retry) {
         // 失败过的原件仅在真正有新唤醒时才允许按正常规则重试。
         this.deferred.set(agent, (this.deferred.get(agent) ?? true) && retry)
+        // 避免在驱动调用栈内重入。已封存、已取消或已断线的实例均不得重新唤醒。
+        if (!this.sealed && humanWaiting(agent)) queueMicrotask(() => {
+          if (current(this) && !this.sealed && channel.connected && humanWaiting(agent)) {
+            release(this, 'cancelled', true, 'user-input')
+          }
+        })
       } }
     globalThis[key] = attempt = a
     void check(a)

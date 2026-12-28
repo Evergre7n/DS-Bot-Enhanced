@@ -223,13 +223,71 @@ test('a new queued message mid-flush restarts verification and is durable before
   }
   f.request('prepare')
   await entered.promise
-  f.first.inbox.nextTurn.push({ id: 'new-message', source: { kind: 'user' } })
+  f.first.inbox.nextTurn.push({ id: 'new-message', source: { kind: 'bot', role: 'request' } })
   f.snapshot.generation++
   globalThis[key].defer(f.first, false)
   waiting.resolve()
   await f.wait('ready')
   assert.equal(f.rt.state.revision, 3)
   assert.equal(f.saved.filter(v => v === 'notes').length, 3)
+  assert.deepEqual(f.first.wakes, [])
+})
+
+test('human priority: release deferred users once even with no active turns and a busy native host', async t => {
+  const f = fixture(t)
+  f.rt.quietNativeBusy = () => true
+  f.request('prepare')
+  assert.equal((await f.wait('waiting', 'native')).remaining, 0)
+  const a = globalThis[key]
+  f.second.inbox.nextTurn.push({ id: 'p', source: { kind: 'bot', role: 'request' } })
+  a.defer(f.second, true)
+  await nextTick()
+  assert.equal(globalThis[key], a)
+  f.first.inbox.nextTurn.push({ id: 'u', source: { kind: 'user', rpcId: 'in' } })
+  a.defer(f.first, false)
+  a.defer(f.first, false)
+  await f.wait('cancelled', 'user-input')
+  await nextTick()
+  assert.equal(globalThis[key], undefined)
+  assert.deepEqual(f.first.wakes, [[false, false]])
+  assert.deepEqual(f.second.wakes, [[false, true]])
+  assert.deepEqual(f.replies.map(x => x.state), ['waiting', 'cancelled'])
+})
+
+test('human priority: queued question answer releases the pause even without a deferred driver', async t => {
+  const f = fixture(t)
+  f.first.phase = { kind: 'running' }
+  f.request('prepare')
+  await f.wait('waiting', 'active')
+  f.first.inbox.nextStep.push({ source: { kind: 'user-question-reply' } })
+  await f.wait('cancelled', 'user-input')
+  assert.equal(globalThis[key], undefined)
+  assert.deepEqual(f.first.wakes, [])
+})
+
+test('human priority: a user arriving mid-save releases the queue before the pending flush returns', async t => {
+  const f = fixture(t)
+  const waiting = Promise.withResolvers()
+  f.ctx.sessions.flush = () => waiting.promise
+  f.request('prepare')
+  await f.wait('saving')
+  f.first.inbox.nextTurn.push({ source: { kind: 'user' } })
+  globalThis[key].defer(f.first, false)
+  try { await f.wait('cancelled', 'user-input') } finally { waiting.resolve(true) }
+  await nextTick()
+  assert.equal(globalThis[key], undefined)
+  assert.deepEqual(f.first.wakes, [[false, false]])
+  assert.deepEqual(f.replies.map(x => x.state), ['saving', 'cancelled'])
+})
+
+test('human priority: a sealed host stays closed and cannot be revived by late input', async t => {
+  const f = fixture(t)
+  f.request('prepare')
+  await f.wait('ready')
+  f.first.inbox.nextTurn.push({ source: { kind: 'user' } })
+  globalThis[key].defer(f.first, false)
+  await nextTick()
+  assert.equal(globalThis[key].sealed, true)
   assert.deepEqual(f.first.wakes, [])
 })
 
