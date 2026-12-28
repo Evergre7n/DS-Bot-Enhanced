@@ -6,6 +6,7 @@ Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
 ## v18.45.65 · Track interruptions after a manual resume
 
+- Let an issuer handling a verified private delivery check for missed user assignments in the current conversation. Keep the reminder private. Backfill requires confirmation that the original task remains open.
 - Link a successful manual resume to the current turn in the original session. If that turn fails, mark the affected card blocked and keep the original registration and completed steps.
 - Preserve independent background work and newer updates. A late failure cannot overwrite them.
 - Show an older manual recovery after a host interruption under Awaiting confirmation when no subsequent action is recorded. The check leaves stored cards untouched.

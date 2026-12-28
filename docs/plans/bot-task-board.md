@@ -111,6 +111,8 @@ When the owner has one active task, a new assignment can create a required child
 
 A previous execution with a known message and turn but no intake receipt, closeout or subsequent owner progress appears as Closeout unverified under Awaiting confirmation. The owner can reconcile it during a normal turn. Opening the board does not wake an agent or change the original record.
 
+A Bot may receive many delivery replies without a new user message. During a private review the host can point the issuer to earlier user assignments that may need backfill. It requires a matching sender, session, input and pending delivery, and rechecks those conditions after looking up existing cards. Only message identifiers from the same conversation enter the reminder. The receiving Bot confirms that the original work is still open before recording it. The reply and the earlier task keep separate review rights.
+
 When an owner manually resumes a blocked card in a later turn of the same session, the host associates that version of the card with the new turn. An error or abort marks the card blocked and preserves completed steps. Progress from the same turn keeps the association. A later edit, a different session or a linked background job prevents that error from overwriting newer work. The original registration and reply destination stay intact.
 
 After startup, the board also flags an older manual resume for confirmation if it followed a host interruption and left no later activity or linked work. This label is visible to the user. The stored state stays unchanged until there is new evidence.

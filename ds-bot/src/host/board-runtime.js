@@ -877,17 +877,21 @@ export function install(rt) {
       'If uncertain leave it open. Do not send messages, rerun work or mention these cards in unrelated replies.\n'
   }
   // 仅利用本次送给原席的私聊上下文，不回扫会话、不写旧卡、不增加唤醒。
-  async function earlierOrders(run, agent, who, messages, last) {
+  async function earlierOrders(run, agent, who, messages, last, signal) {
     const key = 'handoff:' + who.botId
     const direct = m => m?.role === 'user' && m.source?.kind === 'user' && m.source.rpcId &&
       !m.source.roomId && !m.source.senderRoomId && !m.source.handoff && !m.source.workAlert &&
       !m.source.resumed && !m.source.deferred && !m.source.retried && !m.source.abandoned
-    const eligible = () => !notified.has(key) && !who.roomId && !boardIsolated(rt,who.botId) &&
+    // 派单席可能连续处理交付回执。只有本轮已核对原派单与交付的私聊回复才可提示。
+    const assignment = direct(last) && [...run.binding.values()].some(v => !v.roomId && v.messageId === last.id)
+    const reviewing = () => run.reply && !run.cards.size && !run.consumed.size && !run.pending.size &&
+      reviewContext(run,agent,last)
+    const eligible = () => !signal?.aborted && !notified.has(key) && !who.roomId && !boardIsolated(rt,who.botId) &&
       rt.chatOf(who.botId) === agent.id && rt.selfOf(agent.id) === who.botId &&
       !rt.taskOwners?.has(agent.id) && !rt.groupOwners?.has(agent.id) && !rt.pastOwners?.has(agent.id) &&
-      runs.get(agent.id) === run && generations.get(agent.session) === run.id && run.fresh === last.id
-    if (!direct(last) || !run.binding.size || !eligible() ||
-        ![...run.binding.values()].some(v => !v.roomId && v.messageId === last.id)) return ''
+      runs.get(agent.id) === run && generations.get(agent.session) === run.id && run.fresh === last.id &&
+      (assignment || reviewing())
+    if (!eligible()) return ''
     const found = new Map()
     let count = 0
     const end = messages.lastIndexOf(last)
@@ -912,7 +916,7 @@ export function install(rt) {
     if (notified.size >= 512) notified.delete(notified.keys().next().value)
     notified.add(key)
     return '[task_board prior handoff] Earlier user message ids: ' + [...ids].join(', ') +
-      '. After handling the current assignment, check the original context. Only for a distinct, confirmed still-open task without a card, use task_board backfill (confirmed=true, record_kind=message, record_id=original message id). Skip finished, superseded, cancelled or uncertain work. Do not repeat work, send or wake anyone.\n'
+      '. After handling the current task or review, check the original context privately. Only for a distinct, confirmed still-open task without a card, use task_board backfill (confirmed=true, record_kind=message, record_id=original message id). Skip finished, superseded, cancelled or uncertain work. Do not repeat work, share these details, send or wake anyone.\n'
   }
   function allowed(run, provider, agent, last) {
     run.unsupported = run.cards.size > 0 && !canEnforce(provider)
@@ -959,6 +963,7 @@ export function install(rt) {
       run.consumed.add(last.id)
     }
     if (!run.pending.size) {
+      let prior = ''
       if (canEnforce(options.provider)) {
         if (run.cards.size) {
           const who = principal(agent)
@@ -966,9 +971,13 @@ export function install(rt) {
         }
         if (last && ['bot','user','user-question-reply'].includes(last.source?.kind)) {
           await checkReports(agent,run,last.source?.roomId).catch(e => warn('closeout:' + id,rt.selfOf(id),e))
+          if (run.reply && last.id === run.fresh && last.source.kind === 'bot') {
+            try { prior = await earlierOrders(run,agent,principal(agent),messages,last,options.signal) }
+            catch (e) { warn('handoff:' + id,rt.selfOf(id),e) }
+          }
         }
       }
-      return allowed(run, options.provider, agent, last)
+      return allowed(run, options.provider, agent, last) + prior
     }
     if (run.preparing) return run.preparing
     run.preparing = (async () => {
@@ -1016,7 +1025,7 @@ export function install(rt) {
             notified.add(key)
           }
           if (single && !options.signal?.aborted) {
-            try { prior = await earlierOrders(run,agent,who,messages,last) } catch (e) { warn('handoff:' + id,who.botId,e) }
+            try { prior = await earlierOrders(run,agent,who,messages,last,options.signal) } catch (e) { warn('handoff:' + id,who.botId,e) }
           }
         }
         warnings.delete(id)

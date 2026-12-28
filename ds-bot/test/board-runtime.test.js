@@ -3245,3 +3245,101 @@ test('manual resume: a second failure after an earlier resume keeps one original
   assert.equal(card.events.filter(e=>e.action==='block').length,3)
   assert.deepEqual(card.runs,first.runs)
 })
+
+function oldTimedRequest() {
+  return msg('本次交付要有独立的复核记录。你来统筹。12.30号早9点前要完成符合要求的新方案。然后安排两组验证。','timed-original')
+}
+// 自定义直连服务使用非 local- 名称，和未接入的本地引擎分开验证。
+for (const provider of [...routes,'unverified']) test('prior receipt: a verified private review lets the issuer check an earlier order on '+provider,async t=>{
+  const {rt,store,issuer,agent,begin,id} = await receiptReview(t)
+  const old = oldTimedRequest(), current = privateReceipt()
+  begin(current,12)
+  const before = await store.workspace({user:true},{})
+  const check = () => rt.board.beforeModel(agent,{sessionId:agent.id,provider,messages:[old,current]})
+  const note = await check()
+  assert.match(note,/issuer review/)
+  assert.ok(note.includes(id))
+  assert.match(note,/prior handoff.*m-timed-original/u)
+  assert.doesNotMatch(note,/独立的复核|要完成|secret/u)
+  assert.doesNotMatch(await check(),/prior handoff/)
+  assert.equal((await store.get(issuer,id)).status,'review')
+  assert.deepEqual(await store.workspace({user:true},{}),before)
+  assert.equal(rt.board.warnings.size,0)
+})
+test('prior receipt: confirm only the original user input, independently of the private review',async t=>{
+  const {rt,store,issuer,agent,begin,id,exec} = await receiptReview(t)
+  const old = oldTimedRequest(), current = privateReceipt()
+  const get = rt.ctx.get
+  rt.ctx.get = name=>name==='sessionQuery'?{observeSession:async()=>({events:[{type:'user/message',data:old}]})}:get(name)
+  begin(current,2)
+  const note = await rt.board.beforeModel(agent,{sessionId:agent.id,provider:routes[0],messages:[old,current]})
+  assert.match(note,/prior handoff/)
+  assert.equal((await store.list({user:true})).length,1)
+  const order = {action:'backfill',record_kind:'message',record_id:old.id}
+  await assert.rejects(exec(order),/unavailable/)
+  const created = await exec({...order,confirmed:true})
+  assert.deepEqual(await exec({...order,confirmed:true}),created)
+  const card = await store.get({user:true},created.id)
+  assert.equal(card.botId,issuer.botId)
+  assert.equal(card.messageId,old.id)
+  assert.equal(card.inputId,old.source.rpcId)
+  assert.equal(card.issuerId,undefined)
+  assert.equal(card.parentId,undefined)
+  assert.equal(card.runs.length,1)
+  assert.equal((await store.get(issuer,id)).status,'review')
+  assert.equal((await store.list({user:true})).length,2)
+})
+test('prior receipt: unrelated or stale replies, groups, cancelled requests and isolated seats do not qualify',async t=>{
+  const {rt,agent,begin,exec,id,deliveryId}=await receiptReview(t)
+  const old = oldTimedRequest()
+  const attempt = async (current,extra={})=>{
+    begin(current,++turn)
+    const note=await rt.board.beforeModel(agent,{sessionId:'s',provider:routes[0],messages:[old,current],...extra})
+    assert.doesNotMatch(note,/prior handoff|m-timed-original/)
+  }
+  let turn=3
+  for (const x of [{roomId:'g'},{senderRoomId:'g'},{audience:'user'},{replyTo:'wrong'},{senderSessionId:'stranger'},
+    {senderChatSessionId:'different'},{workAlert:true},{deferred:true},{retried:true},{resumed:true},{abandoned:true}]) {
+    await attempt(privateReceipt(x))
+  }
+  const valid = privateReceipt()
+  for (const provider of ['',null,'local-unverified','local-acp-agent-new']) await attempt(valid,{provider})
+  await attempt(valid,{nativeDelivery:{admittedIds:['unrelated']}})
+  await attempt(valid,{signal:AbortSignal.abort()})
+  rt.state.canceledDirectReplies={'timed-original':true}
+  await attempt(valid)
+  rt.state.canceledDirectReplies={'private-message':true}
+  await attempt(valid)
+  rt.state.canceledDirectReplies={}
+  rt.isPrivate=()=>true
+  await attempt(valid)
+  rt.isPrivate=()=>false
+  await exec({action:'accept',id,deliveryId})
+  await attempt(valid)
+})
+test('prior receipt: a late acceptance while checking the owner index expires the prompt',async t=>{
+  const {rt,store,agent,begin,exec,id,deliveryId}=await receiptReview(t)
+  const current=privateReceipt(),old=oldTimedRequest()
+  begin(current,8)
+  const linked=store.linked
+  let checked=0
+  store.linked=async who=>{
+    checked++
+    await exec({action:'accept',id,deliveryId})
+    return linked(who)
+  }
+  const note=await rt.board.beforeModel(agent,{sessionId:'s',provider:routes[0],messages:[old,current]})
+  assert.equal(checked,1)
+  assert.doesNotMatch(note,/prior handoff|issuer review|m-timed-original/)
+})
+test('prior receipt: a previous question and a linked order are excluded',async t=>{
+  const {rt,store,agent,begin}=await receiptReview(t)
+  const current=privateReceipt(),old=oldTimedRequest()
+  await store.offer({source:'user',botId:'lead',sessionId:'s',inputId:old.source.rpcId,title:'Existing'})
+  begin(current,7)
+  const note=await rt.board.beforeModel(agent,{sessionId:'s',provider:routes[0],messages:[
+    old,msg('这项任务完成了吗？','status'),msg('如果你来统筹。明天早9点前要完成新方案。','example'),current,
+  ]})
+  assert.match(note,/issuer review/)
+  assert.doesNotMatch(note,/prior handoff|m-timed-original|m-status|m-example/)
+})
