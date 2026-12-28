@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
@@ -204,4 +206,58 @@ test('roomApprovals combines this group\'s tool approvals and computer app asks 
   assert.ok(capsule)
   capsule.props.onClick()
   assert.deepEqual(calls, [['approval', 'r1']])
+})
+
+test('expanding a Chinese approval shows only its summary, keeps the warning and never answers', async t => {
+  const { JSDOM } = createRequire(join(process.env.DSH_HARNESS, 'package.json'))('jsdom')
+  const dom = new JSDOM('<!doctype html><html lang="zh-CN"><body><main></main></body></html>')
+  const { window } = dom
+  const { document } = window
+  const previous = { window: globalThis.window, document: globalThis.document, IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT }
+  Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true })
+  const require = createRequire(import.meta.url)
+  const { createElement, act } = require('react')
+  const { createRoot } = require('react-dom/client')
+  const module = { exports: {} }
+  runInNewContext(bundle.outputFiles[0].text, {
+    module, exports: module.exports, window, document, setTimeout, clearTimeout,
+    require: name => name === '@deepseek-ai/dsh-client-ui-primitives' ? {} : require(name),
+  })
+  const { ApprovalCard } = module.exports
+  // jsdom has no layout. Model the three-line viewport independently of string length.
+  Object.defineProperties(window.HTMLElement.prototype, {
+    clientHeight: { get: () => 51 },
+    scrollHeight: { get() { return this.textContent.length > 40 ? 120 : 17 } },
+  })
+  const root = createRoot(document.querySelector('main'))
+  t.after(async () => {
+    await act(() => root.unmount())
+    window.close()
+    Object.assign(globalThis, previous)
+  })
+  const answers = []
+  const actions = { answerApproval: (...args) => answers.push(args) }
+  const render = (id, reason) => act(() => root.render(createElement(ApprovalCard, {
+    bot: team.byId.a, actions,
+    approval: { id, tool: 'approve_agent_action', roomId: 'r1', answerable: true, reason, reasonTruncated: true, raw: 'Not for display' },
+  })))
+  const reason = '图书目录'.repeat(42) + '<b>末页</b>'
+  const toggle = () => document.querySelector('.bt-mw-expand')
+  await render('first', reason)
+  assert.equal(toggle().textContent, '展开摘要')
+  assert.equal(toggle().getAttribute('aria-expanded'), 'false')
+  await act(() => toggle().click())
+  assert.equal(toggle().textContent, '收起摘要')
+  assert.equal(document.getElementById(toggle().getAttribute('aria-controls')).textContent, reason)
+  assert.equal(document.querySelector('b'), null)
+  assert.match(document.body.textContent, /部分内容已省略/)
+  assert.doesNotMatch(document.body.textContent, /Not for display/)
+  await act(() => toggle().click())
+  assert.equal(toggle().getAttribute('aria-expanded'), 'false')
+  await act(() => toggle().click())
+  await render('second', reason)
+  assert.equal(toggle().getAttribute('aria-expanded'), 'false')
+  await render('third', '短说明')
+  assert.equal(toggle(), null)
+  assert.deepEqual(answers, [])
 })
