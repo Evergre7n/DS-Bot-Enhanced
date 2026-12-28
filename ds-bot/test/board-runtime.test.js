@@ -2448,3 +2448,74 @@ test('delegation: cap earlier suggestions, skip cancelled input and avoid readin
   assert.deepEqual(note.match(/m-old\d/gu),['m-old6','m-old5','m-old4'])
   assert.equal((await rt.board.store.list({user:true})).length,1)
 })
+
+async function laterDelivery(t, options={}) {
+  const env = await interruptedCard(t,'peer',disposal)
+  const {rt,card} = env
+  const act = args=>rt.board.store.act({botId:'lead'}, {id:card.id,...args})
+  await act({action:'resume'})
+  if (!options.empty) await act({action:'submit',sessionId:options.session ?? 's',summary:'Private details',evidence:['message:secretEvidence']})
+  if (options.accept) {
+    const result=await env.read()
+    await rt.board.store.act({botId:'peer'},{id:card.id,action:'accept',deliveryId:result.deliveries[0].id})
+  }
+  return env
+}
+
+for (const provider of routes) test('settled recovery: return only the original card reference for a later submission on '+provider,async t=>{
+  const {rt,next,read,emit,admit,card} = await laterDelivery(t)
+  const prior = await read()
+  assert.equal(prior.status,'review')
+  emit('turn/start',{turn:8})
+  emit('user/message',next)
+  const response=await admit(provider,next)
+  const output=response.clarification?.find(x=>x.type==='text-delta')?.text
+  assert.ok(output?.includes(card.id))
+  assert.match(output,/已提交.*未重复执行/u)
+  assert.doesNotMatch(output,/Private|secretEvidence|已通过|已完成|验收通过|模型失败/u)
+  assert.equal(response.clarification.at(-1).reason.kind,'stop')
+  assert.deepEqual(await admit(provider,next),response)
+  emit('turn/end',{turn:8,reason:{kind:'completed'}})
+  await rt.board.settled()
+  assert.deepEqual(await read(),prior)
+  assert.equal(rt.board.warnings.size,0)
+  assert.equal((await rt.board.store.list({user:true})).length,1)
+})
+
+test('settled recovery: accepted work is not reopened or offered for review',async t=>{
+  const {read,accept} = await laterDelivery(t,{accept:true})
+  const prior=await read()
+  const response=await accept()
+  assert.match(response.clarification[1].text,/已验收.*未重复执行/u)
+  assert.deepEqual(await read(),prior)
+})
+
+test('settled recovery: mismatched history, scopes, unsupported routes and ordinary duplicates stay closed',async t=>{
+  for (const k of ['wrong-origin','wrong-session','sender','audience','room','retry','ordinary','unknown-route','record-changed','cancelled']) {
+    const {rt,log,emit,admit,read,next}=await laterDelivery(t,k==='wrong-session'?{session:'p'}:{})
+    const prior=await read()
+    if(k==='wrong-origin')log[1].data={...log[1].data,id:'nope'}
+    if(k==='sender')next.source.senderSessionId='other'
+    if(k==='audience')next.source.audience='user'
+    if(k==='room')next.source.senderRoomId='room'
+    if(k==='retry')next.source.retried=true
+    if(k==='ordinary')delete next.source.resumed
+    if(k==='record-changed')log[2].data.reason={kind:'completed'}
+    if(k==='cancelled')rt.state.canceledDirectReplies={old:true}
+    emit('turn/start',{turn:8})
+    emit('user/message',next)
+    await assert.rejects(admit(k==='unknown-route'?'local-unverified':'direct-api',next),/Task board/u,k)
+    assert.deepEqual(await read(),prior,k)
+  }
+})
+
+test('settled recovery: preserve an unrelated pending input and never replace it with a receipt',async t=>{
+  const {next,emit,admit,read}=await laterDelivery(t)
+  const prior=await read()
+  emit('turn/start',{turn:8})
+  emit('user/message',next)
+  const other=msg('请修复周报','incoming')
+  emit('user/message',other)
+  await assert.rejects(admit('direct-api',other),/Task board/u)
+  assert.deepEqual(await read(),prior)
+})

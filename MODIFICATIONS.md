@@ -6,6 +6,7 @@ Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
 ## v18.45.61 · Track direct assignments and verify follow-up work
 
+- A private restart request that was interrupted and then completed by its owner in a later turn can report the existing delivery status without launching the model again. Mixed, unverified and cross-session inputs cannot return this receipt.
 - Recognize short user instructions to wrap up a deliverable or start delegated work. On a fresh private assignment, the receiving Bot can confirm an earlier missed handoff from its own context. No automatic replay or historical card edits.
 
 - Recheck an inferred parent inside the serialized task reservation. A new request sent after submission or acceptance can be delivered independently without changing that submission. Keep explicit parent, ownership and stop checks.

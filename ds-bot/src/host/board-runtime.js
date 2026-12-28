@@ -543,7 +543,41 @@ export function install(rt) {
   })
   ctx.effect(() => () => { dispose?.(); runs.clear(); conclusions.clear(); nextReport.clear(); nextReview.clear(); notified.clear(); warnings.clear() }, 'ds-bot: task intake')
 
-  async function receive(agent, run, message, provider, waiting) {
+  // 原单被重启打断后，执行席可能已在另一个正常回合继续并交付。只对唯一且完整匹配的私聊续办
+  // 给出状态回执。保留原派单方验收权，不展开结果，不写新登记，不在队列里删除其他输入。
+  async function settledRecovery(agent, run, message, who, card) {
+    const src = message.source
+    const eligible = () => !who.roomId && !src.senderRoomId && !src.audience && !src.work && !src.workAlert &&
+      !src.handoff && !src.retried && !src.deferred && !src.abandoned && !src.peerRequest &&
+      !rt.taskOwners?.has(agent.id) && !rt.groupOwners?.has(agent.id) && !rt.pastOwners?.has(agent.id) &&
+      !rt.state.canceledDirectReplies?.[src.exchangeId] && !run.cards.size && !run.binding.size &&
+      run.pending.size === 1 && run.fresh === message.id && runs.get(agent.id) === run &&
+      generations.get(agent.session) === run.id && rt.chatOf(who.botId) === agent.id
+    if (src.kind !== 'bot' || src.role !== 'request' || src.form !== 'relay' || src.resumed !== true ||
+        !src.senderSessionId || !src.exchangeId || !['review','done'].includes(card.status) || !eligible()) return
+    await checkIn(agent,run,card.id)
+    const live = await store.get(scoped(agent),card.id)
+    if (!live || !eligible() || live.source !== 'bot' || live.botId !== who.botId || live.roomId ||
+        live.issuerId !== src.senderSessionId || live.sessionId !== agent.id || live.inputId !== src.exchangeId ||
+        live.delivery !== 'delivered' || !['review','done'].includes(live.status) || live.command || live.control ||
+        live.runs.length !== 1 || live.deliveries.length !== 1 || live.additions.length || live.runs[0].recovery) return
+    const [row] = live.runs, [proof] = live.deliveries
+    if (!row.runId || !Number.isSafeInteger(row.eventIndex) || row.eventIndex < 0 ||
+        !Number.isSafeInteger(row.checkedAt) || row.checkedAt > row.at ||
+        proof.sessionId !== agent.id || !proof.id || proof.returnedAt || !proof.evidence?.length ||
+        (live.status === 'done') !== Boolean(proof.acceptedAt) ||
+        recoveryRun(agent,run,message,live,src.exchangeId) !== row.runId) return
+    const after = live.events.slice(row.eventIndex)
+    const block = after.findLastIndex(e => e.action === 'block')
+    const resume = after.findLastIndex(e => e.action === 'resume')
+    const submit = after.findLastIndex(e => e.action === 'submit')
+    if (block < 0 || after[block].by !== 'host' || resume <= block || after[resume].by !== who.botId ||
+        submit <= resume || after[submit].by !== who.botId || after[submit].detail !== proof.id) return
+    throw new Clarify('【任务看板】原任务 ' + live.id + (live.status === 'done' ? ' 已验收。' : ' 已提交，请核对原卡。') +
+      '本次恢复未重复执行。')
+  }
+
+  async function receive(agent, run, message, provider, waiting, single) {
     const source = message.source
     const inputId = inputOf(message)
     const roomId = source.roomId
@@ -630,6 +664,7 @@ export function install(rt) {
       await store.delivery(known.map(card => card.id), 'unsupported', { reason:'接入端尚未通过登记验证' })
       hold('接入端尚未通过登记验证。')
     }
+    if (single && known.length === 1 && source.resumed) await settledRecovery(agent,run,message,who,known[0])
     const batch = []
     for (let card of known) {
       const actions = groupInput && refMap.get(card.id).filter(entry => !entry.remind)
@@ -839,7 +874,8 @@ export function install(rt) {
         const inputs = [...run.pending.values()]
         // 催办可能先于原派单进入同一批次。只有当接单工具已为对应卡写入收据，才放行原派单一次。
         const waiting = new Set()
-        for (const message of inputs) batch.push(...await receive(agent, run, message, options.provider, waiting))
+        const single = inputs.length === 1 && inputs[0].id === last?.id && !options.signal?.aborted
+        for (const message of inputs) batch.push(...await receive(agent, run, message, options.provider, waiting, single))
         for (const item of batch) waiting.delete(item.id)
         if (waiting.size) throw new Clarify('原任务尚未登记。已记录操作，等原派单到达后再执行。')
         if (runs.get(id) !== run || options.signal?.aborted) hold('接单轮次已变更。')
@@ -872,7 +908,7 @@ export function install(rt) {
             if (notified.size >= 512) notified.delete(notified.keys().next().value)
             notified.add(key)
           }
-          if (inputs.length === 1 && inputs[0].id === last?.id && !options.signal?.aborted) {
+          if (single && !options.signal?.aborted) {
             try { prior = await earlierOrders(run,agent,who,messages,last) } catch (e) { warn('handoff:' + id,who.botId,e) }
           }
         }
