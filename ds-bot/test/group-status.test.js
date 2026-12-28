@@ -317,6 +317,27 @@ test('an approval asked inside a PTC program shows what that call does', async (
 })
 
 
+test('a custom ACP exit receipt counts once even if the command has a nonzero exit', async (t) => {
+  const host = await start()
+  t.after(host.stop)
+  const entry = host.rt.liveOf('gb')
+  entry.turn = 1
+  const engine = new AcpEngine('local-acp-sample', { custom: true })
+  const session = engine.sessionFor('gb')
+  session.acpSessionId = 'child'
+  const events = []
+  session.push = event => {
+    events.push(event)
+    host.rt.noteLocalAgentEvent('gb', event)
+  }
+  const send = update => engine.onNotice('session/update', { sessionId: 'child', update: { toolCallId: 'one', ...update } })
+  send({ sessionUpdate: 'tool_call', status: 'in_progress', kind: 'execute' })
+  send({ sessionUpdate: 'tool_call_update', status: 'completed', rawOutput: { exitCode: 1 } })
+  assert.equal(events.filter(event => event.type === 'activity').length, 2)
+  assert.equal(entry.toolCount, 1)
+  assert.equal(entry.localDoing, undefined)
+})
+
 test('a local CLI member streams live work, keeps the round alive, frees it after the grace and counts its tools', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const host = await start()
