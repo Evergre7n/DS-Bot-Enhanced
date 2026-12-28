@@ -1,12 +1,16 @@
-# DS Bot Enhanced 18.45.56 for Windows x64
+# DS Bot Enhanced 18.45.57 for Windows x64
 
-[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.56/DS-Bot-Enhanced-18.45.56-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.56/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
+[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.57/DS-Bot-Enhanced-18.45.57-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.57/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
 
 ## Shutdown and task recovery
 
 When a host closes for a restart, a recoverable request keeps its original exchange ID. The sender no longer receives a stop notice during that handoff. A user stop or an explicit Bot stop still sends a notice. This update does not replay closed tasks.
 
 When the original session and interrupted input match the task record, the Bot can resume the original card with its completed steps intact. Conflicting parent work and sender records are held for review. The issuing Bot can find the current delivery ID with `task_board list`, inspect the submission with `get` and pass both `id` and `deliveryId` to `accept` or `rework`. A revised submission needs a new review.
+
+A resumed request stays unread while it waits in the receiving Bot's inbox, even through another restart. For an upgrade from a version that omitted the unread count, the host checks the saved recovery record against the inbox before including it. It does not send a second request.
+
+When group and private messages share a session, a queued group assignment keeps its own batch open. Unrelated chat messages cannot hold the batch open.
 
 ## Task board
 
@@ -50,7 +54,7 @@ Check that both the desktop and host have exited before restarting the computer.
 
 This is an unsigned, per-user Windows x64 installer. Download both files from the release and use Windows PowerShell to check the file before opening it.
 
-    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.56-win-x64-Setup.exe
+    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.57-win-x64-Setup.exe
 
 Check the result against the installer entry in the SHA256SUMS.txt file from the same release. Stop if it differs. The installed files require about 1.24 GB plus space for user data. Launch **DS Bot Enhanced** from the Start menu and configure a model under Settings.
 
@@ -72,13 +76,13 @@ Some devices enforce the Defender attack surface reduction rule *Block executabl
 1. This path requires DS Bot Enhanced to be installed already. A first installation still needs the Setup.exe.
 2. Check the archive against `SHA256SUMS.txt` from the same release:
 
-       Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.56-win-x64-overlay.zip
+       Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.57-win-x64-overlay.zip
 
 3. Choose **Quit after current turns** in the tray and wait until the desktop and host processes have exited.
 4. Extract over the installation and remove the archive manifest so a later uninstall leaves an empty folder:
 
        $app = "$env:LOCALAPPDATA\Programs\DS Bot Enhanced"
-       Expand-Archive -LiteralPath .\DS-Bot-Enhanced-18.45.56-win-x64-overlay.zip -DestinationPath $app -Force
+       Expand-Archive -LiteralPath .\DS-Bot-Enhanced-18.45.57-win-x64-overlay.zip -DestinationPath $app -Force
        Remove-Item -LiteralPath "$app\Enhanced-overlay.json"
 
 5. Start **DS Bot Enhanced**. `Enhanced.json` in the installation folder shows the new version.

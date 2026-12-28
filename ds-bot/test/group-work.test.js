@@ -3032,3 +3032,106 @@ test('stopping a group while its round finishes starts nothing afterwards', asyn
   for (let i = 0; i < 20; i += 1) await new Promise(resolve => setImmediate(resolve))
   assert.equal(host.agentOf('gc').calls.length, 0, 'nothing started after the stop')
 })
+
+// 共享会话中，排在私聊后面的群任务仍属于原群。使用真实投递和真实的未读记录。
+for (const route of ['same', 'other', 'private', 'independent']) {
+  test('shared queue holds only the correct group batch on restart / ' + route, async (t) => {
+    const host = await start(t)
+    rt.canUnifyGroupSession = () => route !== 'independent'
+    const to = 'b'
+    const role = route === 'private' ? 'request' : 'room'
+    const roomId = route === 'other' ? 'r2' : 'r1'
+    if (roomId === 'r2') rt.state.rooms.r2 = { ...rt.roomOf('r1'), id: 'r2', name: 'Other', sessions: {} }
+    await rt.deliver({
+      toId: to, sessionId: to, exchangeId: 'dispatch-1', role, text: '整理文档并提交结果',
+      ...(role === 'room' ? { roomId, unifiedBrain: true } : { fromId: 'a' }),
+    })
+    const batch = { key: 'b1', roomId: 'r1', by: 'a', pending: ['b'], done: ['Tester'], doneIds: ['c'], results: [], worked: true, answered: false, at: 1 }
+    rt.state.roomBatches = { b1: batch }
+    assert.equal(host.agentOf('b').inbox.nextTurn.length, 1)
+    assert.equal(rt.unreadOf(to)[0].role, role)
+    await rt.settleRoomBatches()
+    assert.deepEqual(batch.pending, route === 'same' ? ['b'] : [])
+    assert.equal(host.agentOf('r1').calls.length, route === 'same' ? 0 : 1)
+    assert.equal(host.agentOf('b').inbox.nextTurn.length, 1)
+  })
+}
+
+test('shared queue keeps a group assignment on one board card up to actual delivery', async t => {
+  const host = await start(t)
+  rt.canUnifyGroupSession = () => true
+  const room = rt.roomOf('r1')
+  const body = '@Writer 修复登录并提交修复报告'
+  const lines = [{ record: { seq: 10, botId: 'a', who: 'Chief', text: body }, mentioned: [rt.botOf('b')] }]
+  const boardRefs = await rt.board.roomInputs(room, 'b', lines)
+  const check = async () => {
+    const cards = await rt.board.store.list({ user: true })
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].roomId, room.id)
+    assert.equal(cards[0].id, boardRefs[0])
+    return cards[0]
+  }
+  const batch = { key: 'k1', roomId: room.id, by: 'a', pending: ['b'], done: ['Tester'], doneIds: ['c'], results: [], worked: true, answered: false, at: Date.now() }
+  rt.state.roomBatches = { k1: batch }
+  await rt.deliver({ toId: 'b', sessionId: 'b', role: 'room', roomId: room.id, exchangeId: 'group-1', text: body, askedBy: 'a', unifiedBrain: true, boardRefs })
+  await rt.settleRoomBatches()
+  await rt.reconcileStoppedRoomTask(room.id, 'b')
+  assert.deepEqual(batch.pending, ['b'])
+  assert.equal((await check()).status, 'pending')
+  const agent = host.agentOf('b')
+  agent.ctx = { tools: { get: name => rt.teamTools.find(tool => tool.name === name) } }
+  const message = host.begin('b')
+  assert.deepEqual(rt.unreadOf('b'), [])
+  await rt.board.beforeModel(agent, { provider: 'direct-api', sessionId: 'b', messages: [message] })
+  await rt.settleRoomBatches()
+  assert.deepEqual(batch.pending, ['b'])
+  assert.equal(host.agentOf('r1').calls.length, 0)
+  assert.equal((await check()).status, 'doing')
+  const result = '已复核登录修复结果。'
+  await rt.board.store.act({ botId:'b', roomId:room.id }, { id:boardRefs[0], action:'submit', summary:result, evidence:['message:result'] })
+  host.finish('b', result)
+  await rt.board.settled()
+  await until(() => host.agentOf('r1').calls.length > 0)
+  assert.deepEqual(batch.pending, [])
+  assert.equal(host.agentOf('r1').calls.length, 1)
+  assert.equal(host.agentOf('r1').calls[0].source.askedBy, 'a')
+  assert.equal((await check()).status, 'review')
+})
+
+test('shared queue does not suppress an explicit report because of an older call from that room', async t => {
+  const host = await start(t)
+  rt.canUnifyGroupSession = (room, bot) => bot.id === 'a'
+  host.begin('a', host.say('请在 Ops 群让 Writer 查看结果并回复。'))
+  await rt.deliver({ toId:'a', sessionId:'a', role:'room', roomId:'r1', text:'先前的任务', unifiedBrain:true, exchangeId:'older' })
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer 查看结果', report_back: true }, 'a')
+  const finish = host.round('check', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', '结果已核对。')
+  await until(() => finish() && host.agentOf('a').calls.length > 1)
+  assert.deepEqual(host.agentOf('a').calls.map(x => x.source.role), ['room', 'report'])
+  assert.match(text(host.agentOf('a').calls[1]), /结果已核对。/)
+})
+
+test('shared queue cancellation releases the correct batch only after the last room call is gone', async t => {
+  const host = await start(t)
+  rt.canUnifyGroupSession = () => true
+  const batch = { key: 'b2', roomId: 'r1', by: 'a', pending: ['b'], done: ['Tester'], doneIds: ['c'], results: [], worked: true, answered: false, at: Date.now() }
+  rt.state.roomBatches = { b2: batch }
+  for (const exchangeId of ['1', '2']) {
+    await rt.deliver({ toId: 'b', sessionId: 'b', role: 'room', roomId: 'r1', text: '继续原任务', askedBy:'a', exchangeId, unifiedBrain: true })
+  }
+  const remove = async () => {
+    const message = host.agentOf('b').inbox.nextTurn.shift()
+    for (const listener of host.ctx.listeners.get('agent/inbox/discarded') ?? []) listener({ message })
+    await rt.reconcileStoppedRoomTask('r1', 'b')
+  }
+  await remove()
+  assert.deepEqual(batch.pending, ['b'])
+  assert.equal(host.agentOf('r1').calls.length, 0)
+  await remove()
+  assert.deepEqual(batch.pending, [])
+  assert.deepEqual(rt.unreadOf('b'), [])
+  assert.equal(host.agentOf('r1').calls.length, 1)
+  assert.equal(host.agentOf('r1').calls[0].source.stopped, true)
+})

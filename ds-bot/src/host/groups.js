@@ -1067,6 +1067,12 @@ export function install(rt) {
   const batchesOf = (roomId, botId) => Object.values(batches()).filter(batch => batch.roomId === roomId && batch.pending.includes(botId))
   const unpend = (batch, botId) => { batch.pending = batch.pending.filter(id => id !== botId) }
 
+  // 未读队列返回的是投递参数，不是收件箱的消息对象。共享会话还可能夹有私聊或其他群的排队项。
+  const hasQueuedRoomCall = (sessionId, roomId, botId, started) => (rt.unreadOf?.(sessionId) ?? []).some(args =>
+    args?.role === 'room' && args.roomId === roomId && args.toId === botId
+    && (started === undefined || started.some(turn => turn.botId === botId && turn.sessionId === sessionId
+      && turn.exchangeId === args.exchangeId)))
+
   // At work in the group: a turn, subagent, or group background task running, a call waiting
   // in a round, or a message on its way to the member's group Session that no turn took up yet.
   const activeInRoom = (room, botId) => {
@@ -1079,8 +1085,7 @@ export function install(rt) {
       const ownId = rt.chatOf(botId)
       if (ownId !== undefined) {
         if (rt.live.get(ownId)?.turn !== undefined && rt.activeRoomOf?.(ownId)?.roomId === room.id) return true
-        const queued = rt.unreadOf?.(ownId) ?? []
-        if (queued.some(item => item?.source?.role === 'room' && item?.source?.roomId === room.id)) return true
+        if (hasQueuedRoomCall(ownId, room.id, botId)) return true
       }
     }
     return [...rt.roomProgress.values()].some(round => round.roomId === room.id
@@ -2034,13 +2039,14 @@ export function install(rt) {
       await rt.save()
       const rows = groupRows(room.id, round.from, round.to)
       for (const post of open) {
-        if (post.reportBack && rt.botOf(post.botId)) void reportRound(room, post, { rows: repliesOfPosts(rows, round.triggerPostSeqs), passed: round.passed, failed: round.failed })
+        if (post.reportBack && rt.botOf(post.botId)) void reportRound(room, post, { started: round.started, rows: repliesOfPosts(rows, round.triggerPostSeqs), passed: round.passed, failed: round.failed })
       }
       // A post this round took in while it ran gets the replies of the members it called.
       for (const { post, ids, from } of round.reports ?? []) {
         if (!rt.botOf(post.botId)) continue
         const names = ids.map(id => rt.botOf(id)?.name).filter(Boolean)
         void reportRound(room, post, {
+          started: round.started,
           rows: groupRows(room.id, from, round.to).filter(row => ids.includes(row.botId)),
           passed: round.passed.filter(name => names.includes(name)),
           failed: round.failed.filter(name => names.includes(name)),
@@ -2780,7 +2786,8 @@ export function install(rt) {
       const ownId = rt.chatOf(post.botId)
       const alreadyActiveOrQueuedInRoom = ownId !== undefined && (
         rt.activeRoomOf?.(ownId)?.roomId === room.id
-        || (rt.unreadOf?.(ownId) ?? []).some(item => item?.source?.role === 'room' && item?.source?.roomId === room.id)
+        // 只有这一次群接力对同一发帖人的调用才算重复。较早的排队项不能吞掉新回复。
+        || hasQueuedRoomCall(ownId, room.id, post.botId, round.started ?? [])
       )
       if (alreadyParticipated || alreadyActiveOrQueuedInRoom) return
     }

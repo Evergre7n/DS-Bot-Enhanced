@@ -428,7 +428,12 @@ test('resumeAll settles already-ended turns from disk without re-running or dupl
   await second.stop()
 })
 
-test('a saved peer request recovers by its original id and emits a single answer across two boots', async t => {
+test('a saved peer request recovers by its original id and emits a single answer across two boots', t => checkPeerReboot(t, false))
+test('a resumed board request stays unread on a third boot until its own receipt', t => checkPeerReboot(t, true))
+
+test('an older host lost the unread count but the verified inbox still holds one board request', t => checkPeerReboot(t, 'legacy'))
+
+async function checkPeerReboot(t, extraBoot) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-disposed-'))
   const seed = baseSeed()
   const key = 'ex-persisted'
@@ -479,13 +484,52 @@ test('a saved peer request recovers by its original id and emits a single answer
   assert.equal(notes().turns.b.trigger.exchangeId, key)
   assert.deepEqual(outgoing, [])
   assert.ok(JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).works[key])
-  active = await createRestartHost(t, home, logs)
+  if (extraBoot) {
+    // 已挂入收件箱但排在其他任务后，再次正常关机。原回合读过同一编号，不能代替续办回合的签收。
+    const second = await createRestartHost(t, home, logs)
+    active = second
+    await settle(() => second.agentOf('b').calls.length === 1 && second.rt.referencedInflightWorkIds() !== null, 10000)
+    const [pending] = second.agentOf('b').calls
+    assert.equal(pending.source.exchangeId, key)
+    assert.equal(pending.source.resumed, true)
+    assert.deepEqual(second.rt.unreadOf('b').map(m => m.exchangeId), [key])
+    await second.rt.save()
+    await second.stop()
+    assert.deepEqual(notes().queued.b.map(m => m.args.exchangeId), [key])
+    if (extraBoot === 'legacy') {
+      const old = notes()
+      assert.equal(old.recoveryTurns[0].record.trigger.exchangeId, key)
+      delete old.queued.b
+      writeFileSync(join(home, 'inflight.json'), JSON.stringify(old))
+    }
+    active = await createRestartHost(t, home, logs)
+    active.agentOf('b').inbox.nextTurn.push(pending)
+    await settle(() => active.rt.referencedInflightWorkIds() !== null, 10000)
+    assert.equal(active.agentOf('b').calls.length, 0)
+    assert.equal(active.agentOf('b').inbox.nextTurn.length, 1)
+    const box = active.agentOf('b').inbox.nextTurn
+    if (extraBoot === 'legacy') {
+      box[0] = { ...pending, source: { ...pending.source, senderSessionId: 'other' } }
+      assert.deepEqual(active.rt.unreadOf('b'), [])
+      box[0] = { ...pending, source: { ...pending.source, resumed: false } }
+      assert.deepEqual(active.rt.unreadOf('b'), [])
+      box[0] = pending
+    }
+    assert.deepEqual(active.rt.unreadOf('b').map(m => m.exchangeId), [key])
+    assert.match(active.rt.statusOf('b'), /not read yet: 1 from Chief/)
+    box.shift()
+    outgoing.push({ ...pending.source, text:pending.content[0].text, fromId:pending.source.senderSessionId, toId:'b' })
+  } else {
+    active = await createRestartHost(t, home, logs)
+  }
   t.mock.method(active.rt, 'deliver', async msg => { outgoing.push(msg); return msg.exchangeId ?? 'reply-2' })
   await settle(() => outgoing.length > 0, 10000)
   assert.deepEqual(outgoing.map(v => [v.role, v.exchangeId, v.resumed, v.fromId, v.toId]), [['request', key, true, 'a', 'b']])
   push('turn/start', { turn: 2 })
   const notice = await open({ role:'user', id:'input-2', source:{ ...trigger, resumed:outgoing[0].resumed }, content:[{ type:'text', text:outgoing[0].text }] })
   assert.ok(notice.includes(ticket.id))
+  assert.deepEqual(active.rt.unreadOf('b'), [])
+  assert.doesNotMatch(active.rt.statusOf('b'), /not read yet:/)
   const [current, extra] = await rows()
   assert.equal(extra, undefined)
   assert.equal(current.id, ticket.id)
@@ -505,7 +549,8 @@ test('a saved peer request recovers by its original id and emits a single answer
   assert.deepEqual([outgoing[1].role, outgoing[1].replyTo, outgoing[1].text], ['reply', key, 'Verified conclusion'])
   assert.equal(notes().turns?.b, undefined)
   assert.equal(notes().recoveryTurns?.some(r => r.record.trigger?.exchangeId === key), false)
-})
+  assert.equal(notes().queued?.b, undefined)
+}
 
 async function checkAttachmentRecovery(t, prefix) {
   t.mock.timers.enable({ apis: ['setTimeout'] })

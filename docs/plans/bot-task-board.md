@@ -17,6 +17,12 @@ For example, a user asks the lead to fix an import failure. The lead assigns a s
 - A refused or stopped offer shows a reason. An unverified local adapter or unavailable registration tool leaves work pending. A receipt write failure after a send is reported separately. The board does not automatically resend tasks.
 - On a normal wake a Bot may inspect unresolved linked work and explicitly confirm backfill. The board never wakes every Bot to reconstruct a team's past. Existing group tasks, group to-dos, background jobs and schedules keep their original controls.
 
+### Shared queues and restarts
+
+A Bot with a busy private conversation can receive a group assignment in the same session. The group waits for that member until the relevant call is consumed and the work settles, or the member withdraws. Only the same room and recipient count. A different call queued in the same room cannot replace an explicitly requested report.
+
+A continuation may reuse the original exchange ID. Its earlier interrupted turn does not acknowledge the pending continuation. Preserve the unread reference while the verified message is in the receiving session. Older installations can lack this reference, so the status check can match the original recovery record against the current inbox without scheduling a replay. Taking the message clears the unread count and continues on the same card.
+
 ## Reporting at the end of a turn
 
 For every supported route, the receiving Bot uses its scoped `task_board` tool to read each card before it registers the task. An incorrect or missing receipt stops intake. A successful read records `checkedAt` in the execution record. An internal closeout checks the bound execution after a normal completion, including turns where the model did not call any board tools. It cannot manufacture progress, evidence or approval. An old completion cannot overwrite a newer execution.

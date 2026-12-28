@@ -740,8 +740,35 @@ export function install(rt) {
     }
   }
 
-  // What a Session was sent and no turn has read yet.
-  rt.unreadOf = sessionId => (queued[sessionId] ?? []).map(item => item.args)
+  // 同一续办只能在原席、原会话、原发送人和原请求相符时计入未读。
+  const sameResume = (args, source) => args.resumed === true && source?.kind === SOURCE_KIND
+    && source.resumed === true && source.exchangeId === args.exchangeId && args.fromId
+    && source.senderSessionId === args.fromId && source.role === args.role
+    && source.roomId === args.roomId && source.senderRoomId === args.fromRoomId
+
+  rt.unreadOf = (sessionId) => {
+    const result = (queued[sessionId] ?? []).map(item => item.args)
+    // 旧版可能在上次启动时清掉了队列副本。以实际收件箱和恢复记录双向核验，只补显示，不生成可重发条目。
+    if (!pendingRecoveryTurns.size) return result
+    const inbox = ctx.get('agents')?.get(sessionId)?.inbox
+    if (!inbox) return result
+    for (const items of [inbox.nextStep, inbox.nextTurn]) {
+      for (const msg of items ?? []) {
+        const src = msg?.source
+        if (!src?.resumed || src.role !== 'request' || !src.exchangeId || result.some(v => v.exchangeId === src.exchangeId)) continue
+        for (const [, { record }] of recordsOf(sessionId)) {
+          const trigger = record?.trigger
+          if (!trigger || trigger.exchangeId !== src.exchangeId || record.botId !== rt.selfOf(sessionId)) continue
+          const args = { sessionId, toId: record.botId, fromId: trigger.senderSessionId, exchangeId: trigger.exchangeId,
+            role: trigger.role, resumed: true, roomId: trigger.roomId, fromRoomId: trigger.senderRoomId }
+          if (!sameResume(args, src)) continue
+          result.push(args)
+          break
+        }
+      }
+    }
+    return result
+  }
   rt.forgetDelivery = forgetQueued
   // 已送达的优先消息在内存中换位时，DSH 会同步发出 discarded。
   // 只忽略本次 remove 的精确消息。换位后真正的撤回仍按原流程清理。
@@ -1730,9 +1757,26 @@ export function install(rt) {
     if (fresh.length === 0) return active
     const target = sessionFor(sessionId, fresh[0].args)
     const agent = await rt.resolveAgent(target)
-    const received = new Set(agent.session.snapshotEvents().filter(ev => ev.type === 'user/message' &&
-      ev.data.source?.kind === SOURCE_KIND).map(ev => ev.data.source.exchangeId))
-    const waiting = new Set([...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])].map(message => message.source?.exchangeId))
+    const received = new Set()
+    const resumedRead = new Set()
+    const noteReceived = (session) => {
+      for (const ev of session.snapshotEvents()) {
+        if (ev.type !== 'user/message') continue
+        const source = ev.data?.source
+        if (source?.kind !== SOURCE_KIND || !source.exchangeId) continue
+        received.add(source.exchangeId)
+        if (source.resumed === true) resumedRead.add(source.exchangeId)
+      }
+    }
+    noteReceived(agent.session)
+    const waiting = new Set()
+    const resumedHere = new Map()
+    for (const msg of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
+      const source = msg?.source
+      if (!source?.exchangeId) continue
+      waiting.add(source.exchangeId)
+      if (source.kind === SOURCE_KIND && source.resumed === true) resumedHere.set(source.exchangeId, source)
+    }
     const checkedPrimary = new Set([target])
     for (const item of fresh) {
       const primary = item.args?.roomId === undefined ? rt.chatOf(item.args?.toId) : undefined
@@ -1740,11 +1784,7 @@ export function install(rt) {
       checkedPrimary.add(primary)
       const primaryAgent = await rt.resolveAgent(primary).catch(() => undefined)
       if (!primaryAgent) continue
-      for (const ev of primaryAgent.session.snapshotEvents()) {
-        if (ev.type === 'user/message' && ev.data?.source?.kind === SOURCE_KIND && ev.data.source.exchangeId) {
-          received.add(ev.data.source.exchangeId)
-        }
-      }
+      noteReceived(primaryAgent.session)
       for (const msg of [...(primaryAgent.inbox?.nextStep ?? []), ...(primaryAgent.inbox?.nextTurn ?? [])]) {
         if (msg?.source?.exchangeId) waiting.add(msg.source.exchangeId)
       }
@@ -1753,7 +1793,18 @@ export function install(rt) {
     for (const item of fresh) {
       const { args } = item
       const dest = sessionFor(sessionId, args)
-      if (received.has(args.exchangeId)) { forgetQueued(args.exchangeId); continue }
+      if (received.has(args.exchangeId)) {
+        // 中断的旧回合和续办共用编号。只保留本会话收件箱中同一发件人的未读续办，绝不另行重投。
+        const pending = resumedHere.get(args.exchangeId)
+        if (dest === target && target === sessionId && rt.selfOf(target) === args.toId
+            && sameResume(args, pending)
+            && !resumedRead.has(args.exchangeId) && !taken?.has(args.exchangeId)) {
+          active.add(target)
+          continue
+        }
+        forgetQueued(args.exchangeId)
+        continue
+      }
       const primary = args?.roomId === undefined ? rt.chatOf(args?.toId) : undefined
       const retiredHistoricalSegment = args?.resumed === true
         && primary !== undefined && args?.sessionId !== undefined && args.sessionId !== primary

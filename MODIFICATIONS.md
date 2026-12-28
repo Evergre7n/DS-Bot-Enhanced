@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.57 · Keep queued work visible across restarts
+
+- Keep a shared-session group batch open while the assigned Bot is still waiting to read its group call. Check the room, the recipient and the current round before suppressing a duplicate report.
+- Distinguish an interrupted request's original receipt from its later continuation. Count an older queued continuation from the inbox only when the sender, session and saved recovery record agree. This check never dispatches work.
+- Cover the group and restart paths with tests for receipt, withdrawal, handoff, review, preserved progress and delivery to the original issuer.
+
 ## v18.45.56 · Track every assignment, recover work and review deliveries
 
 - Route intake reads, registration and end-of-turn checks through each Bot's own board tool. Flag missing progress or delivery on the same card. Include a scoped follow-up at the next normal turn without scheduling a model call.
