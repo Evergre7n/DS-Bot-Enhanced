@@ -20,6 +20,7 @@ export function boardWarning(reason) {
   return reason
 }
 export function phase(card) {
+  if (card.reminderOf) return t('Reminder for an accepted task')
   const lane = bucket(card)
   if (lane === 'confirm') return t(card.control || card.pendingControl ? phaseNames.confirm :
     card.recoveryPending ? 'Recovery unverified' : card.noticeReview ? 'Verify notice' : 'Closeout unverified')

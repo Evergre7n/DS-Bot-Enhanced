@@ -12,6 +12,10 @@ Use `rework` with the current delivery ID and a reason. This action sends the re
 
 With `supersede`, the host remembers the unread requests present before preparation and checks that they are still queued when it enqueues the replacement. A request read in the meantime stays with its recipient. A later arrival keeps its place.
 
+A priority reminder that identifies a queued request can continue the original card only when the two private participants, single request reference, signed operation and count range match. An explicit new assignment, ambiguous match or change of scope retains normal intake. An accepted original cannot be run again by replaying its reminder.
+
+For old cards, the board checks the sender’s delivery receipt, original acceptance, pickup order and absence of separate progress or dependencies. A confirmed duplicate remains searchable by ID and links to the accepted delivery. Its stored events and status are preserved. Only the displayed phase, active counts and requests for missing reports change. If proof is incomplete, the card stays separate.
+
 An active parent can report `stoppedRequired` to the issuer for visible requirements that ended or were cancelled. Read the dependencies on the parent card. If another delivery has satisfied the requirement, the issuer may use `waive` with the child ID and a reason. A new message never counts as acceptance or a waiver.
 
 ## Notices that were registered as tasks

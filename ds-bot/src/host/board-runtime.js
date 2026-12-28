@@ -274,6 +274,8 @@ export function install(rt) {
   }
   const internal = Symbol('agent intake')
   async function botDetail(card, who, agent) {
+    if (card.reminderOf) return { id:card.id, reminderOf:card.reminderOf, status:card.status,
+      next:'Reminder for an accepted task. Inspect the original card. Do not repeat work or report on this reminder.' }
     if (card.botId === who.botId) {
       if (card.stoppedRequired) card.dependencyNote = 'A required child ended or was cancelled. Review dependencies before submission. Only if no longer required, use waive(child id, reason).'
       return resolveLinks(rt, card)
@@ -363,7 +365,7 @@ export function install(rt) {
       }
       if (args.action === 'list' || args.action === 'get') {
         if (args.action === 'list') {
-          const rows = await store.list(who, { compact:true, filter:isOpen, after:args.after, limit:49 })
+          const rows = await store.list(who, { compact:true, actionable:true, filter:isOpen, after:args.after, limit:49 })
           const page = rows.slice(0,48).map(({ id, title, status, progress, control, deliveryId, reportDue, expiresAt, stoppedRequired }) =>
             ({ id, title, status, progress, control, deliveryId, reportDue, expiresAt, stoppedRequired }))
           if (rows.length > page.length) page.at(-1).next = { action:'list', after:page.at(-1).id }
@@ -772,6 +774,20 @@ export function install(rt) {
       if (refs.length) hold('未找到本群派发记录。')
       return []
     }
+    function settled(id) {
+      // 同一批中仍可能有独立交办，已交付的续接不占用它的执行资格。
+      if (!single) {
+        run.settledContinuations ??= new Set()
+        run.settledContinuations.add(id)
+        return []
+      }
+      throw new Clarify('【任务看板】原任务 ' + id + ' 已提交或结束，请核对原卡。本次续接未重复执行。')
+    }
+    if (relay && known.length === 1 && known[0].inputId === inputId && known[0].reportDue === 'progress' &&
+        potentialContinuation(known[0].title)) {
+      const history = await store.get(who,known[0].id)
+      if (history?.reminderOf) return settled(history.reminderOf)
+    }
     if (!known.length && relay) {
       const saved = mine.filter(addition)
       if (saved.length) {
@@ -794,13 +810,7 @@ export function install(rt) {
         if (!canEnforce(provider)) hold('接入端尚未通过登记验证。')
         if (original.status !== 'pending' && original.delivery === 'delivered') await checkIn(agent,run,original.id)
         if (!isOpen(original) || original.status === 'review') {
-          // 同一批中仍可能有独立交办，已交付的续接不占用它的执行资格。
-          if (!single) {
-            run.settledContinuations ??= new Set()
-            run.settledContinuations.add(original.id)
-            return []
-          }
-          throw new Clarify('【任务看板】原任务 ' + original.id + ' 已提交或结束，请核对原卡。本次续接未重复执行。')
+          return settled(original.id)
         }
         if (original.control || original.command || original.status === 'paused' || original.proposal) {
           throw new Clarify('【任务看板】请先核对原任务 ' + original.id + ' 的当前状态。本次续接未执行。')
@@ -1121,6 +1131,22 @@ export function install(rt) {
       .filter(item => item.from === issuerId && item.to === botId && item.id !== inputId))
     if (prior && !rt.state.canceledDirectReplies?.[prior.id]) return prior
   }
+  // 旧记录没有单独保存“这是催办”。只信原发送席的一份已投递回执，
+  // 并用原请求工具核验接收席、完整正文、优先级、无需回复且没有另派目标。
+  function verifiedReminder(card, text) {
+    if (!rt.requestIdentity || !rt.state.requests || card.sessionId !== rt.chatOf(card.botId)) return false
+    const caller = card.issuerId
+    const { key, print } = rt.requestIdentity({ caller, context:'chat', name:'', payload:{
+      to:card.botId, message:text, reply_to:'me', when:'now', priority:true, requires_reply:false,
+    } })
+    let found = false
+    for (const [name,row] of Object.entries(rt.state.requests)) {
+      if (!name.startsWith(key) || name.length === key.length || row?.fingerprint !== print) continue
+      if (found || row.outcome !== 'delivered' || !(row.at >= card.createdAt && row.at <= card.registeredAt)) return false
+      found = true
+    }
+    return found
+  }
   let warnedHistory = false
   function previousRequest(card) {
     const { issuerId, botId, inputId } = card
@@ -1139,6 +1165,7 @@ export function install(rt) {
     if (matches.length !== 1 || !matches[0].text?.startsWith(card.title) || matches[0].files?.length ||
         rt.state.canceledDirectReplies?.[inputId]) return
     const prior = continuationSource(matches[0].text, () => rows.filter(item => item.id !== inputId))
+    if (prior?.queuedReminder && !verifiedReminder(card,matches[0].text)) return
     if (prior && !rt.state.canceledDirectReplies?.[prior.id]) return prior
   }
   async function continuing(input, text, senderSessionId) {

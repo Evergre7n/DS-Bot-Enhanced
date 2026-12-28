@@ -14674,6 +14674,7 @@ var DSH_DE = {
 
 // src/client/locales/board.js
 var rows = [
+  ["Reminder for an accepted task", "已验收任务的催办记录", "検収済みタスクのリマインダー", "검수 완료된 작업의 알림", "Recordatorio de una tarea aceptada", "Rappel d’une tâche acceptée", "Erinnerung an eine abgenommene Aufgabe"],
   ["Same deliverable", "同一目标的历史记录", "同じ成果物の履歴", "같은 결과물의 기록", "Misma entrega", "Même livrable", "Gleiche Lieferung"],
   ["Verify notice", "通知待核", "通知の確認待ち", "공지 확인 필요", "Verificar aviso", "Vérifier la notification", "Hinweis prüfen"],
   ["The issuer waived submission for this notice and the owner confirmed. Check the source. The card remains open.", "派单方说明这是通知并免交，负责人也已确认。请核对原消息，卡片仍未结案。", "依頼者が通知のため提出は不要と明記し、担当者も確認しました。元のメッセージを確認してください。カードは未完了です。", "요청자가 공지이므로 제출할 필요가 없다고 밝혔고 담당자도 확인했습니다. 원문을 확인하세요. 카드는 아직 열려 있습니다.", "El emisor eximió de la entrega por tratarse de un aviso y el responsable lo confirmó. Comprueba el mensaje original. La tarjeta sigue abierta.", "Pour cette notification, le demandeur a dispensé le responsable de remise et ce dernier a confirmé. Vérifiez le message initial. La fiche reste ouverte.", "Der Auftraggeber hat für diesen Hinweis auf die Abgabe verzichtet. Die zuständige Person hat dies bestätigt. Bitte die ursprüngliche Nachricht prüfen. Die Karte bleibt offen."],
@@ -38519,7 +38520,7 @@ var pending = (card) => Boolean(card.control || card.pendingControl);
 var report = (card) => card.status === "doing" && !pending(card) && Boolean(card.reportDue);
 var review = (card) => card.status === "review" && !pending(card);
 function bucket(card) {
-  if (["done", "ended", "cancelled"].includes(card.status)) return "archive";
+  if (card.reminderOf || ["done", "ended", "cancelled"].includes(card.status)) return "archive";
   if (pending(card)) return "confirm";
   if (report(card)) return "report";
   if (card.status === "doing" && (card.needsCloseout || card.recoveryPending || card.noticeReview)) return "confirm";
@@ -38576,6 +38577,7 @@ function boardWarning(reason) {
   return reason;
 }
 function phase(card) {
+  if (card.reminderOf) return t("Reminder for an accepted task");
   const lane = bucket(card);
   if (lane === "confirm") return t(card.control || card.pendingControl ? phaseNames.confirm : card.recoveryPending ? "Recovery unverified" : card.noticeReview ? "Verify notice" : "Closeout unverified");
   if (lane === "report") return t(card.reportDue === "delivery" ? "Delivery needed" : "Progress needed");

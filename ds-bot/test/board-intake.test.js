@@ -1,6 +1,30 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { decide, approval, roomAssignments, canEnforce } from '../src/host/board-intake.js'
+import { decide, approval, roomAssignments, canEnforce, continuationSource } from '../src/host/board-intake.js'
+
+test('queue reminder: require a unique matching request with a single unchanged scope', () => {
+  const row={role:'request',id:'order1',text:'【B→A｜执行 **`SIGN JOB-42 AAA`** 更新 `9→10` 重启 `5000` 回执 `CLOSED`｜req=publish-42】'}
+  const text='【B→A｜请优先完成队列中的 `SIGN JOB-42`（`9→10`，`req=publish-42`）】'
+  const note='\n提醒：重启 `5000` 前核对当前进程。完成后回执 `CLOSED`。'
+  const find=(s,rows=[row])=>continuationSource(s,()=>rows)
+  const detailed=text.replace('请优先','`JOB-47` 已因 `B` Wing A `1×P1` 退回 `C` 修 `r3`；请优先')+
+    note.replace('核对当前进程','动态查当前监听 PID（`11:11:11` 起为 **`PID 345`**，非旧 `123`），仅停该进程后用 `worker -I` 无头重启（同步加载 `bundle 30`）')
+  for(const s of [text,text+note,detailed]){
+    assert.equal(find(s).id,row.id)
+    assert.equal(find(s).queuedReminder,true)
+    assert.equal(find(s,[]),undefined)
+    assert.equal(find(s,[row,{...row,id:'extra'}]),undefined)
+    for(const patch of [{role:'reply'},{files:['file']},{id:''},{text:row.text.replace('B→A','C→A')},
+      {text:row.text.replace('更新','执行 **`SIGN JOB-44`**')},{text:row.text.replace('更新','更新 `8→9`')}])
+      assert.equal(find(s,[{...row,...patch}]),undefined)
+  }
+  for(const changed of [note.replace('5000','5099'),note.replace('CLOSED','OTHER'),note.replace('前核对','前另请核对'),
+    note.replace('当前进程','当前进程并部署新服务'),note+'\n再出一份新报告',note+'  ',note.replace('前核对','前先签发')])
+    assert.equal(find(text+changed),undefined,changed)
+  for (const prefix of ['另请提交其他交付；','已退回并部署新服务；','引用示例；']) {
+    assert.equal(find(text.replace('请优先',prefix+'请优先')),undefined)
+  }
+})
 
 test('recognize a deliverable, treat a sequence as steps, leave questions, reports and routine work alone', () => {
   for (const text of ['修复这个报错', '请核查日志，给出是否重启的结论', '帮我做一份对账单', '请在明天之前提交清单', 'Investigate the leak and report the cause', 'Please fix the build']) {

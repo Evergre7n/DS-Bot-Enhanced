@@ -285,7 +285,44 @@ const resumeHeading = /^【[^｜】\r\n]{1,104}｜(?:轻询)?续接[：:]([^】\
 const restartHeading = /^【[^｜】\r\n]{1,104}｜\x60(?:[01]\d|2[0-3]):[0-5]\d\x60 (?:服务)?重启后接续[：:]\*\*(\x60[A-Z][A-Z0-9]{1,15}-[A-Z0-9][A-Z0-9-]{0,40}\x60（\x60\d{1,9} *→ *\d{1,9}\x60）)\*\*】/u
 const stableLabel = /\x60([A-Z][A-Z0-9]{1,15}-[A-Z0-9][A-Z0-9-]{0,40})\x60/gu
 const wing = /\bWing\s+([A-Z])\b/u
+// 私聊催办只有在原请求号、交付标识和数量范围都唯一吻合时才续用原单。
+// 后续独立要求、其他语境和无法核验的引用继续走正常登记。
+const queueHeading = /^【([^｜】\r\n]{1,104})｜(?:([^；】\r\n]{1,110})；)?请(?:\*\*)?(?:立即)?优先完成队列中的 */u
+function queuedReminder(text, delivered) {
+  const heading = queueHeading.exec(text)
+  if (!heading || (heading[2] &&
+      !/^(?:\x60[A-Z][A-Z0-9-]{1,56}\x60 *)?已(?:因 [\x60A-Za-z0-9*+×_ -]{1,74})?(?:退回|打回) *(?:其他同事|\x60[A-Za-z0-9_-]{1,32}\x60(?: *修 *\x60r\d{1,4}\x60)?)$/u.test(heading[2]))) return
+  const body = text.slice(heading[0].length)
+  const match = /^\x60SIGN ([A-Z][A-Z0-9]{1,15}-[A-Z0-9][A-Z0-9-]{0,40})\x60（\x60(\d{1,9} *→ *\d{1,9})\x60，\x60req=([A-Za-z0-9][A-Za-z0-9._-]{7,95})\x60）(?:\*\*)?[！!。]?】(?:\r?\n提醒[：:]([^\r\n]{1,520}))?$/u.exec(body)
+  if (!match || text.match(/\breq\s*=/giu)?.length !== 1) return
+  const [, label, count, request, note] = match
+  const receipt = note && /^重启 *\x60(\d{1,5})\x60 *前([^。]{1,420})。完成后回执 *\x60([A-Z][A-Z0-9_]{1,40})\x60。$/u.exec(note)
+  if (note) {
+    if (!receipt) return
+    const [check, instruction, extra] = receipt[2].split('，仅停该进程后用 ')
+    if (extra !== undefined ||
+        !/^(?:动态)?(?:查|核对|确认)当前(?:进程|监听 PID)(?:（[\x600-9:]{1,14} 起为 [*\x60PID 0-9]{1,32}，非旧 [\x600-9]{1,16}）)?$/u.test(check)) return
+    if (instruction !== undefined &&
+        !/^\x60[A-Za-z0-9_| .-]{1,120}\x60 (?:无头)?重启(?:（同步加载 \x60[A-Za-z0-9_, .-]{1,64}\x60）)?$/u.test(instruction)) return
+  }
+  let found
+  for (const row of delivered()) {
+    if (row.role !== 'request' || typeof row.text !== 'string') continue
+    const prior = /^【([^｜】\r\n]{1,104})｜([^】\r\n]{1,340})｜req=([A-Za-z0-9][A-Za-z0-9._-]{7,95})】/u.exec(row.text)
+    if (!prior || prior[3] !== request) continue
+    if (found || !row.id || prior[1] !== heading[1] || row.files?.length) return
+    const actions = [...prior[2].matchAll(/执行 *\*\*\x60SIGN ([A-Z][A-Z0-9-]{1,56})(?: +[A-Za-z0-9_-]{1,72}){0,4}\x60\*\*/gu)]
+    if (actions.length !== 1 || actions[0][1] !== label) return
+    const after = prior[2].slice(actions[0].index + actions[0][0].length).replaceAll(' ','')
+    const ranges = after.match(/\x60\d{1,9}→\d{1,9}\x60/gu)
+    if (ranges?.length !== 1 || ranges[0] !== '\x60'+count.replaceAll(' ','')+'\x60') return
+    if (receipt && (!after.includes('重启\x60'+receipt[1]+'\x60') || !after.includes('\x60'+receipt[3]+'\x60'))) return
+    found = row
+  }
+  return found && { ...found, queuedReminder:true }
+}
 export function continuationSource(text, delivered) {
+  if (typeof text === 'string' && text.length <= 1600 && queueHeading.test(text)) return queuedReminder(text, delivered)
   if (typeof text !== 'string' || text.length > 1600 || /[\r\n]|另建|另开|单独交付|独立交付|分别交付|另一个|另一项|新任务|撤回|取消原|不再续|不要续|示例|样例|引用|转述|[「」“”"『』]/u.test(text)) return
   const restart = restartHeading.exec(text)
   if (restart && (/再做|另做|另派|顺接|再交|再加|另审|另外|独立处理|追加任务|新增任务/u.test(text) ||
@@ -313,7 +350,7 @@ export function continuationSource(text, delivered) {
   }
   return found
 }
-export const potentialContinuation = title => resumeHeading.test(title) || restartHeading.test(title)
+export const potentialContinuation = title => resumeHeading.test(title) || restartHeading.test(title) || queueHeading.test(title)
 
 // 仅从两端跳过分隔符。用未锚定的尾部正则会在大段空白上反复回溯。
 function stripEdges(text, mark, both = true) {

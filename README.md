@@ -51,6 +51,8 @@ A short repair instruction after a description of a fault now creates a task. Wh
 
 Requesting rework sends the instructions on the same card. The board tool reports dispatch and receipt storage separately. If the receipt is missing, check the card and the recipient before taking further action. When a required subtask stops or is cancelled, the parent details flag it for review. The original issuer can mark it optional by providing a reason.
 
+For a matching queue reminder, the board follows the original private request. If the issuer accepted the result before the reminder arrived, you can find a verified duplicate by its old ID and open the accepted task from its details.
+
 ## Attachments when switching chats
 
 Only the visible composer for the selected chat accepts dropped, pasted or picked files. If you switch while choosing files, wait for the intended chat to open and add them there.

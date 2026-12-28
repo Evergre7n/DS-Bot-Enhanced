@@ -3652,6 +3652,121 @@ test('private continuation: owner block and unconfirmed manual resume before exi
   assert.equal((await store.get({user:true},first.id)).needsCloseout,undefined)
 })
 
+const releaseTask = '【B→A｜排 `SIGN EX-11` 后 · 执行 **`SIGN JOB-42 AAA111 BBB222`**：更新 `12→20`＋重启 `5000`＋验收＋`CHECKED`｜req=publish-job-0042】\n请完成更新并回执 CHECKED。'
+const queueNudge = '【B→A｜`JOB-43` 已退回其他同事；请**立即优先完成队列中的 `SIGN JOB-42`（`12→20`，`req=publish-job-0042`）**！】\n提醒：重启 `5000` 前核对当前进程。完成后回执 `CHECKED`。'
+const nudgeActor={botId:'lead'}
+async function acceptNudgedTask(store,a) {
+  await store.act(nudgeActor,{id:a.id,action:'step',index:1,outcome:'updated'})
+  const row=await store.act(nudgeActor,{id:a.id,action:'submit',sessionId:'s',summary:'ok',evidence:['message:checked']})
+  await store.act({botId:'peer'},{id:a.id,action:'accept',deliveryId:row.deliveries[0].id})
+}
+
+for (const provider of routes) test('queue reminder: attach to a verified active request on '+provider,async t=>{
+  const {send,take,list,first,finish}=await goalPair(t,provider,{original:releaseTask})
+  assert.equal(await send(queueNudge),'queued')
+  assert.equal((await list()).length,1)
+  await take(queueNudge)
+  const rows=await list()
+  assert.equal(rows.length,1)
+  assert.equal(rows[0].id,first.id)
+  assert.deepEqual(rows[0].additions.map(x=>x.text),[queueNudge])
+  assert.deepEqual(rows[0].runs.map(x=>x.inputId),['a','b'])
+  await finish(12,'completed')
+})
+
+test('queue reminder: original accepted before pickup cannot run twice',async t=>{
+  const {send,take,list,store,first}=await goalPair(t,routes[0],{original:releaseTask})
+  await send(queueNudge)
+  await acceptNudgedTask(store,first)
+  const before=await list()
+  const result=await take(queueNudge)
+  assert.ok(result.clarification&&JSON.stringify(result).includes(first.id))
+  assert.equal(before.length,1)
+  assert.deepEqual(await list(),before)
+})
+
+test('queue reminder: a distinct goal still has its own delivery and review',async t=>{
+  for (const [text,patch] of [[queueNudge,{assignment:true}],[queueNudge.replace('JOB-42','JOB-47'),{}],
+      [queueNudge.replace('12→20','12→21'),{}],[queueNudge.replace('publish-job-0042','publish-job-0044'),{}],
+      [queueNudge+' 另请提交独立调查报告。',{}],[queueNudge.replace('完成后','还请生成采购清单。完成后'),{}]]){
+    const {send,list}=await goalPair(t,routes[0],{original:releaseTask})
+    await send(text,patch)
+    assert.equal((await list()).length,2)
+  }
+})
+
+async function historicalNudge(t,options={}) {
+  const {rt,send,take,home,store,first,finish,list,lookup,user}=await goalPair(t,routes[0],{original:releaseTask})
+  delete rt.exchangesOf
+  await send(queueNudge)
+  if(!options.late) {
+    await acceptNudgedTask(store,first)
+    await new Promise(resolve=>setTimeout(resolve,5))
+  }
+  await take(queueNudge)
+  await finish(12,'completed')
+  if(options.late) await acceptNudgedTask(store,first)
+  const [a,b]=await list()
+  assert.equal(a.status,'done')
+  assert.equal(b.reportDue,'progress')
+  if(options.progress)await store.act(nudgeActor,{action:'progress',id:b.id,outcome:'different task in progress'})
+  const file=join(home,'task-board-v1.json')
+  const before=await readFile(file)
+  const fresh=await team(t,home)
+  const {install:requests}=await import('../src/host/requests.js')
+  requests(fresh.rt)
+  fresh.rt.exchangesOf=lookup
+  const payload={to:'lead',message:queueNudge,reply_to:'me',when:'now',priority:true,
+    ...(options.explicit?{assignment:true}:{}),requires_reply:false}
+  const stamp=fresh.rt.requestIdentity({caller:'peer',context:'chat',name:'follow-0042',payload})
+  const receipt={fingerprint:stamp.print,outcome:options.uncertain?'uncertain':'delivered',at:b.createdAt}
+  fresh.rt.state.requests=options.missing?{}:{[stamp.key]:receipt}
+  const unchanged=async()=>assert.deepEqual(await readFile(file),before)
+  return {...fresh,a,b,user,store:fresh.rt.board.store,unchanged}
+}
+
+test('queue reminder: a redelivered historical reminder cannot reclaim execution',async t=>{
+  const {a,begin,admit,unchanged}=await historicalNudge(t)
+  const copy=incomingGoal(queueNudge,'b')
+  begin(copy,13)
+  const result=await admit(routes[0],copy)
+  assert.ok(result.clarification&&JSON.stringify(result).includes(a.id))
+  await unchanged()
+})
+
+test('queue reminder: an unused duplicate received after acceptance is retained as history',async t=>{
+  const {a,b,user,store,ctx,agent,unchanged}=await historicalNudge(t)
+  const list=await store.workspace(user,{})
+  assert.equal(list.cards.length,2)
+  const next=list.cards.find(c=>c.id===b.id)
+  assert.equal(next.foldedInto,a.id)
+  assert.equal(next.reminderOf,a.id)
+  assert.equal(next.reportDue,undefined)
+  assert.equal((await store.get(user,a.id)).sameGoal,b.id)
+  assert.equal((await store.get(user,b.id)).reminderOf,a.id)
+  assert.equal((await store.get(user,b.id)).deliveries.length,0)
+  assert.equal((await store.workspace(user,{countsOnly:true})).stats.report,0)
+  assert.equal((await store.workspace(user,{countsOnly:true})).stats.open,0)
+  assert.deepEqual((await store.checksFor(nudgeActor,'s',13)).due,[])
+  assert.equal(store.reportState(nudgeActor,b.id),undefined)
+  const call=async (action,id)=>JSON.parse(await ctx.registeredTools.get('task_board').execute(id?{action,id}:{action},{agent}))
+  assert.deepEqual(await call('list'),[])
+  assert.equal((await call('get',b.id)).reminderOf,a.id)
+  await assert.rejects(store.act(nudgeActor,{action:'progress',id:b.id,outcome:'go'}),/reminder/i)
+  await unchanged()
+})
+
+for(const option of ['missing','uncertain','explicit','progress','late']){
+  test('queue reminder: preserve separate history when '+option,async t=>{
+    const {a,b,user,store,unchanged}=await historicalNudge(t,{[option]:true})
+    assert.ok((await store.workspace(user,{})).cards.every(c=>!c.foldedInto&&!c.reminderOf))
+    assert.equal((await store.get(user,a.id)).sameGoal,undefined)
+    assert.equal((await store.get(user,b.id)).status,'doing')
+    if(option!=='progress')assert.deepEqual((await store.checksFor(nudgeActor,'s',13)).due,[b.id])
+    await unchanged()
+  })
+}
+
 async function historicalPair(t,{blocked=false,stale=false,own=false}={}) {
   const env=await goalPair(t,routes[0],{error:blocked,block:own})
   const {rt,send,take,home,store,first,finish,list,lookup,user}=env

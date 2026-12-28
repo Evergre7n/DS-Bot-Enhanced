@@ -266,10 +266,11 @@ export function createTaskBoard({
   }
   // 旧版可能已把续接另存为第二张卡。只在用户视图叠放可证明同一交付的两份记录。
   // 仅缓存本次读取的历史行号，任何操作都保留两份独立的事件、交付、控制与验收权。
-  let initialRows = 0, companions
+  let initialRows = 0, companions, reminders
   function historicalPairs(db) {
     if (companions) return companions
     companions = new Map()
+    reminders = new Set()
     if (!previousRequest) return companions
     const links = new Map(), occupied = new Set()
     for (let i = 0; i < initialRows; i++) {
@@ -286,20 +287,53 @@ export function createTaskBoard({
       const [j] = found
       if (links.has(j)) occupied.add(j)
       if (links.has(i)) occupied.add(i)
+      if (request.queuedReminder) reminders.add(i)
       links.set(j,i)
       links.set(i,j)
     }
     for (const [i,j] of links) if (!occupied.has(i) && !occupied.has(j) && links.get(j) === i) companions.set(i,j)
     return companions
   }
+  // 旧版偶尔将已在队列中的任务催办也登记为一张卡。只保留已核实的历史关系，
+  // 不改动两张原卡。收件前原单已经验收，次卡从未推进，也没有独立交付。
+  function reminderHistory(db, prior, next, who) {
+    if (prior.status !== 'done' || next.status !== 'doing' || next.reportDue !== 'progress' ||
+        prior.deliveries.length !== 1 || next.deliveries.length || next.steps.length || next.required ||
+        prior.required || next.events.length !== 6 || !visible(prior,who) || !visible(next,who)) return false
+    const completed = prior.deliveries[0]
+    if (completed.sessionId !== prior.sessionId || completed.returnedAt ||
+        !(prior.registeredAt <= next.createdAt && next.createdAt <= completed.at &&
+          completed.at <= completed.acceptedAt && completed.acceptedAt < next.registeredAt)) return false
+    for (const row of [prior,next]) {
+      if (row.control || row.command || row.lastCommand || row.proposal || row.notes || deadline(row) ||
+          row.goalKey !== 'primary' || row.priority !== 'normal' || row.criteria || row.parentId || deps(db,row).length ||
+          row.links.length || row.additions.length || row.delivery !== 'delivered' || row.runs.length !== 1 ||
+          row.runs[0].sessionId !== row.sessionId || row.runs[0].inputId !== row.inputId || row.runs[0].recovery) return false
+    }
+    const accepted = prior.events.at(-1)
+    return accepted?.action === 'accept' && accepted.by === prior.issuerId && accepted.detail === completed.id &&
+      accepted.at === completed.acceptedAt && next.runs[0].closeout?.result === 'progress' &&
+      next.events.map(ev=>ev.action).join(',') === 'offer,sent,delivered,register,start,report-progress' &&
+      next.events[2].at >= accepted.at && next.events[3].by === next.botId && next.events[4].by === next.botId
+  }
+  function reminderOnly(db, card, who) {
+    return card.reportDue === 'progress' && card.status === 'doing' && !who.roomId &&
+      Boolean(related(db,card,who)?.reminderOf)
+  }
   function related(db, card, who) {
-    if (!who.user || who.roomId || card.roomId) return
+    if (who.roomId || card.roomId || (!who.user && (card.status !== 'doing' || card.reportDue !== 'progress'))) return
     const i = index(db).byId.get(card.id), j = historicalPairs(db).get(i)
     if (j === undefined) return
     const other = db.cards[j]
     const [prior,next] = i < j ? [card,other] : [other,card]
     if (!bot(card.botId) || !bot(card.issuerId) || isolated(card.botId) || isolated(card.issuerId) ||
         !visible(other,who) || prior.createdAt > next.createdAt) return
+    if (reminders.has(Math.max(i,j))) {
+      if (!reminderHistory(db,prior,next,who)) return
+      if (card.id === next.id) return { sameGoal:prior.id, foldedInto:prior.id, reminderOf:prior.id, reportDue:undefined }
+      return who.user ? { sameGoal:next.id } : undefined
+    }
+    if (!who.user) return
     for (const row of [prior,next]) {
       if (row.control || row.command || row.lastCommand || row.proposal || row.reportDue || row.notes || deadline(row) ||
           row.goalKey !== 'primary' || row.priority !== 'normal' || row.criteria || row.parentId || deps(db,row).length ||
@@ -691,7 +725,7 @@ export function createTaskBoard({
   function reportState(who, id) {
     const card = committed && find(committed,id)
     if (visible(card,who) && isOwner(card,who) && card.roomId === who.roomId &&
-        card.status === 'doing' && !card.control) return card.reportDue
+        card.status === 'doing' && !card.control && !reminderOnly(committed,card,who)) return card.reportDue
   }
   // 只按派单人索引轮换。旧答复、跨群记录、控制中的卡和已变更的会话不能作为审核入口。
   function reviewPage(who, at, after, current) {
@@ -752,7 +786,7 @@ export function createTaskBoard({
       const card = db.cards[i]
       if (card.roomId !== who.roomId || card.status !== 'doing' || card.control ||
           !visible(card, who) || !isOwner(card, who)) continue
-      if (card.reportDue) due.push(card.id)
+      if (card.reportDue && !reminderOnly(db,card,who)) due.push(card.id)
       const last = card.runs.at(-1), run = last?.recovery ?? last
       const draft = card.proposal
       if (!who.roomId && !card.command && card.reportDue === 'delivery' && draft?.id &&
@@ -849,6 +883,7 @@ export function createTaskBoard({
       const priorVersion = continuation && find(db,args.id)
       const card = mutable(db, args.id)
       check(visible(card, who), 'Task unavailable')
+      check(who.user || !reminderOnly(db,card,who), 'Reminder for an accepted task. Check the original card and do not repeat work.')
       const owner = isOwner(card, who), issuer = isIssuer(card, who)
       const at = now(), by = subject(who)
       check(!card.control || ['edit', 'unpause', 'checkpoint'].includes(args.action), 'Waiting for a task checkpoint')
@@ -1142,7 +1177,7 @@ export function createTaskBoard({
     }
     return changed ? { version, base:since, patch:cards } : { version, cards }
   }
-  async function list(who, { compact = false, filter, after, limit = Infinity, ownerId } = {}) {
+  async function list(who, { compact = false, filter, after, limit = Infinity, ownerId, actionable = false } = {}) {
     await tail
     const db = await load()
     const table = index(db)
@@ -1155,7 +1190,7 @@ export function createTaskBoard({
       const n = owned ? owned[i] : i
       if (n <= position) continue
       const card = db.cards[n]
-      if ((!filter || filter(card)) && visible(card,who)) rows.push(card)
+      if ((!filter || filter(card)) && visible(card,who) && (!actionable || !reminderOnly(db,card,who))) rows.push(card)
       if (rows.length >= limit) break
     }
     if (!compact) return rows.map(card => structuredClone(view(db, card, who)))

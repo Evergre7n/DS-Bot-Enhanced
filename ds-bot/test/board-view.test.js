@@ -38,6 +38,20 @@ test('report counts and filters exclude controls, review and closed cards',()=>{
   assert.deepEqual(filtered(rows,{alert:'report'},roster,now).map(c=>c.id),['0','1'])
 })
 
+test('queue reminder: keep the history link searchable without adding a live task', () => {
+  const first = { ...base, id:'T-abcd', status:'done', sameGoal:'T-cdef' }
+  const second = { ...base, id:first.sameGoal, title:'Priority request', progress:{done:0,total:0},
+    sameGoal:first.id, foldedInto:first.id, reminderOf:first.id }
+  const rows = [first,second]
+  assert.equal(bucket(second),'archive')
+  assert.equal(progressText(second),'Reminder for an accepted task')
+  assert.equal(boardStats(rows,now).open,0)
+  assert.equal(boardStats(rows,now).report,0)
+  assert.deepEqual(filtered(rows,{},roster,now),[first])
+  assert.deepEqual(filtered(rows,{query:second.id},roster,now),[second])
+  assert.deepEqual(filtered(rows,{query:'Priority',alert:'report'},roster,now),[])
+})
+
 test('board phase: registration, missing reports and a pending control each have a single accurate lane', () => {
   const empty = { ...base, progress:{ done:0, total:0 } }
   for (const [row, expected, label] of [

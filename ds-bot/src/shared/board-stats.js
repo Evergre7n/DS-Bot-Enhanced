@@ -5,7 +5,7 @@ const pending = card => Boolean(card.control || card.pendingControl)
 const report = card => card.status === 'doing' && !pending(card) && Boolean(card.reportDue)
 const review = card => card.status === 'review' && !pending(card)
 export function bucket(card) {
-  if (['done','ended','cancelled'].includes(card.status)) return 'archive'
+  if (card.reminderOf || ['done','ended','cancelled'].includes(card.status)) return 'archive'
   if (pending(card)) return 'confirm'
   if (report(card)) return 'report'
   if (card.status === 'doing' && (card.needsCloseout || card.recoveryPending || card.noticeReview)) return 'confirm'
