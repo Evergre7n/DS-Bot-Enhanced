@@ -33,6 +33,26 @@ function pickTask(room, id, botId) {
   return openTasksOf(room).filter(task => task.botId === botId).at(-1)
 }
 
+// Fixed sessions keep their own scope, even for a private background task.
+// A shared session can only use the group turn that started the call.
+function taskRoom(rt, sessionId, member, turn, info) {
+  const group = rt.groupOwners.get(sessionId)
+  const task = rt.taskOwners?.get(sessionId)
+  if (group && task) return
+  const binding = group ?? task
+  const owner = binding ?? rt.activeRoomOf?.(sessionId)
+  if (!owner?.roomId || owner.botId !== member.id) return
+  const room = rt.roomOf(owner.roomId)
+  if (room?.id !== owner.roomId || !Array.isArray(room.members) || !room.members.includes(member.id)) return
+  if (binding) return room
+
+  const live = rt.live?.get(sessionId)
+  if (turn === undefined || live?.turn !== turn || live.info !== info || owner.unified !== true
+    || info?.unifiedBrain !== true || info.kind !== 'bot' || info.form !== 'relay' || info.roomId !== room.id
+    || rt.chatOf(member.id) !== sessionId || !rt.canUnifyGroupSession(room, member)) return
+  return room
+}
+
 export function install(rt) {
   const open = (room, botId, goal) => {
     const text = oneLine(goal, GOAL_MAX)
@@ -126,11 +146,13 @@ export function install(rt) {
     },
     output,
     async execute(args, exec) {
+      const sessionId = exec.agent?.id
+      const { turn, info } = rt.live?.get(sessionId) ?? {}
       await rt.load()
-      const self = rt.selfOf(exec.agent?.id)
+      const self = rt.selfOf(sessionId)
       const member = rt.botOf(self)
       if (member === undefined) return 'Only Bots on the team can use group_task.'
-      const room = rt.roomOf(rt.groupOwners.get(exec.agent?.id)?.roomId ?? rt.taskOwners?.get(exec.agent?.id)?.roomId)
+      const room = taskRoom(rt, sessionId, member, turn, info)
       if (room === undefined) return 'group_task works inside a group chat, where the work belongs to the group. Call it from your group session.'
       const isAdmin = rt.isMain(self) || rt.isAdminOf(room, self)
       const action = String(args.action ?? '')

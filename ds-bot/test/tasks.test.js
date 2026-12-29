@@ -145,6 +145,51 @@ test('group_task refuses a chat that is not a group chat and a session that is n
   assert.equal(await host.tool({ action: 'open', goal: ' ' }), 'A task needs a one-line goal.')
 })
 
+test('group_task follows only the current eligible group turn in a shared chat', async t => {
+  const { rt, tool, saved } = await start(t)
+  await rt.load()
+  const room = rt.roomOf('r1')
+  const other = rt.state.rooms.r2 = { id: 'r2', name: 'Other', members: ['b'], tasks: {} }
+  const source = { kind: 'bot', form: 'relay', role: 'room', roomId: room.id, unifiedBrain: true }
+  const live = { turn: 1, info: source }
+  rt.live.set('b', live)
+  const open = () => tool({ action: 'open', goal: 'Check the draft' }, 'b')
+  assert.match(await open(), /^Opened t_/)
+  assert.match(await tool({ action: 'show' }, 'b'), /Check the draft/)
+  assert.match(await tool({ action: 'complete', result: 'Checked' }, 'b'), /Finished: "Checked"/)
+  assert.deepEqual(Object.values(saved().rooms.r1.tasks).map(task => [task.botId, task.status]), [['b', 'done']])
+
+  for (const info of [undefined, { ...source, role: 'reply' }, { ...source, unifiedBrain: false },
+    { ...source, role: 'task-report', taskId: 'unknown' }]) {
+    live.info = info
+    assert.match(await open(), /inside a group chat/)
+  }
+  live.info = source
+  rt.botOf('a').private = true
+  assert.match(await open(), /inside a group chat/)
+  delete rt.botOf('a').private
+  const pending = open()
+  live.info = { ...source, roomId: other.id }
+  live.turn++
+  assert.match(await pending, /inside a group chat/)
+  assert.deepEqual(other.tasks, {})
+  assert.equal(Object.keys(room.tasks).length, 1)
+})
+
+test('group_task respects fixed group and background bindings and current membership', async () => {
+  const { rt, state, tool, calls } = fakeHost()
+  rt.taskOwners = new Map([['b', { botId: 'b', taskId: 'job', roomId: 'r1' }]])
+  rt.activeRoomOf = () => ({ botId: 'b', roomId: 'elsewhere', unified: true })
+  const open = id => tool({ action: 'open', goal: 'Check' }, id)
+  assert.match(await open('gb'), /^Opened t_/)
+  assert.match(await open('b'), /^Opened t_/)
+  delete rt.taskOwners.get('b').roomId
+  assert.match(await open('b'), /inside a group chat/)
+  state.rooms.r1.members = ['a']
+  assert.match(await open('gb'), /inside a group chat/)
+  assert.equal(calls.save, 2)
+})
+
 test('the panel adds a note and cancels through the same task, refusing a finished one', async () => {
   const host = fakeHost()
   await host.tool({ action: 'open', goal: 'Write the draft' }, 'gb')
