@@ -238,6 +238,18 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       routing.ownsEarlierPart?.(card.botId,card.sessionId) && submittedByOwner(card,last,last.recovery??last)
   }
 
+  // 执行席提交后可能晚于验收席开工才登记收尾。只沿用同一次写入前仍然有效的认领，
+  // 原授权、交付和依赖在决定落盘前仍由 validClaim 复核，旧卡继续逐版核准。
+  function recordCloseout(db,card,run,at,result) {
+    const d=card.drive
+    const pending=result==='review' && card.flowVersion===1 && held(d) && d.boot===boot &&
+      (d.kind==='review' || d.kind==='finish') && !run.closeout
+    const children=pending ? deps(db,card) : undefined
+    const unchanged=pending && taskVersion(card,children)===d.version
+    run.closeout={at,result}
+    if(unchanged) d.version=taskVersion(card,children)
+  }
+
   // 自动续办的一轮只绑定原操作者与原会话。验收还要绑定交付内容和依赖版本。
   function validClaim(db,ticket,who) {
     const card=find(db,ticket.id), d=card?.drive
@@ -336,5 +348,5 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       return d.state
     })
   }
-  return {drive:{scan,audit,reserve,begin,finish,intervene},describe,validClaim}
+  return {drive:{scan,audit,reserve,begin,finish,intervene},describe,validClaim,recordCloseout}
 }

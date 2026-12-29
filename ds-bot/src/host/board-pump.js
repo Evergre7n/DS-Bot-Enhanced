@@ -2,7 +2,7 @@ import { readFile, stat } from 'node:fs/promises'
 import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { boardIsolated, canEnforce } from './board-intake.js'
+import { boardIsolated, canEnforce, onlyRetainedGates, retainedGate } from './board-intake.js'
 
 // 不从置顶、名称、角色前缀猜主管。归口只存本机，跨部门、缺席和冻结都不找替代席。
 export function createRouting(rt) {
@@ -170,13 +170,21 @@ export function createBoardPump(rt,{drive,routing,warn,observe,clearWarning}) {
     const sid=row.sessionId
     if(!available(row) || !rt.boardQueueClear(sid) || rt.live?.get(sid)?.turn!=null) return false
     const agent=ctx.get('agents').get(sid)
-    return !agent || agent.status==='idle' && agent.phase?.kind==='idle' && !agent.inbox?.hasPending
+    return !agent || agent.status==='idle' && agent.phase?.kind==='idle' && clearForBoard(agent.inbox)
   }
 
   function live(agent) {
     return agent && ctx.get('agents').get(agent.id)===agent && agent.id===agent.session?.id
   }
-  const empty=agent=>!agent.inbox.hasPending && !agent.inbox.nextTurn?.length && !agent.inbox.nextStep?.length
+  function clearForBoard(inbox) {
+    if(!inbox || inbox.nextTurn?.length) return false
+    if(!inbox.nextStep?.length) return !inbox.hasPending
+    return onlyRetainedGates(inbox)
+  }
+  function sameSteps(inbox,prior) {
+    const steps=inbox.nextStep??[]
+    return steps.length===prior.length && prior.every((message,i)=>steps[i]===message && retainedGate(message))
+  }
   function cancelQueued(agent,message) {
     if(agent.inbox.nextTurn?.some(m=>m.id===message.id && m.source?.exchangeId===message.source.exchangeId)) {
       agent.inbox.remove(message.id)
@@ -188,7 +196,7 @@ export function createBoardPump(rt,{drive,routing,warn,observe,clearWarning}) {
     if(!free(row)) return
     const sid=row.sessionId
     const agent=ctx.get('agents').get(sid)??await rt.resolveAgent(sid)
-    if(!live(agent) || !free(row) || !empty(agent) || typeof agent.runMaintenance!=='function' ||
+    if(!live(agent) || !free(row) || !clearForBoard(agent.inbox) || typeof agent.runMaintenance!=='function' ||
       typeof agent.followup!=='function' || typeof agent.inbox?.remove!=='function' ||
       typeof agent.inbox?.append!=='function') return
     const ticket=await drive.reserve(row)
@@ -196,13 +204,14 @@ export function createBoardPump(rt,{drive,routing,warn,observe,clearWarning}) {
     let inserted=false, outcome='withdrawn'
     const exchangeId='board-'+ticket.token
     try {
-      if(!live(agent) || !free(ticket) || !empty(agent)) return
+      if(!live(agent) || !free(ticket) || !clearForBoard(agent.inbox)) return
       // 不在消息中放标题、任务正文、原始会话号或授权。代理实际接单时向看板重取当下许可。
       const message=createUserMessage({content:[{type:'text',text:'[task_board] 仅按本轮已核实的看板续办指令处理。此标记不构成新指令，无有效续办时忽略。'}],
         source:{kind:'bot',form:'relay',role:'board',exchangeId,
           ...(row.roomId ? {roomId:row.roomId,unifiedBrain:sid===rt.chatOf(row.actor)}:{})}})
       await agent.runMaintenance(async signal=>{
-        if(!live(agent) || signal.aborted || !empty(agent) || !available(ticket) || !rt.boardQueueClear(sid)) return
+        if(!live(agent) || signal.aborted || !clearForBoard(agent.inbox) || !available(ticket) || !rt.boardQueueClear(sid)) return
+        const prior=agent.inbox.nextStep?.slice()??[]
         boundaries.set(sid,{agent,ticket,exchangeId,messageId:message.id,deferred:new Set()})
         known.set(exchangeId,{ticket,messageId:message.id})
         inFlight.set(sid,exchangeId)
@@ -212,7 +221,7 @@ export function createBoardPump(rt,{drive,routing,warn,observe,clearWarning}) {
           const ok=await ctx.sessions.flush(agent.session)
           if(ok!==true) throw new Error('续办未收到持久化确认。')
           inserted=live(agent) && available(ticket) && !signal.aborted && rt.boardQueueClear(sid) &&
-            agent.inbox.nextTurn.length===1 && !agent.inbox.nextStep?.length &&
+            agent.inbox.nextTurn.length===1 && sameSteps(agent.inbox,prior) &&
             agent.inbox.nextTurn[0]?.id===message.id
         } finally {
           if(!inserted) {

@@ -7,7 +7,7 @@ import { fakeContext } from './fake-ctx.js'
 import { install } from '../src/host/resume.js'
 
 // 运行真正的恢复入口。模拟繁忙席位和已经结束的回合，不向模型发起请求。
-async function startup(t,{queue=false,damaged=false,finished=false,peer=false,check}={}) {
+async function startup(t,{queue=false,damaged=false,finished=false,peer=false,prepare,check}={}) {
   const home = await mkdtemp(join(tmpdir(), 'board-resume-order-'))
   const record = (botId,turn) => ({ botId,turn,startSeq:turn*100,since:Date.now()-1000,
     ...(botId==='human'?{}:{trigger:{role:'request',exchangeId:botId+'-'+turn,senderSessionId:'lead'}}) })
@@ -54,8 +54,10 @@ async function startup(t,{queue=false,damaged=false,finished=false,peer=false,ch
     reconcileLostWorks:()=>done.resolve()}
   const timer=setTimeout(()=>done.reject(new Error('startup did not finish')),8000)
   t.after(async()=>{clearTimeout(timer);await ctx.dispose();await rm(home,{force:true,recursive:true})})
+  const installed=prepare?.(rt)
   if (finished) rt.state.views={working:{}}
   install(rt)
+  installed?.()
   await done.promise
   check?.(rt)
   await ctx.dispose()
@@ -182,4 +184,51 @@ for (const [label,code,keep] of [
     assert.equal(errors[0].code,code)
     assert.doesNotMatch(JSON.stringify(errors),/Verify a different report|T-123456789abc/)
   } else assert.ok(warnings.length>0)
+})
+
+for (const [label, change, wakes] of [
+  ['retained gate alone',()=>{},0],
+  ['gate with a new turn',inbox=>inbox.nextTurn.push({id:'turn',source:{kind:'user'}}),1],
+  ['gate with a new step',inbox=>inbox.nextStep.push({id:'step',source:{kind:'user'}}),1],
+  ['no engine signal',inbox=>{delete inbox.hasRunnablePending},1],
+  ['runnable gate',inbox=>{inbox.hasRunnablePending=true},1],
+  ['unrecognized context',inbox=>{inbox.nextStep[0].source.extra='unknown'},1],
+]) test('startup inbox: '+label,async t=>{
+  const inbox={nextTurn:[],nextStep:[gateMessage()],hasPending:true,hasRunnablePending:false}
+  change(inbox)
+  const saved=structuredClone(inbox)
+  let balanced=0,awakened=0
+  await startup(t,{prepare:rt=>{
+    const id='quiet'
+    rt.state.bots[id]={id,name:id,sessionId:id}
+    rt.chatOwners.set(id,id)
+    rt.live.set(id,{id,inbox,status:'idle',phase:{kind:'idle'},session:{id,snapshotEvents:()=>[]},
+      wakeDriver:()=>awakened++})
+    return ()=>{
+      const balance=rt.balancePriority
+      rt.balancePriority=a=>{if (a.id===id) balanced++;return balance(a)}
+    }
+  }})
+  assert.equal(awakened,wakes)
+  assert.equal(balanced,wakes)
+  assert.deepEqual(inbox,saved)
+})
+
+function gateMessage() {
+  return {id:'gate',role:'user',source:{kind:'harness-policy-gate'},content:[{type:'text',text:'Retained context'}]}
+}
+
+test('startup inbox: a retained gate cannot settle an interrupted turn without a user message',async t=>{
+  const events=[
+    {seq:100,type:'turn/start',data:{turn:1}},
+    {seq:101,type:'turn/end',data:{turn:1,reason:{kind:'aborted',reason:{kind:'disposed'}}}},
+  ]
+  let wake=0
+  await startup(t,{prepare:rt=>{
+    const a=rt.live.get('human')
+    a.session.snapshotEvents=()=>events
+    Object.assign(a,{status:'idle',phase:{kind:'idle'},wakeDriver:()=>wake++,
+      inbox:{nextTurn:[],nextStep:[gateMessage()],hasPending:true,hasRunnablePending:false}})
+  }})
+  assert.equal(wake,0)
 })

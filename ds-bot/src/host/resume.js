@@ -14,6 +14,7 @@ import { privateWorkReceiptStillPending, substantivePeerReply } from './peer-aud
 import { finalScheduleReason, inspectScheduleHistory, isScheduleInput } from './schedule-lineage.js'
 import { scheduleDirectRecoveryIndex, assessScheduleDirectRecovery, missingDirectReplyRequestId, promptContentIdentity } from './dsh-compat.js'
 import { installPriorityGuard } from './main-priority.js'
+import { onlyRetainedGates } from './board-intake.js'
 import { randomUUID } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
@@ -395,7 +396,7 @@ function closedMissingReplyNote(events, sessionId, args) {
 
 // 仅由本桌面实例的托盘 IPC 授权。准备期间保持普通模型与工具调用开放。
 // 阻塞的是下一回合的领取，不向引擎广播 shutdown，也不提前消耗关机预算。
-function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs = 500, retryMs = 2000, saveWarnMs = 30000 }) {
+function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, retainedOnly, intervalMs = 500, retryMs = 2000, saveWarnMs = 30000 }) {
   const key = Symbol.for('ds-bot.quiet-exit.v1')
   let attempt
   const notify = (id, state, progress) => {
@@ -428,7 +429,9 @@ function installQuietExit({ channel, ctx, rt, snapshot, flushNotes, intervalMs =
         try {
           if (ctx.get('agents').get(agent.id) !== agent || agent.shutdownState) continue
           const preserveFailed = retry || a.failedSessions.has(agent.session?.id)
-          if (preserveFailed ? agent.inbox.hasRunnablePending : agent.inbox.hasPending) agent.wakeDriver(false, preserveFailed)
+          if (preserveFailed ? agent.inbox.hasRunnablePending : agent.inbox.hasPending && !retainedOnly?.(agent.inbox)) {
+            agent.wakeDriver(false, preserveFailed)
+          }
         } catch { rt.warn('ds-bot: deferred wake failed at maintenance cancellation') }
       }
     }
@@ -1620,8 +1623,9 @@ export function install(rt) {
           text: 'The original yielded turn has no confirmed continuation. It is retained for review.' })
         return false
       }
-      if (!segment.some(ev => ev.type === 'user/message') && agent.inbox.hasPending) return true
       if (end?.kind === 'completed' && !record.trigger) return true
+      // 只有旧门闩说明不能证明中断前的请求仍在队列。保留原记录，不补发未知输入。
+      if (!segment.some(ev => ev.type === 'user/message') && agent.inbox.hasPending) return !onlyRetainedGates(agent.inbox)
       const open = new Set()
       for (const ev of segment) {
         if (ev.type === 'tool/call') open.add(ev.data.callId)
@@ -2673,7 +2677,8 @@ export function install(rt) {
         const newInput = journal.findLast(ev => ev.type === 'agent/inbox/spliced' && ev.data.inserted.some(msg => msg.source?.kind === 'user'))
         if ((newInput?.seq ?? -1) <= end.seq) return
       }
-      if (!stopped && !recoveredQueueWakes.has(id) && agent.inbox.hasPending && agent.phase.kind === 'idle') {
+      if (!stopped && !recoveredQueueWakes.has(id) && agent.inbox.hasPending &&
+          !onlyRetainedGates(agent.inbox) && agent.phase.kind === 'idle') {
         rt.balancePriority(agent)
         recoveredQueueWakes.add(id)
         agent.wakeDriver()
@@ -2937,7 +2942,7 @@ export function install(rt) {
 
   ctx.effect(() => {
     const stopQuiet = process.send && !process.env.DS_BOT_CHECK ? installQuietExit({
-      channel: process, ctx, rt,
+      channel: process, ctx, rt, retainedOnly: onlyRetainedGates,
       snapshot: () => ({ turns, sending: inProgressDeliveries.values(), generation: quietVersion,
         retained: id => Boolean(queued[id]?.length || Object.keys(scheduleRecoveries[id] ?? {}).length ||
           Object.keys(scheduleReviews[id] ?? {}).length || unknownRecoveryTurns.length ||

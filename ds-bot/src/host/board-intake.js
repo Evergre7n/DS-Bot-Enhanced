@@ -9,6 +9,21 @@ export function canEnforce(provider) {
   return typeof provider === 'string' && provider.trim() !== '' && (!provider.startsWith('local-') || supported.has(provider))
 }
 
+// 老会话的门闩说明会留在下一步队列，宿主仍在每次请求前独立执行准入检查。
+// 必须由引擎确认无可运行输入。失败消息、待续工作和缺少能力的接入端仍然让行。
+export function retainedGate(message) {
+  const source=message?.source, content=message?.content
+  return message?.role==='user' && typeof message.id==='string' && message.id!=='' &&
+    source?.kind==='harness-policy-gate' && Object.keys(source).length===1 &&
+    Array.isArray(content) && content.length===1 && content[0]?.type==='text' &&
+    typeof content[0].text==='string' && content[0].text.length>0
+}
+export function onlyRetainedGates(inbox) {
+  return Array.isArray(inbox?.nextTurn) && inbox.nextTurn.length===0 &&
+    Array.isArray(inbox.nextStep) && inbox.nextStep.length>0 &&
+    inbox.hasRunnablePending===false && inbox.nextStep.every(retainedGate)
+}
+
 // 宿主在真实输入后写入的时钟、记忆和技能目录不改变收件人。未知形状和路由信息仍按新输入处理。
 export function boardContext(source) {
   if (!source) return false

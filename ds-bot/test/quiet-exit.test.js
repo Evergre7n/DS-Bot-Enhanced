@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { setImmediate as nextTick } from 'node:timers/promises'
 import test from 'node:test'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
+import { onlyRetainedGates } from '../src/host/board-intake.js'
 
 const code = readFileSync(new URL('../src/host/resume.js', import.meta.url), 'utf8')
 const start = code.indexOf('function installQuietExit(')
@@ -409,4 +410,26 @@ test('uptime: a failed board flush cannot seal shutdown and the pause can be lif
   f.request('cancel')
   await f.wait('cancelled')
   assert.ok(!f.replies.some(r=>r.state==='ready'))
+})
+
+test('maintenance cancellation preserves gate-only notes and wakes real work', async t => {
+  const f = fixture(t, { retainedOnly: onlyRetainedGates })
+  const note = { id:'prior', role:'user', source:{kind:'harness-policy-gate'}, content:[{type:'text',text:'Prior context'}] }
+  const pending = { id:'pending', role:'user', source:{kind:'user'} }
+  for (const agent of [f.first,f.second]) {
+    agent.inbox.nextStep.push(note)
+    agent.inbox.hasRunnablePending = false
+  }
+  f.first.phase.kind = 'running'
+  f.request('prepare')
+  globalThis[key].defer(f.first, false)
+  globalThis[key].defer(f.second, false)
+  f.second.inbox.nextTurn.push(pending)
+  f.request('cancel')
+  await f.wait('cancelled')
+  assert.deepEqual(f.first.wakes, [])
+  assert.deepEqual(f.first.inbox.nextStep, [note])
+  assert.deepEqual(f.second.wakes, [[false,false]])
+  assert.deepEqual(f.second.inbox.nextTurn, [pending])
+  assert.deepEqual(f.warnings, [])
 })

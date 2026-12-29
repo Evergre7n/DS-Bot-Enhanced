@@ -90,3 +90,24 @@ body[data-bt-room] [data-composer-card]:has(.dsb-send:disabled) .bt-mic:not([ari
 .md-code pre{margin:0;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,var(--bt-ink) 5%,transparent);overflow-x:auto;font-size:13px;line-height:20px}
 .md-copy{position:absolute;top:6px;right:6px;padding:2px 8px;border:0;border-radius:6px;background:var(--bt-main);color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:18px;cursor:pointer;opacity:0;transition:opacity .12s ease}
 .md-code:hover .md-copy,.md-copy:focus-visible{opacity:1}
+
+/* 风险确认只在偏好设置请求时显示，使用原生对话框管理焦点。 */
+.dsb-risk{box-sizing:border-box;width:min(412px,calc(100% - 32px));max-height:calc(100% - 32px);padding:22px;border:1px solid var(--bt-line-2);border-radius:16px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+.dsb-risk::backdrop{background:rgb(0 0 0 / 44%)}
+.dsb-risk h2{margin:0;font-size:17px}
+.dsb-risk p{margin:10px 0 16px}
+.dsb-risk label{display:flex;align-items:flex-start;gap:8px}
+.dsb-risk input{flex:none;margin:4px 0 0;accent-color:var(--bt-accent)}
+.dsb-risk footer{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:22px}
+.dsb-risk button{padding:6px 14px;border-radius:9px;background:transparent;color:inherit;border:1px solid var(--bt-line-2);font:inherit;cursor:pointer}
+.dsb-risk button:last-child{background:var(--bt-accent);border-color:transparent;color:var(--bt-accent-ink,#fff)}
+.dsb-risk button:disabled{opacity:.52;cursor:default}
+
+.dsb-preview{box-sizing:border-box;width:min(960px,94vw);height:min(760px,90vh);padding:0;border:0;border-radius:14px;background:var(--bt-main);color:var(--bt-ink)}
+.dsb-preview[open]{display:flex;flex-direction:column}
+.dsb-preview::backdrop{background:rgb(0 0 0 / 64%)}
+.dsb-preview-image{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain}
+.dsb-preview-image img{display:block;max-width:none;object-fit:contain;margin:auto}
+.dsb-preview footer{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;padding:10px}
+.dsb-preview button{font:inherit;color:inherit;background:transparent;border:1px solid var(--bt-line-2);border-radius:8px;min-width:34px;padding:5px 9px;cursor:pointer}
+.dsb-preview button:disabled{opacity:.5;cursor:default}

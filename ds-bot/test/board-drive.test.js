@@ -536,3 +536,46 @@ for(const reason of ['error','user-abort','unknown-end','paused','current','olde
     assert.equal((await db.get(user,id)).status,'blocked')
   })
 }
+
+// 复现执行方提交后，派单席已取得验收资格，执行方才写入本回合的收尾回执。
+for(const mode of ['peer','own','reserved','edited-before','edited-after','different-run','frozen','wrong-delivery','withdrawn','other-issuer','rework','session-changed','restarted']) {
+  test('a review can overlap the final worker receipt: '+mode,async t=>{
+    const {store,drive,add,policy,roster,open,advance}=await setup(t)
+    const own=mode==='own'
+    const actor=own?'worker':'issuer'
+    const id=await add({messageId:'message1',...(own?{}:{source:'bot',issuerId:'issuer'})},false)
+    await store.act(owner,{action:'step',id,index:1,outcome:'Compared both records.'})
+    const delivery=await store.act(owner,{action:'submit',id,sessionId:'worker',summary:'Both records match.',evidence:['message:result']})
+    const [job]=await drive.scan()
+    assert.equal(job.kind,own?'finish':'review')
+    const ticket=await drive.reserve(job)
+    const begin=()=>drive.begin(ticket,actor,actor)
+    if(mode!=='reserved')assert.equal((await begin()).deliveryId,delivery.deliveries.at(-1).id)
+    const edit=()=>store.act(user,{id,action:'edit',notes:'Check against the updated record.'})
+    if(mode==='edited-before')await edit()
+    if(mode==='withdrawn')await drive.finish(ticket,'stopped')
+    advance(11000)
+    const receipt={id,runId:'run1',turn:1,messageId:'message1',sessionId:'worker'}
+    if(mode==='different-run')receipt.runId='other'
+    const writer=mode==='restarted'?open():store
+    assert.deepEqual(await writer.closeout(owner,[receipt]),mode==='different-run'?[]:[{id,result:'review'}])
+    assert.deepEqual(await writer.closeout(owner,[receipt]),[])
+    if(mode==='reserved')assert.equal((await begin()).kind,'review')
+    if(mode==='edited-after')await edit()
+    if(mode==='frozen')roster.get('worker').frozen=true
+    if(mode==='session-changed')policy.session=()=> 'somewhere-else'
+    const who={botId:mode==='other-issuer'?'peer':actor,sessionId:actor}
+    const args={id,action:own?'complete':mode==='rework'?'rework':'accept',
+      deliveryId:mode==='wrong-delivery'?'wrong':delivery.deliveries.at(-1).id,reason:'Missing evidence'}
+    const decide=()=>writer.act(who,args,undefined,undefined,ticket)
+    if(['peer','own','reserved','different-run','rework'].includes(mode)){
+      const card=await decide()
+      if(mode==='rework')assert.equal(card.command.type,'rework')
+      else assert.equal(card.status,'done')
+      await assert.rejects(decide())
+    } else {
+      await assert.rejects(decide())
+      assert.equal((await writer.get(user,id)).status,'review')
+    }
+  })
+}

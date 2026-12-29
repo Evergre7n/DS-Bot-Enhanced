@@ -4,6 +4,14 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.88 - Keep eligible work moving after a restart
+
+- Keep an in-progress review valid when the worker records its final receipt for the same submission. Continue to reject changes to evidence, instructions or ownership. Tell reviewers to inspect only the assigned card.
+- Resume an authorized assignment when the only queued item is retained startup context and the engine confirms there is no runnable input. Keep the original instructions in place and recheck the inbox after the journal write.
+- Restore the standalone desktop development build. Include settings icons, permission confirmation, keyboard focus return, link handling and image preview. The Windows distribution continues to use the pinned runtime.
+- Leave an interrupted turn in recovery when there is no evidence that its input was received. A retained startup note alone no longer wakes the Bot.
+- Preserve new user messages if they arrive as a review is being scheduled. Keep existing checks for pauses, access and handoff rights.
+
 ## v18.45.87 - Continue authorized tasks and verify handoffs
 
 - Let an idle Bot take the highest scoring eligible task at a safe boundary. Record one claim per Bot and recheck it when the Bot starts. Keep human input separate during a handoff.

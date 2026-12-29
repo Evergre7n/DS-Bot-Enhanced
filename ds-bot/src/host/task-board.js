@@ -976,7 +976,7 @@ export function createTaskBoard({
             } else delete card.reportDue
           }
         }
-        run.closeout = { at, result }
+        recordCloseout(db,card,run,at,result)
         results.push({ id:card.id, result })
       }
       return results
@@ -1589,7 +1589,7 @@ export function createTaskBoard({
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
   }
-  const { drive,describe,validClaim }=createBoardDrive({
+  const { drive,describe,validClaim,recordCloseout }=createBoardDrive({
     read:async()=>{await tail;return load()},
     command,find,mutable,deps,now,bot,visible,isolated,deadline,record,routing,
     skip:(db,card)=>recoveryPending(card) && 'recovery' || needsCloseout(card,bootAt) && 'closeout' ||

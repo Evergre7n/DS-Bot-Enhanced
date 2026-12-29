@@ -18,6 +18,14 @@ The private board directory can contain `board-routing-v1.json`. Its version is 
 
 Each entry in `approvals` binds an existing card `id` to the exact `version` computed by the host for that card. Validate the original instruction, delivery, current authorization and dependencies before preparing an entry. A title match alone is insufficient. Older work stays available for manual review without a matching entry. The host rechecks local permissions on use. These settings belong to the local profile. Distribution packages contain no team mappings or approvals.
 
+### Retained startup context
+
+Some engines retain a startup note in the next-step queue. The host can resume eligible work only if the engine explicitly reports no runnable input and every queued entry matches the retained note format. It checks session identity, permissions and new arrivals again after the write. If another message arrived, the host withdraws only its own request. The original note stays in the queue.
+
+A worker may record a final receipt after a review starts. For new assignments the host can carry the claim forward across that one write if the exact submission and its dependencies still match. Changes to the assignment or its evidence invalidate the review. Older assignments keep their individual approval checks.
+
+An interrupted turn without a confirmed input stays in recovery. Check the original conversation and its delivery history before requesting a retry. Reading the board does not wake a Bot.
+
 ## Choosing the next task
 
 Each Bot records an initial rating at registration. Both axes are whole numbers between 0 and 100. The low, normal, high and urgent presets start at 20/15, 50/40, 80/70 and 95/95. An explicit user prefix such as `[urgent]` or `【紧急】` selects an initial preset. Other text keeps the ordinary preset. The owner can refine the two numbers with `task_board score(id, importance, urgency)`. A user override takes precedence on its own axis until the user clears it. The priority menu applies both numbers together. A rating change leaves progress and the delivery history intact.

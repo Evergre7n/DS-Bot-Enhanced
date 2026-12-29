@@ -527,15 +527,22 @@ test('a failed finish is retried as a write, never as a second model run',async 
   assert.equal((await store.drive.audit()).find(row=>row.id===id).state,'scheduled')
 })
 
-for(const mode of ['accept','withdraw','new-instruction','changed-owner','frozen','wrong-group','before-write','after-write','after-withdrawal']) {
- test('a claimed legacy review stays bound to its original scope at decision time: '+mode,async t=>{
+for(const scenario of ['accept','withdraw','new-instruction','changed-owner','frozen','wrong-group','before-write','after-write','after-withdrawal','retained gate']) {
+ test('a claimed legacy review stays bound to its original scope at decision time: '+scenario,async t=>{
+  const mode=scenario==='retained gate'?'accept':scenario
   const {createTaskBoard}=await import('../src/host/task-board.js')
   const {taskVersion}=await import('../src/host/board-drive.js')
   const {boardFile}=await import('../src/host/board-files.js')
   let id,verified,attempted=0,refused=0,stored,sawTemp=false
-  const {rt,bot,store,tool,calls,idle}=await setup(t,async({agent,rt,prompt})=>{
+  const {rt,bot,agent:reviewer,store,tool,calls,idle}=await setup(t,async({agent,rt,prompt})=>{
     assert.match(prompt,/原派单方/)
     const invoke=args=>tool.execute(args,{agent})
+    if (scenario==='accept') {
+      assert.match(prompt,/不查父卡或其他卡/)
+      await assert.rejects(invoke({action:'get',id:'other'}),error=>
+        error.message.includes('本轮只允许处理已核实的原卡') && !error.message.includes('待登记'))
+      await assert.rejects(invoke({action:'list'}),/本轮只允许处理已核实的原卡/)
+    }
     const detail=JSON.parse(await invoke({action:'get',id}))
     assert.equal(detail.deliveryId,stored)
     assert.equal(detail.deliveries.at(-1).restricted,0)
@@ -603,8 +610,21 @@ for(const mode of ['accept','withdraw','new-instruction','changed-owner','frozen
   verified=taskVersion(old,[])
   await writeFile(dbpath,JSON.stringify(db))
   await writeFile(join(rt.home,'board-routing-v1.json'),JSON.stringify({version:1,leaders:[],approvals:[{id,version:verified}]}))
+  const gate=scenario==='retained gate'?retainedGate(reviewer):undefined
+  const held=gate && reviewer.inbox.hasRunnablePending!==false
   await rt.board.pollDrive()
+  if(held) {
+    assert.deepEqual(reviewer.inbox.nextStep,[gate])
+    assert.equal((await store.get({user:true},id)).status,'review')
+    assert.equal(calls.length,0)
+    return
+  }
   await idle()
+  if(gate) {
+    assert.deepEqual(reviewer.inbox.nextStep,[gate])
+    assert.doesNotMatch(calls[0],/Prior startup context/)
+    assert.equal((await store.drive.scan()).length,0)
+  }
   assert.equal(calls.length,1)
   assert.equal(attempted,1)
   if(mode.startsWith('after-'))assert.equal(sawTemp,true)
@@ -623,3 +643,107 @@ for(const mode of ['accept','withdraw','new-instruction','changed-owner','frozen
   }
  })
 }
+
+function retainedGate(agent,kind='harness-policy-gate',more={}) {
+  const message=createUserMessage({content:[{type:'text',text:'Prior startup context'}],source:{kind,...more}})
+  agent.inbox.append('next-step',message)
+  return message
+}
+
+test('an idle seat can resume past a retained gate only when the engine confirms it is not runnable', async t=>{
+  let id
+  const {rt,agent,store,add,idle,calls,events,reads}=await setup(t,async({prompt,agent,rt})=>{
+    assert.doesNotMatch(prompt,/Prior startup context/)
+    await rt.teamTools[0].execute({action:'step',id,index:1,outcome:'Second artifact verified'},{agent})
+  })
+  id=await add()
+  const gate=retainedGate(agent)
+  const state=structuredClone(gate)
+  assert.equal(agent.inbox.hasPending,true)
+  const inert=agent.inbox.hasRunnablePending===false
+  await Promise.all([rt.board.pollDrive(),rt.board.pollDrive()])
+  if(inert) {
+    await idle()
+    assert.deepEqual(reads,[id])
+    assert.equal(calls.length,1)
+    assert.deepEqual((await store.get(actor,id)).progress,{done:2,total:2})
+    assert.equal(events.filter(e=>e.type==='user/message'&&e.data.source?.role==='board').length,1)
+  } else {
+    assert.equal(calls.length,0)
+    assert.equal((await store.drive.audit())[0].state,'ready')
+  }
+  assert.equal(agent.inbox.nextTurn.length,0)
+  assert.deepEqual(agent.inbox.nextStep,[state])
+})
+
+for(const obstacle of ['human','retry','other','control','queued']) {
+  test('held startup context gives no permission past '+obstacle+' input',async t=>{
+    const {rt,agent,store,add,calls}=await setup(t)
+    await add()
+    retainedGate(agent)
+    if(obstacle==='control') retainedGate(agent,'harness-policy-gate',{exchangeId:'business'})
+    else {
+      const source=obstacle==='retry'?{kind:'dsbot-continuation',originTurn:2,version:1,sessionId:agent.id}
+        :obstacle==='human'?{kind:'user'}:obstacle==='queued'?{kind:'harness-policy-gate'}:{kind:'other'}
+      agent.inbox.append(obstacle==='queued'?'next-turn':'next-step',createUserMessage({content:[{type:'text',text:'Keep this input'}],source}))
+    }
+    const before=structuredClone([agent.inbox.nextStep,agent.inbox.nextTurn])
+    await rt.board.pollDrive()
+    assert.deepEqual([agent.inbox.nextStep,agent.inbox.nextTurn],before)
+    assert.equal(calls.length,0)
+    assert.equal((await store.drive.audit())[0].state,'ready')
+  })
+}
+
+test('an incoming human message during the retained gate flush survives withdrawal of the board request',async t=>{
+  const {rt,agent,store,add,events,calls}=await setup(t)
+  const id=await add()
+  const gate=retainedGate(agent)
+  const next=createUserMessage({source:{kind:'user',rpcId:'now'},content:[{type:'text',text:'How is the report going?'}]})
+  const flush=rt.ctx.sessions.flush.bind(rt.ctx.sessions)
+  let arrived=false
+  const inert=agent.inbox.hasRunnablePending===false
+  t.mock.method(rt.ctx.sessions,'flush',async session=>{
+    if(!arrived && session===agent.session && agent.inbox.nextTurn.some(m=>m.source?.role==='board')) {
+      arrived=true
+      agent.inbox.append('next-step',next)
+    }
+    return flush(session)
+  })
+  await rt.board.pollDrive()
+  await agent.whenIdle()
+  await rt.board.settled(true)
+  assert.equal(arrived,inert)
+  const queued=[...agent.inbox.nextStep,...agent.inbox.nextTurn]
+  assert.equal(queued.filter(m=>m.id===next.id).length+
+    events.filter(e=>e.type==='user/message'&&e.data.id===next.id).length,Number(arrived))
+  assert.deepEqual(queued.filter(m=>m.id===gate.id),[gate])
+  assert.ok(!queued.some(m=>m.source?.role==='board'))
+  assert.ok(!events.some(e=>e.type==='user/message'&&e.data.source?.role==='board'))
+  assert.ok(!calls.some(text=>text.includes(id)))
+  assert.equal((await store.get(actor,id)).steps[1].done,false)
+})
+
+test('a retained gate and a refused journal write preserve the input without a model call',async t=>{
+  const {rt,agent,store,add,calls}=await setup(t)
+  const id=await add()
+  const gate=retainedGate(agent)
+  const inert=agent.inbox.hasRunnablePending===false
+  const flush=rt.ctx.sessions.flush.bind(rt.ctx.sessions)
+  let refused=false
+  t.mock.method(rt.ctx.sessions,'flush',async session=>{
+    if(!refused && session===agent.session && agent.inbox.nextTurn.some(m=>m.source?.role==='board')) {
+      refused=true
+      return false
+    }
+    return flush(session)
+  })
+  await rt.board.pollDrive()
+  await agent.whenIdle()
+  await rt.board.settled(true)
+  assert.equal(refused,inert)
+  assert.equal(calls.length,0)
+  assert.deepEqual(agent.inbox.nextStep,[gate])
+  assert.equal(agent.inbox.nextTurn.length,0)
+  assert.equal((await store.drive.audit()).find(v=>v.id===id).state,inert?'scheduled':'ready')
+})

@@ -634,7 +634,10 @@ export function install(rt) {
           ['get','waive'].includes(args.action)
         const inspectNext=args.action==='nextTask' && ['work','release'].includes(kind) && id &&
           (args.id===undefined || args.id===id)
-        if (!dependency && !inspectNext && (!id || args.id !== id || !permitted.includes(args.action))) hold('本轮只允许处理已核实的原卡。')
+        if (!dependency && !inspectNext && (!id || args.id !== id || !permitted.includes(args.action))) {
+          if (kind==='review') throw new Error('Task board · 本轮只允许处理已核实的原卡。请在当前验收卡上核对交付，不查父卡或其他卡。')
+          hold('本轮只允许处理已核实的原卡。')
+        }
       }
       if (args.action === 'closeout') {
         const items = exec[internal]?.items
@@ -1254,7 +1257,7 @@ export function install(rt) {
     if(r.kind==='coordinate') return intro+'受托的归口协调。完成 '+r.done+'/'+r.total+'，问题类别 '+r.reason+
       '。仅按现有分工处理协调，不查阅原卡或私聊，不代替执行或审批。'+decide
     const read='用 task_board get(id="'+r.id+'") 核对原指令、补充要求和当前版本。'
-    if(r.kind==='review') return intro+read+'作为原派单方核实交付物和必要依赖。依据充分才对原 deliveryId 验收，需返工则写明理由并在原卡 rework。不得代做。'
+    if(r.kind==='review') return intro+read+'作为原派单方，只用此卡及其证据核实交付和依赖，不查父卡或其他卡。依据充分才对原 deliveryId 验收，需返工则写明理由并在原卡 rework。不得代做。'
     if(r.kind==='finish') return intro+read+'只核对已交付的这一版。确实满足本人交办及交付条件才可 complete(id, deliveryId)。不得重做。'
     if(r.kind==='resolve' && r.reason==='failed-run') return intro+read+'原执行回合异常结束，收尾未确认。核对已做的步骤、回传与解除条件。只用 task_board intervene（不填 id）选择 defer（填 waitKind 和 reviewInMinutes）或 refer（填 waitKind）。不重派、不重试、不代签。'
     if(r.kind==='resolve') return intro+read+'处理停滞或未通过的依赖，先核对阻塞范围。仅在原要求确实取消后可 waive 并说明依据。'+decide+'原派单方确实需用户决定时才可选 user，并填 reason、releaseWhen、reviewInMinutes。'
