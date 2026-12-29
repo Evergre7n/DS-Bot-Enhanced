@@ -900,6 +900,9 @@ export function install(rt) {
           return { kind: 'deny', reason: 'Bots cannot capture the whole desktop. Call get_window_state for a window from list_windows.' }
         }
         if (!DRIVER_GLOBAL.has(call.method)) {
+          if (call.method === 'browser_prepare') {
+            return { kind: 'deny', reason: 'Even with allow_launch, browser_prepare needs a browser target from list_windows. Pass its window_id or pid. If no suitable window exists, ask the user to open a browser first.' }
+          }
           return { kind: 'deny', reason: 'Name the window from list_windows first.' }
         }
       } else if (app.unknown === true && DRIVER_LISTINGS.has(call.method)) {
