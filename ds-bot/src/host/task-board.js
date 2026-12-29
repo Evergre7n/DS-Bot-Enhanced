@@ -3,7 +3,7 @@ import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { boardStats } from '../shared/board-stats.js'
+import { boardStats, initialRating, rankTasks, taskScore, validScore } from '../shared/board-stats.js'
 import { replaceFile } from './files.js'
 
 // 仅在已验证负责人和会话范围后使用。提交核查与写入可跨越验收，必须按当前状态再判断。
@@ -52,6 +52,14 @@ const isOwner = (card, who) => !who.user && who.botId === card.botId
 // 用户交办允许执行席明确完成。没有派单席的旧 Bot 记录也不能冒充用户交办。
 const fromUser = card => !card.issuerId && !card.isolatedOrder &&
   (card.source === 'user' && !card.roomId || card.source === 'room' && Boolean(card.roomId))
+// 只采纳明确置顶的用户指令。正文引用、转述和同事消息中的优先级不能抬升本席队列。
+function intakeRating(card) {
+  if (card.priority !== 'normal' || card.issuerId || !fromUser(card)) return initialRating(card.priority)
+  const match = /^(?:【|\[)\s*(?:优先级\s*[:：]\s*)?(紧急|高优先级|普通|低优先级|urgent|high|normal|low)\s*(?:】|\])/iu.exec(card.title)
+  if (!match) return initialRating(card.priority)
+  const tag = match[1].toLowerCase()
+  return initialRating(({ 紧急:'urgent', 高优先级:'high', 普通:'normal', 低优先级:'low' })[tag] ?? tag)
+}
 const ownsUserOrder = (card, who) => fromUser(card) && isOwner(card, who) && card.roomId === who.roomId
 const selfCompleted = card => {
   if (card.status !== 'done' || !fromUser(card)) return false
@@ -188,7 +196,7 @@ function needsCloseout(card, bootAt) {
   const run = latest?.recovery ?? latest
   if (!run?.messageId || !Number.isSafeInteger(run.turn)) return false
   // 上次启动前的手动恢复没有独立的结束收据。仅提示核对，不推断失败或替席位补报。
-  const last = card.events.at(-1)
+  const last = card.events.findLast(e => e.action !== 'score' && e.action !== 'edit')
   if (last?.action === 'resume' && last.by === card.botId && last.at <= bootAt &&
       !card.command && !card.proposal && !card.links.length && latest.sessionId === card.sessionId &&
       Number.isSafeInteger(run.eventIndex) && run.eventIndex < card.events.length && last.at >= run.at) {
@@ -215,7 +223,7 @@ function noticeReview(db, card) {
   if (!/(?:通知|提示|知会|预告)/u.test(card.title) || !/(?:无需|不必)(?:回复|处理|行动)/u.test(card.title) ||
       /(?:请|仍需|还需|务必|必须|但要)/u.test(card.title)) return false
   const waiver = card.events.findLast(e => e.action === 'waive')
-  const latest = card.events.findLast(e => e.action !== 'edit')
+  const latest = card.events.findLast(e => e.action !== 'edit' && e.action !== 'score')
   if (waiver?.by !== card.issuerId || waiver.detail !== card.waiver || latest?.action !== 'progress' ||
       latest.by !== card.botId || latest.at < waiver.at) return false
   return /(?:^|[，。；\n])\s*(?:本单|本条|此条|该项)?(?:仅为|为|是|只是|仅|属于)?(?:礼貌)?(?:通知|提示|知会|预告)[，、 ]*(?:免走(?:额外)?\s*submit\s*流程|免交|无需(?:额外|再次|重复)?提交)[。！.!]?\s*$/iu.test(waiver.detail) &&
@@ -567,6 +575,11 @@ export function createTaskBoard({
     if (stopped) result.stoppedRequired = stopped
     if (result.deliveryId && ownsUserOrder(card,who) && !isolated(card.botId)) result.canComplete = true
     if (selfCompleted(card)) result.selfCompleted = true
+    if (!card.isolatedOrder && (who.user || isOwner(card,who))) result.ranking = taskScore(result,now())
+    else {
+      delete result.rating
+      delete result.scoreOverride
+    }
     if (!who.user) delete result.notes
     else if (recoveryPending(card)) result.recoveryPending = true
     else if (needsCloseout(card,bootAt)) result.needsCloseout = true
@@ -980,11 +993,37 @@ export function createTaskBoard({
       }
       let detail = ''
       switch (args.action) {
+        case 'score': {
+          check(owner && card.roomId === who.roomId && !card.isolatedOrder && !isolated(card.botId) &&
+            (!who.sessionId || who.sessionId === card.sessionId) && card.registeredAt !== undefined &&
+            ['ready','doing'].includes(card.status) && !card.proposal && !card.command && !card.reportDue &&
+            !recoveryPending(card) && !needsCloseout(card,bootAt) && !noticeReview(db,card), 'Score only your own active task in its original chat')
+          check(validScore(args.importance) && validScore(args.urgency), 'Use whole numbers from 0 to 100 for importance and urgency')
+          if (card.rating && !card.rating.automatic && card.rating.importance === args.importance &&
+              card.rating.urgency === args.urgency) return view(db,card,who)
+          card.rating = { importance:args.importance, urgency:args.urgency, by, at }
+          detail = args.importance + ' / ' + args.urgency
+          break
+        }
         case 'edit':
           check(who.user && !closed(card), 'Only the user can edit an open task')
           if (args.priority !== undefined) {
             check(['low', 'normal', 'high', 'urgent'].includes(args.priority), 'Invalid priority')
+            if (card.priority !== args.priority) card.scoreOverride = initialRating(args.priority)
             card.priority = args.priority
+          }
+          if (args.importance !== undefined || args.urgency !== undefined) {
+            check(!card.isolatedOrder && !isolated(card.botId),'Task unavailable')
+            const next = { ...card.scoreOverride }
+            for (const key of ['importance','urgency']) {
+              if (args[key] === undefined) continue
+              check(args[key] === null || validScore(args[key]),'Use a whole number from 0 to 100')
+              if (args[key] === null) delete next[key]
+              else next[key] = args[key]
+            }
+            if (Object.keys(next).length) card.scoreOverride = next
+            else delete card.scoreOverride
+            detail = (next.importance ?? 'auto') + ' / ' + (next.urgency ?? 'auto')
           }
           if (args.dueAt !== undefined) {
             check(args.dueAt === null || (Number.isSafeInteger(args.dueAt) && args.dueAt > 0 && args.dueAt <= 8640000000000000), 'Invalid due date')
@@ -1055,6 +1094,7 @@ export function createTaskBoard({
           check(card.status === 'pending' && card.delivery === 'delivered', 'Assignment has not been delivered')
           if (args.steps?.length || !card.steps.length) card.steps = checklist(args.steps ?? [])
           card.registeredAt = at
+          if (!card.isolatedOrder && !isolated(card.botId)) card.rating = { ...intakeRating(card), by, at, automatic:true }
           card.status = 'ready'
           break
         }
@@ -1190,7 +1230,7 @@ export function createTaskBoard({
         }
         default: throw new Error('Unknown task action')
       }
-      const progress = !['edit', 'link', 'pause', 'cancel', 'unpause', 'remind'].includes(args.action)
+      const progress = !['edit', 'score', 'link', 'pause', 'cancel', 'unpause', 'remind'].includes(args.action)
       if (card.proposal && (progress || card.status !== 'doing')) delete card.proposal
       record(card, args.action, by, at, detail, progress)
       const parent = mutable(db, card.parentId)
@@ -1252,8 +1292,8 @@ export function createTaskBoard({
       if (child.status === 'done') done++
     }
     return { id, botId, issuerId, status, title, priority, dueAt:deadline(card), delivery, deliveryId: reviewId(card, who), lastProgressAt, roomId, updatedAt,
-      ...(card.status === 'review' && Number.isSafeInteger(card.deliveries.at(-1)?.at) ? { reviewAt:card.deliveries.at(-1).at } : {}),
-      ...(selfCompleted(card) ? { selfCompleted:true } : {}),
+      reviewAt:card.status === 'review' && Number.isSafeInteger(card.deliveries.at(-1)?.at) ? card.deliveries.at(-1).at : undefined,
+      selfCompleted:selfCompleted(card) || undefined,
       reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
       ...(card.status === 'pending' && card.expiresAt ? { expiresAt:card.expiresAt } : {}),
       createdAt, reason, messageId, inputId, source, progress: { done, total }, control: control && { ...control },
@@ -1276,15 +1316,22 @@ export function createTaskBoard({
     for (const card of changed ?? db.cards) if (include(card)) {
       const { id, botId, issuerId, title, status, priority, dueAt, progress, delivery, control,
         lastProgressAt, updatedAt, createdAt, roomId, reason, command, parentId, lastCommand, reviewAt, selfCompleted:ownerFinished } = summary(db, card, who)
-      cards.push({ id, botId, issuerId, title, status, priority, dueAt, progress, delivery, lastProgressAt, roomId,
+      const archived = closed(card)
+      const ranked = !archived && !card.isolatedOrder
+      const item = { id, botId, issuerId, title, status, priority, dueAt, progress, delivery, lastProgressAt, roomId,
         reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
-        ...(recoveryPending(card) ? { recoveryPending:true } : needsCloseout(card,bootAt) ? { needsCloseout:true } :
-          noticeReview(db,card) ? { noticeReview:true } : {}),
-        ...(reviewAt ? { reviewAt } : {}),
-        ...(ownerFinished ? { selfCompleted:true } : {}),
-        ...related(db,card,who),
+        reviewAt, selfCompleted:ownerFinished,
+        // 列表只需要两个数，详情才返回来源。旧卡和已归档卡不增加传输量。
+        importance:ranked ? card.scoreOverride?.importance ?? card.rating?.importance : undefined,
+        urgency:ranked ? card.scoreOverride?.urgency ?? card.rating?.urgency : undefined,
         updatedAt, createdAt, parentId, reason, pendingControl:control?.type, pendingDispatch:command?.type,
-        failed:lastCommand?.error, archived:closed(card) })
+        failed:lastCommand?.error, archived }
+      if (recoveryPending(card)) item.recoveryPending = true
+      else if (needsCloseout(card,bootAt)) item.needsCloseout = true
+      else if (noticeReview(db,card)) item.noticeReview = true
+      const relatedCard = related(db,card,who)
+      if (relatedCard) Object.assign(item,relatedCard)
+      cards.push(item)
     }
     return changed ? { version, base:since, patch:cards } : { version, cards }
   }
@@ -1363,10 +1410,58 @@ export function createTaskBoard({
     }
     return used
   }
+  // 仅调度已经在原会话登记的本席工作。队列取自已提交快照，不复制历史、证据或发件地址。
+  async function nextPage(who, query) {
+    await tail
+    await load()
+    return executionOrder(who,query)
+  }
+  function executionOrder(who, { sessionId, ids, recipient, after, limit = Infinity } = {}) {
+    const db = committed
+    if (!db || !sessionId || !who.botId || who.user || isolated(who.botId) ||
+        loadedAt !== generation() || !writable() || !owns()) return []
+    const rows = [], at = now()
+    const table = index(db)
+    // 仅沿用同一受众在本会话确认过的步骤。历史收据不授权重投或唤醒。
+    function sameAudience(card) {
+      if (recipient?.user) return !card.roomId && fromUser(card)
+      if (recipient?.roomId) return card.roomId === recipient.roomId && who.roomId === card.roomId
+      return Boolean(recipient?.issuerId && card.source === 'bot' && !card.roomId && card.issuerId === recipient.issuerId)
+    }
+    const positions = ids && !recipient ? Array.from(ids, id => table.byId.get(id)) : table.byOwner.get(who.botId) ?? []
+    for (const position of positions) {
+      const card = db.cards[position]
+      if (!card || card.botId !== who.botId || card.sessionId !== sessionId || card.roomId !== who.roomId ||
+          card.isolatedOrder || !['ready','doing'].includes(card.status) || card.control || card.command ||
+          card.delivery !== 'delivered' || card.registeredAt === undefined || card.proposal ||
+          card.reportDue || recoveryPending(card) || needsCloseout(card,bootAt) ||
+          !visible(card,who) || noticeReview(db,card) || related(db,card,who)?.foldedInto || reminderOnly(db,card,who) ||
+          card.links.some(r => r.kind === 'background')) continue
+      const unstarted = card.steps.some(step => !step.done)
+      if (ids && !ids.has(card.id)) {
+        if (card.status !== 'doing' || !sameAudience(card) || !unstarted || card.links.length ||
+            !card.steps.some(step => step.done)) continue
+        const last = card.runs.at(-1)
+        const run = last?.recovery ?? last
+        if (last?.sessionId !== sessionId || !run?.messageId || !Number.isSafeInteger(run.turn) ||
+            run.closeout?.result !== 'reported' || run.closeout.at < run.at || !Number.isSafeInteger(run.checkedAt)) continue
+      }
+      if (!unstarted && deps(db,card).some(child => child.required && child.status !== 'done')) continue
+      const { id, priority, rating, scoreOverride, createdAt, status } = card
+      rows.push({ id, priority, rating, scoreOverride, createdAt, status, dueAt:deadline(card) })
+    }
+    const sorted = rankTasks(rows,at)
+    const cursor = after === undefined ? -1 : sorted.findIndex(row => row.id === after)
+    check(after === undefined || cursor >= 0,'Task order changed. List again.')
+    return sorted.slice(cursor+1,cursor+1+limit).map(row => ({
+      id:row.id, status:row.status, ...taskScore(row,at), dueAt:row.dueAt,
+      rated:Boolean(row.rating && !row.rating.automatic),
+    }))
+  }
   function controlState(id) {
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
   }
-  return { offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
+  return { offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

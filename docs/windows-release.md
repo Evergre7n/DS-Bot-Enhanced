@@ -64,6 +64,8 @@ When group and private messages share a session, a queued group assignment keeps
 
 ## Task board
 
+The board ranks work by importance (60%) and urgency (40%). Expand **Priority score** in the task details to see the calculation or adjust either value from 0 to 100. The deadline can increase urgency. When another task moves ahead, the Bot saves the current step before switching. Changing the display order only affects your view.
+
 Open **Task board** in the sidebar for the whole team or use the task shortcut in a chat. Choose a Bot, enter the goal and acceptance criteria, then preview and dispatch. Check a card's details for its source, required subtasks, evidence and previous deliveries. For tasks you assign, the responsible Bot can mark a verified delivery complete. The timeline identifies the Bot that closed it. You can request a revision from the closed task. For work assigned by another Bot, the original issuer still reviews the result. A pending control means the Bot still needs to save a safe checkpoint. Reminders never run on a timer.
 
 Use **Report needed** to find an unfinished report. The card shows when the receiving Bot read the task and checked its work. On upgrade, the Bot checks older open work at its next normal turn if the original session, message and completed turn are still available. No timer wakes the Bot.

@@ -145,6 +145,15 @@ export const BOARD_CSS = `
 .bt-board-controls>button,.bt-workspace .bt-board-soft{border:1px solid var(--tw-stroke);font-size:12.5px}
 .bt-workspace .bt-board-quiet{color:var(--tw-muted);align-self:flex-start;font-size:12px}
 .bt-board-form>.bt-board-controls{justify-content:flex-end}
+.bt-board-rating{border:1px solid var(--tw-stroke);border-radius:10px;padding:9px 11px;font-variant-numeric:tabular-nums}
+.bt-board-rating summary{cursor:pointer;font-size:13px;overflow-wrap:anywhere}
+.bt-board-rating summary span{font-size:12px;float:right;color:var(--tw-muted)}
+.bt-board-rating summary b{font-size:14px;color:var(--bt-accent)}
+.bt-rating-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:10px 0 8px}
+.bt-rating-pair input{min-width:0;box-sizing:border-box}
+.bt-board-rating small{display:block;line-height:1.55;overflow-wrap:anywhere}
+.bt-board-rating .bt-board-link{margin-top:6px}
+.bt-board-rating small[role=alert]{color:var(--bt-danger)}
 .bt-board-meta button{align-self:flex-end}
 @container task-view (max-width:965px){
   .bt-board-filters .bt-board-filter-toggle{display:inline-flex;border:1px solid var(--tw-stroke);height:34px}

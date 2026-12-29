@@ -30,3 +30,48 @@ export function boardStats(cards, now, include) {
   }
   return counts
 }
+
+const presets = { low:[20,15], normal:[50,40], high:[80,70], urgent:[95,95] }
+export const validScore = value => Number.isInteger(value) && value >= 0 && value <= 100
+
+// 接单工具用结构化优先级给出起点。正文、链接和待接单过期时间都不能替代任务截止时间。
+export function initialRating(priority) {
+  const [importance, urgency] = Object.hasOwn(presets,priority) ? presets[priority] : presets.normal
+  return { importance, urgency }
+}
+const urgencyCurve = [[0,100],[1,98],[6,90],[24,75],[72,50],[168,0]]
+export function deadlineUrgency(dueAt, now) {
+  if (!Number.isSafeInteger(dueAt) || dueAt <= 0 || !Number.isFinite(now)) return 0
+  const hours = (dueAt - now) / 3600000
+  if (hours <= 0) return 100
+  for (let i = 1; i < urgencyCurve.length; i++) {
+    const [end, low] = urgencyCurve[i]
+    if (hours <= end) {
+      const [start, high] = urgencyCurve[i-1]
+      return Math.floor(low + (end-hours) * (high-low) / (end-start))
+    }
+  }
+  return 0
+}
+export function taskScore(card, now = Date.now()) {
+  const i = card.scoreOverride?.importance ?? card.rating?.importance ?? card.importance
+  const u = card.scoreOverride?.urgency ?? card.rating?.urgency ?? card.urgency
+  const preset = Object.hasOwn(presets,card.priority) ? presets[card.priority] : presets.normal
+  const importance = validScore(i) ? i : preset[0]
+  const baseUrgency = validScore(u) ? u : preset[1]
+  const floor = deadlineUrgency(card.dueAt,now)
+  const urgency = Math.max(baseUrgency,floor)
+  return { importance, baseUrgency, urgency, floor, score:(6 * importance + 4 * urgency) / 10 }
+}
+// 排序只计算一次分数。编辑备注、补报、重启都不会让同分任务在队首反复跳动。
+export function rankTasks(cards, now = Date.now(), reviews = false) {
+  return cards.map(card => ({ card, score:taskScore(card,now).score })).sort((a,b) =>
+    (reviews && Number(Boolean(a.card.issuerId)) - Number(Boolean(b.card.issuerId))) ||
+    b.score - a.score || (a.card.dueAt ?? Infinity) - (b.card.dueAt ?? Infinity) ||
+    a.card.createdAt - b.card.createdAt ||
+    (Number.isSafeInteger(a.card.createdAt) && Number.isSafeInteger(b.card.createdAt)
+      ? (a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0) : 0)).map(row => row.card)
+}
+export function pickNext(rows, currentId, safe) {
+  return (!safe && currentId && rows.find(item => item.id === currentId)) || rows[0]
+}

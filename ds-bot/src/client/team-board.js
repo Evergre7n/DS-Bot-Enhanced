@@ -6,6 +6,7 @@ import { t } from './i18n.js'
 import { BotMark } from './mark.js'
 import { boardStats, boardWarning, bucket, dueNames, duration, filtered, phaseNames, priorityNames, progressText, staleAfter } from './board-view.js'
 import { BoardSheet } from './board-sheet.js'
+import { rankTasks, taskScore } from '../shared/board-stats.js'
 
 const icons = {
   board: 'M4 4h16v16H4z M9.33 4v16M14.66 4v16M4 9h5.33M9.33 14h5.33M14.66 11H20',
@@ -113,7 +114,7 @@ function ReviewRows({ cards, roster, choose, compact, now, filter }) {
   const canFold = !Object.values(filter ?? {}).some(Boolean)
   for (const card of cards) {
     if (canFold && card.issuerId && !card.parentId && !card.dueAt && !card.pendingDispatch && !card.failed &&
-        ['normal','low'].includes(card.priority) && Number.isSafeInteger(card.reviewAt) && card.reviewAt > 0 &&
+        ['normal','low'].includes(card.priority) && taskScore(card,now).score < 70 && Number.isSafeInteger(card.reviewAt) && card.reviewAt > 0 &&
         now - card.reviewAt >= staleAfter) older.push(card)
     else current.push(card)
   }
@@ -152,7 +153,8 @@ function BoardFilters({ roster, filter, setFilter, scope, showFilters, setShowFi
       select('botId','Owner',pairs(roster.bots.filter(b => !room || room.members.includes(b.id)))),
       select('sectionId','Department',pairs(roster.sections ?? [])),
       !scope.roomId ? select('roomId','Group chat',pairs(roster.rooms)) : null,
-      select('priority','Priority',translated(priorityNames)), select('due','Due date',translated(dueNames))),
+      select('priority','Priority',translated(priorityNames)), select('due','Due date',translated(dueNames)),
+      select('sort','Highest score first',translated({ due:'Earliest deadline', recent:'Recently updated' }))),
     h('button', { type: 'button', className: 'bt-board-mine', 'aria-pressed': filter.mine || false, onClick: () => set('mine',!filter.mine) }, icon('review', 14), t('My approvals')),
     Object.values(filter).some(Boolean) ? h('button', { type: 'button', className: 'bt-board-reset', onClick: () => setFilter({}) }, t('Reset')) : null)
 }
@@ -166,16 +168,18 @@ function statsBar(stats, filter, setFilter) {
     key === 'overdue' && stats.oldest ? h('span', null, duration(stats.oldest)) : null)))
 }
 
-const ranks = Object.keys(priorityNames)
-const compare = (a,b) => ranks.indexOf(a.priority) - ranks.indexOf(b.priority) ||
-  (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || b.updatedAt - a.updatedAt
 export function groupRows(cards, filter, roster, now) {
   const lanes = new Map([...all, 'archive'].map(id => [id,[]]))
   const matches = filtered(cards, filter, roster, now)
   for (const card of matches) lanes.get(bucket(card))?.push(card)
-  for (const id of all) lanes.get(id).sort(id === 'review'
-    ? (a,b) => Number(Boolean(a.issuerId)) - Number(Boolean(b.issuerId)) || compare(a,b)
-    : compare)
+  for (const id of all) {
+    const lane = lanes.get(id)
+    if (lane.length < 2) continue
+    const ranked = rankTasks(lane,now,id === 'review')
+    if (filter.sort === 'recent') ranked.sort((a,b) => b.updatedAt - a.updatedAt)
+    if (filter.sort === 'due') ranked.sort((a,b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity))
+    lanes.set(id,ranked)
+  }
   const archived = lanes.get('archive').sort((a,b) => b.updatedAt - a.updatedAt)
   return { count:matches.length, lanes, archived }
 }

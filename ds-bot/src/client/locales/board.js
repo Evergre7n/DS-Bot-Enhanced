@@ -1,5 +1,18 @@
 // 看板文案依次为英文键、简体中文、日、韩、西、法、德。繁体中文沿用客户端转换。
 const rows = [
+  ["Highest score first","综合分从高到低","スコアが高い順","높은 점수순","Puntuación más alta","Score décroissant","Höchste Punktzahl zuerst"],
+  ["Earliest deadline","最早截止","期限が早い順","마감 빠른 순","Vencimiento más próximo","Échéance la plus proche","Früheste Frist"],
+  ["Recently updated","最近更新","最近の更新順","최근 변경순","Actualización reciente","Mise à jour récente","Zuletzt aktualisiert"],
+  ["Priority score","综合分","優先度スコア","우선순위 점수","Puntuación de prioridad","Score de priorité","Prioritätswert"],
+  ["Importance","重要度","重要度","중요도","Importancia","Importance","Wichtigkeit"],
+  ["Urgency","紧迫度","緊急度","긴급도","Urgencia","Urgence","Dringlichkeit"],
+  ["Bot rating","Bot 评分","Bot の評価","Bot 점수","Puntuación del Bot","Score du Bot","Bot-Bewertung"],
+  ["Initial rating","自动初评","初期評価","초기 평가","Puntuación inicial","Score initial","Ersteinstufung"],
+  ["Your rating","你指定的分数","自分の評価","내 점수","Tu puntuación","Votre score","Eigene Bewertung"],
+  ["Deadline boost","临期提分","期限による加点","마감 가산점","Aumento por plazo","Majoration d’échéance","Fristzuschlag"],
+  ["Use Bot rating","恢复 Bot 评分","Bot の評価に戻す","Bot 점수로 복원","Usar puntuación del Bot","Reprendre le score du Bot","Bot-Bewertung verwenden"],
+  ["Enter whole numbers from 0 to 100","请输入 0 到 100 的整数","0～100 の整数を入力","0~100 사이의 정수를 입력하세요","Usa enteros de 0 a 100","Entrez des entiers de 0 à 100","Ganze Zahlen von 0 bis 100 eingeben"],
+  ["Rating updated","评分已更新","評価を更新","점수 업데이트됨","Puntuación actualizada","Score mis à jour","Bewertung aktualisiert"],
   ["Completed by the bot","Bot 自行完成","Bot が完了に設定","Bot이 완료 처리","Completada por el Bot","Terminée par le Bot","Vom Bot abgeschlossen"],
   ["Bot reviews ≥ 24 hr","待 Bot 验收 ≥ 24 小时","Bot の検収待ち ≥ 24 時間","Bot 검토 대기 ≥ 24시간","Revisión de Bot ≥ 24 h","Validation par un Bot ≥ 24 h","Bot-Prüfung ≥ 24 Std."],
   ["Reminder for an accepted task","已验收任务的催办记录","検収済みタスクのリマインダー","검수 완료된 작업의 알림","Recordatorio de una tarea aceptada","Rappel d’une tâche acceptée","Erinnerung an eine abgenommene Aufgabe"],

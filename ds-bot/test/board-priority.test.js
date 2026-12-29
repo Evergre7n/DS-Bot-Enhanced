@@ -1,0 +1,140 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import * as scoring from '../src/shared/board-stats.js'
+import { createTaskBoard } from '../src/host/task-board.js'
+
+const user = { user:true }, owner = { botId:'owner' }
+const hour = 3600000
+async function fixture(t) {
+  const home = await mkdtemp(join(tmpdir(),'dsbot-order-'))
+  t.after(() => rm(home,{ recursive:true, force:true }))
+  let time = 1800000000000, input = 0
+  const open = () => createTaskBoard({ home, bot:id => ({ id, name:id }), inRoom:() => true, now:() => time })
+  const store = open()
+  async function add(options = {}, advance = true) {
+    time++
+    const who = { ...owner, roomId:options.roomId }
+    const { id } = await store.offer({ botId:owner.botId, source:'user', title:'Review the request', sessionId:'s',
+      inputId:'m' + ++input, ...options })
+    if (advance) {
+      await store.act(who,{ id, action:'register' })
+      await store.act(who,{ id, action:'start' })
+    }
+    return id
+  }
+  const rate = (id,importance,urgency,who = owner) => store.act(who,{ action:'score',id,importance,urgency })
+  return { open, store, add, rate, now:() => time, advance:ms => { time += ms } }
+}
+
+test('quantified task priority uses a 60/40 scale with a monotonic deadline floor and stable ties', () => {
+  const { taskScore, rankTasks } = scoring
+  const now = 1800000000000
+  const base = { id:'a', rating:{ importance:85, urgency:20 }, createdAt:4, updatedAt:99 }
+  assert.equal(taskScore(base,now).score,59)
+  assert.equal(taskScore({ ...base, rating:{ importance:0, urgency:0 } },now).score,0)
+  assert.equal(taskScore({ ...base, rating:{ importance:100, urgency:100 } },now).score,100)
+  assert.equal(taskScore({ ...base, rating:{ importance:87, urgency:11 } },now).score,56.6)
+  const values = [200,168,96,72,48,24,7,6,1,0,-1].map(h => taskScore({ ...base, dueAt:now+h*hour },now).urgency)
+  assert.deepEqual(values.slice(-4),[90,98,100,100])
+  assert.deepEqual(values,[...values].sort((a,b) => a-b))
+  assert.equal(values[0],20)
+  const b = { ...base,id:'b',createdAt:2 }, c = { ...base,id:'c',createdAt:2,updatedAt:9999 }
+  const cards = Object.freeze([c,base,b])
+  assert.deepEqual(rankTasks(cards,now).map(x=>x.id),['b','c','a'])
+  assert.ok(taskScore({priority:'urgent'},now).score>taskScore({priority:'high'},now).score)
+  assert.ok(taskScore({priority:'high'},now).score>taskScore({priority:'normal'},now).score)
+  assert.ok(taskScore({priority:'normal'},now).score>taskScore({priority:'low'},now).score)
+})
+
+test('the assigned Bot rates at registration, user overrides survive re-rating, notes, and restart', async t => {
+  const { store,open,add,rate,advance } = await fixture(t)
+  const id = await add()
+  const initial = await store.get(owner,id)
+  assert.equal(initial.rating.by,'owner')
+  assert.ok(initial.rating.at === initial.registeredAt)
+  advance(100)
+  const bot = await rate(id,90,25)
+  assert.equal(bot.ranking.score,64)
+  assert.equal(bot.lastProgressAt,initial.lastProgressAt)
+  const edited = await store.act(user,{ action:'edit',id,importance:5,urgency:0 })
+  assert.equal(edited.ranking.score,3)
+  await rate(id,90,99)
+  await store.act(user,{ action:'edit',id,notes:'Reviewed' })
+  const reopened = open()
+  const saved = await reopened.get(owner,id)
+  assert.equal(saved.ranking.score,3)
+  assert.deepEqual(saved.scoreOverride,{ importance:5, urgency:0 })
+  const cleared = await reopened.act(user,{ action:'edit',id,importance:null,urgency:null })
+  assert.equal(cleared.ranking.score,93.6)
+  assert.equal(cleared.lastProgressAt,initial.lastProgressAt)
+})
+
+test('scores stay within the owner and audience, reject invalid values and leave blocked or closed work alone',async t=>{
+  const { store,add,rate } = await fixture(t)
+  const id = await add({ source:'bot',issuerId:'peer' })
+  const group = await add({ source:'room',roomId:'group' })
+  const waiting = await add({},false)
+  for (const who of [user,{botId:'peer'},{botId:'another'},{ ...owner,roomId:'group' }]) await assert.rejects(rate(id,99,98,who))
+  await assert.rejects(rate(group,99,98))
+  await assert.rejects(rate(waiting,90,98))
+  for (const v of [-1,101,12.5,false,null,'10',NaN,Infinity]) await assert.rejects(rate(id,70,v))
+  for (const v of [-1,101,12.5,'1']) await assert.rejects(store.act(user,{id,action:'edit',importance:v}))
+  await store.act(owner,{ id,action:'block',reason:'missing requirements' })
+  await assert.rejects(rate(id,99,98))
+  assert.deepEqual(store.executionOrder(owner,{ sessionId:'s' }),[])
+  assert.deepEqual(store.executionOrder({ ...owner,roomId:'group' },{sessionId:'s'}).map(x=>x.id),[group])
+  assert.deepEqual(store.executionOrder(owner,{sessionId:'not-s'}),[])
+})
+
+test('queue keeps the active step through reprioritization and selects the new maximum at the next boundary',async t=>{
+  const { store,add,rate,now,advance } = await fixture(t)
+  const a = await add(), b = await add()
+  await rate(a,80,75)
+  await rate(b,50,15)
+  const active = () => store.executionOrder(owner,{sessionId:'s'})
+  assert.deepEqual(active().map(x=>x.id),[a,b])
+  assert.deepEqual(active().map(x=>x.score),[78,36])
+  const first = scoring.pickNext(active(),undefined,true)
+  assert.equal(first.id,a)
+  await store.act(user,{id:b,action:'edit',importance:99,urgency:95})
+  assert.equal(scoring.pickNext(active(),first.id,false).id,a)
+  await store.act(owner,{id:a,action:'plan',steps:['Run one check','Finish report']})
+  await store.act(owner,{id:a,action:'step',index:0,outcome:'One checked'})
+  assert.equal(scoring.pickNext(active(),first.id,true).id,b)
+  const original = await store.get(owner,a)
+  assert.equal(original.steps[0].done,true)
+  assert.equal(original.status,'doing')
+  await store.act(user,{id:b,action:'edit',importance:72,urgency:20,dueAt:now()+24*hour})
+  assert.equal(active()[0].id,a)
+  const rev = store.sequence()
+  advance(23*hour)
+  assert.equal(active()[0].id,b)
+  assert.equal(store.sequence(),rev)
+  await store.act(user,{id:b,action:'pause'})
+  assert.deepEqual(active().map(x=>x.id),[a])
+  assert.equal(scoring.pickNext(active(),b,false)?.id,a)
+  await store.act(owner,{id:a,action:'step',index:1,outcome:'Report saved'})
+  await store.act(owner,{id:a,action:'submit',summary:'Report with all checks completed.',evidence:['message:r1']})
+  assert.deepEqual(active(),[])
+  await assert.rejects(rate(a,100,100))
+})
+
+test('only explicit user priority labels set an intake preset, and an issuer cannot set the owner score',async t=>{
+  const { store,add,rate } = await fixture(t)
+  const ordinary = await add({ title:'Review the appendix [urgent]' })
+  const high = await add({ title:'【紧急】核验报表' })
+  const peer = await add({ title:'[urgent] Review order', source:'bot', issuerId:'peer' })
+  const low = await add({title:'【低优先级】整理材料'})
+  assert.deepEqual(store.executionOrder(owner,{sessionId:'s'}).map(c=>c.id),[high,ordinary,peer,low])
+  await assert.rejects(rate(peer,100,100,{botId:'peer'}))
+  const foreign = await store.get({botId:'peer'},peer)
+  assert.equal(foreign.ranking,undefined)
+  assert.equal(foreign.rating,undefined)
+  await assert.rejects(rate(peer,100,100,{...owner,sessionId:'other-chat'}))
+  const current = await store.get(owner,high)
+  assert.equal(current.ranking.importance,95)
+  assert.equal(current.ranking.urgency,95)
+})

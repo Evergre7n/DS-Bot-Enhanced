@@ -2,6 +2,18 @@
 
 The person who delegates work needs to see when a Bot accepted it, what remains, and which result is ready to review. A successful send establishes delivery. The receiving Bot registers the work under its own identity. Only the original issuer can approve a specific submission.
 
+## Choosing the next task
+
+Each Bot records an initial rating at registration. Both axes are whole numbers between 0 and 100. The low, normal, high and urgent presets start at 20/15, 50/40, 80/70 and 95/95. An explicit user prefix such as `[urgent]` or `【紧急】` selects an initial preset. Other text keeps the ordinary preset. The owner can refine the two numbers with `task_board score(id, importance, urgency)`. A user override takes precedence on its own axis until the user clears it. The priority menu applies both numbers together. A rating change leaves progress and the delivery history intact.
+
+The score is 0.6 × importance + 0.4 × effective urgency. Effective urgency is the higher of the base value and a deadline floor. The floor rises from zero at seven days to 50 at 72 hours, 75 at 24 hours, 90 at six hours, 98 at one hour and 100 when due. Between these points the board interpolates linearly and rounds the floor down. A message expiry only governs delivery. No timer writes the task file or starts a model call. Equal scores use the earlier deadline, earlier creation and then the stable card identifier.
+
+The default board sorts within each lane. In the review lane, decisions awaiting the user stay together at the top. Closed work keeps its historical order. Display-only sorting by deadline or recent activity leaves execution unchanged. The compact task face retains the title, owner and progress. Expand the score in the details to see adjustments.
+
+The receiving Bot can read the eligible queue using `task_board list(scope="next")` in the same session and room. The host selects the highest eligible score for the next step and supplies the selection in task context and tool results. It retains the current step through a priority change. A saved step, a block or a completed handoff allows the next selection. It never cancels a running command or moves an inbox entry. Earlier work can participate on a fresh assignment for the same audience when a verified turn reported progress and left concrete checklist work open. A new rating alone cannot start a turn.
+
+Unregistered, paused, blocked, closed, isolated, unconfirmed, background and review tasks stay out of ordinary step selection. A task waiting only for required children cannot take the next step. A Bot must still use the original conversation for evidence and the original issuer for peer acceptance.
+
 ## Completing a user assignment
 
 When a Bot finishes an assignment from the user, it may set `complete: true` in `task_board submit`. The board checks the same evidence, checklist and required child results as an ordinary submission. A pending `message:next` proposal stays open until the matching final message is recorded. Omitting the flag leaves the result available for user review.

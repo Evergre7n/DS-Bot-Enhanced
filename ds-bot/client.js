@@ -14754,6 +14754,19 @@ var DSH_DE = {
 
 // src/client/locales/board.js
 var rows = [
+  ["Highest score first", "综合分从高到低", "スコアが高い順", "높은 점수순", "Puntuación más alta", "Score décroissant", "Höchste Punktzahl zuerst"],
+  ["Earliest deadline", "最早截止", "期限が早い順", "마감 빠른 순", "Vencimiento más próximo", "Échéance la plus proche", "Früheste Frist"],
+  ["Recently updated", "最近更新", "最近の更新順", "최근 변경순", "Actualización reciente", "Mise à jour récente", "Zuletzt aktualisiert"],
+  ["Priority score", "综合分", "優先度スコア", "우선순위 점수", "Puntuación de prioridad", "Score de priorité", "Prioritätswert"],
+  ["Importance", "重要度", "重要度", "중요도", "Importancia", "Importance", "Wichtigkeit"],
+  ["Urgency", "紧迫度", "緊急度", "긴급도", "Urgencia", "Urgence", "Dringlichkeit"],
+  ["Bot rating", "Bot 评分", "Bot の評価", "Bot 점수", "Puntuación del Bot", "Score du Bot", "Bot-Bewertung"],
+  ["Initial rating", "自动初评", "初期評価", "초기 평가", "Puntuación inicial", "Score initial", "Ersteinstufung"],
+  ["Your rating", "你指定的分数", "自分の評価", "내 점수", "Tu puntuación", "Votre score", "Eigene Bewertung"],
+  ["Deadline boost", "临期提分", "期限による加点", "마감 가산점", "Aumento por plazo", "Majoration d’échéance", "Fristzuschlag"],
+  ["Use Bot rating", "恢复 Bot 评分", "Bot の評価に戻す", "Bot 점수로 복원", "Usar puntuación del Bot", "Reprendre le score du Bot", "Bot-Bewertung verwenden"],
+  ["Enter whole numbers from 0 to 100", "请输入 0 到 100 的整数", "0～100 の整数を入力", "0~100 사이의 정수를 입력하세요", "Usa enteros de 0 a 100", "Entrez des entiers de 0 à 100", "Ganze Zahlen von 0 bis 100 eingeben"],
+  ["Rating updated", "评分已更新", "評価を更新", "점수 업데이트됨", "Puntuación actualizada", "Score mis à jour", "Bewertung aktualisiert"],
   ["Completed by the bot", "Bot 自行完成", "Bot が完了に設定", "Bot이 완료 처리", "Completada por el Bot", "Terminée par le Bot", "Vom Bot abgeschlossen"],
   ["Bot reviews ≥ 24 hr", "待 Bot 验收 ≥ 24 小时", "Bot の検収待ち ≥ 24 時間", "Bot 검토 대기 ≥ 24시간", "Revisión de Bot ≥ 24 h", "Validation par un Bot ≥ 24 h", "Bot-Prüfung ≥ 24 Std."],
   ["Reminder for an accepted task", "已验收任务的催办记录", "検収済みタスクのリマインダー", "검수 완료된 작업의 알림", "Recordatorio de una tarea aceptada", "Rappel d’une tâche acceptée", "Erinnerung an eine abgenommene Aufgabe"],
@@ -38716,6 +38729,42 @@ function boardStats(cards, now, include) {
   }
   return counts2;
 }
+var presets = { low: [20, 15], normal: [50, 40], high: [80, 70], urgent: [95, 95] };
+var validScore = (value) => Number.isInteger(value) && value >= 0 && value <= 100;
+function initialRating(priority) {
+  const [importance, urgency] = Object.hasOwn(presets, priority) ? presets[priority] : presets.normal;
+  return { importance, urgency };
+}
+var urgencyCurve = [[0, 100], [1, 98], [6, 90], [24, 75], [72, 50], [168, 0]];
+function deadlineUrgency(dueAt, now) {
+  if (!Number.isSafeInteger(dueAt) || dueAt <= 0 || !Number.isFinite(now)) return 0;
+  const hours = (dueAt - now) / 36e5;
+  if (hours <= 0) return 100;
+  for (let i = 1; i < urgencyCurve.length; i++) {
+    const [end, low] = urgencyCurve[i];
+    if (hours <= end) {
+      const [start, high] = urgencyCurve[i - 1];
+      return Math.floor(low + (end - hours) * (high - low) / (end - start));
+    }
+  }
+  return 0;
+}
+function taskScore(card, now = Date.now()) {
+  const i = card.scoreOverride?.importance ?? card.rating?.importance ?? card.importance;
+  const u = card.scoreOverride?.urgency ?? card.rating?.urgency ?? card.urgency;
+  const preset = Object.hasOwn(presets, card.priority) ? presets[card.priority] : presets.normal;
+  const importance = validScore(i) ? i : preset[0];
+  const baseUrgency = validScore(u) ? u : preset[1];
+  const floor = deadlineUrgency(card.dueAt, now);
+  const urgency = Math.max(baseUrgency, floor);
+  return { importance, baseUrgency, urgency, floor, score: (6 * importance + 4 * urgency) / 10 };
+}
+function rankTasks(cards, now = Date.now(), reviews = false) {
+  return cards.map((card) => ({ card, score: taskScore(card, now).score })).sort((a, b) => reviews && Number(Boolean(a.card.issuerId)) - Number(Boolean(b.card.issuerId)) || b.score - a.score || (a.card.dueAt ?? Infinity) - (b.card.dueAt ?? Infinity) || a.card.createdAt - b.card.createdAt || (Number.isSafeInteger(a.card.createdAt) && Number.isSafeInteger(b.card.createdAt) ? a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0 : 0)).map((row) => row.card);
+}
+function pickNext(rows3, currentId, safe) {
+  return !safe && currentId && rows3.find((item2) => item2.id === currentId) || rows3[0];
+}
 
 // src/client/board-view.js
 var phaseNames = {
@@ -38798,6 +38847,7 @@ var events = {
   "report-progress": "Progress needed",
   "report-delivery": "Delivery needed",
   progress: "Progress reported",
+  score: "Rating updated",
   offer: "Assigned",
   register: "Registered",
   start: "Started",
@@ -38904,12 +38954,46 @@ function NewTask({ roster, scope, draft, setDraft, perform, busy, choose, close 
     !preview && draft ? cssButton(t("Discard draft"), () => setDraft(null), "bt-board-quiet", busy) : null
   );
 }
-function EditMeta({ card, act, busy }) {
+function EditMeta({ card, act, busy, now }) {
   const [priority, prioritySet] = (0, import_react37.useState)(card.priority);
   const [due, dueSet] = (0, import_react37.useState)(dateTimeLocal(card.dueAt));
   const [notes, notesSet] = (0, import_react37.useState)(card.notes ?? "");
-  const dirty = priority !== card.priority || due !== dateTimeLocal(card.dueAt) || notes !== card.notes;
-  const save = () => act("edit", { priority, notes, dueAt: due ? new Date(due).getTime() : null });
+  const [importance, setImportance] = (0, import_react37.useState)(String(card.scoreOverride?.importance ?? ""));
+  const [urgency, setUrgency] = (0, import_react37.useState)(String(card.scoreOverride?.urgency ?? ""));
+  const valid = (v) => v === "" || /^[0-9]{1,3}$/.test(v) && Number(v) <= 100;
+  const invalid = !valid(importance) || !valid(urgency);
+  const changes = {};
+  if (priority !== card.priority) changes.priority = priority;
+  if (due !== dateTimeLocal(card.dueAt)) changes.dueAt = due ? new Date(due).getTime() : null;
+  if (notes !== (card.notes ?? "")) changes.notes = notes;
+  if (card.ranking && !invalid) {
+    for (const [key, value] of Object.entries({ importance, urgency })) {
+      if (changes.priority || value !== String(card.scoreOverride?.[key] ?? "")) changes[key] = value === "" ? null : Number(value);
+    }
+  }
+  const dirty = Object.keys(changes).length > 0;
+  const save = () => act("edit", changes);
+  const defaults = card.rating ?? initialRating(priority);
+  const preview = taskScore({ ...card, ...changes, priority, scoreOverride: {
+    importance: importance !== "" && valid(importance) ? Number(importance) : defaults.importance,
+    urgency: urgency !== "" && valid(urgency) ? Number(urgency) : defaults.urgency
+  } }, now);
+  const selectPriority = (e) => {
+    prioritySet(e.target.value);
+    const preset = initialRating(e.target.value);
+    setImportance(String(preset.importance));
+    setUrgency(String(preset.urgency));
+  };
+  const scoreInput = (label, key, value, set) => field(label, (0, import_react37.createElement)("input", {
+    inputMode: "numeric",
+    type: "text",
+    autoComplete: "off",
+    value,
+    placeholder: String(defaults[key]),
+    "aria-invalid": !valid(value),
+    title: t("Enter whole numbers from 0 to 100"),
+    onChange: (e) => set(e.target.value)
+  }));
   return (0, import_react37.createElement)(
     "div",
     { className: "bt-board-meta" },
@@ -38918,13 +39002,50 @@ function EditMeta({ card, act, busy }) {
       { className: "bt-board-pair" },
       field("Priority", (0, import_react37.createElement)(
         "select",
-        { value: priority, onChange: (e) => prioritySet(e.target.value) },
+        { value: priority, onChange: selectPriority },
         ...Object.entries(priorityNames).map(([id, name]) => option(id, t(name)))
       )),
       field("Due date", (0, import_react37.createElement)("input", { type: "datetime-local", value: due, onChange: (e) => dueSet(e.target.value) }))
     ),
+    card.ranking ? (0, import_react37.createElement)(
+      "details",
+      { className: "bt-board-rating" },
+      (0, import_react37.createElement)(
+        "summary",
+        null,
+        t("Priority score"),
+        " ",
+        (0, import_react37.createElement)("b", null, invalid ? "—" : preview.score),
+        " / 100",
+        (0, import_react37.createElement)("span", null, t(importance || urgency ? "Your rating" : card.rating?.automatic || !card.rating ? "Initial rating" : "Bot rating"))
+      ),
+      (0, import_react37.createElement)(
+        "div",
+        { className: "bt-rating-pair" },
+        scoreInput("Importance", "importance", importance, setImportance),
+        scoreInput("Urgency", "urgency", urgency, setUrgency)
+      ),
+      invalid ? (0, import_react37.createElement)("small", { role: "alert" }, t("Enter whole numbers from 0 to 100")) : (0, import_react37.createElement)(
+        "small",
+        { "aria-live": "polite" },
+        t("Importance"),
+        " ",
+        preview.importance,
+        " × 60% + ",
+        t("Urgency"),
+        " ",
+        preview.urgency,
+        " × 40% = ",
+        preview.score
+      ),
+      preview.urgency > preview.baseUrgency ? (0, import_react37.createElement)("small", null, t("Deadline boost"), " · ", preview.baseUrgency, " → ", preview.urgency) : null,
+      importance || urgency ? cssButton(t("Use Bot rating"), () => {
+        setImportance("");
+        setUrgency("");
+      }, "bt-board-link", busy) : null
+    ) : null,
     field("Private notes", (0, import_react37.createElement)("textarea", { rows: 2, value: notes, maxLength: 4e3, onChange: (e) => notesSet(e.target.value) })),
-    dirty ? cssButton(t("Save changes"), save, "bt-board-soft", busy) : null
+    dirty || invalid ? cssButton(t("Save changes"), save, "bt-board-soft", busy || invalid) : null
   );
 }
 function Execution({ card, busy, act, roster }) {
@@ -39137,7 +39258,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
     ) : null,
     card.deliveries.length ? section("Deliveries", pages("deliveries"), ...card.deliveries.slice().reverse().map((d) => (0, import_react37.createElement)(Evidence, { key: d.id, delivery: d, inspect, proof }))) : null,
     (live || card.selfCompleted) && canChange ? section("Task actions", previousDelivery ? cssButton(t("Latest delivery"), () => page("deliveries", void 0), "bt-board-link", busy) : (0, import_react37.createElement)(Execution, { card, busy, act, roster })) : null,
-    live && canChange ? (0, import_react37.createElement)(EditMeta, { card, busy, act }) : (0, import_react37.createElement)(
+    live && canChange ? (0, import_react37.createElement)(EditMeta, { key: card.id, card, busy, act, now }) : (0, import_react37.createElement)(
       "dl",
       null,
       item("Priority", t(priorityNames[card.priority])),
@@ -39453,7 +39574,7 @@ function ReviewRows({ cards, roster, choose, compact: compact2, now, filter }) {
   const older = [], current2 = [];
   const canFold = !Object.values(filter ?? {}).some(Boolean);
   for (const card of cards) {
-    if (canFold && card.issuerId && !card.parentId && !card.dueAt && !card.pendingDispatch && !card.failed && ["normal", "low"].includes(card.priority) && Number.isSafeInteger(card.reviewAt) && card.reviewAt > 0 && now - card.reviewAt >= staleAfter) older.push(card);
+    if (canFold && card.issuerId && !card.parentId && !card.dueAt && !card.pendingDispatch && !card.failed && ["normal", "low"].includes(card.priority) && taskScore(card, now).score < 70 && Number.isSafeInteger(card.reviewAt) && card.reviewAt > 0 && now - card.reviewAt >= staleAfter) older.push(card);
     else current2.push(card);
   }
   const open = expanded && older.length > 0;
@@ -39513,7 +39634,8 @@ function BoardFilters({ roster, filter, setFilter, scope, showFilters, setShowFi
       select("sectionId", "Department", pairs(roster.sections ?? [])),
       !scope.roomId ? select("roomId", "Group chat", pairs(roster.rooms)) : null,
       select("priority", "Priority", translated2(priorityNames)),
-      select("due", "Due date", translated2(dueNames))
+      select("due", "Due date", translated2(dueNames)),
+      select("sort", "Highest score first", translated2({ due: "Earliest deadline", recent: "Recently updated" }))
     ),
     (0, import_react38.createElement)("button", { type: "button", className: "bt-board-mine", "aria-pressed": filter.mine || false, onClick: () => set("mine", !filter.mine) }, icon("review", 14), t("My approvals")),
     Object.values(filter).some(Boolean) ? (0, import_react38.createElement)("button", { type: "button", className: "bt-board-reset", onClick: () => setFilter({}) }, t("Reset")) : null
@@ -39539,13 +39661,18 @@ function statsBar(stats, filter, setFilter) {
     ))
   );
 }
-var ranks = Object.keys(priorityNames);
-var compare = (a, b) => ranks.indexOf(a.priority) - ranks.indexOf(b.priority) || (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || b.updatedAt - a.updatedAt;
 function groupRows(cards, filter, roster, now) {
   const lanes = new Map([...all, "archive"].map((id) => [id, []]));
   const matches3 = filtered(cards, filter, roster, now);
   for (const card of matches3) lanes.get(bucket(card))?.push(card);
-  for (const id of all) lanes.get(id).sort(id === "review" ? (a, b) => Number(Boolean(a.issuerId)) - Number(Boolean(b.issuerId)) || compare(a, b) : compare);
+  for (const id of all) {
+    const lane = lanes.get(id);
+    if (lane.length < 2) continue;
+    const ranked = rankTasks(lane, now, id === "review");
+    if (filter.sort === "recent") ranked.sort((a, b) => b.updatedAt - a.updatedAt);
+    if (filter.sort === "due") ranked.sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity));
+    lanes.set(id, ranked);
+  }
   const archived = lanes.get("archive").sort((a, b) => b.updatedAt - a.updatedAt);
   return { count: matches3.length, lanes, archived };
 }
@@ -60741,6 +60868,15 @@ var BOARD_CSS = `
 .bt-board-controls>button,.bt-workspace .bt-board-soft{border:1px solid var(--tw-stroke);font-size:12.5px}
 .bt-workspace .bt-board-quiet{color:var(--tw-muted);align-self:flex-start;font-size:12px}
 .bt-board-form>.bt-board-controls{justify-content:flex-end}
+.bt-board-rating{border:1px solid var(--tw-stroke);border-radius:10px;padding:9px 11px;font-variant-numeric:tabular-nums}
+.bt-board-rating summary{cursor:pointer;font-size:13px;overflow-wrap:anywhere}
+.bt-board-rating summary span{font-size:12px;float:right;color:var(--tw-muted)}
+.bt-board-rating summary b{font-size:14px;color:var(--bt-accent)}
+.bt-rating-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:10px 0 8px}
+.bt-rating-pair input{min-width:0;box-sizing:border-box}
+.bt-board-rating small{display:block;line-height:1.55;overflow-wrap:anywhere}
+.bt-board-rating .bt-board-link{margin-top:6px}
+.bt-board-rating small[role=alert]{color:var(--bt-danger)}
 .bt-board-meta button{align-self:flex-end}
 @container task-view (max-width:965px){
   .bt-board-filters .bt-board-filter-toggle{display:inline-flex;border:1px solid var(--tw-stroke);height:34px}

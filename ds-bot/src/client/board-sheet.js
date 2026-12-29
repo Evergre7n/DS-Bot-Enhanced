@@ -1,11 +1,12 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { call } from './api.js'
 import { t } from './i18n.js'
+import { initialRating, taskScore } from '../shared/board-stats.js'
 import { bucket, dateLabel, dateTimeLocal, deliveryNames, duration, phase, phaseNames, priorityNames, progressText, staleAfter } from './board-view.js'
 
 const events = {
   'report-progress': 'Progress needed', 'report-delivery': 'Delivery needed', progress:'Progress reported',
-  offer: 'Assigned', register: 'Registered', start: 'Started', step: 'Checklist updated', submit: 'Submitted',
+  score:'Rating updated', offer: 'Assigned', register: 'Registered', start: 'Started', step: 'Checklist updated', submit: 'Submitted',
   rework: 'Return for revision', accept: 'Accepted', complete: 'Completed by the bot', block: 'Blocked', resume: 'Resumed', waive: 'Optional',
   checkpoint: 'Checkpoint', plan: 'Checklist', decline: 'Declined', append: 'Added requirement',
   dependency: 'Dependency', edit: 'Details updated', pause: 'Pause task', unpause: 'Resume task', cancel: 'Cancel task',
@@ -67,19 +68,59 @@ function NewTask({ roster, scope, draft, setDraft, perform, busy, choose, close 
     !preview && draft ? cssButton(t('Discard draft'), () => setDraft(null), 'bt-board-quiet', busy) : null)
 }
 
-function EditMeta({ card, act, busy }) {
+function EditMeta({ card, act, busy, now }) {
   const [priority, prioritySet] = useState(card.priority)
   const [due, dueSet] = useState(dateTimeLocal(card.dueAt))
   const [notes, notesSet] = useState(card.notes ?? '')
-  const dirty = priority !== card.priority || due !== dateTimeLocal(card.dueAt) || notes !== card.notes
-  const save = () => act('edit', { priority, notes, dueAt: due ? new Date(due).getTime() : null })
+  const [importance, setImportance] = useState(String(card.scoreOverride?.importance ?? ''))
+  const [urgency, setUrgency] = useState(String(card.scoreOverride?.urgency ?? ''))
+  const valid = v => v === '' || (/^[0-9]{1,3}$/.test(v) && Number(v) <= 100)
+  const invalid = !valid(importance) || !valid(urgency)
+  const changes = {}
+  if (priority !== card.priority) changes.priority = priority
+  if (due !== dateTimeLocal(card.dueAt)) changes.dueAt = due ? new Date(due).getTime() : null
+  if (notes !== (card.notes ?? '')) changes.notes = notes
+  if (card.ranking && !invalid) {
+    for (const [key,value] of Object.entries({ importance,urgency })) {
+      if (changes.priority || value !== String(card.scoreOverride?.[key] ?? '')) changes[key] = value === '' ? null : Number(value)
+    }
+  }
+  const dirty = Object.keys(changes).length > 0
+  const save = () => act('edit',changes)
+  const defaults = card.rating ?? initialRating(priority)
+  const preview = taskScore({ ...card, ...changes, priority, scoreOverride:{
+    importance:importance !== '' && valid(importance) ? Number(importance) : defaults.importance,
+    urgency:urgency !== '' && valid(urgency) ? Number(urgency) : defaults.urgency,
+  } },now)
+  const selectPriority = e => {
+    prioritySet(e.target.value)
+    const preset = initialRating(e.target.value)
+    setImportance(String(preset.importance))
+    setUrgency(String(preset.urgency))
+  }
+  const scoreInput = (label,key,value,set) => field(label,h('input',{
+    inputMode:'numeric', type:'text', autoComplete:'off', value, placeholder:String(defaults[key]),
+    'aria-invalid':!valid(value), title:t('Enter whole numbers from 0 to 100'),
+    onChange:e => set(e.target.value),
+  }))
   return h('div', { className: 'bt-board-meta' },
     h('div', { className: 'bt-board-pair' },
-      field('Priority', h('select', { value: priority, onChange: e => prioritySet(e.target.value) },
+      field('Priority', h('select', { value: priority, onChange: selectPriority },
         ...Object.entries(priorityNames).map(([id,name]) => option(id,t(name))))),
       field('Due date', h('input', { type: 'datetime-local', value: due, onChange: e => dueSet(e.target.value) }))),
+    card.ranking ? h('details', {className:'bt-board-rating'},
+      h('summary',null,t('Priority score'),' ',h('b',null,invalid ? '—' : preview.score),' / 100',
+        h('span',null,t(importance || urgency ? 'Your rating' : card.rating?.automatic || !card.rating ? 'Initial rating' : 'Bot rating'))),
+      h('div',{className:'bt-rating-pair'},
+        scoreInput('Importance','importance',importance,setImportance),
+        scoreInput('Urgency','urgency',urgency,setUrgency)),
+      invalid ? h('small',{role:'alert'},t('Enter whole numbers from 0 to 100')) :
+        h('small', { 'aria-live':'polite' }, t('Importance'),' ',preview.importance,' × 60% + ',
+          t('Urgency'),' ',preview.urgency,' × 40% = ',preview.score),
+      preview.urgency > preview.baseUrgency ? h('small',null,t('Deadline boost'),' · ',preview.baseUrgency,' → ',preview.urgency) : null,
+      importance || urgency ? cssButton(t('Use Bot rating'),() => { setImportance(''); setUrgency('') },'bt-board-link',busy) : null) : null,
     field('Private notes', h('textarea', { rows: 2, value: notes, maxLength: 4000, onChange: e => notesSet(e.target.value) })),
-    dirty ? cssButton(t('Save changes'), save, 'bt-board-soft', busy) : null)
+    dirty || invalid ? cssButton(t('Save changes'), save, 'bt-board-soft', busy || invalid) : null)
 }
 
 function Execution({ card, busy, act, roster }) {
@@ -218,7 +259,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
     (live || card.selfCompleted) && canChange ? section('Task actions', previousDelivery
       ? cssButton(t('Latest delivery'), () => page('deliveries',undefined), 'bt-board-link', busy)
       : h(Execution, { card, busy, act, roster })) : null,
-    live && canChange ? h(EditMeta, { card, busy, act }) : h('dl',null,
+    live && canChange ? h(EditMeta, { key:card.id, card, busy, act, now }) : h('dl',null,
       item('Priority',t(priorityNames[card.priority])), item('Due date',dateLabel(card.dueAt)),
       card.notes ? item('Private notes',card.notes) : null),
     section('Source', origin.available ? h('details',null,

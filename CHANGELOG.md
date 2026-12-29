@@ -6,6 +6,7 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 
 ### Added
 
+- The board and Bot tools share a 60% importance and 40% urgency ranking. The task details show deadline adjustments and allow the user to override each rating.
 - The Bot responsible for a user assignment can mark it complete after submitting evidence. The user can reopen it for revision. Tasks assigned by Bots still require the original issuer's acceptance.
 - The review column groups older pending Bot decisions. Closed tasks keep their full delivery history.
 

@@ -6,6 +6,7 @@ Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
 ## v18.45.82 - Explicit completion for user assignments
 
+- Added quantified task ordering to the board and the receiving Bot’s tools. Recalculation uses existing reads and saved step boundaries. Users may adjust either score or restore the Bot rating.
 - A rename that conflicts with a reserved name can fail immediately while a Bot or group is being created. Copies of the same Bot can prepare their sessions together. Folder and privacy changes still wait for the preceding copies.
 - The Windows installer now includes the current theme sheets for page cards and the start window.
 - An owner may explicitly complete a verified delivery on a task assigned by the user. The board records the owner, submission ID and time separately from issuer acceptance. Rework keeps the previous versions and returns the same card to the owner once dispatch is confirmed.

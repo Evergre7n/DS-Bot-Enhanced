@@ -191,3 +191,20 @@ test('older Bot reviews stay counted with one toggle and never conceal user deci
     assert.match(render({alert:'review'}),/Old submission/)
   }
 })
+
+test('the board uses the execution score, re-ranks as deadlines approach and keeps scores off the tile', () => {
+  const now=1800000000000
+  const a={ ...row, id:'t-a', title:'Proofread', reportDue:undefined, priority:'normal', createdAt:1,
+    dueAt:null,rating:{importance:80,urgency:75},updatedAt:now }
+  const b={ ...a, id:'t-b', title:'Checklist', createdAt:2, updatedAt:now-50, dueAt:now+86400000,
+    rating:{importance:72,urgency:2} }
+  const order = (filter,at=now) => groupRows([a,b],filter,roster,at).lanes.get('doing').map(c=>c.id)
+  assert.deepEqual(order({}),['t-a','t-b'])
+  assert.deepEqual(order({},now+23*3600000),['t-b','t-a'])
+  assert.deepEqual(order({sort:'recent'},now+23*3600000),['t-a','t-b'])
+  assert.deepEqual(order({sort:'due'}),['t-b','t-a'])
+  b.scoreOverride={importance:100,urgency:90}
+  assert.deepEqual(order({}),['t-b','t-a'])
+  const face=renderToStaticMarkup(h(TaskTile,{card:b,roster}))
+  assert.doesNotMatch(face,/Importance|Urgency|Priority score|96\/100/)
+})

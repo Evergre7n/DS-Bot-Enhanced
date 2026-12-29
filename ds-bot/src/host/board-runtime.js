@@ -1,6 +1,7 @@
 // 接单在 Bot 本身的工具作用域内完成。登记前不把业务输入交给本地引擎或 API。
 import { randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { pickNext } from '../shared/board-stats.js'
 import { createTaskBoard, SUMMARY_LIMIT, OUTCOME_LIMIT } from './task-board.js'
 import { resumeText } from './resume.js'
 import { createBoardApi, commandText } from './board-api.js'
@@ -541,12 +542,35 @@ export function install(rt) {
     if (state?.type) return id + ' 正等待' + (state.type === 'pause' ? '暂停' : '取消') + '确认。请用 task_board checkpoint 保存进度。'
     if (!state || ['paused','ended','cancelled'].includes(state.status)) return id + ' 已暂停或结束。'
   }
+  // 模型续步和原生工具回执走同一选择。不挪动收件箱、不扩大收件范围。
+  function nextWork(run, agent, boundary = false) {
+    if (!run?.cards.size || runs.get(agent.id) !== run || generations.get(agent.session) !== run.id ||
+        !canEnforce(run.provider) || rt.taskOwners?.has(agent.id)) return
+    const who = principal(agent)
+    const recipient = !run.recipient?.changed && run.fresh &&
+      (who.roomId === run.recipient?.roomId) && (who.roomId || agent.id === rt.chatOf(who.botId))
+      ? run.recipient : undefined
+    const rows = store.executionOrder(who, { sessionId:agent.id, ids:run.cards, recipient })
+    const next = pickNext(rows,run.focus,boundary || !run.stepStarted)
+    run.competing = rows.length > 1
+    run.focus = next?.id
+    if (!next) return
+    return { id:next.id, score:next.score, waiting:rows.length-1, ...(next.id !== rows[0].id ? { switchAfterStep:true } : {}) }
+  }
+  function orderNotice(run,agent) {
+    if (!run?.cards.size) return ''
+    const next = nextWork(run,agent)
+    if (!next || (!next.waiting && run.cards.has(next.id) && run.cards.size === 1)) return ''
+    return '[task_board] Next ' + next.id + ' (' + next.score + '/100). ' +
+      'Work highest first. Finish and record the current step safely before changing tasks. Keep each reply in its original scope.\n'
+  }
   const definition = defineTool({
     name: 'task_board',
-    description: 'Use your own task board for explicit assignments. list (scope: reviews for your decisions, completions for your submitted user orders, history for closed tasks), get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome). Match each outcome to its own step. Check checklist.openIndexes and remainingRequired before submitting. Use progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL). For a verified user assignment only, explicitly pass complete:true on submit or use get(id) then complete(id, deliveryId) if canComplete. Never self-complete a peer assignment. Issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
+    description: 'Rate each assignment with score(id,importance,urgency), whole numbers 0 to 100. Work in descending 60/40 order at safe step boundaries. list (scope: next for ranked work, reviews for your decisions, completions for your submitted user orders, history for closed tasks), get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome). Match each outcome to its own step. Check checklist.openIndexes and remainingRequired before submitting. Use progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL). For a verified user assignment only, explicitly pass complete:true on submit or use get(id) then complete(id, deliveryId) if canComplete. Never self-complete a peer assignment. Issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
     parameters: {
       action: { type: 'string', required: true },
-      scope: { type:'string', description:'For list only: open (default), reviews, completions or history. Use get(id) to check evidence before any decision.' },
+      scope: { type:'string', description:'For list: next, open (default), reviews, completions or history.' },
+      importance: { type:'number' }, urgency: { type:'number' },
       after: { type:'string', description:'For list, copy the last row\'s next field to continue in the same scope.' },
       id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: { ...strings, description:'Plan steps in order as plain strings, one per item.' }, index: { type: 'number' },
       outcome: { type: 'string', description: 'One step or progress update, up to ' + OUTCOME_LIMIT + ' UTF-16 units.' },
@@ -597,6 +621,15 @@ export function install(rt) {
       if (args.action === 'list' || args.action === 'get') {
         if (args.action === 'list') {
           const scope = args.scope ?? 'open'
+          if (scope === 'next') {
+            if (rt.taskOwners?.has(exec.agent.id)) return '[]'
+            const rows = await store.nextPage(who, { sessionId:exec.agent.id, after:args.after, limit:49 })
+            if (rows.length > 48) {
+              rows.pop()
+              rows.at(-1).next = { action:'list',scope,after:rows.at(-1).id }
+            }
+            return JSON.stringify(rows)
+          }
           if (!['open','reviews','completions','history'].includes(scope)) throw new Error('Unknown task list scope')
           // 显式查验收和历史只看当前范围。列表不签发验收引用，验收仍按这一版交付核对。
           const filter = scope === 'open' ? isOpen : card => card.roomId === who.roomId && (scope === 'history'
@@ -655,7 +688,19 @@ export function install(rt) {
             ? 'Rework sent on the same card. Do not repeat the order via message_bot.'
             : 'Rework sent. Receipt not saved. Verify the original card and recipient before taking further action. Do not resend.' })
       }
-      return JSON.stringify({ id: result.id, status: result.status, progress: result.progress, deliveryId: result.status === 'review' ? result.deliveries.at(-1)?.id : undefined,
+      const boundary = !draft && ['step','block','submit','checkpoint'].includes(args.action)
+      let nextTask
+      const relevant = !exec[internal] && run && (run.cards.has(result.id) || run.focus === result.id)
+      if (relevant && (run.cards.size > 1 || run.competing || !run.cards.has(result.id)) && (boundary || args.action === 'score')) {
+        try { nextTask = nextWork(run,exec.agent,boundary || (args.action === 'score' && !run.stepStarted)) }
+        catch (e) { warn('order:' + exec.agent.id,who.botId,e) }
+      }
+      if (relevant) {
+        if (['plan','progress','start'].includes(args.action)) run.stepStarted = true
+        else if (boundary) run.stepStarted = false
+      }
+      return JSON.stringify({ ...(args.action === 'score' ? { ranking:result.ranking } : {}), ...(nextTask ? { nextTask } : {}),
+        id: result.id, status: result.status, progress: result.progress, deliveryId: result.status === 'review' ? result.deliveries.at(-1)?.id : undefined,
         checklist: checklistReceipt(result, who, args),
         ...(result.selfCompleted ? { selfCompleted:true } : result.canComplete ? { canComplete:true } : {}),
         ...(draft && result.proposal ? { awaitingConclusion: true, next: 'Repeat the exact summary in the final answer.' } : {}) })
@@ -883,6 +928,10 @@ export function install(rt) {
       return
     }
     if (event.type === 'turn/start') newRun(id, event.data?.turn, session)
+    if (event.type === 'tool/call' && event.data?.name && event.data.name !== 'task_board') {
+      const current = runs.get(id)
+      if (current?.focus && generations.get(session) === current.id) current.stepStarted = true
+    }
     if (event.type === 'user/message' && !boardContext(event.data?.source)) {
       const run = runs.get(id) ?? newRun(id,undefined,session)
       run.fresh = event.data?.id
@@ -1286,6 +1335,7 @@ export function install(rt) {
     if (waiting.length) notice += '[task_board checkpoint] ' + waiting.slice(0,12).join('; ')
       + '. Save progress and confirm via task_board checkpoint(id,controlId,reason) only once the named work is safely stopped. Leave all other tasks and queues alone. Use list for more.\n'
     if (!run?.cards.size) return notice
+    notice += orderNotice(run,agent)
     if (first && !notice && run.cards.size === 1 && run.cards.has(first)) {
       return '[DS Bot task_board] Already read and registered ' + first + '. No checklist or extra criteria. ' +
         'For a single reply, call task_board submit(id, summary, evidence) directly with id ' + first +
@@ -1294,9 +1344,10 @@ export function install(rt) {
         reportLimits + 'For verified user tasks include complete:true in submit. Only the issuer can accept.'
     }
     // 每张卡给出可直接调用的真实参数，避免执行席把控制编号当作卡号，或只在聊天里提交。
-    const reads = [...run.cards].map(id => JSON.stringify({ action:'get', id }))
+    const selected = run.focus && run.cards.has(run.focus) ? [run.focus,...[...run.cards].filter(id => id !== run.focus)] : [...run.cards]
+    const reads = selected.map(id => JSON.stringify({ action:'get', id }))
     return notice + '[DS Bot task_board] Your Bot registered these tasks. ' +
-      'If task_board is hidden, use tool_search to find it. Read criteria and additions before working with ' + reads.join(' and ') + '. ' +
+      'If task_board is hidden, use tool_search to find it. Rate new work with score(id,importance,urgency) 0-100. Follow nextTask after each saved step. Read criteria and additions before working with ' + reads.join(' and ') + '. ' +
       'Keep that id in each call. For one result with no checklist, submit directly. For multi-step work use plan(id, steps) for missing steps and step(id, index, outcome) as each finishes (index starts at 0). ' +
       'If progress is outside the checklist use progress(id, outcome). If blocked, use block(id, reason), then resume(id) on recovery. ' +
       'Before reporting completion, call submit(id, summary, evidence) with an array of file:<path>, https URL or message:<id> references. ' +
