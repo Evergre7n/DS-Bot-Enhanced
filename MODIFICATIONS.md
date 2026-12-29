@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.81 - Resume verified private assignments after a yielded turn
+
+- Follow the original assignment across a matched chain of session continuations when shutdown interrupts the later turn.
+- Reject duplicate inputs and changes of sender, session, scope or assignment. Preserve completed work and user controls.
+- On the next ordinary check, mark a previously refused continuation as interrupted only with matching session evidence. Preserve steps and do not dispatch new work.
+
 ## v18.45.79 - Browser form confirmation
 
 - Check image submit labels and standalone scripted submit controls for payment, publishing and deletion.

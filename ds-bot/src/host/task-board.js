@@ -856,7 +856,9 @@ export function createTaskBoard({
       }
       if (!run || run.closeout || last.sessionId !== sessionId ||
           !Number.isSafeInteger(run.turn) || !run.messageId) continue
-      missing.push({ id:card.id, sessionId, turn:run.turn, runId:run.runId, messageId:run.messageId })
+      missing.push({ id:card.id, sessionId, turn:run.turn, runId:run.runId, messageId:run.messageId,
+        ...(card.source === 'bot' && !card.roomId && !last.recovery && !card.deliveries.length
+          ? { inputId:last.inputId } : {}) })
     }
     return { due, missing, drafts }
   }
@@ -925,6 +927,11 @@ export function createTaskBoard({
         const row = turns.get(run?.turn)
         if (!row || !run || run.closeout || last.sessionId !== sessionId || !row.ids.has(run.messageId) ||
             !(run.at >= row.since && run.at < row.at && prior.updatedAt < row.at)) continue
+        if (row.exitTurn !== undefined && (!row.attemptRejected || !row.disposed ||
+            prior.roomId || prior.source !== 'bot' || prior.sessionId !== sessionId ||
+            prior.messageId !== run.messageId || prior.issuerId !== row.issuerId ||
+            prior.inputId !== row.inputId || last.inputId !== row.inputId || run.runId !== row.rejectedRunId ||
+            last.recovery || prior.deliveries.length || prior.proposal)) continue
         const card = mutable(db,prior.id)
         card.status = 'blocked'
         card.reason = '宿主退出时执行回合中断。请核对已完成的步骤和续办状态。'

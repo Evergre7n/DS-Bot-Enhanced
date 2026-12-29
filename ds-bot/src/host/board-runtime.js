@@ -90,8 +90,125 @@ function submittedBeforeExit(events, input, end, card, prior, proof) {
   return answered
 }
 
+// 只认同一私聊请求。宿主重启信会丢弃部分原始路由字段，签发方与分段仍须一致。
+function privateOrder(src) {
+  return src?.kind === 'bot' && src.role === 'request' && src.form === 'relay' && !src.rpcId &&
+    typeof src.exchangeId === 'string' && src.exchangeId && typeof src.senderSessionId === 'string' &&
+    src.senderSessionId && !src.roomId && !src.senderRoomId && !src.audience && !src.work && !src.workAlert &&
+    !src.handoff && !src.peerRequest && !src.deferred && !src.retried && !src.abandoned
+}
+
+// 只核对链上的编号。原轮之前已经消费的消息或签发过的令牌也不可信。
+function uniqueYieldInputs(events, boundary, chain, exit, originalId, restartId) {
+  const inputs = new Set(), issued = new Set([originalId,exit.attemptMessageId])
+  for (let i = 0; i < boundary; i++) {
+    const { type, data } = events[i]
+    if (type !== 'user/message' && type !== 'turn/end') continue
+    const id = type === 'user/message' ? data?.id : data?.reason?.continuationId
+    if (id && id === restartId) return false
+    if (type === 'user/message' && data?.source?.exchangeId === exit.inputId &&
+        id !== originalId && id !== exit.attemptMessageId) return false
+    if (!chain.has(id)) continue
+    const seen = type === 'user/message' ? inputs : issued
+    if (seen.has(id)) return false
+    seen.add(id)
+  }
+  return true
+}
+
+// 让出令牌只能被后续一轮的唯一输入消费。其他请求可插队，当前轮开始后不再取证。
+function verifiedYieldExit(events, prior, beforeTurn, restartId) {
+  const { turn:origin, sessionId, messageId } = prior
+  if (!Array.isArray(events) || !sessionId || !messageId || !Number.isSafeInteger(origin) || origin < 1 ||
+      !Number.isSafeInteger(beforeTurn) || beforeTurn <= origin) return
+  const start = events.findIndex(e => e.type === 'turn/start' && e.data?.turn >= origin)
+  if (start < 0 || events[start].data.turn !== origin) return
+  const chain = new Set([messageId])
+  let seq = -1, time = -1, turn = 0, open, linked, other, output
+  let original, previousTurn, expected = messageId, exit
+  for (let i = start; i < events.length; i++) {
+    const { type, data, seq:next, time:at } = events[i]
+    if (!Number.isSafeInteger(next) || next <= seq || !Number.isSafeInteger(at) || at < time) return
+    seq = next
+    time = at
+    if (type !== 'turn/start' && type !== 'user/message' && type !== 'turn/end') {
+      if (open && ['tool/call','tool/result','assistant/message'].includes(type)) output = true
+      continue
+    }
+    if (type === 'turn/start') {
+      if (open || !Number.isSafeInteger(data?.turn) || data.turn <= turn || data.turn > beforeTurn) return
+      if (data.turn === beforeTurn) {
+        if (exit && uniqueYieldInputs(events,i,chain,exit,messageId,restartId)) return exit
+        return
+      }
+      turn = data.turn
+      open = true
+      linked = other = output = false
+      continue
+    }
+    if (!open) return
+    if (type === 'user/message') {
+      const { id, source } = data ?? {}
+      if (typeof id !== 'string' || !id) return
+      if (boardContext(source) && id !== expected) continue
+      if (id !== expected) {
+        if (linked || turn === origin || exit?.attemptTurn === turn || (source?.kind === 'dsbot-continuation' &&
+            (source.originTurn === origin || source.routing?.originTurn === origin ||
+             source.routing?.info?.exchangeId === original.exchangeId))) return
+        if (source?.exchangeId === original.exchangeId) {
+          if (!exit || other || exit.attempted || data.role !== 'user' || !privateOrder(source) || source.resumed !== true ||
+              source.senderSessionId !== original.senderSessionId || source.senderPart !== original.senderPart ||
+              source.senderChatSessionId && source.senderChatSessionId !== original.senderChatSessionId) return
+          chain.add(id)
+          exit.attempted = true
+          exit.attemptTurn = turn
+          exit.attemptMessageId = id
+        }
+        other = true
+        continue
+      }
+      if (other || linked || data.role !== 'user') return
+      if (turn === origin) {
+        if (!privateOrder(source) || source.resumed) return
+        original = source
+      } else {
+        const info = source?.routing?.info
+        if (source?.kind !== 'dsbot-continuation' || source.version !== 1 || source.sessionId !== sessionId ||
+            source.originTurn !== origin || source.previousTurn !== previousTurn ||
+            source.lane !== 'exchange:' + original.exchangeId || source.routing?.originTurn !== origin ||
+            !privateOrder(info) || info.resumed || info.exchangeId !== original.exchangeId ||
+            info.senderSessionId !== original.senderSessionId || info.senderPart !== original.senderPart ||
+            info.senderChatSessionId !== original.senderChatSessionId) return
+      }
+      linked = true
+      continue
+    }
+    if (data?.turn !== turn || (!linked && turn === origin)) return
+    open = false
+    const reason = data.reason
+    if (exit?.attemptTurn === turn) {
+      exit.attemptRejected = !output && reason?.kind === 'error' && typeof reason.error?.message === 'string' &&
+        reason.error.message.endsWith('Task replay prevented')
+    }
+    if (!linked) continue
+    if (reason?.kind === 'yielded') {
+      expected = reason.continuationId
+      if (typeof expected !== 'string' || !expected || chain.has(expected)) return
+      chain.add(expected)
+      previousTurn = turn
+      continue
+    }
+    const disposed = reason?.kind === 'aborted' && reason.reason?.kind === 'disposed'
+    if (!previousTurn || (!disposed && reason?.kind !== 'interrupted')) return
+    expected = undefined
+    exit = { turn:origin, since:events[start].time, at, ids:new Set([messageId]), exitTurn:turn,
+      inputId:original.exchangeId, issuerId:original.senderSessionId, senderPart:original.senderPart,
+      senderChatSessionId:original.senderChatSessionId, disposed, attempted:false, attemptRejected:false }
+  }
+}
+
 // 只在宿主发来的恢复消息上核对原始会话。普通消息和历史重放都不扫描旧记录。
-function recoveryRun(agent, run, message, card, inputId, proof) {
+function recoveryRun(rt, agent, run, message, card, inputId, proof) {
   const src = message.source
   if (src?.kind !== 'bot' || src.form !== 'relay' || !(src.resumed === true || src.deferred === true)) return
   const prior = card.runs.find(row => row.inputId === inputId)
@@ -99,7 +216,7 @@ function recoveryRun(agent, run, message, card, inputId, proof) {
       !Number.isSafeInteger(prior.turn) || !Number.isSafeInteger(run.turn) || prior.turn >= run.turn) return
   const events = agent.session.snapshotEvents?.()
   const start = events?.findLastIndex(e => e.type === 'turn/start' && e.data.turn === prior.turn)
-  if (!(start >= 0)) return
+  if (!(start >= 0) || events.findIndex(e => e.type === 'turn/start' && e.data.turn >= prior.turn) !== start) return
   let found = false, input = -1
   for (let i = start + 1; i < events.length; i++) {
     const { type, data, time } = events[i]
@@ -120,6 +237,22 @@ function recoveryRun(agent, run, message, card, inputId, proof) {
     }
     if (type !== 'turn/end') continue
     const reason = data.reason
+    if (reason?.kind === 'yielded') {
+      // 仅给尚未交付的原卡恢复一次执行资格。已交付凭证仍须走原回合的严格核验。
+      if (!found || proof || data.turn !== prior.turn || !privateOrder(src) || src.resumed !== true ||
+          message.role !== 'user' || !message.id || run.fresh !== message.id || run.pending.size !== 1 ||
+          run.recipient?.messageId !== message.id || prior.recovery || prior.closeout || prior.messageId !== card.messageId ||
+          card.source !== 'bot' || card.roomId || card.inputId !== inputId || card.sessionId !== agent.id ||
+          card.status !== 'doing' || card.deliveries.length || card.control || card.command || card.proposal ||
+          card.events.some((event,i) => i >= prior.eventIndex && event.action === 'resume') ||
+          agent.session.id !== agent.id || rt.chatOf(card.botId) !== agent.id || rt.taskOwners?.has(agent.id) ||
+          rt.groupOwners?.has(agent.id) || rt.pastOwners?.has(agent.id) || rt.state.canceledDirectReplies?.[inputId]) return
+      const exit = verifiedYieldExit(events,prior,run.turn,message.id)
+      if (exit && !exit.attempted && exit.inputId === inputId && exit.issuerId === src.senderSessionId &&
+          exit.senderPart === src.senderPart && (!src.senderChatSessionId || src.senderChatSessionId === exit.senderChatSessionId) &&
+          exit.since <= prior.at && prior.at <= time && card.updatedAt <= exit.at) return prior.runId
+      return
+    }
     const disposed = reason?.kind === 'aborted' && reason.reason?.kind === 'disposed'
     if (!found || data.turn !== prior.turn || (!disposed && reason?.kind !== 'interrupted')) return
     if (proof) {
@@ -565,7 +698,7 @@ export function install(rt) {
     if (!who.roomId && rt.chatOf(who.botId) !== agent.id) return
     await store.reconcileExits(who,agent.id,[row])
   }
-  function verifiedEnds(events, missing, exits) {
+  function verifiedEnds(events, missing, exits, beforeTurn) {
     if (!missing.length || !Array.isArray(events)) return []
     const wanted = new Map(), verified = []
     for (const row of missing) {
@@ -574,19 +707,37 @@ export function install(rt) {
       wanted.set(row.turn,batch)
     }
     let end, messages = new Set(), boundary = events.length
+    const yielded = new Set(), rejected = new Set()
+    let failedResume = false
     for (let i = events.length - 1; i >= 0 && wanted.size; i--) {
       const { type, data } = events[i]
       if (type === 'turn/end') {
+        failedResume = data.turn < beforeTurn && data.reason?.kind === 'error' &&
+          typeof data.reason.error?.message === 'string' && data.reason.error.message.endsWith('Task replay prevented')
+        if (data.reason?.kind === 'yielded' && wanted.has(data.turn)) yielded.add(data.turn)
         end = data.reason?.kind === 'completed' && wanted.has(data.turn) ? data.turn : undefined
         messages.clear()
       } else if (type === 'user/message' && end !== undefined) messages.add(data.id)
-      else if (type === 'turn/start') {
+      else if (type === 'user/message' && failedResume && data.source?.resumed === true && privateOrder(data.source)) {
+        rejected.add(data.source.exchangeId)
+      } else if (type === 'turn/start') {
+        failedResume = false
         if (end !== undefined && data.turn === end) {
           verified.push(...wanted.get(end).filter(row => messages.has(row.messageId)))
         }
         if (end === undefined && exits && wanted.has(data.turn)) {
           const row = verifiedExit(events[i],events.slice(i+1,boundary))
           if (row) exits.push(row)
+          // 只回查确实被旧版拒绝的同一条私聊恢复。其他卡沿用单次逆序遍历。
+          else if (yielded.has(data.turn) && rejected.size) {
+            for (const item of wanted.get(data.turn)) {
+              if (!rejected.has(item.inputId)) continue
+              const exit = verifiedYieldExit(events, item, beforeTurn)
+              if (exit?.disposed && exit.attemptRejected && exit.inputId === item.inputId) {
+                exits.push({ ...exit, rejectedRunId:item.runId })
+              }
+            }
+          }
         }
         boundary = i
         wanted.delete(data.turn)
@@ -605,7 +756,7 @@ export function install(rt) {
     const prior = state.missing.filter(item => item.runId !== run.id && item.turn < run.turn)
     const log = prior.length || state.drafts.length ? agent.session.snapshotEvents?.() : undefined
     const exits = []
-    const completed = verifiedEnds(log, prior, exits)
+    const completed = verifiedEnds(log, prior, exits, run.turn)
     if (exits.length) await store.reconcileExits(who,agent.id,exits)
     if (completed.length) {
       await closeRuns(agent,completed.map(item => ({ ...item, roomId:who.roomId })))
@@ -796,7 +947,7 @@ export function install(rt) {
       if (block < 0 || block >= append || append >= admitted || admitted > resume ||
           after[block].at > item.at || after[resume].at < extra.at) return
     }
-    if (recoveryRun(agent,run,message,live,src.exchangeId,block < 0 ? proof : undefined) !== row.runId) return
+    if (recoveryRun(rt,agent,run,message,live,src.exchangeId,block < 0 ? proof : undefined) !== row.runId) return
     warnings.delete('recovery:' + live.id)
     if (live.status === 'done') acceptedOrder(agent,run,message,who,live,receipt,diagnostic)
     throw new Clarify('【任务看板】原任务 ' + live.id + (live.status === 'done' ? ' 已验收。' : ' 已提交，请核对原卡。') +
@@ -892,7 +1043,7 @@ export function install(rt) {
       ? raw.slice(raw.indexOf('\n') + 1).trim() : raw
     const origin = { botId, sessionId: agent.id, inputId, messageId: message.id, source: source.kind, roomId, issuerId }
     const bind = (card, key) => ({
-      ...origin, id:card.id, messageId:message.id, inputId:key, runId:run.id, turn:run.turn, recoveryOf:recoveryRun(agent, run, message, card, key),
+      ...origin, id:card.id, messageId:message.id, inputId:key, runId:run.id, turn:run.turn, recoveryOf:recoveryRun(rt, agent, run, message, card, key),
     })
     if (source.kind === 'bot' && source.role === 'resume') {
       // 真人任务恢复指令的编号由宿主生成。不能把内部提示再当作独立交办。
