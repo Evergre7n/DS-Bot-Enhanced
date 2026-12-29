@@ -44,7 +44,7 @@ export function requestText(value) {
   return lines.join('\n').trim()
 }
 const clean = value => value.replace(/^\s*\[?T-[a-z0-9-]{8,36}\]?\s*[，,:：]?\s*/iu, '').trim()
-const intro = /^(?:(?:麻烦|请|能否|可以|能不能|帮忙|帮我|请你|希望|我要|你来|你先|你|先|马上|尽快|立刻|现在|继续|再|去|直接|开始|一起|正式派发|派单|任务|执行要求|委托|please\b|could you\b|can you\b|would you\b)[，,:：\s]*)+/iu
+const intro = /^(?:(?:麻烦|请|能否|可以|能不能|帮忙|帮我|请你|希望|我要|你来|你先|你|先|马上|尽快|立刻|立即|现在|继续|再|去|直接|开始|一起|正式派发|派单|任务|执行要求|委托|please\b|could you\b|can you\b|would you\b)[，,:：\s]*)+/iu
 const strip = value => value.replace(intro, '').trim()
 // “测试时只用…”和“每次发布后都要…”约束当前交付。区分时区、时间等名词和进度咨询。
 function jobConstraint(text) {
@@ -89,18 +89,26 @@ function repairOrder(pieces) {
   return /(?:异常|错[误位乱]|错了|串(?:图|到|聊天|会话|了)|重复|报错|失效|故障|失败|卡顿|卡死|卡住|卡了|闪退|崩溃|坏了|漏[发报单]|不响应|没反应|不工作|不见了|不正常|打不开|发不出|加载不[了动]|无法(?:加载|更新|登录|发送|保存|使用|操作)|丢失|出问题|有问题|bug\b)/iu.test(prior)
 }
 const actionOf = s => !nonAction.test(s) && (ACTION.test(s) || concreteFix.test(s))
-const requestPrefix = /^(?:请(?!问|求|不要|不用|勿|解释)|烦请|麻烦|帮我|帮忙|先|还要|需要你|需你|下一步请|请你|务必|must\b|please\b)/iu
-const directWork = s => concreteFix.test(s) || /^(?:修复|修正|修补|解决|调查|排查|核查|验证|打包|重启|提交|发布|交付|执行|复核|审核|检查|生成|更新|部署|整理|回传|输出|给出|转发|发给|把)(?!已|了|成功|失败|完成|完毕|结果|结论|状态|进度|报告见|[，,。：:；;\s]|$)/u.test(s) && !nonAction.test(s)
+const requestPrefix = /^(?:请(?!问|求|不要|不用|勿|解释)|烦请|麻烦|帮我|帮忙|先|还要|需要你|需你|下一步请|请你|务必|立即|立刻|must\b|please\b)/iu
+const directWork = s => concreteFix.test(s) || /^(?:修复|修正|修补|解决|调查|排查|核查|验证|打包|重启|提交|发布|交付|执行|复核|审核|检查|生成|更新|部署|整理|归档(?:根)?目录|回传|输出|给出|转发|发给|把)(?!已|了|成功|失败|完成|完毕|结果|结论|状态|进度|报告见|[，,。：:；;\s]|$)/u.test(s) && !nonAction.test(s)
 // 同事通报里的观测值不是命令。仅标记判断用的分句，保留原始标题、证据和后续要求。
 const configEvidence = /^配置(?:和|与|及)(?!调整|设置|修改|更新|检查|验证|部署|重启).{1,32}(?:指向|均显示|一致表明).{1,48}$/u
 const priorState = /^(?:复核|核查|检查|验证)时(?:该|本|其).{1,20}(?:无在途|无负载|未运行|已结束|已停止|无任务)$/u
 const measuredRate = /^排除.{1,48}后\s*\d{1,12}\s*\/\s*\d{1,12}\s*=\s*\d{1,4}(?:\.\d{1,12})?\s*[%％]$/u
-function peerNotice(signal) {
+const archiveTotal = /^归档(?:根(?:目录)?|(?:文件|总)?数)[ \t：:]{0,12}(\*\*)?(\x60?)\d{1,12}[ \t]{0,8}(?:→|->)[ \t]{0,8}\d{1,12}\2\1[ \t]*(?=$|[。！!；;\n，,])/u
+function peerNotice(signal, text) {
   const head = signal.slice(0,386).match(/^(?:【[^】\n]{1,380}】|\[[^\]\n]{1,380}\])/u)?.[0]
-  if (!head || !/配置|复核时|核查时|检查时|验证时|排除|建议请|输出/u.test(signal)) return signal
+  if (!head) return signal
+  // 归档也可能是统计字段。按引号遮盖前的原文核对数字，不能把同位置的文件名或后续要求当成计数。
+  const totals = /免回知悉|仅知悉|快报|通报|进展|增量/u.test(head) && !/派单|交办|执行令/u.test(head) && signal.includes('归档')
+  if (!totals && !/配置|复核时|核查时|检查时|验证时|排除|建议请|输出/u.test(signal)) return signal
   const measured = /前报|续报|通报|进展|增量/u.test(head) && /核得|实测|已核实|回执吻合/u.test(signal)
-  const body = signal.slice(head.length).replace(/[^。！!；;\n，,]+/gu, part => {
+  const body = signal.slice(head.length).replace(/[^。！!；;\n，,]+/gu, (part, offset) => {
     const p = part.trim()
+    if (totals && p.startsWith('归档')) {
+      const start = head.length + offset + part.indexOf(p)
+      if (archiveTotal.test(text.slice(start))) return '…' + part
+    }
     if (priorState.test(p) || measuredRate.test(p) || (measured && /^输出\s*\d{1,12}\s*tokens?$/iu.test(p)) ||
         (configEvidence.test(p) && !/(?:请|并|务必|再|然后|修复|更新|调整|回传|提交|重启|执行|跟进|改为)/u.test(p))) return '…' + part
     // “请相关负责人核实”可以是派单。“建议请相关负责人核实”只转述建议。
@@ -298,7 +306,7 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     const named = taskReference(withoutQuotes)
     // 标题后保留引号占位，避免把「其他人」已完成误当作本单回执。引文内容仍全部屏蔽。
     const masked = maskQuotes(text, /^(?:【|\[)/u.test(text)).trim().replace(/^请问(?:能否|可否|可以|能不能)(?=帮我|帮忙|请你)/u, '')
-    const signal = source.kind === 'bot' ? peerNotice(masked) : masked
+    const signal = source.kind === 'bot' ? peerNotice(masked, text) : masked
     const pieces = signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)
     const request = requestPrefix
     const signoff = signoffOrder(text)

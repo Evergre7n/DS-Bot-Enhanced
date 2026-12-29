@@ -725,3 +725,46 @@ test('bounded intake: retain English steps without splitting ordinary words', ()
   assert.equal(decide('Fix the logthenship this').steps.length,0)
   assert.equal(decide('Fix a   b   c').steps.length,0)
 })
+
+const digest = '【甲→乙｜\x60SIGN REP-12\x60 已归档｜免回知悉】\n1. 本轮已验收，归档根 **\x6012 → 13\x60**，记录与原包相符。\n2. 后续在排队，齐备后再呈 \x60SIGN REP-13\x60。'
+for (const [i, raw] of [
+  digest,
+  '【汇总快报｜免回知悉】本批完成，归档根 12 → 13。',
+  '【日报｜仅知悉】合计三件。归档数 3→6',
+  '【验收进展】落盘确认，归档根目录 2 -> 4。数量一致。',
+  '[状态通报] 条目已核对；归档总数 \x608 → 11\x60',
+  '【增量】本次完成三件，归档文件数 **5→8**，其余未变化。',
+  '【本轮进展】先前七件。归档根：\x607→8\x60。无新增。',
+  '【同步快报】第一组，归档根 0→3；第二组，归档数 2→6。',
+  '【免回知悉】归档根 **\x6099 → 102\x60**',
+  '【进展】上一轮 **\x60A 后台\x60** 完成，归档根 13→14。建议稍后核实。',
+].entries()) test('status digest: ignore measured archive totals ' + i, () => {
+  for (const role of ['request','room']) {
+    const source = { kind:'bot', role }
+    assert.equal(decide(raw,source).kind,'chat',raw)
+    assert.equal(decide(raw,{ ...source, assignment:true }).kind,'assign',raw)
+  }
+})
+for (const [i, raw] of [
+  digest + '请检查未归档的两项，给出结论。',
+  digest + '请签 \x60SIGN REP-13\x60。',
+  digest + '归档根目录下的文件。',
+  digest + '修复导出错误。',
+  '【归档进展】剩两件，归档根目录并提交清单。',
+  '【进展】进度正常，归档根 \x60config.txt\x60。',
+  '【进展】剩两件，归档根 1→2 并提交报告。',
+  '【进展】归档根 \x601→2\x60 后回传结果。',
+  '【进展】待交付。归档根 \x601→2 目录下所有记录\x60。',
+  '【快报】请归档根目录下的日志。',
+  '【正式派单】归档根 3→5。',
+  '归档根目录下的文件。',
+  '【快报】本批已核对。归档根 1→3，立即重启服务。',
+  '【通知】免回。归档根目录内容。',
+  '【更新进展】归档根 123→124。请把这份报告发给审核人。',
+].entries()) test('status digest: keep instructions ' + i, () => {
+  for (const role of ['request','room']) assert.equal(decide(raw,{ kind:'bot',role }).kind,'assign',raw)
+})
+test('status digest: user input and the original heading stay intact', () => {
+  assert.equal(decide(digest).kind,'assign')
+  assert.equal(decide(digest + '请检查记录。',{kind:'bot',role:'request'}).title,digest.split('\n')[0])
+})

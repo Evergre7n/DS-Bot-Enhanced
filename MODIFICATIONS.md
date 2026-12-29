@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.76 · Distinguish archive counts from requests to archive files
+
+- Recognize numeric archive changes in Bot progress reports, including inline code and bold formatting.
+- Preserve direct instructions, signoff requests and explicit assignments in private chats and rooms. Keep prior deliveries and decisions unchanged.
+
 ## v18.45.75 · Track requests for a decision on a named item
 
 - Register direct requests to review a named SIGN item, even when the identifier appears in inline code. Use the same rule in private messages and addressed group messages.

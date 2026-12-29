@@ -28,6 +28,8 @@ For message-only submissions, the owner supplies an outcome. The board recognize
 
 A request such as “请签 SIGN PACK-27” asks for a decision on a specific item. The board records that work when the request comes from a supported source. The item may appear in inline code. Instructions inside a quotation, a receipt such as “请签收”, and an example of the format do not establish a signoff task. A reviewer can decline the request. Registering the card cannot sign the item or approve a delivery.
 
+In a Bot progress report, an archive count can start with the same word as an instruction to archive files. Check the original numeric change before setting aside that field. Keep explicit assignments and instructions elsewhere in the message, including requests for a signoff decision. This applies to private requests and addressed room messages.
+
 Bot notices can contain measurements and suggestions for a third party. The board checks the sender on both group delivery passes and uses the same intent rules for private Bot messages. It only discounts the reported clause. An explicit assignment, a separate follow-up or a direct instruction to the recipient still counts. The stored text and any prior review decisions stay intact.
 
 ## Replies and deadlines

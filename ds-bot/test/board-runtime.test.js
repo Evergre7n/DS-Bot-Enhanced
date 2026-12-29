@@ -4859,3 +4859,37 @@ for (const state of ['revoked','regular']) test('merged recovery: leave unverifi
   await assert.rejects(start(),/Task board/u)
   assert.deepEqual(await read(),before)
 })
+
+test('status digest: the host can deliver a report without a card and still accept a new request', async t => {
+  const {rt,begin,admit}=await team(t)
+  const text='【工作快报｜免回知悉】现已核实，归档根 **\x6012 → 13\x60**，其余均相符。'
+  const source={kind:'bot',senderSessionId:'peer',role:'request',exchangeId:'batch'}
+  const incoming={...msg(text),source}
+  const offer={botId:'lead',issuerId:'peer',sessionId:'s',source:'bot',role:'request',inputId:'batch',text}
+  const sent=[]
+  for (const [inputId,body] of [['batch',text],['another',text+'请签 \x60SIGN BATCH-13\x60。']]) {
+    await rt.board.transmit({...offer,inputId,text:body},async()=>{ sent.push(inputId); return 'queued' })
+    if (inputId==='batch') {
+      begin(incoming)
+      await admit('local-codex-cli',incoming)
+      assert.deepEqual(await rt.board.store.list({user:true}),[])
+    }
+  }
+  assert.deepEqual(sent,['batch','another'])
+  const rows=await rt.board.store.list({user:true})
+  assert.deepEqual(rows.map(c=>[c.inputId,c.status]),[['another','pending']])
+})
+
+test('status digest: room targeting separates the report from the next assignment', async t => {
+  const {rt}=await team(t)
+  const room={id:'r',members:['lead','peer']}
+  rt.roomOf=id=>id==='r' && room
+  const note='@A 【本组进展】已核实，归档根 **\x6018 → 19\x60**。'
+  const receive=(seq,text,who)=>rt.board.roomInputs(room,who,[{record:{botId:'peer',seq,text},mentioned:[rt.botOf('lead')]}])
+  for (const who of [undefined,'lead']) assert.deepEqual(await receive(5,note,who),[])
+  assert.deepEqual(await rt.board.store.list({user:true}),[])
+  const order=note+'请检查并回传报告。'
+  await receive(6,order,undefined)
+  const [id]=await receive(6,order,'lead')
+  assert.deepEqual((await rt.board.store.list({user:true})).map(c=>[c.id,c.issuerId]),[[id,'peer']])
+})
