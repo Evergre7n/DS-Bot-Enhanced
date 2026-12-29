@@ -82,15 +82,29 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
 
   const addBtn = adding || bots.length === 0 ? null
     : h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'data-tour': 'browser-allow', onClick: () => setAdding(true) }, h(PlusIcon), t('Allow action'))
+  const mode = roster.browserStatus?.mode
+  const interactive = ['refs', 'script', 'task'].includes(mode)
+  const panel = roster.browser === true && typeof actions.browserShow === 'function'
+  const takeover = panel && roster.browserStatus?.sharedPanel === true && !roster.readOnly
+    && typeof actions.browserTakeover === 'function' && typeof actions.browserGiveBack === 'function'
 
   return h('div', { className: 'bt-browser-settings' },
     h(Section, { title: t('Browser access') },
-      h('p', { className: 'bt-browser-note' }, t('A Bot can read the page you have open: its title, address and visible text. By default it cannot click, type, scroll or open pages.')),
-      h(Row, {
-        label: t('How to enable interactive browsing'),
-        hint: t('In this DSH profile, set browserPlugin to refs, script or task, then restart DS Bot.'),
-      }),
-      h('p', { className: 'bt-browser-note' }, t('With an interactive plugin, Bots browse, click and fill in forms. Posting, uploading, downloading and deleting ask you first unless you allow them here. Payments are always yours: the Bot hands the page to you.'))),
+      interactive
+        ? h(Row, {
+          label: t('Interactive browsing is on'),
+          hint: t('Bots with browser tools can open pages, click and fill in forms.')
+            + (takeover ? ' ' + t('You can take over and give control back in the browser panel.') : ''),
+        }, h('span', { className: 'bt-chip' }, mode))
+        : h(Row, {
+          label: mode === 'off' ? t('Interactive browsing is off') : t('Interactive browsing status unconfirmed'),
+          hint: mode === 'off' && panel ? t('Read only') : null,
+        }),
+      !interactive && h('details', { className: 'bt-browser-note' },
+        h('summary', null, t('How to enable interactive browsing')),
+        h('p', null, t('In this DSH profile, set browserPlugin to refs, script or task, then restart DS Bot.')),
+        (panel || !roster.browserStatus) && h('p', null, t('A Bot can read the page you have open: its title, address and visible text. By default it cannot click, type, scroll or open pages.')),
+        t('With an interactive plugin, Bots browse, click and fill in forms. Posting, uploading, downloading and deleting ask you first unless you allow them here. Payments are always yours: the Bot hands the page to you.'))),
     adding ? h(Section, { title: t('Allow an action') },
       h('form', { className: 'bt-browser-form', onSubmit: add },
         h(Row, { label: t('Bot') },
@@ -129,7 +143,9 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
             disabled: busy || !selectedBot || kinds.length === 0,
           }, busy ? t('Saving…') : t('Add'))))) : null,
     h(Section, { title: t('Allowed actions'), action: addBtn },
-      h('p', { className: 'bt-browser-note' }, t('These grants apply only after an interactive browser plugin is enabled.')),
+      h('p', { className: 'bt-browser-note' }, interactive
+        ? t('Posting, uploading, downloading and deleting need approval unless allowed here. Only you can make payments.')
+        : t('These grants apply only after an interactive browser plugin is enabled.')),
       grants.length === 0
         ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('Nothing allowed yet.')))
         : grants.map(({ bot, grant, index, expired }) => h('div', {

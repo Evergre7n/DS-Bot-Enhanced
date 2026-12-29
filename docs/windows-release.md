@@ -2,6 +2,12 @@
 
 [Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.78/DS-Bot-Enhanced-18.45.78-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.78/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
 
+## Interactive browsing
+
+The Browser page under Settings → Tools reports the mode registered by the host. A connected desktop panel can offer user takeover. An interactive tool requires both an active plugin and a Bot with access to those tools. A site grant is separate from tool availability. Payment details stay with the user.
+
+在设置 → 工具 → 浏览器查看宿主实际注册的模式。当前窗口能与 Bot 共用页面时，可接管和交还控制。启用交互插件不会为网站预先授权，也不会替只读席位开放写操作。付款信息由用户本人填写。
+
 ## Working during an update
 
 A normal quit saves current work and closes the app directly. If you choose the separate tray option to wait for idle, sending a message or answering a question cancels that wait while the Host is still accepting input. Once the Host confirms it is ready to exit, it stays closed to new work.

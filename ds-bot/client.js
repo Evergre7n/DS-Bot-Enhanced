@@ -588,6 +588,7 @@ var JA = {
   "{provider} is out of balance or quota ({status}).": "{provider} の残高または利用枠が不足しています（{status}）。",
   "The DeepSeek account balance is too low.": "DeepSeek アカウントの残高が不足しています。",
   "The DeepSeek account sign-in has expired.": "DeepSeek アカウントのサインイン有効期限が切れました。",
+  "The previous request was still stopping. The Bot did not receive this message. Check the conversation before sending it again.": "前のリクエストの停止処理中だったため、Bot はこのメッセージを受信していません。再送する前に会話を確認してください。",
   "Could not reach the model service.": "モデルサービスに接続できませんでした。",
   "Too many requests. Wait a moment, then try again.": "リクエストが多すぎます。しばらく待ってから再試行してください。",
   "The model service failed.": "モデルサービスでエラーが発生しました。",
@@ -655,6 +656,12 @@ var JA = {
   "Details": "詳細",
   "Browser": "ブラウザ",
   "Browser access": "ブラウザの権限",
+  "Interactive browsing is on": "インタラクティブ閲覧は有効です",
+  "Interactive browsing is off": "インタラクティブ閲覧は無効です",
+  "Interactive browsing status unconfirmed": "インタラクティブ閲覧の状態は未確認です",
+  "Bots with browser tools can open pages, click and fill in forms.": "ブラウザツールを使える Bot はページを開き、クリックやフォーム入力ができます。",
+  "You can take over and give control back in the browser panel.": "ブラウザパネルで操作を引き継いだり、Bot に返したりできます。",
+  "Posting, uploading, downloading and deleting need approval unless allowed here. Only you can make payments.": "投稿、アップロード、ダウンロード、削除は、ここで許可しない限り毎回承認が必要です。支払いはご自身で行ってください。",
   "A Bot can read the page you have open: its title, address and visible text. By default it cannot click, type, scroll or open pages.": "Bot は開いているページのタイトル、アドレス、表示テキストを読めます。既定ではクリック、入力、スクロール、ページを開くことはできません。",
   "How to enable interactive browsing": "インタラクティブ閲覧を有効にする方法",
   "In this DSH profile, set browserPlugin to refs, script or task, then restart DS Bot.": "この DSH プロファイルで browserPlugin を refs、script、task のいずれかに設定し、DS Bot を再起動してください。",
@@ -3487,6 +3494,7 @@ var KO = {
   "{provider} is out of balance or quota ({status}).": "{provider}의 잔액 또는 할당량이 부족합니다 ({status}).",
   "The DeepSeek account balance is too low.": "DeepSeek 계정 잔액이 부족합니다.",
   "The DeepSeek account sign-in has expired.": "DeepSeek 계정 로그인이 만료되었습니다.",
+  "The previous request was still stopping. The Bot did not receive this message. Check the conversation before sending it again.": "이전 요청을 중지하는 중이어서 Bot이 이 메시지를 받지 못했습니다. 다시 보내기 전에 대화를 확인하세요.",
   "Could not reach the model service.": "모델 서비스에 연결할 수 없습니다.",
   "Too many requests. Wait a moment, then try again.": "요청이 너무 많습니다. 잠시 후 다시 시도하세요.",
   "The model service failed.": "모델 서비스 오류가 발생했습니다.",
@@ -3557,6 +3565,12 @@ var KO = {
   Details: "상세 정보",
   Browser: "브라우저",
   "Browser access": "브라우저 권한",
+  "Interactive browsing is on": "대화형 브라우징 켜짐",
+  "Interactive browsing is off": "대화형 브라우징 꺼짐",
+  "Interactive browsing status unconfirmed": "대화형 브라우징 상태 미확인",
+  "Bots with browser tools can open pages, click and fill in forms.": "브라우저 도구가 있는 Bot은 페이지를 열고 클릭하거나 양식을 작성할 수 있습니다.",
+  "You can take over and give control back in the browser panel.": "브라우저 패널에서 제어권을 넘겨받거나 돌려줄 수 있습니다.",
+  "Posting, uploading, downloading and deleting need approval unless allowed here. Only you can make payments.": "여기서 미리 허용하지 않은 게시, 업로드, 다운로드 및 삭제는 매번 승인이 필요합니다. 결제는 직접 해야 합니다.",
   "A Bot can read the page you have open: its title, address and visible text. By default it cannot click, type, scroll or open pages.": "Bot은 열려 있는 페이지의 제목, 주소, 표시되는 텍스트를 읽을 수 있습니다. 기본적으로 클릭, 입력, 스크롤, 페이지 열기는 할 수 없습니다.",
   "How to enable interactive browsing": "대화형 브라우징을 켜는 방법",
   "In this DSH profile, set browserPlugin to refs, script or task, then restart DS Bot.": "이 DSH 프로필에서 browserPlugin을 refs, script, task 중 하나로 설정한 뒤 DS Bot을 다시 시작하세요.",
@@ -6425,6 +6439,7 @@ var ES = {
   "{provider} is out of balance or quota ({status}).": "{provider} se quedó sin saldo o cuota ({status}).",
   "The DeepSeek account balance is too low.": "El saldo de la cuenta de DeepSeek es insuficiente.",
   "The DeepSeek account sign-in has expired.": "La sesión de la cuenta de DeepSeek ha caducado.",
+  "The previous request was still stopping. The Bot did not receive this message. Check the conversation before sending it again.": "La solicitud anterior aún se estaba deteniendo. El Bot no recibió este mensaje. Revisa la conversación antes de volver a enviarlo.",
   "Could not reach the model service.": "No se pudo conectar con el servicio de modelos.",
   "Too many requests. Wait a moment, then try again.": "Demasiadas solicitudes. Espera un momento e inténtalo de nuevo.",
   "The model service failed.": "El servicio de modelos falló.",
@@ -6495,6 +6510,12 @@ var ES = {
   Details: "Detalles",
   Browser: "Navegador",
   "Browser access": "Acceso al navegador",
+  "Interactive browsing is on": "Navegación interactiva activada",
+  "Interactive browsing is off": "Navegación interactiva desactivada",
+  "Interactive browsing status unconfirmed": "Estado de navegación interactiva sin confirmar",
+  "Bots with browser tools can open pages, click and fill in forms.": "Los Bots con herramientas de navegador pueden abrir páginas, hacer clic y rellenar formularios.",
+  "You can take over and give control back in the browser panel.": "Puedes tomar y devolver el control en el panel del navegador.",
+  "Posting, uploading, downloading and deleting need approval unless allowed here. Only you can make payments.": "Publicar, subir, descargar y eliminar requieren aprobación salvo que lo permitas aquí. Solo tú puedes pagar.",
   "A Bot can read the page you have open: its title, address and visible text. By default it cannot click, type, scroll or open pages.": "El Bot puede leer la página que tienes abierta: su título, dirección y texto visible. Por defecto no puede hacer clic, escribir, desplazarse ni abrir páginas.",
   "How to enable interactive browsing": "Cómo activar la navegación interactiva",
   "In this DSH profile, set browserPlugin to refs, script or task, then restart DS Bot.": "En este perfil de DSH, pon browserPlugin en refs, script o task y reinicia DS Bot.",
@@ -9357,6 +9378,7 @@ var FR = {
   "{provider} is out of balance or quota ({status}).": "Le solde ou le quota de {provider} est épuisé ({status}).",
   "The DeepSeek account balance is too low.": "Le solde du compte DeepSeek est insuffisant.",
   "The DeepSeek account sign-in has expired.": "La session du compte DeepSeek a expiré.",
+  "The previous request was still stopping. The Bot did not receive this message. Check the conversation before sending it again.": "La demande précédente était encore en cours d’arrêt. Le Bot n’a pas reçu ce message. Vérifiez la conversation avant de le renvoyer.",
   "Could not reach the model service.": "Impossible de joindre le service de modèles.",
   "Too many requests. Wait a moment, then try again.": "Trop de requêtes. Patientez un instant puis réessayez.",
   "The model service failed.": "Le service de modèles a rencontré une erreur.",
@@ -9424,6 +9446,12 @@ var FR = {
   "Details": "Détails",
   "Browser": "Navigateur",
   "Browser access": "Accès au navigateur",
+  "Interactive browsing is on": "Navigation interactive activée",
+  "Interactive browsing is off": "Navigation interactive désactivée",
+  "Interactive browsing status unconfirmed": "État de la navigation interactive non confirmé",
+  "Bots with browser tools can open pages, click and fill in forms.": "Les Bots disposant des outils de navigation peuvent ouvrir des pages, cliquer et remplir des formulaires.",
+  "You can take over and give control back in the browser panel.": "Vous pouvez prendre et rendre la main dans le panneau du navigateur.",
+  "Posting, uploading, downloading and deleting need approval unless allowed here. Only you can make payments.": "Sauf autorisation ici, vous devez confirmer chaque publication, téléversement, téléchargement et suppression. Les paiements vous reviennent.",
   "A Bot can read the page you have open: its title, address and visible text. By default it cannot click, type, scroll or open pages.": "Le Bot peut lire la page que vous avez ouverte : son titre, son adresse et le texte visible. Par défaut, il ne peut ni cliquer, ni saisir, ni faire défiler, ni ouvrir des pages.",
   "How to enable interactive browsing": "Comment activer la navigation interactive",
   "In this DSH profile, set browserPlugin to refs, script or task, then restart DS Bot.": "Dans ce profil DSH, réglez browserPlugin sur refs, script ou task, puis redémarrez DS Bot.",
@@ -12256,6 +12284,7 @@ var DE = {
   "{provider} is out of balance or quota ({status}).": "Guthaben oder Kontingent bei {provider} ist aufgebraucht ({status}).",
   "The DeepSeek account balance is too low.": "Das Guthaben des DeepSeek-Kontos reicht nicht aus.",
   "The DeepSeek account sign-in has expired.": "Die Anmeldung beim DeepSeek-Konto ist abgelaufen.",
+  "The previous request was still stopping. The Bot did not receive this message. Check the conversation before sending it again.": "Die vorherige Anfrage wurde noch beendet. Der Bot hat diese Nachricht nicht erhalten. Prüfe den Chat, bevor du sie erneut sendest.",
   "Could not reach the model service.": "Der Modelldienst ist nicht erreichbar.",
   "Too many requests. Wait a moment, then try again.": "Zu viele Anfragen. Bitte warte kurz und versuche es erneut.",
   "The model service failed.": "Fehler beim Modelldienst.",
@@ -12326,6 +12355,12 @@ var DE = {
   Details: "Details",
   Browser: "Browser",
   "Browser access": "Browser-Berechtigungen",
+  "Interactive browsing is on": "Interaktives Browsen aktiviert",
+  "Interactive browsing is off": "Interaktives Browsen deaktiviert",
+  "Interactive browsing status unconfirmed": "Status des interaktiven Browsens unbestätigt",
+  "Bots with browser tools can open pages, click and fill in forms.": "Bots mit Browserwerkzeugen können Seiten öffnen, klicken und Formulare ausfüllen.",
+  "You can take over and give control back in the browser panel.": "Im Browserbereich kannst du die Steuerung übernehmen und zurückgeben.",
+  "Posting, uploading, downloading and deleting need approval unless allowed here. Only you can make payments.": "Veröffentlichen, Hochladen, Herunterladen und Löschen erfordern deine Zustimmung, sofern hier nicht erlaubt. Nur du kannst bezahlen.",
   "A Bot can read the page you have open: its title, address and visible text. By default it cannot click, type, scroll or open pages.": "Ein Bot kann die Seite lesen, die du geöffnet hast: Titel, Adresse und sichtbarer Text. Standardmäßig kann er nicht klicken, tippen, scrollen oder Seiten öffnen.",
   "How to enable interactive browsing": "Interaktives Browsen aktivieren",
   "In this DSH profile, set browserPlugin to refs, script or task, then restart DS Bot.": "Setze in diesem DSH-Profil browserPlugin auf refs, script oder task und starte DS Bot neu.",
@@ -15294,6 +15329,12 @@ var ZH = {
   Details: "详情",
   Browser: "浏览器",
   "Browser access": "浏览器权限",
+  "Interactive browsing is on": "交互式浏览已开启",
+  "Interactive browsing is off": "交互式浏览已关闭",
+  "Interactive browsing status unconfirmed": "交互式浏览状态未确认",
+  "Bots with browser tools can open pages, click and fill in forms.": "有浏览器工具的 Bot 可以打开网页、点击和填写表单。",
+  "You can take over and give control back in the browser panel.": "你可以在浏览器面板接管或交还控制权。",
+  "Posting, uploading, downloading and deleting need approval unless allowed here. Only you can make payments.": "发布、上传、下载和删除需要逐次确认，已在此预先允许的操作除外。付款由你本人完成。",
   "A Bot can read the page you have open: its title, address and visible text. By default it cannot click, type, scroll or open pages.": "Bot 可以读取你打开的页面：标题、地址和可见文字。默认不能点击、输入、滚动或打开页面。",
   "How to enable interactive browsing": "如何开启交互式浏览",
   "In this DSH profile, set browserPlugin to refs, script or task, then restart DS Bot.": "在这个 DSH profile 里把 browserPlugin 设为 refs、script 或 task，然后重启 DS Bot。",
@@ -46484,18 +46525,31 @@ function BrowserPage({ roster, actions, run: run2, Section: Section2, Row: Row4 
     setKinds((current2) => checked ? current2.includes(kind) ? current2 : [...current2, kind] : current2.filter((value) => value !== kind));
   };
   const addBtn = adding || bots.length === 0 ? null : (0, import_react51.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "data-tour": "browser-allow", onClick: () => setAdding(true) }, (0, import_react51.createElement)(PlusIcon), t("Allow action"));
+  const mode = roster.browserStatus?.mode;
+  const interactive = ["refs", "script", "task"].includes(mode);
+  const panel = roster.browser === true && typeof actions.browserShow === "function";
+  const takeover = panel && roster.browserStatus?.sharedPanel === true && !roster.readOnly && typeof actions.browserTakeover === "function" && typeof actions.browserGiveBack === "function";
   return (0, import_react51.createElement)(
     "div",
     { className: "bt-browser-settings" },
     (0, import_react51.createElement)(
       Section2,
       { title: t("Browser access") },
-      (0, import_react51.createElement)("p", { className: "bt-browser-note" }, t("A Bot can read the page you have open: its title, address and visible text. By default it cannot click, type, scroll or open pages.")),
-      (0, import_react51.createElement)(Row4, {
-        label: t("How to enable interactive browsing"),
-        hint: t("In this DSH profile, set browserPlugin to refs, script or task, then restart DS Bot.")
+      interactive ? (0, import_react51.createElement)(Row4, {
+        label: t("Interactive browsing is on"),
+        hint: t("Bots with browser tools can open pages, click and fill in forms.") + (takeover ? " " + t("You can take over and give control back in the browser panel.") : "")
+      }, (0, import_react51.createElement)("span", { className: "bt-chip" }, mode)) : (0, import_react51.createElement)(Row4, {
+        label: mode === "off" ? t("Interactive browsing is off") : t("Interactive browsing status unconfirmed"),
+        hint: mode === "off" && panel ? t("Read only") : null
       }),
-      (0, import_react51.createElement)("p", { className: "bt-browser-note" }, t("With an interactive plugin, Bots browse, click and fill in forms. Posting, uploading, downloading and deleting ask you first unless you allow them here. Payments are always yours: the Bot hands the page to you."))
+      !interactive && (0, import_react51.createElement)(
+        "details",
+        { className: "bt-browser-note" },
+        (0, import_react51.createElement)("summary", null, t("How to enable interactive browsing")),
+        (0, import_react51.createElement)("p", null, t("In this DSH profile, set browserPlugin to refs, script or task, then restart DS Bot.")),
+        (panel || !roster.browserStatus) && (0, import_react51.createElement)("p", null, t("A Bot can read the page you have open: its title, address and visible text. By default it cannot click, type, scroll or open pages.")),
+        t("With an interactive plugin, Bots browse, click and fill in forms. Posting, uploading, downloading and deleting ask you first unless you allow them here. Payments are always yours: the Bot hands the page to you.")
+      )
     ),
     adding ? (0, import_react51.createElement)(
       Section2,
@@ -46570,7 +46624,7 @@ function BrowserPage({ roster, actions, run: run2, Section: Section2, Row: Row4 
     (0, import_react51.createElement)(
       Section2,
       { title: t("Allowed actions"), action: addBtn },
-      (0, import_react51.createElement)("p", { className: "bt-browser-note" }, t("These grants apply only after an interactive browser plugin is enabled.")),
+      (0, import_react51.createElement)("p", { className: "bt-browser-note" }, interactive ? t("Posting, uploading, downloading and deleting need approval unless allowed here. Only you can make payments.") : t("These grants apply only after an interactive browser plugin is enabled.")),
       grants.length === 0 ? (0, import_react51.createElement)("div", { className: "bt-set-row" }, (0, import_react51.createElement)("span", { className: "bt-set-hint" }, t("Nothing allowed yet."))) : grants.map(({ bot, grant, index, expired: expired2 }) => (0, import_react51.createElement)(
         "div",
         {

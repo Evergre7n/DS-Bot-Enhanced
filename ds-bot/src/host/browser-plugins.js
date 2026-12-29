@@ -122,7 +122,10 @@ async function authorizeBrowserAction(rt, exec, botId, action) {
 export function install(rt) {
   const name = rt.config.browserPlugin
   const injected = rt.config.browserPluginApi
-  if (!name && !injected) return
+  if (!name && !injected) {
+    rt.browserStatus = { mode: 'off' }
+    return
+  }
   const plugin = injected ?? browserPlugins[name]
   if (!plugin) throw new Error(`Unknown browser plugin "${name}". Choose ${NAMES.join(', ')}.`)
   const playwrightUrl = optionalString(rt.config, 'playwrightUrl')
@@ -139,6 +142,7 @@ export function install(rt) {
     const working = requested !== undefined && await rt.isFolder(requested) ? requested : team
     return [...new Set([working, team].filter(root => typeof root === 'string' && isAbsolute(root)))]
   }
+  const connect = process.env.DS_BOT_APP === '1' && typeof process.send === 'function' ? appBrowserEndpoint : undefined
   const mounted = {}
   rt.browserFrame = botId => mounted.frame?.(botId)
   mountBrowserPlugin(rt.ctx, {
@@ -157,7 +161,7 @@ export function install(rt) {
     playwrightUrl,
     executablePath,
     downloadGraceMs,
-    connect: process.env.DS_BOT_APP === '1' && typeof process.send === 'function' ? appBrowserEndpoint : undefined,
+    connect,
     getHold: botId => rt.browserChannel?.holdOf(botId) ?? null,
     onHold: (botId, hold) => rt.browserChannel?.setHold(botId, hold && handoffHold(rt, botId, hold)),
     subscribeHolds: listener => rt.browserChannel?.subscribeHolds?.(listener),
@@ -172,6 +176,11 @@ export function install(rt) {
       return id
     },
   })
+  // 注入的实现可以覆盖配置中的同名插件。只在工具注册成功后报告实际挂载的内置模式。
+  rt.browserStatus = {
+    mode: NAMES.find(key => browserPlugins[key] === plugin) ?? 'unknown',
+    sharedPanel: Boolean(connect && rt.browserChannel),
+  }
   // A deleted Bot leaves no browser state behind: close its session and drop the profile dir.
   if (typeof rt.deleteBot === 'function') {
     const originalDelete = rt.deleteBot.bind(rt)

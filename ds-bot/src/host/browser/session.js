@@ -40,25 +40,18 @@ function inspectWriteTarget(el, { url, mode, active = false }) {
     const type = node?.getAttribute('type')?.toLowerCase()
     return (tag === 'button' && (!type || type === 'submit')) || (tag === 'input' && ['submit', 'image'].includes(type))
   }
-  const methodOf = (form, submitter) => {
-    const value = submitter?.hasAttribute('formmethod')
-      ? submitter.getAttribute('formmethod')
-      : form?.getAttribute('method')
-    return (value?.trim() || 'get').toLowerCase()
-  }
   const parsedUrl = new URL(url)
   const origin = parsedUrl.origin
   const host = parsedUrl.hostname
   const action = (kind, label) => ({ kind, label: label || 'submit', origin, host })
 
-  if (mode === 'click') {
+  const focusedButton = active && target?.matches?.('button, input[type="button"], input[type="submit"], input[type="image"], [role="button"], [role="menuitem"]')
+  if (mode === 'click' || focusedButton) {
     const form = formOf(target)
     if (form && isSubmitter(target)) {
       const label = labelOf(target)
       const kind = kindOf(label)
-      if (kind === 'payment') return action(kind, label)
-      const method = methodOf(form, target)
-      if (method === 'get' || method === 'dialog') return null
+      // 脚本可接管任意表单。不能凭默认 GET 或 dialog 跳过明确的发布、删除和付款确认。
       return kind ? action(kind, label) : null
     }
     if (target?.matches?.('a[href]') || target?.closest?.('a[href]')) return null
@@ -78,8 +71,9 @@ function inspectWriteTarget(el, { url, mode, active = false }) {
   if (mode !== 'submit') return null
   const form = formOf(target)
   if (!form) return null
-  const submitter = [...form.elements].find(isSubmitter)
-  if (methodOf(form, submitter) !== 'post') return null
+  const submitter = isSubmitter(target) ? target : [...(form.getRootNode?.().querySelectorAll?.('button, input') ?? form.elements)]
+    .find(node => isSubmitter(node) && formOf(node) === form)
+  if (submitter?.matches?.(':disabled')) return null
   const label = labelOf(submitter)
   const kind = kindOf(label)
   return kind ? action(kind, label) : null
@@ -294,11 +288,10 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     return { target, locator, ref: normalized }
   }
 
-  async function focusedAction(target) {
+  async function focusedAction(target, mode = 'submit') {
     return target.locator('body').evaluate(inspectWriteTarget, {
       url: target.url(),
-      mode: 'submit',
-      active: true,
+      mode, active: true
     })
   }
 
@@ -728,12 +721,17 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       const target = activePage()
       const value = String(key)
       const perform = () => target.keyboard.press(value)
-      if (value.toLowerCase() === 'enter') {
-        const action = await focusedAction(target)
+      const keyName = value.split('+').at(-1).toLowerCase()
+      const enter = keyName === 'enter' || keyName === 'numpadenter'
+      const activation = enter || keyName === 'space' || keyName === ' '
+      if (activation) {
+        const mode = enter ? 'submit' : 'click'
+        const action = await focusedAction(target, mode)
+        if (action?.kind === 'delete') throw new Error('Use browser_click to review and confirm a delete.')
         if (action?.kind === 'payment') throw paymentError(action)
         if (action) return performWrite(action, target, perform)
       }
-      return finishAction(perform, target, value.toLowerCase() === 'enter')
+      return finishAction(perform, target, activation)
     },
     async upload(ref, paths) {
       ready()
