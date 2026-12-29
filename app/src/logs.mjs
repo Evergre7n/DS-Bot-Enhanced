@@ -169,15 +169,37 @@ export function captureStdio(log, streams = { stdout: process.stdout, stderr: pr
   const raw = {}
   for (const [name, stream] of Object.entries(streams)) {
     const write = stream.write.bind(stream)
-    raw[name] = (text) => { try { write(text) } catch { /* no console */ } }
+    // EPIPE can arrive after write returns. If it reaches uncaughtException,
+    // console.error writes back to the same dead pipe and repeats the failure.
+    let brokenPipe
+    const disconnect = (error) => {
+      if (brokenPipe) return
+      brokenPipe = error
+      log.write('stdio', `EPIPE: stopped forwarding ${name}\n`)
+    }
+    stream.prependListener?.('error', (error) => {
+      if (error?.code === 'EPIPE') disconnect(error)
+      // Run before any once listeners remove themselves. Keep other errors visible.
+      else if (stream.listenerCount('error') === 1) throw error
+    })
+    const forward = (...args) => {
+      if (!brokenPipe) {
+        try {
+          return write(...args)
+        } catch (error) {
+          // A packaged app on Windows can have no console behind stdout.
+          if (error?.code !== 'EPIPE') return true
+          disconnect(error)
+        }
+      }
+      const done = typeof args[1] === 'function' ? args[1] : args[2]
+      if (typeof done === 'function') process.nextTick(done, brokenPipe)
+      return true
+    }
+    raw[name] = (text) => { forward(text) }
     stream.write = (chunk, encoding, callback) => {
       log.write('main', typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString(typeof encoding === 'string' ? encoding : 'utf8'))
-      try {
-        return write(chunk, encoding, callback)
-      } catch {
-        // A packaged app on Windows can have no console behind stdout.
-        return true
-      }
+      return forward(chunk, encoding, callback)
     }
   }
   return raw

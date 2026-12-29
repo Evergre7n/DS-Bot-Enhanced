@@ -63,6 +63,13 @@ class ShellOverlayTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'src/inherited.mjs -> src/new/helper.mjs'):
             shell_overlays(self.source, self.base, self.base.__getitem__)
 
+    def test_current_stdio_capture_replaces_the_pinned_desktop_copy(self):
+        self.source[SHELL + 'main.mjs'] = b'import { captureStdio } from "./logs.mjs"\n'
+        self.source['app/src/logs.mjs'] = b'export const captureStdio = "current"\r\n'
+        self.base['src/logs.mjs'] = b'export const captureStdio = "pinned"\n'
+        changes = shell_overlays(self.source, self.base, self.base.__getitem__)
+        self.assertEqual(changes['src/logs.mjs'], b'export const captureStdio = "current"\n')
+
 
 class StageTest(unittest.TestCase):
     def setUp(self):
