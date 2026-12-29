@@ -2,6 +2,7 @@ import { createElement as h, Fragment, useCallback, useEffect, useMemo, useRef, 
 import { BotMarkdown } from './bot-markdown.js'
 import { BotMark, colorOf } from './mark.js'
 import { inkText } from './inks.js'
+import { approvalSummaryNotice, approvalToolLabel } from './approval-notices.js'
 import { Elapsed } from './cells.js'
 import { ArrowUpIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon } from './icons.js'
 import { SPRING_TAP, spring, useMorph } from './motion.js'
@@ -83,7 +84,7 @@ export function taskDeckItems({ bot, room, roster, approvals = [], focusTaskId =
     if (task !== undefined) coveredTaskIds.add(task.id)
     const approvalTitle = entry.kind === 'computer-app'
       ? entry.ask?.appName
-      : entry.approval?.detail?.text || entry.approval?.taskTitle || task?.title || entry.approval?.tool
+      : entry.approval?.detail?.text || entry.approval?.taskTitle || task?.title || approvalToolLabel(entry.approval?.tool)
     items.push({
       key: `${entry.kind}:${entry.id}`,
       kind: 'approval',
@@ -249,6 +250,7 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
   const setDraftFor = (key, updater) => setDrafts(prev => ({ ...prev, [key]: typeof updater === 'function' ? updater(prev[key] ?? '') : updater }))
   const approvalItem = item.kind === 'approval' ? item.approvalItem : null
   const isApproval = approvalItem !== null
+  const notice = approvalItem?.kind === 'tool' ? approvalSummaryNotice(approvalItem.approval) : ''
   const taskActive = task !== undefined && isActiveTask(task)
   const panelSubject = room?.sessionId ?? room?.id ?? bot?.sessionId ?? bot?.id ?? targetId
 
@@ -327,6 +329,7 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
         isApproval && approvalItem.kind === 'tool'
           ? h(Fragment, null,
               approvalItem.approval.reason ? h('div', { className: 'bt-btask-reason' }, approvalItem.approval.reason) : null,
+              notice ? h('div', { className: 'bt-mw-notice' }, notice) : null,
               approvalItem.approval.detail?.code
                 ? h('div', { className: 'bt-btask-cmd' },
                     approvalItem.approval.tool ? h('span', { className: 'bt-btask-cmd-tool' }, approvalItem.approval.tool) : null,

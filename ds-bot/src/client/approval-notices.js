@@ -1,5 +1,24 @@
 import { t } from './i18n.js'
 
+// Use only the tool identity. The requester's free text is not an impact assessment.
+export function approvalToolLabel(tool) {
+  if (tool === 'approve_agent_action') return t('Action requested')
+  if (tool === 'bash' || tool === 'pwsh') return t('Run command') + ' · ' + tool
+  if (tool === 'read') return t('Read file')
+  if (tool === 'grep' || tool === 'glob') return t('Search files')
+  return tool
+}
+
+export function approvalSummaryNotice(approval) {
+  const omitted = approval.reasonTruncated === true
+    ? t('Some content was omitted from this summary.')
+    : approval.reasonTruncated === undefined && approval.reason?.length === 500
+      ? t('This summary reached the display limit and may be incomplete.') : ''
+  const impact = approval.tool === 'approve_agent_action'
+    ? t('The summary alone cannot confirm whether files will change or the network will be used.') : ''
+  return [omitted, impact].filter(Boolean).join(' ')
+}
+
 // A system notification for each approval that starts waiting while this window is in
 // the background or shows another conversation. Only where the platform already allows
 // notifications: DS Bot never asks for the permission.

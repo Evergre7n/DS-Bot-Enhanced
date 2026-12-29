@@ -3,6 +3,8 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import { approvalSummary, install } from '../src/host/approvals.js'
+import { approvalSummaryNotice } from '../src/client/approval-notices.js'
 
 const bundle = await build({
   entryPoints: [fileURLToPath(new URL('../src/client/approval-notices.js', import.meta.url))],
@@ -61,4 +63,34 @@ test('no notification for the conversation on screen, for approvals older than t
   denied.noticeApprovals({ work: denied.work, roster: denied.roster, shownSession: () => 'a', openSession: denied.openSession, since: 100 })
   denied.work.set({ bots: {}, approvals: [{ id: 'x1', botId: 'b', roomId: 'r1', tool: 'pwsh', at: 200 }] })
   assert.equal(denied.shown.length, 0)
+})
+
+test('approval summaries distinguish a known exact fit, an older limit and omitted text', () => {
+  const exact = '春'.repeat(500)
+  assert.equal(approvalSummaryNotice(approvalSummary(exact)), '')
+  assert.match(approvalSummaryNotice({ reason: exact }), /may be incomplete/)
+  for (const last of ['📘', 'e\u0301']) {
+    const summary = approvalSummary('春'.repeat(499) + last + 'Tail')
+    assert.equal(summary.reason, '春'.repeat(499))
+    assert.match(approvalSummaryNotice(summary), /omitted/)
+  }
+})
+
+test('the pending card never exposes a saved value across the cut or pulls hidden text into the preview', async () => {
+  let ask
+  const rt = {
+    ctx: { on: (_event, handler) => { ask = handler } },
+    groupOwners: new Map([['s', { botId: 'b', roomId: 'r' }]]),
+    redactSecrets: text => text.replaceAll('fictional-private-value', '[hidden]'),
+  }
+  install(rt)
+  for (const reason of ['春'.repeat(492) + 'fictional-private-value', 'fictional-private-value'.padEnd(500, '春') + 'Tail']) {
+    const pending = ask({ agent: { id: 's' }, toolName: 'approve_agent_action', reason })
+    const [card] = rt.approvalsView()
+    assert.equal(card.reasonTruncated, true)
+    assert.doesNotMatch(card.reason, /fict|Tail/)
+    assert.equal(card.answerable, true)
+    rt.answerApproval(card.id, 'reject')
+    assert.equal(await pending, 'rejected')
+  }
 })

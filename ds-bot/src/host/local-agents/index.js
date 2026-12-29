@@ -8,6 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { approvalSummary } from '../approvals.js'
 import { classify, levelAllows, DRIVER_REFUSED, PROVIDERS } from '../computer/catalog.js'
 import { serviceOf } from '../services.js'
 import { splitRef } from '../text.js'
@@ -661,12 +662,16 @@ export function install(rt) {
       const approval = ctx.get?.('approval')
       if (approval === undefined || exec.agent?.session === undefined) return 'denied: approvals are not available here'
       const text = `${args.action}${args.detail ? `\n${args.detail}` : ''}`
+      const summary = approvalSummary(text, rt.redactSecrets)
       const request = signal => approval.request({
         agent: exec.agent,
         toolName: exec.name,
         ...(exec.callId !== undefined ? { callId: exec.callId } : {}),
-        reason: text.slice(0, 500),
-        displayReason: { en: text.slice(0, 500) },
+        ...summary,
+        displayReason: {
+          en: summary.reason + (summary.reasonTruncated ? '\nSome content was omitted.' : ''),
+          zh: '请求执行操作\n' + summary.reason + (summary.reasonTruncated ? '\n部分内容已省略。' : ''),
+        },
         ...(signal ? { signal } : {}),
       })
       const parked = await adapter.beginNativeApprovalParking(exec.agent.session.id, exec.callId, request)
