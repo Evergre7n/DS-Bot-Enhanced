@@ -349,6 +349,118 @@ test('peer advisory: preserve direct user instructions', () => {
   assert.equal(decide('【设备状态】有异常，复核时给出结论。').kind,'assign')
 })
 
+// 签审要形成具体结论。签收通知、引用或已签的回执不能转成新任务。
+const reviewTarget = '**\x60SIGN PACK-27 ABCD1234567890EF\x60**'
+for (const [i,raw] of [
+  '【甲→乙｜高优请签：'+reviewTarget+'（本批候选）｜req=example】\n- 作者包与清单各一份。',
+  '【甲→乙｜请签 '+reviewTarget+'】',
+  '【甲→乙｜呈签：离线包双审齐绿，请签 '+reviewTarget+'】',
+  '【甲→乙｜呈签：预演已通过，请签 '+reviewTarget+'】',
+  '【甲→乙｜呈签：预演齐备（建议保留纸本，免重复核对），请签 '+reviewTarget+'】',
+  '【甲→乙｜里程碑请签：'+reviewTarget+'】\n本批已齐备（含两种版本！）请批签 '+reviewTarget+'。',
+  '【甲→乙｜第二批】条件已满足（已核完毕）请签 '+reviewTarget+'。',
+  '【甲→乙｜呈签：预演齐备(建议保留纸本)，请签 '+reviewTarget+'】',
+  '【甲→乙｜进展及签审】第三组已齐备。请批签 '+reviewTarget+'。',
+  '【甲→乙｜①原单归档；②其他批次排队；③ 请签 '+reviewTarget+'】',
+  '【甲→乙｜新批请签：'+reviewTarget+'】\n请批签 **\x60SIGN PACK-27\x60**。',
+  '【甲→乙｜请签收官小补丁 '+reviewTarget+'】\n齐备！请批签 **\x60SIGN PACK-27\x60**。',
+  '[B | 请签 SIGN PACK-27]',
+  '请签 '+reviewTarget,
+  '请您签发 \x60SIGN QA-2-R2\x60',
+  '请签署 SIGN PACK-27。',
+  '请审签 '+reviewTarget+'。无需单独回执。',
+  '请批签 **\x60SIGN PACK-27\x60**。',
+  '【甲→乙｜请签 '+reviewTarget+'】已收到两份材料。',
+  '【甲→乙｜请签 '+reviewTarget+'】请复核后给出结论。',
+].entries()) test('signoff request: seek a decision on a named item ' + i, () => {
+  for (const source of [{kind:'bot',role:'request'},{kind:'bot',role:'room'},{kind:'user'}]) {
+    const plan=decide(raw,source)
+    assert.equal(plan.kind,'assign')
+    assert.equal(plan.goals,undefined)
+    assert.equal(approval([],raw),undefined)
+    assert.equal(roomAssignments('@B '+raw,[{id:'peer',name:'B'}],source)[0]?.kind,'assign')
+  }
+})
+for (const [i,raw] of [
+  '请签收 '+reviewTarget,
+  '【甲→乙｜请签收 '+reviewTarget+'】',
+  '请签收回执，'+reviewTarget,
+  '【甲→乙｜呈签结果已回传】'+reviewTarget,
+  '【甲→乙｜已签 '+reviewTarget+'】',
+  '【甲→乙｜通知】收到，原单已签 '+reviewTarget,
+  '【甲→乙｜转述原文】请签 '+reviewTarget,
+  '【甲→乙｜流程示例：请签 '+reviewTarget+'】',
+  '【甲→乙｜请签 '+reviewTarget+'】仅供参考，不用执行。',
+  '【甲→乙｜请签 '+reviewTarget+'】此单作废。',
+  '【甲→乙｜请签 '+reviewTarget+'】本单已撤回，请勿执行。',
+  '【甲→乙｜请签 '+reviewTarget+'？】',
+  '【甲→乙｜进度汇报】原文如下：请签 '+reviewTarget,
+  '请签 '+reviewTarget+' 吗？',
+  '请签 '+reviewTarget+' 的意思是什么？',
+  '请签 '+reviewTarget+' 已经撤回。',
+  '请签 '+reviewTarget+' 已处理。',
+  '【甲→乙｜请签 '+reviewTarget+' 已处理】',
+  '签审通知，'+reviewTarget+' 已签发。',
+  '通知：原单请签 '+reviewTarget+' 已经完成。',
+  '通知，原单签审 '+reviewTarget+' 已结束。',
+  '请签 '+reviewTarget+' 的状态',
+  '请签 '+reviewTarget+' 有进度吗？',
+  '请签 '+reviewTarget+' 只是举例。',
+  '请签说明',
+  '请签 \x60旧通知\x60',
+  '请签 \x60SIGN\x60',
+  '请签 \x60SIGN 这不是编号\x60',
+  '请签 SIGN PACK-27是否可行？',
+  '不要请签 '+reviewTarget,
+  '建议请签 '+reviewTarget,
+  '【甲→乙｜若后续通过，请签 '+reviewTarget+'】',
+  '【甲→乙｜如果后续通过（另议），请签 '+reviewTarget+'】',
+  '【甲→乙｜请签 '+reviewTarget+'】仅是示例。',
+  '【甲→乙｜请签 '+reviewTarget+'】本条仅演示格式。',
+  '收到消息（举例）请签 '+reviewTarget,
+  '通知，原单请签 '+reviewTarget+' 已处理。',
+  '【甲→乙｜已签回执】新单号 '+reviewTarget+' 已完成。',
+  '【甲→乙｜往期回顾】\n请签 '+reviewTarget,
+  '【甲→乙｜原文如下】\n请签 '+reviewTarget,
+  '【甲→乙｜本周小结】\n历史记录：\n请签 '+reviewTarget,
+  '如有需要，请签 '+reviewTarget,
+  '请问是否需要请签 '+reviewTarget,
+  '请问请签 '+reviewTarget+' 的历史状态？',
+  '回执，已核对。请签 '+reviewTarget+' 是旧消息。',
+  '示例：请签 '+reviewTarget,
+  '“请签 '+reviewTarget+'”',
+  '【甲→乙｜“请签 '+reviewTarget+'”】',
+  '【甲→乙｜例行提醒】\n> 请签 '+reviewTarget,
+  '\x60\x60\x60text\n请签 '+reviewTarget+'\n\x60\x60\x60',
+  '【甲→乙｜仅转发】\n请批签 '+reviewTarget,
+  '【甲→乙｜请签 '+reviewTarget+'】\n仅转发，下批再议。',
+  '【甲→乙｜请签 '+reviewTarget+'】\n以下是示例：签审格式。',
+  '【甲→乙｜请签 '+reviewTarget+'】\n撤回本次请签。',
+].entries()) test('signoff request: keep read receipts and examples out ' + i, () => {
+  for (const source of [{kind:'bot',role:'request'},{kind:'bot',role:'room'},{kind:'user'}]) {
+    assert.equal(decide(raw,source).kind,'chat')
+    assert.deepEqual(roomAssignments('@B '+raw,[{id:'peer',name:'B'}],source),[])
+  }
+})
+test('signoff request: still deliver a new instruction after a closed notice', () => {
+  for (const source of [{kind:'user'},{kind:'bot',role:'request'}]) {
+    const note='通知，原单请签 '+reviewTarget+' 已处理。'
+    assert.equal(decide(note+'请核实下一版并提交结论。',source).kind,'assign')
+    assert.equal(decide(note+'请签 **\x60SIGN PACK-28\x60**。',source).kind,'assign')
+    assert.equal(decide('通知甲组该批签审结果。',source).kind,'assign')
+    assert.equal(decide(note,{...source,assignment:true}).kind,'assign')
+  }
+})
+test('signoff request: do not infer an owner or elevate a reply', () => {
+  const raw='请签 '+reviewTarget, seats=[{id:'a',name:'A'},{id:'b',name:'B'}]
+  for (const role of ['reply','continue']) assert.equal(decide(raw,{kind:'bot',role}).kind,'chat')
+  for (const flag of ['abandoned','handoff','workAlert']) assert.equal(decide(raw,{kind:'bot',role:'request',[flag]:true}).kind,'chat')
+  assert.equal(decide(raw,{kind:'schedule'}).kind,'chat')
+  assert.deepEqual(roomAssignments(raw,seats),[])
+  assert.deepEqual(roomAssignments('@A @B '+raw,seats).map(row=>row.kind),['clarify','clarify'])
+  assert.deepEqual(roomAssignments('“@A 请签 '+reviewTarget+'”',seats),[])
+})
+
 test('audit: the title reflects a later user instruction instead of an unrelated preamble', () => {
   const raw = '那条记录是我本人操作\n把入库表填好，发我链接我来提交'
   assert.equal(decide(raw).title,'把入库表填好，发我链接我来提交')

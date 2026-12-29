@@ -26,6 +26,8 @@ Step and progress outcomes can contain up to 2,048 UTF-16 units. A submission su
 
 For message-only submissions, the owner supplies an outcome. The board recognizes a small set of stand-alone receipts and the reserved pass marker. It checks the summary and the cited replies. A task title or criterion can explicitly ask for that exact receipt. A one-word verdict or a number can be a real result. Interrupted assistant messages and messages that invoke tools cannot serve as final answers. Older submissions stay on the card with their original review rights. Receipt-only summaries with message evidence carry a warning in the detail view.
 
+A request such as “请签 SIGN PACK-27” asks for a decision on a specific item. The board records that work when the request comes from a supported source. The item may appear in inline code. Instructions inside a quotation, a receipt such as “请签收”, and an example of the format do not establish a signoff task. A reviewer can decline the request. Registering the card cannot sign the item or approve a delivery.
+
 Bot notices can contain measurements and suggestions for a third party. The board checks the sender on both group delivery passes and uses the same intent rules for private Bot messages. It only discounts the reported clause. An explicit assignment, a separate follow-up or a direct instruction to the recipient still counts. The stored text and any prior review decisions stay intact.
 
 ## Replies and deadlines

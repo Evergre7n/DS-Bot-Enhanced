@@ -117,6 +117,7 @@ function informational(signal) {
   // “无需回复”单独出现时不影响派单。结果回传、例行提醒和进度增量也可能带下一项要求。
   const result = /(?:复核|审核|评审|审计|终审|核查|检查|验证)(?:结论|结果|报告回传)|(?:落产|交付|部署|审查|执行)完成|结果回传|审单直报/u.test(subject)
     || (!heading && /^[^，,。；;！!\n]{1,76}已(?:经)?完成[：:，,。！!\s]/u.test(body))
+    || (!heading && /^通知[：:，,]\s*原单(?:请签|签审)[^。！？；;\n，,]{0,180}已(?:经)?(?:处理|签发|完成|结束)[。！!]*$/u.test(lead))
   const info = /(?:提示|预告|知会|提醒|通知|通报)/u.test(subject + lead) &&
     /(?:无需回复|不必回复|免回|仅供|仅通知|无需行动|无需处理)/u.test(signal)
   const delta = /(?:告警后|影响增量|增量说明|新增.{0,8}影响|增量[，,｜】]|原告警|增量$)/u.test(subject) &&
@@ -221,11 +222,35 @@ function structuredIntent(heading, body) {
   if (receipt && /(?:评审反馈|交付反馈)/u.test(heading) && !/请|务必/u.test(text)) return 'chat'
 }
 
+// 只有引号外的明确请签才是任务。SIGN 后的对象可以是行内代码，不能从代码中提取指令。
+// 此处只登记签审工作，不把请求、对象或回执当成验收意见。
+const signingRequest = /(?:^|[【[｜|，,；;。！!＋+）)\n】\]])[ \t]{0,16}(?:[①-⑳][ \t]{0,4})?(?:高优|紧急|加急)?请[你您]?(?:签发|签署|审签|批签|签)[ \t：:]{0,12}(?:\*\*)?/gu
+const signingItem = /^(\x60?)SIGN [A-Z][A-Z0-9_]{0,20}(?:-[A-Z0-9_]{1,32}){1,6}(?: [A-Fa-f0-9]{8,64}){0,8}\1(?:\*\*)?(?=$|[ \t\n，,。；;！!（(：:｜|＋+】\]])/u
+function signoffOrder(text) {
+  if (!text.includes('SIGN ') || !text.includes('请')) return false
+  const visible = maskQuotes(text, true)
+  if (/(?:请问|转述|转发备查|仅转发|原文如下|示例|样例|举例|仅演示|往期回顾|仅供参考|历史记录|上次的|无需行动)/u.test(visible) ||
+      /(?:撤回|作废|取消请签|暂不签|无需签|请勿签|暂缓签|不必签|请勿执行)/u.test(visible)) return false
+  for (const match of visible.matchAll(signingRequest)) {
+    const at = match.index + match[0].length
+    const item = signingItem.exec(text.slice(at))
+    if (!item) continue
+    const prefix = visible.slice(Math.max(0,at-128),at).split(/[。；;！!\n]/u).at(-1)
+    if (/(?:若|如果|如有|假如|比如|例如|待定|待批|是否|历史派单|请勿|不用|无需)/u.test(prefix)) continue
+    // 括号里的建议可以是背景，括号外的“建议请签”仍只算建议。
+    if (prefix.includes('建议') && prefix.replace(/（[^（）]*）|\([^()]*\)/gu, '').includes('建议')) continue
+    const tail = visible.slice(at + item[0].length).split(/[。；;！!\n】\]]/u,1)[0]
+    if (!/[?？]|什么意思|的意思|是否|如何|是旧|的进度|的状态|已(?:经)?(?:处理|签发|完成|结束)/u.test(tail)) return true
+  }
+  return false
+}
+
 // 派单可能把目标放在首行标题里。编号、箭头或独立请求号本身都不能代表派单。
 // 只在当前正文取有界标题，绝不从标题提取身份、验收人或路由。
-function headingIntent(signal, explicitLater) {
+function headingIntent(signal, explicitLater, signoff) {
   const match = signal.slice(0, 386).match(/^(?:【([^】\n]{1,380})】|\[([^\]\n]{1,380})\])/u)
   if (!match) {
+    if (signoff) return 'assign'
     if (/^(?:[-*•]\s+|#{1,6}\s+|请|务必|立即|立刻)/u.test(signal) || /(?:^|\n)[ \t]*[（(]?1[、.）)]/u.test(signal)) return structuredIntent('',signal)
     return
   }
@@ -237,6 +262,7 @@ function headingIntent(signal, explicitLater) {
   if (!next && /^(?:原文如下|旧单如下|以下是(?:样例|示例)|这是历史派单)[，,。！!：:\s]/u.test(body)) return 'chat'
   if (!next && /(?:已撤回|已作废|已取消).{0,20}(?:请勿执行|不再执行|无需执行)/u.test(body)) return 'chat'
   if (!next && /^请[^。；;\n！!？?]{0,90}(?:是否|能否|有什么|什么风险)[^。；;\n！!？?]{1,90}[?？]$/u.test(body)) return 'chat'
+  if (signoff) return 'assign'
   const structured = structuredIntent(heading,body)
   if (structured === 'assign' || (structured === 'chat' && !next)) return structured
   const statusBody = /^(?:只想问|仅同步|仅通知|仅抄送|(?:续单|派单|任务|指令)(?:样例|示例)|(?:补充说明[，,：: ]*)?(?:(?:我|我方|本次|本单|任务|原单|更新|审核|终审|复核|检查|执行|修复)?已(?:经|按|完成|提交|收到|通过|签收)|(?:检查|验证|分析|审计|复核|修复|部署|执行|提交|更新)(?:完毕|通过|完成|结果|成功|失败|无异常)))/u
@@ -275,7 +301,8 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     const signal = source.kind === 'bot' ? peerNotice(masked) : masked
     const pieces = signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)
     const request = requestPrefix
-    if (informational(signal)) return chat
+    const signoff = signoffOrder(text)
+    if (!signoff && informational(signal)) return chat
     if (/^(?:请)?(?:你来|由你|你负责)(?:牵头|跟进|盯着|指挥|统筹)[，,。 ]*(?:原来|此前|之前)要求[^。！？\n]{1,100}(?:暂缓|取消|不用再做)[。！!]*$/u.test(signal)) return chat
     const report = /^(?:结论|报告|验收结果|回执|巡检结果|例行巡检|进度汇报|status|report)[：:\s，,]/iu
     const question = /^(?:(?:请|麻烦你?)?(?:不要|不用|无需|勿|不必|不需要|暂不|别|只想问|只是问|仅咨询|仅供参考|解释|说明一下)|请问|do not\b|don.t\b|for information\b)/iu
@@ -283,7 +310,7 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     const repair = repairOrder(pieces)
     const explicitLater = pieces.slice(1).some(p => request.test(p) && !question.test(p) && (actionOf(strip(p)) || RESULT.test(p)))
     const followUp = explicitLater || pieces.slice(1).some(p => concreteFix.test(strip(p)) || directWork(p) && /(?:并|然后|再)(?:打包|修复|重启|验证|提交|发布|交付|执行|核查|回传)/u.test(p))
-    const heading = headingIntent(signal, followUp)
+    const heading = headingIntent(signal, followUp, signoff)
     if (heading === 'chat') return chat
     if (!explicitLater && (question.test(signal) || report.test(signal) || ACK.test(signal) || completed.test(signal))) return chat
     if (!explicitLater && asksAbout.test(signal) && !RESULT.test(signal)) return chat

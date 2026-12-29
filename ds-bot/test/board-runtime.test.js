@@ -218,6 +218,60 @@ test('a send failure has an explicit receipt, registration failures never imply 
   assert.equal(card.status, 'ended')
 })
 
+for (const provider of routes) test('signoff request: a named decision registers once without approval on ' + provider, async t => {
+  const {rt,ctx,agent,begin,admit,emit}=await team(t)
+  const text='【乙→甲｜高优请签：**\x60SIGN PK-20 12345678ABCDEF12\x60**｜req=example】\n离线校对已完毕。'
+  const offer={botId:'lead',issuerId:'peer',sessionId:'s',source:'bot',role:'request',inputId:'signoff',text}
+  const list=()=>rt.board.store.list({user:true})
+  let sends=0
+  await rt.board.transmit(offer,async()=>{ sends++; return 'queued' })
+  assert.equal(sends,1)
+  const [waiting]=await list()
+  assert.equal(waiting?.status,'pending')
+  const input={...msg(text),source:{kind:'bot',senderSessionId:'peer',role:'request',exchangeId:'signoff'}}
+  begin(input)
+  await admit(provider,input)
+  await admit(provider,input)
+  const rows=await list()
+  assert.equal(rows.length,1)
+  const [card]=rows
+  assert.equal(card.id,waiting.id)
+  assert.equal(card.status,'doing')
+  assert.equal(card.botId,'lead')
+  assert.equal(card.issuerId,'peer')
+  assert.equal(card.runs.length,1)
+  assert.ok(card.runs[0].checkedAt<=card.registeredAt)
+  assert.equal(card.deliveries.length,0)
+  const tool=ctx.registeredTools.get('task_board')
+  await assert.rejects(tool.execute({action:'accept',id:card.id,deliveryId:'example'},{agent}))
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const [ended]=await list()
+  assert.equal(ended.status,'doing')
+  assert.equal(ended.reportDue,'progress')
+  assert.equal(ended.deliveries.length,0)
+  assert.equal(sends,1)
+})
+
+test('signoff request: a named room review stays in the room and skips receipts', async t => {
+  const {rt}=await team(t)
+  const room={id:'r',members:['lead','peer']}
+  rt.roomOf=id=>id==='r' && room
+  const offer=(text,seq,recipient)=>rt.board.roomInputs(room,recipient,[
+    {record:{botId:'peer',seq,text:'@A '+text+' **\x60SIGN PK-20\x60**'},mentioned:[rt.botOf('lead')]},
+  ])
+  for (const recipient of [undefined,'lead']) assert.deepEqual(await offer('请签收',4,recipient),[])
+  await offer('请签',5,undefined)
+  const [id]=await offer('请签',5,'lead')
+  const rows=await rt.board.store.list({user:true})
+  assert.equal(rows.length,1)
+  assert.equal(rows[0].id,id)
+  assert.equal(rows[0].roomId,'r')
+  assert.equal(rows[0].botId,'lead')
+  assert.equal(rows[0].issuerId,'peer')
+  assert.equal(rows[0].deliveries.length,0)
+})
+
 test('peer advisory: the group sender and original direction survive both room passes', async t => {
   const {rt}=await team(t)
   const room={id:'r',members:['lead','peer']}

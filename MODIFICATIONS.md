@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.75 · Track requests for a decision on a named item
+
+- Register direct requests to review a named SIGN item, even when the identifier appears in inline code. Use the same rule in private messages and addressed group messages.
+- Keep acknowledgement requests, examples and withdrawn requests out of the signoff path. A card records the review work. It grants no authority and leaves approval with the original issuer.
+- Cover dispatch, registration, replay, room scope and missing reports across the supported connectors. Existing records remain unchanged.
+
 ## v18.45.74 · Distinguish Bot notices from assignments
 
 - Check the sender when a group message mentions a Bot. Keep the same sender during group dispatch and delivery.
