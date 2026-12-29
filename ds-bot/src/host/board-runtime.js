@@ -1368,7 +1368,7 @@ export function install(rt) {
         continue
       }
       const refId = taskReference(requestText(text))
-      const assignments = roomAssignments(text, targets)
+      const assignments = roomAssignments(text, targets, record.botId ? { kind:'bot', role:'room' } : undefined)
       let main
       for (const item of assignments) {
         if (item.kind === 'clarify') {

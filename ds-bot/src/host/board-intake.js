@@ -91,6 +91,24 @@ function repairOrder(pieces) {
 const actionOf = s => !nonAction.test(s) && (ACTION.test(s) || concreteFix.test(s))
 const requestPrefix = /^(?:请(?!问|求|不要|不用|勿|解释)|烦请|麻烦|帮我|帮忙|先|还要|需要你|需你|下一步请|请你|务必|must\b|please\b)/iu
 const directWork = s => concreteFix.test(s) || /^(?:修复|修正|修补|解决|调查|排查|核查|验证|打包|重启|提交|发布|交付|执行|复核|审核|检查|生成|更新|部署|整理|回传|输出|给出|转发|发给|把)(?!已|了|成功|失败|完成|完毕|结果|结论|状态|进度|报告见|[，,。：:；;\s]|$)/u.test(s) && !nonAction.test(s)
+// 同事通报里的观测值不是命令。仅标记判断用的分句，保留原始标题、证据和后续要求。
+const configEvidence = /^配置(?:和|与|及)(?!调整|设置|修改|更新|检查|验证|部署|重启).{1,32}(?:指向|均显示|一致表明).{1,48}$/u
+const priorState = /^(?:复核|核查|检查|验证)时(?:该|本|其).{1,20}(?:无在途|无负载|未运行|已结束|已停止|无任务)$/u
+const measuredRate = /^排除.{1,48}后\s*\d{1,12}\s*\/\s*\d{1,12}\s*=\s*\d{1,4}(?:\.\d{1,12})?\s*[%％]$/u
+function peerNotice(signal) {
+  const head = signal.slice(0,386).match(/^(?:【[^】\n]{1,380}】|\[[^\]\n]{1,380}\])/u)?.[0]
+  if (!head || !/配置|复核时|核查时|检查时|验证时|排除|建议请|输出/u.test(signal)) return signal
+  const measured = /前报|续报|通报|进展|增量/u.test(head) && /核得|实测|已核实|回执吻合/u.test(signal)
+  const body = signal.slice(head.length).replace(/[^。！!；;\n，,]+/gu, part => {
+    const p = part.trim()
+    if (priorState.test(p) || measuredRate.test(p) || (measured && /^输出\s*\d{1,12}\s*tokens?$/iu.test(p)) ||
+        (configEvidence.test(p) && !/(?:请|并|务必|再|然后|修复|更新|调整|回传|提交|重启|执行|跟进|改为)/u.test(p))) return '…' + part
+    // “请相关负责人核实”可以是派单。“建议请相关负责人核实”只转述建议。
+    return part.replace(/^(\s*建议)请(?:对应|相关|所属)?(?:主管|负责人)(?=检查|核实|核查|复核)/u, '$1')
+  })
+  return head + body
+}
+
 function informational(signal) {
   const heading = signal.slice(0,386).match(/^(?:【([^】\n]{1,380})】|\[([^\]\n]{1,380})\])/u)
   const subject = (heading?.[1] ?? heading?.[2] ?? '').trim()
@@ -253,7 +271,8 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
   if (!source.assignment) {
     const named = taskReference(withoutQuotes)
     // 标题后保留引号占位，避免把「其他人」已完成误当作本单回执。引文内容仍全部屏蔽。
-    const signal = maskQuotes(text, /^(?:【|\[)/u.test(text)).trim().replace(/^请问(?:能否|可否|可以|能不能)(?=帮我|帮忙|请你)/u, '')
+    const masked = maskQuotes(text, /^(?:【|\[)/u.test(text)).trim().replace(/^请问(?:能否|可否|可以|能不能)(?=帮我|帮忙|请你)/u, '')
+    const signal = source.kind === 'bot' ? peerNotice(masked) : masked
     const pieces = signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)
     const request = requestPrefix
     if (informational(signal)) return chat
@@ -405,7 +424,7 @@ export function approval(cards, raw, replyId) {
   if (matches.length === 1) return { action: 'accept', id: matches[0].id, deliveryId: matches[0].deliveries.at(-1).id }
 }
 
-export function roomAssignments(raw, mentioned) {
+export function roomAssignments(raw, mentioned, source = undefined) {
   const text = requestText(raw)
   // 精确使用群聊已解析的点名。长名字优先，避免 @Bot10 同时命中 @Bot1。
   const names = [...new Map(mentioned.map(bot => [bot.id, bot])).values()].sort((a,b) => b.name.length - a.name.length)
@@ -426,7 +445,7 @@ export function roomAssignments(raw, mentioned) {
   const goal = part => stripPunct(part.replace(duty, ''))
   const classify = part => {
     const target = goal(part)
-    const plan = decide(target)
+    const plan = decide(target, source)
     if (target && part.startsWith('负责') && plan.kind === 'chat' && !QUESTION.test(target)
         && !ACK.test(target) && !/(?:[?？]|吗|什么|哪[个项些]|进度|如何|情况)/u.test(target)) {
       return { kind:'assign', title:target.slice(0,120), steps:[] }

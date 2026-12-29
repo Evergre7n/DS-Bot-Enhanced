@@ -218,6 +218,45 @@ test('a send failure has an explicit receipt, registration failures never imply 
   assert.equal(card.status, 'ended')
 })
 
+test('peer advisory: the group sender and original direction survive both room passes', async t => {
+  const {rt}=await team(t)
+  const room={id:'r',members:['lead','peer']}
+  rt.roomOf=id=>id==='r' && room
+  const note='@A 【拥塞情况】昨日短时拥堵，复核时该队列无任务。建议择时再议。'
+  const refs=(record,recipient)=>rt.board.roomInputs(room,recipient,[{record,mentioned:[rt.botOf('lead')]}])
+  const peer={botId:'peer',seq:5,text:note}
+  for (const recipient of [undefined,'lead']) assert.deepEqual(await refs(peer,recipient),[])
+  assert.equal((await rt.board.store.list({user:true})).length,0)
+  const order={...peer,seq:6,text:note+'请核实离线记录并提交报告。'}
+  await refs(order,undefined)
+  const [id]=await refs(order,'lead')
+  const [other]=await refs({who:'User',seq:7,text:'@A 【告警】事件已经结束。建议请主管检查记录。'},'lead')
+  const cards=await rt.board.store.list({user:true})
+  assert.equal(cards.length,2)
+  assert.equal(cards.find(c=>c.id===id).issuerId,'peer')
+  assert.equal(cards.find(c=>c.id===other).source,'room')
+  assert.ok(!cards.find(c=>c.id===other).issuerId)
+})
+
+test('peer advisory: the private channel respects explicit assignment on the same notice', async t => {
+  const {rt,begin,admit}=await team(t)
+  let sent=0
+  const send=async()=>{ sent++; return 'queued' }
+  const text='【排队提示】昨日运行中，复核时该队列无任务。建议后续再议。'
+  const offer={botId:'lead',issuerId:'peer',sessionId:'s',source:'bot',role:'request',inputId:'n1',text}
+  await rt.board.transmit(offer,send)
+  const incoming={...msg(text),source:{kind:'bot',senderSessionId:'peer',role:'request',exchangeId:'n1'}}
+  begin(incoming)
+  await admit('local-codex-cli',incoming)
+  assert.deepEqual(await rt.board.store.list({user:true}),[])
+  await rt.board.transmit({...offer,inputId:'n2',assignment:true},send)
+  const rows=await rt.board.store.list({user:true})
+  assert.equal(sent,2)
+  assert.equal(rows.length,1)
+  assert.equal(rows[0].inputId,'n2')
+  assert.equal(rows[0].status,'pending')
+})
+
 test('group delivery binds to mentioned source rows even when the assistant receives the assignment before the lead', async t => {
   const { rt, agent, begin, admit } = await team(t)
   const room = { id: 'r', members: ['lead','peer'] }

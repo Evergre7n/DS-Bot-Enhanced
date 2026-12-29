@@ -299,6 +299,56 @@ test('audit: distinguish status from an actual deliverable in any line', () => {
   ]) assert.equal(decide(raw,peer).kind,'assign',raw)
 })
 
+// 通报中的统计事实和转述建议不能替代发给接收方的明确任务。
+const notices = [
+  '【重复项说明】有两条记录。配置和日志指向同一批次，建议请对应主管检查来源。',
+  '【批次归属】有三条记录，配置与时间戳均指向第二批。建议保留快照。',
+  '【设备状态】设备已下线，复核时该设备无负载。建议与主管协调后续排期。',
+  '【交付数量】两组共十条，排除样例后 8/10=80.0%。建议后续关注。',
+  '【统计】总量三十。排除重复后 10 / 20 = 50%，建议谨慎解释。',
+  '【异常情况】没有额外动作。建议请相关负责人核实失败原因。',
+  '【排队情况】复核时该队列无任务。',
+  '【汇总】排除样例后 8/10=80.0%。',
+  '【设备状态】配置和日志均指向甲区，没有额外报错。',
+  '[网络通报] 复核时该作业已停止，建议稍后查看。',
+  '【夜间处理】准备就绪。检查时该队列无任务。',
+  '【前报补证】核得一次恢复，输出 83 tokens，回执与记录吻合。',
+  '【处理进展】本次实测两轮，输出 125 token。没有其他变更。',
+]
+for (const [i, raw] of notices.entries()) test('peer advisory: observed facts ' + i, () => {
+  for (const role of ['request','room']) {
+    const source = { kind:'bot', role }
+    assert.equal(decide(raw,source).kind,'chat',raw)
+    assert.equal(decide(raw,{ ...source, assignment:true }).kind,'assign',raw)
+  }
+})
+for (const [i, raw] of [
+  ...notices.map(note => note+'\n请核查上一批并回传证据。'),
+  notices[0]+'修复导出错误。',
+  notices[1]+'配置和检查服务。',
+  notices[2]+'复核时提交结果。',
+  notices[3]+'排除样例后重新计算并输出报告。',
+  notices[4]+'排除异常值后重跑。',
+  notices[5]+'今天必须提交结论。',
+  '【部署】配置和调整服务指向甲区。建议精简组件。',
+  '【核实】昨晚曾拥堵，复核时该队列无任务就重启。建议今早完成。',
+  '【统计】昨晚有波动。排除样例后 8/10=80%，回传证据。建议午后完成。',
+  '【测试条件】仅限英文，输出 256 tokens。',
+  '【前报补证】核得一次恢复，请输出 128 tokens。',
+  '【首次处理进展】昨日已完成。输出 8 tokens 并回报。',
+  '【监测】请检查时该设备无负载的原因。',
+  '【正式派单】情况已说明。建议请主管核实失败原因。',
+  '【批次归属】需要查证。建议请你核实失败原因。',
+  '【交办】批次有疑问。请对应主管检查来源。',
+  '【告警】数量未明。建议请主管检查后，由你负责核实并提交报告。',
+].entries()) test('peer advisory: keep concrete instructions ' + i, () => {
+  for (const role of ['request','room']) assert.equal(decide(raw,{ kind:'bot',role }).kind,'assign',raw)
+})
+test('peer advisory: preserve direct user instructions', () => {
+  assert.equal(decide('【设备状态】建议请主管检查来源。').kind,'assign')
+  assert.equal(decide('【设备状态】有异常，复核时给出结论。').kind,'assign')
+})
+
 test('audit: the title reflects a later user instruction instead of an unrelated preamble', () => {
   const raw = '那条记录是我本人操作\n把入库表填好，发我链接我来提交'
   assert.equal(decide(raw).title,'把入库表填好，发我链接我来提交')

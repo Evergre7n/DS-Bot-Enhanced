@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.74 · Distinguish Bot notices from assignments
+
+- Check the sender when a group message mentions a Bot. Keep the same sender during group dispatch and delivery.
+- Recognize reported configuration findings, past queue states, measured rates, token counts and recommendations for a third party in a titled Bot notice. Preserve direct requests, explicit assignments and follow-up work.
+- Keep existing tasks, reviews and evidence intact.
+- Tests cover [intent and follow-ups](ds-bot/test/board-intake.test.js) and [private and group delivery](ds-bot/test/board-runtime.test.js).
+
 ## v18.45.73 · Check conclusions in message evidence
 
 - The board checks message-only deliveries for stand-alone receipts. Explicit tests can request the exact reply. Short verdicts and numerical answers remain valid.
