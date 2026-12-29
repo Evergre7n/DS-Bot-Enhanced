@@ -103,8 +103,8 @@ test('a member of another group cannot read or change this list, but a Main Bot 
   const { call, tool, exec, stop } = start(baseTeam())
   t.after(stop)
   // Editor is in Video Room but not in Other Room, and is not a Main Bot.
-  const refused = await tool('group_todo').execute({ group: 'Other Room', action: 'add', text: 'Nope' }, exec('editor'))
-  assert.match(refused, /^No group chat called "Other Room" that you can see\. Groups: "Video Room"\.$/)
+  await assert.rejects(tool('group_todo').execute({ group: 'Other Room', action: 'add', text: 'Nope' }, exec('editor')),
+    { message: 'No group chat called "Other Room" that you can see. Groups: "Video Room".' })
 
   assert.equal((await call('set-main', { id: 'editor', main: true })).ok, true)
   const added = await tool('group_todo').execute({ group: 'Other Room', action: 'add', text: 'Main Bot item' }, exec('editor'))
@@ -172,6 +172,21 @@ test('the list shows open items first and done ones last', async (t) => {
   ].join('\n'))
 })
 
+test('group_todo accepts exactly 200 normalized UTF-16 units and rejects longer input without changing the list', async t => {
+  const { call, tool, exec, stop } = start(baseTeam())
+  t.after(stop)
+  const add = text => tool('group_todo').execute({ group: 'Video Room', action: 'add', text }, exec('chief'))
+  const line = '文'.repeat(197) + ' ' + '📚'
+  const raw = '  ' + '文'.repeat(197) + '\n\t📚  '
+  assert.equal(line.length, 200)
+  assert.match(await add(raw), /^Added /)
+  const saved = await todosOf(call)
+  assert.equal(saved[0].text, line)
+  await assert.rejects(add('📚'.repeat(101)), /at most 200 UTF-16 code units.*received 202/)
+  await assert.rejects(add(line + 'x'), /at most 200 UTF-16 code units.*received 201/)
+  assert.deepEqual(await todosOf(call), saved)
+})
+
 test('the list stops at 100 items, and each item stays one short line', async (t) => {
   const seeded = baseTeam()
   seeded.rooms.r1.todos = Array.from({ length: 99 }, (_, index) => ({ id: `t${index}`, text: `Item ${index}`, done: false, createdAt: index }))
@@ -179,14 +194,12 @@ test('the list stops at 100 items, and each item stays one short line', async (t
   t.after(stop)
 
   assert.match(await tool('group_todo').execute({ group: 'Video Room', action: 'add', text: 'Last one' }, exec('chief')), /^Added "Last one"/)
-  const full = await tool('group_todo').execute({ group: 'Video Room', action: 'add', text: 'One too many' }, exec('chief'))
-  assert.equal(full, 'Could not change the to-do list of "Video Room": The shared to-do list is full (100). Remove one or clear the completed items.')
+  const add = text => tool('group_todo').execute({ group: 'Video Room', action: 'add', text }, exec('chief'))
+  await assert.rejects(add('One too many'), { message: 'Could not change the to-do list of "Video Room": The shared to-do list is full (100). Remove one or clear the completed items.' })
   assert.equal((await todosOf(call)).length, 100)
 
-  const long = await tool('group_todo').execute({ group: 'Video Room', action: 'add', text: 'x'.repeat(201) }, exec('chief'))
-  assert.equal(long, 'Could not change the to-do list of "Video Room": Keep a to-do under 200 characters.')
-  const empty = await tool('group_todo').execute({ group: 'Video Room', action: 'add', text: '   ' }, exec('chief'))
-  assert.equal(empty, 'Could not change the to-do list of "Video Room": Write the to-do first.')
+  await assert.rejects(add('x'.repeat(201)), { message: 'Could not change the to-do list of "Video Room": Use at most 200 UTF-16 code units after whitespace normalization (received 201).' })
+  await assert.rejects(add('   '), { message: 'Could not change the to-do list of "Video Room": Write the to-do first.' })
 })
 
 test('remove deletes one item and clear drops only the completed ones', async (t) => {
@@ -206,10 +219,9 @@ test('remove deletes one item and clear drops only the completed ones', async (t
   })
   t.after(stop)
 
-  const ambiguous = await tool('group_todo').execute({ group: 'Video Room', action: 'remove', id: 'abcdef' }, exec('writer'))
-  assert.equal(ambiguous, 'Several to-dos start with "abcdef". Use a longer id.')
-  const missing = await tool('group_todo').execute({ group: 'Video Room', action: 'remove', id: 'deadbeef' }, exec('writer'))
-  assert.equal(missing, 'No to-do with id "deadbeef" on the list.')
+  const remove = id => tool('group_todo').execute({ group: 'Video Room', action: 'remove', id }, exec('writer'))
+  await assert.rejects(remove('abcdef'), { message: 'Several to-dos start with "abcdef". Use a longer id.' })
+  await assert.rejects(remove('deadbeef'), { message: 'No to-do with id "deadbeef" on the list.' })
   assert.equal((await todosOf(call)).length, 4)
 
   const removed = await tool('group_todo').execute({ group: 'Video Room', action: 'remove', id: 'abcdef00' }, exec('writer'))
@@ -218,8 +230,8 @@ test('remove deletes one item and clear drops only the completed ones', async (t
   assert.deepEqual(todos.map(item => item.text), ['Also open', 'Done one', 'Done two'])
 
   // Editor is in Video Room, and not in Other Room.
-  const other = await tool('group_todo').execute({ group: 'Other Room', action: 'remove', id: 'abcdef11' }, exec('editor'))
-  assert.match(other, /^No group chat called "Other Room"/)
+  await assert.rejects(tool('group_todo').execute({ group: 'Other Room', action: 'remove', id: 'abcdef11' }, exec('editor')),
+    /No group chat called "Other Room"/)
 
   const cleared = await tool('group_todo').execute({ group: 'Video Room', action: 'clear' }, exec('editor'))
   assert.equal(cleared, 'Cleared 2 completed to-dos from "Video Room" (1 open).')
@@ -253,8 +265,8 @@ test('a full list accepts another item after one is removed or the completed one
   const { call, tool, exec, stop } = start(seeded)
   t.after(stop)
 
-  const full = await tool('group_todo').execute({ group: 'Video Room', action: 'add', text: 'One too many' }, exec('chief'))
-  assert.equal(full, 'Could not change the to-do list of "Video Room": The shared to-do list is full (100). Remove one or clear the completed items.')
+  await assert.rejects(tool('group_todo').execute({ group: 'Video Room', action: 'add', text: 'One too many' }, exec('chief')),
+    { message: 'Could not change the to-do list of "Video Room": The shared to-do list is full (100). Remove one or clear the completed items.' })
 
   const cleared = await tool('group_todo').execute({ group: 'Video Room', action: 'clear' }, exec('writer'))
   assert.equal(cleared, 'Cleared 2 completed to-dos from "Video Room" (98 open).')
@@ -263,7 +275,7 @@ test('a full list accepts another item after one is removed or the completed one
 
   // Fill the last open slot, then free one by removing a single row.
   assert.match(await tool('group_todo').execute({ group: 'Video Room', action: 'add', text: 'Last slot' }, exec('chief')), /^Added "Last slot"/)
-  assert.match(await tool('group_todo').execute({ group: 'Video Room', action: 'add', text: 'Still full' }, exec('chief')), /The shared to-do list is full \(100\)/)
+  await assert.rejects(tool('group_todo').execute({ group: 'Video Room', action: 'add', text: 'Still full' }, exec('chief')), /The shared to-do list is full \(100\)/)
   const removed = await tool('group_todo').execute({ group: 'Video Room', action: 'remove', id: 'open-0' }, exec('writer'))
   assert.match(removed, /^Removed "Open 0"/)
   assert.match(await tool('group_todo').execute({ group: 'Video Room', action: 'add', text: 'After remove' }, exec('chief')), /^Added "After remove"/)
