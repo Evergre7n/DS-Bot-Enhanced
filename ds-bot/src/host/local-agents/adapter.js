@@ -215,6 +215,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.zcodeExactProbes = new Map()
     this.zcodeExactClosures = new Set()
     this.codexContexts = new Map()
+    this.loginRenewals = new Map()
     this.mcpSecret = typeof deps?.mcpSecret === 'string' && deps.mcpSecret.length >= 32
       ? deps.mcpSecret
       : randomBytes(32).toString('hex')
@@ -244,6 +245,14 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   engine(route) {
     let driver = this.engines.get(route)
+    // 共享旧进程上的其他席位可安全结束当前调用。后到请求不得加入旧连接。
+    if (driver?.loginChanged?.()) {
+      const prior = driver
+      const inUse = this.engineInUse(prior)
+      this.engines.delete(route)
+      if (!inUse) void prior.close?.().catch(() => {})
+      driver = undefined
+    }
     if (driver === undefined) {
       const spec = engineOf(route, this.deps.customAgents())
       if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'NO_ADAPTER')
@@ -1219,6 +1228,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     }
     if (!aside) this.activeContext.set(sessionId, contextKey)
+    // 同一会话并发到达的维护和业务请求共用一次换号。等待后重取当前连接与持久化收据。
+    const renewal = this.loginRenewals.get(contextKey)
+    if (renewal) {
+      await renewal
+      if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
+      return this.liveFor(options, explicitPreset)
+    }
     let live = this.live.get(contextKey)
     const record = this.deps.record(contextKey)
     const originalAlone = explicit === undefined && options.nativeDelivery?.control === undefined && admitted?.id !== undefined
@@ -1305,6 +1321,8 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.cursorToolNames !== this.cursorToolNames(options)
       const presetChanged = desiredPreset !== undefined && live.preset !== undefined && live.preset !== desiredPreset
         && live.spec.kind !== 'codex'
+      const codexLoginChanged = live.spec.kind === 'codex' && live.engine?.loginChanged?.() === true
+        && this.canDetachEngine(live)
       const agyAccountChanged = live.spec.nativeAntigravity === true && (
         live.closeAfterTurnForAccountSwap === true
         || Boolean(currentAgyAccountId && live.agyAccountId && live.agyAccountId !== currentAgyAccountId)
@@ -1329,7 +1347,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         || (options.schedulerLane ?? 'public') !== 'public'
         || admitted?.source?.kind === 'schedule'
       )
-      if (live.model === options.model && !catalogChanged && !presetChanged && !agyAccountChanged && !pooledOverBudget && !runawayPoisonedLive && !agyOverBudgetLive) {
+      if (live.model === options.model && !catalogChanged && !presetChanged && !codexLoginChanged && !agyAccountChanged && !pooledOverBudget && !runawayPoisonedLive && !agyOverBudgetLive) {
         if (pooledReuse && live.state === 'idle') {
           live.schedulerAudience = audience
           live.schedulerLane = options.schedulerLane ?? 'public'
@@ -1342,7 +1360,14 @@ export class LocalAgentAdapter extends LlmAdapter {
         return live
       }
       if (pooledOverBudget || runawayPoisonedLive || agyOverBudgetLive) forceResetFromLive = true
-      await this.closeLive(live, { idle: true })
+      if (codexLoginChanged) {
+        if (this.engines.get(route) === live.engine) this.engines.delete(route)
+        const closing = this.closeLive(live, { idle:true })
+        this.loginRenewals.set(contextKey, closing)
+        try { await closing }
+        finally { this.loginRenewals.delete(contextKey) }
+        if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
+      } else await this.closeLive(live, { idle: true })
     } else if (live !== undefined) await this.closeLive(live)
     const spec = specPreview
     if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
@@ -1533,6 +1558,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     )
   }
 
+  canDetachEngine(live) {
+    const session = live?.engineSession
+    return this.isPureIdleLive(live) && !session.starting && !session.startUncertain &&
+      !session.manualCompaction && !session.running && !session.promptPending &&
+      session.acpPromptWatch === undefined && session.turnStatus !== 'inProgress' &&
+      ![...this.approvalParking.values()].some(hold => hold.owner.contextKey === live.contextKey)
+  }
+
   armIdleClose(live, customDelayMs) {
     if (!live || live.dead || this.disposed) return
     clearTimeout(live.idle)
@@ -1545,7 +1578,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const recheckMs = Number.isFinite(this.idleRecheckMs) && this.idleRecheckMs > 0 ? this.idleRecheckMs : IDLE_RECHECK_MS
     live.idle = setTimeout(() => {
       if (!live || live.dead || this.disposed) return
-      if (!this.isPureIdleLive(live)) {
+      if (!this.canDetachEngine(live)) {
         if (live.engineSession !== undefined && !live.engineSession.dead) {
           this.armIdleClose(live, recheckMs)
         }
@@ -1675,7 +1708,13 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   async closeSession(sessionId, reason = 'the conversation moved on') {
     for (const live of [...this.live.values()].filter(entry => entry.sessionId === String(sessionId))) {
-      this.stopTurn(live, reason)
+      // 选用新后端只影响之后的工作。原生回合、工具、待批与让出中的任务沿用原绑定至安全点。
+      if (reason === 'engine-changed') {
+        if (!this.canDetachEngine(live)) continue
+        const owner = this.deps.rt?.selfOf?.(live.sessionId)
+        const ref = owner && this.deps.rt?.botOf?.(owner)?.appliedModel
+        if (ref?.startsWith(live.route + '/') || this.deps.rt?.live?.get(live.sessionId)?.turn != null) continue
+      } else this.stopTurn(live, reason)
       await this.closeLive(live, { idle: true })
     }
   }
@@ -5112,6 +5151,7 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   async dispose() {
     this.disposed = true
+    await Promise.allSettled(this.loginRenewals.values())
     const requests = [...this.sideRequests]
     for (const request of requests) request.controller.abort(new LlmError('the local agents adapter is disposed', 'NO_ADAPTER'))
     await Promise.all([...new Set(requests.map(request => request.engine))].map(engine => engine.close?.().catch(() => {})))
@@ -5249,7 +5289,12 @@ export function toLlmError(error, live) {
                   : undefined
   const repairedUpstream = upstreamCode !== undefined ? repairCode(upstreamCode) : undefined
   const genericShellUpstream = upstreamCode !== undefined && /^(?:ACP_UPSTREAM_ERROR|INTERNAL_ERROR|RUNTIME_ERROR|UNKNOWN|ERR_UNKNOWN)$/i.test(upstreamCode)
-  const code = contentReviewCode(error) ?? (error?.code === 'NO_ADAPTER' ? 'LOCAL_AGENT_MISSING'
+  const accountFailure = live?.spec?.kind !== 'codex' ? undefined
+    : /access token could not be refreshed|refresh token (?:has already been used|was revoked|has expired)|signed in to another account|please sign in again/i.test(text)
+      ? 'LOCAL_AGENT_SIGNIN'
+      : /model is not supported when using Codex with (?:a |your )?ChatGPT account/i.test(text)
+        ? 'LOCAL_AGENT_ACCOUNT_PERMISSION' : undefined
+  const code = contentReviewCode(error) ?? accountFailure ?? (error?.code === 'NO_ADAPTER' ? 'LOCAL_AGENT_MISSING'
     : repairedUpstream !== undefined ? repairedUpstream
       : (genericShellUpstream && inferredFromText !== undefined) ? inferredFromText
         : upstreamCode !== undefined ? upstreamCode

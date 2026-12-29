@@ -164,7 +164,12 @@ export function validateCustom({ name, command, args, contextWindow }) {
   const parsedWindow = parseContextWindow(contextWindow)
   if (parsedWindow !== undefined) clean.contextWindow = parsedWindow
   if (clean.name === '') throw new Error('Name is required')
-  if (clean.command === '' || /[\s]/.test(clean.command) || !(clean.command.startsWith('/') || clean.command.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(clean.command) || /^[\w.-]+$/.test(clean.command))) {
+  // Windows 的完整 exe 路径作为一个文件名直接启动，不能把参数或批处理解释器拼入命令字段。
+  const spacedExe = /^[A-Za-z]:[\\/][^:"<>|?*\r\n]+\.exe$/iu.test(clean.command)
+    && !/\.(?:bat|cmd|com|exe)\s/iu.test(clean.command)
+  if (clean.command === '' || /[\0\r\n\t]/u.test(String(command ?? '')) ||
+      (/\s/u.test(clean.command) && !spacedExe) ||
+      !(clean.command.startsWith('/') || clean.command.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(clean.command) || /^[\w.-]+$/.test(clean.command))) {
     throw new Error('Command must be a program name, an absolute path, or a ~/path')
   }
   if (clean.args.some(arg => arg.includes('\0') || /[\r\n]/.test(arg))) throw new Error('Arguments must not contain newlines')

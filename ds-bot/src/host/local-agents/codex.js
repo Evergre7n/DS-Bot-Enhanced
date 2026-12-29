@@ -2,8 +2,8 @@
 // The Codex app-server engine: `codex app-server --listen stdio://`, one
 // JSON-RPC process per route that multiplexes threads. DS Bot Sessions map to
 // threads; turns stream item notifications back.
-import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { existsSync, readdirSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
@@ -36,6 +36,7 @@ function mergeNoProxy(existing) {
 
 let cachedSystemProxyAt = 0
 let cachedSystemProxyUrl
+let checkingProxy
 
 function probeTcpPort(host, port, timeoutMs = 150) {
   return new Promise((resolvePort) => {
@@ -62,40 +63,47 @@ async function resolveCodexProxyEnv(baseEnv) {
   const hasExplicit = Boolean(env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy)
   if (hasExplicit || process.platform !== 'win32') return env
 
-  if (Date.now() - cachedSystemProxyAt >= 60_000) {
-    cachedSystemProxyAt = Date.now()
-    let candidate
-    try {
-      const regOut = execFileSync(
-        'reg.exe',
-        ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', '/v', 'ProxyServer'],
-        { encoding: 'utf8', timeout: 1_500, windowsHide: true },
-      )
-      const match = /ProxyServer\s+REG_SZ\s+(\S+)/i.exec(regOut)
-      if (match?.[1]) {
-        const raw = match[1].trim().split(';')[0]
-        const addr = raw.includes('=') ? raw.split('=').pop() : raw
-        candidate = /^https?:\/\//i.test(addr) ? addr : `http://${addr}`
-      }
-    } catch {}
-    const candidates = [...new Set([candidate, 'http://127.0.0.1:7890'].filter(Boolean))]
-    cachedSystemProxyUrl = undefined
-    for (const urlText of candidates) {
-      try {
-        const parsed = new URL(urlText)
-        const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80))
-        if (parsed.hostname && port > 0 && await probeTcpPort(parsed.hostname, port)) {
-          cachedSystemProxyUrl = urlText
-          break
-        }
-      } catch {}
-    }
+  // 多席同时切号共用一次系统代理检查。查询注册表期间宿主仍可处理消息。
+  if (!checkingProxy && Date.now() - cachedSystemProxyAt >= 60_000) {
+    checkingProxy = discoverSystemProxy().then(url => {
+      cachedSystemProxyUrl = url
+      cachedSystemProxyAt = Date.now()
+    }).finally(() => { checkingProxy = undefined })
   }
+  if (checkingProxy) await checkingProxy
   if (cachedSystemProxyUrl) {
     env.HTTPS_PROXY = cachedSystemProxyUrl
     env.HTTP_PROXY = cachedSystemProxyUrl
   }
   return env
+}
+
+async function discoverSystemProxy() {
+  let candidate
+  try {
+    const regOut = await new Promise(resolveQuery => execFile(
+      'reg.exe',
+      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', '/v', 'ProxyServer'],
+      { encoding: 'utf8', timeout: 1_500, windowsHide: true },
+      (error, stdout) => resolveQuery(error ? '' : stdout),
+    ))
+    const match = /ProxyServer\s+REG_SZ\s+(\S+)/i.exec(regOut)
+    if (match?.[1]) {
+      const raw = match[1].trim().split(';')[0]
+      const addr = raw.includes('=') ? raw.split('=').pop() : raw
+      candidate = /^https?:\/\//i.test(addr) ? addr : `http://${addr}`
+    }
+  } catch {}
+  const candidates = [...new Set([candidate, 'http://127.0.0.1:7890'].filter(Boolean))]
+  for (const urlText of candidates) {
+    try {
+      const parsed = new URL(urlText)
+      const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80))
+      if (parsed.hostname && port > 0 && await probeTcpPort(parsed.hostname, port)) {
+        return urlText
+      }
+    } catch {}
+  }
 }
 
 function resolveWindowsVendorCodex(binPath, args, env) {
@@ -256,6 +264,39 @@ function validLegacyApproval(params, fileAction) {
       && typeof params.cwd === 'string' && Array.isArray(params.parsedCmd)
 }
 
+// 只比较登录文件元数据，不读取凭据。账号更换或文件原子替换后，新轮次需要新的连接。
+// 即使文件等长、修改时间相同，文件标识和变更时间也能区分替换。
+export function codexLoginRevision(home) {
+  try {
+    const stat = statSync(join(home, 'auth.json'), { bigint:true })
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
+  } catch (error) {
+    return error.code === 'ENOENT' ? 'absent' : undefined
+  }
+}
+
+// 登录状态只解除相同登录目录、此前已有的登录阻塞。它不能证明额度、模型可用或业务已经执行。
+export async function checkCodexSignIn(rt, { home = process.env.CODEX_HOME || join(homedir(), '.codex'), probe, active }) {
+  const route = 'local-codex-cli'
+  const ready = () => active() && rt.readOnly?.() === undefined
+  const eligible = bot => bot?.blocked?.code === 'LOCAL_AGENT_SIGNIN' && bot.blocked.provider === route &&
+    (bot.appliedModel ?? bot.model)?.startsWith(route + '/') && (!bot.model || bot.model === bot.appliedModel || !bot.appliedModel) &&
+    !bot.kickoff && !bot.private && !bot.isPrivate && !bot.frozen && !bot.disabled && bot.role !== '已冻结' &&
+    !rt.isIsolatedForUnify?.(bot) && !rt.isPrivate?.(bot.id) && !bot.workDir
+  if (!ready()) return
+  const affected = Object.values(rt.state.bots ?? {}).filter(eligible)
+  if (!affected.length) return
+  const before = codexLoginRevision(home)
+  if (!before || before === 'absent') return
+  const modified = Number(before.split(':')[3]) / 1e6
+  const candidates = affected.filter(bot => Number.isSafeInteger(bot.blocked.at) && bot.blocked.at < modified)
+    .map(bot => [bot, bot.blocked])
+  if (!candidates.length || await probe(before) !== true || !ready() || before !== codexLoginRevision(home)) return
+  const verifiedLocalBlocks = new Set(candidates.filter(([bot, marker]) =>
+    rt.state.bots[bot.id] === bot && bot.blocked === marker && eligible(bot)).map(([, marker]) => marker))
+  if (verifiedLocalBlocks.size) rt.unblockBots?.({ localAgentRoute:route, verifiedLocalBlocks })
+}
+
 export class CodexEngine {
   constructor(route, engine, { findExecutable }) {
     this.route = route
@@ -264,6 +305,7 @@ export class CodexEngine {
     this.child = undefined
     this.peer = undefined
     this.starting = undefined
+    this.generation = 0
     this.connection = undefined
     this.threads = new Map()
   }
@@ -288,6 +330,12 @@ export class CodexEngine {
     return thread
   }
 
+  loginChanged() {
+    if (!this.connection || this.loginAtOpen === undefined) return false
+    const current = codexLoginRevision(this.loginHome)
+    return current !== undefined && current !== this.loginAtOpen
+  }
+
   async ensure() {
     if (this.peer !== undefined) return this.peer
     // 初始化完成前只共享 promise，不能把尚未握手的 peer 交给并发调用者。
@@ -302,11 +350,15 @@ export class CodexEngine {
   }
 
   async startConnection() {
+    const generation = this.generation
     const rawBin = findEngineExecutable(this.engine, name => this.findExecutable(name))
     if (rawBin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
     this.bin = rawBin
     const baseEnv = await resolveCodexProxyEnv(cleanEnv(this.engine.env ?? {}))
+    if (this.generation !== generation) throw new Error('Codex startup cancelled before launch')
     const resolved = resolveWindowsVendorCodex(rawBin, applyManagedCodexSpawnArgs(this.engine.args ?? [], baseEnv), baseEnv)
+    this.loginHome = resolved.env.CODEX_HOME || join(homedir(), '.codex')
+    this.loginAtOpen = codexLoginRevision(this.loginHome)
     const child = spawnAgent(resolved.bin, resolved.args, {
       env: resolved.env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -373,14 +425,29 @@ export class CodexEngine {
       if (child.exitCode !== null || child.signalCode !== null) return
       if (process.platform === 'win32') {
         // npm 启动器还拥有原生 Codex 和 MCP 子进程，关闭时收拢整棵自有进程树。
-        stopPromise = new Promise((resolve) => {
-          execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5_000 }, () => {
-            if (child.exitCode === null && child.signalCode === null) {
-              try { child.kill() } catch {}
-            }
+        stopPromise = new Promise((resolve, reject) => {
+          const done = () => {
+            clearTimeout(deadline)
+            child.off('exit', done)
+            child.off('close', done)
             resolve()
+          }
+          // taskkill 返回不代表 Node 已收到子进程的退出事件。
+          const deadline = setTimeout(() => {
+            if (child.exitCode !== null || child.signalCode !== null) return done()
+            child.off('exit', done)
+            child.off('close', done)
+            reject(new Error('Codex process exit was not confirmed'))
+          }, 7_000)
+          deadline.unref?.()
+          child.once('exit', done)
+          child.once('close', done)
+          execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5_000 }, () => {
+            if (child.exitCode !== null || child.signalCode !== null) return done()
+            try { child.kill() } catch {}
           })
         })
+        stopPromise.catch(() => {})
         return stopPromise
       }
       stopPromise = new Promise((resolve) => {
@@ -433,6 +500,8 @@ export class CodexEngine {
     const thread = [...this.threads.values()].find(entry => !entry.dead && entry.threadId === params?.threadId)
     if (thread === undefined || this.onCompactionNotice(thread, method, params)) return
     if (method === 'turn/started') {
+      delete thread.observedTurn
+      thread.hasStart = true
       const startedId = params?.turn?.id
       if (thread.turnId !== startedId) {
         thread.items.clear()
@@ -444,7 +513,22 @@ export class CodexEngine {
       return
     }
     const turnId = params?.turnId ?? params?.turn?.id
-    if (turnId !== undefined && thread.turnId !== undefined && turnId !== thread.turnId) return
+    // 无 turn/started 的历史流也包含分轮用量。被动观察只记用量及压缩，不据此切换在途轮次或重发旧回复。
+    if (method === 'item/started' && turnId && !thread.hasStart && !thread.starting && !thread.pendingCompaction &&
+        !thread.cancelRequested && ['idle','completed','failed','interrupted'].includes(thread.turnStatus) &&
+        turnId !== thread.turnId && turnId !== thread.completedTurnId) {
+      thread.observedTurn = turnId
+    }
+    if (thread.observedTurn !== undefined && thread.observedTurn === turnId) {
+      if (method === 'turn/completed') delete thread.observedTurn
+      if (method === 'item/started' || method === 'item/completed') {
+        if (['contextCompaction','context_compaction'].includes(params.item?.type)) {
+          thread.push({ type:'compaction', status:method === 'item/started' ? 'started' : 'completed', turnId })
+        }
+        return
+      }
+      if (method !== 'thread/tokenUsage/updated') return
+    } else if (turnId !== undefined && thread.turnId !== undefined && turnId !== thread.turnId) return
     const nativeOrder = thread.projectNoticeOrder = (thread.projectNoticeOrder ?? 0) + 1
     switch (method) {
       case 'hook/completed': {
@@ -520,7 +604,10 @@ export class CodexEngine {
       case 'item/completed': {
         const item = params?.item ?? {}
         if (item.type === 'contextCompaction' || item.type === 'context_compaction') {
-          if (method === 'item/started') this.activateTurn(thread, turnId)
+          if (method === 'item/started') {
+            if (thread.pendingCompaction && turnId) thread.turnStatus = 'inProgress'
+            this.activateTurn(thread, turnId)
+          }
           thread.push({ type: 'compaction', status: method === 'item/started' ? 'started' : 'completed', turnId })
           break
         }
@@ -841,6 +928,8 @@ export class CodexEngine {
     if (thread.starting || thread.turnStatus === 'inProgress') throw new Error('Codex turn is already active; use steer')
     if (signal?.aborted) throw signal.reason ?? new Error('aborted')
     const input = blocks.map(inputOf)
+    delete thread.observedTurn
+    thread.hasStart = true
     thread.recoveryReadOnly = recovery !== undefined
     thread.items.clear()
     thread.finalItem = undefined
@@ -922,7 +1011,9 @@ export class CodexEngine {
 
   // Automatic background compaction requested by DS Bot's steward (`localAgentCompact`).
   compact(thread) {
-    if (this.peer === undefined) return false
+    if (this.peer === undefined || thread.dead || thread.peer && thread.peer !== this.peer) return false
+    thread.peer = this.peer
+    delete thread.observedTurn
     thread.turnId = undefined
     thread.turnStatus = 'starting'
     thread.pendingCompaction = true
@@ -1154,6 +1245,8 @@ export class CodexEngine {
   }
 
   async close() {
+    this.generation++
+    this.starting = undefined
     for (const thread of this.threads.values()) this.releaseCompaction(thread)
     await this.connection?.stop(new Error(`${this.engine.name} connection closed`))
   }

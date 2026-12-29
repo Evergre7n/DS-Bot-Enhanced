@@ -20,7 +20,7 @@ import { LocalAgentAdapter } from './adapter.js'
 import { AcpEngine, nativeHarnessRoot } from './acp.js'
 import { AntigravityEngine, antigravityEnv } from './antigravity.js'
 import { AgyAccountManager, runAgyCliLogin } from './agy-accounts.js'
-import { CodexEngine } from './codex.js'
+import { CodexEngine, checkCodexSignIn } from './codex.js'
 import { ClaudeEngine } from './claude.js'
 import { ENGINES, customRoute, engineOf as engineOfRoute, isLocalAgentRoute, signInFor, validateCustom } from './engines.js'
 import { isValidContextWindow, parseContextWindow } from '../../shared/context-window.js'
@@ -235,6 +235,28 @@ export function install(rt) {
   }
 
   let adapter
+  // 不监听凭据内容。仅有未解除的旧登录阻塞时才调用本地登录状态命令。
+  let loginCheck, loginTimer, rejectedRevision, after = 0
+  const checkLogin = () => {
+    if (disposed || process.env.DS_BOT_CHECK || process.env.DS_BOT_NO_SYSTEM_ACCOUNTS === '1' || process.env.NODE_TEST_CONTEXT) return
+    const entry = found.get('local-codex-cli')
+    if (!entry || loginCheck || Date.now() < after) return loginCheck
+    loginCheck = checkCodexSignIn(rt, {
+      active:() => !disposed && entry === found.get(entry.route) && !globalThis[Symbol.for('ds-bot.quiet-exit.v1')],
+      probe:async revision => {
+        if (revision === rejectedRevision) return false
+        const signedIn = await probeSignIn(entry.path, ENGINES[entry.route].signedIn)
+        if (signedIn === false) rejectedRevision = revision
+        if (signedIn == null) after = Date.now() + 120_000
+        if (!disposed && signedIn === true) {
+          entry.signedIn = true
+          entry.signedInAt = Date.now()
+        }
+        return signedIn
+      },
+    }).catch(() => rt.warn?.('ds-bot: Codex sign-in check unavailable')).finally(() => { loginCheck = undefined })
+    return loginCheck
+  }
   let lastQueuePruneAt = 0
   const mcpSecret = loadOrCreateMcpSecret(hostHome)
   const agyAccounts = new AgyAccountManager({
@@ -610,6 +632,11 @@ export function install(rt) {
     await recoverNativePeerCancellation()
     await recoverNativePeerFinality()
     await recoverNativeOutboxes()
+    if (!disposed && !process.env.DS_BOT_CHECK && process.env.DS_BOT_NO_SYSTEM_ACCOUNTS !== '1' && !process.env.NODE_TEST_CONTEXT) {
+      loginTimer = setInterval(checkLogin, 30_000)
+      loginTimer.unref?.()
+      void initialScan.then(checkLogin)
+    }
     if (process.env.DS_BOT_PREFETCH_LOCAL_MODELS === '1' && !process.env.DS_BOT_CHECK) {
       void warmCatalog().catch(error => rt.warn?.('ds-bot: local model catalog refresh failed (%s)', error.code ?? error.name))
     }
@@ -621,11 +648,12 @@ export function install(rt) {
 
   ctx.effect(() => async () => {
     disposed = true
+    clearInterval(loginTimer)
     agyAccounts.dispose()
     disposeCancelled?.()
     miniMaxSettings.dispose()
     registration?.()
-    await Promise.all([initialScan, adapter.dispose()])
+    await Promise.all([initialScan, loginCheck, adapter.dispose()])
   }, 'ds-bot: local agents')
 
   // ---------------------------------------------------------------------------
@@ -738,11 +766,12 @@ export function install(rt) {
   const localAgentModels = async (route, includeDiscoveryStatus = false) => {
     if (!registeredRoutes.has(route)) return includeDiscoveryStatus ? { models: [] } : []
     const prevCached = adapter.modelCache.get(route)
-    const result = await adapter.probeModelDirectory(route)
+    const result = includeDiscoveryStatus
+      ? await adapter.probeModelDirectory(route) : await adapter.probeModels(route)
     if (adapter.modelCache.has(route) && adapter.modelCache.get(route) !== prevCached) {
       rt.invalidateLocalModelCapabilities?.(route)
     }
-    return includeDiscoveryStatus ? result : result.models
+    return result
   }
 
   async function warmCatalog({ rescan = false } = {}) {

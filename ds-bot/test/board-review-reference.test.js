@@ -437,3 +437,25 @@ test('a saved step waits for all in-flight writes from this turn and ignores sta
   assert.ok((await ask()).includes('Next '+other.id))
   assert.equal((await exec({action:'get',id})).steps[0].done,true)
 })
+
+test('after an engine change list all includes blocked and finished assignments in this scope only',async t=>{
+  const {ctx,rt,agent}=await team(t)
+  const {store}=rt.board
+  const tool=ctx.registeredTools.get('task_board')
+  const exec=async args=>JSON.parse(await tool.execute(args,{agent}))
+  const owner={botId:'lead'}
+  const first=await store.offer({source:'bot',botId:'lead',issuerId:'peer',inputId:'prior',title:'Resume locally',sessionId:'s'})
+  await store.act(owner,{id:first.id,action:'register'})
+  await store.act(owner,{id:first.id,action:'block',reason:'Original CLI stopped'})
+  const ended=await store.offer({source:'user',botId:'lead',inputId:'old',title:'Older request',sessionId:'s'})
+  await store.act({user:true},{id:ended.id,action:'cancel'})
+  await store.offer({source:'user',botId:'peer',inputId:'other',title:'Not a participant',sessionId:'p'})
+  rt.roomOf=()=>({members:['lead','peer']})
+  await store.offer({source:'room',botId:'lead',roomId:'r',inputId:'room',title:'Room only',sessionId:'r:s'})
+  const all=await exec({action:'list',scope:'all'})
+  assert.equal(all.length,2)
+  assert.deepEqual(new Set(all.map(card=>card.id)),new Set([first.id,ended.id]))
+  assert.equal(all.find(card=>card.id===first.id).status,'blocked')
+  assert.ok(all.every(card=>!card.reviewRef && !card.evidence && !card.deliveries && !card.deliveryId))
+  await assert.rejects(exec({action:'list',scope:'global'}),/Unknown task list scope/)
+})

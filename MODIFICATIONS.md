@@ -4,6 +4,14 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.84 - Renew Codex connections after sign-in changes
+
+- Reopen an idle Codex connection when its own login file changes. Resume the same thread and keep the chosen model. Let other seats finish their current work.
+- Distinguish a sign-in failure from a model the account cannot use. A fresh local sign-in check can clear a matching sign-in block. It leaves quota and model restrictions in place and sends no messages.
+- Keep the current native session attached during an in-flight model switch. Confirm child process exit on Windows and handle compaction reports that arrive without a turn start.
+- Start Windows agent executables from full paths that contain spaces. Keep arguments separate and reject embedded options. A Codex startup cancelled during proxy discovery leaves no worker behind.
+- Let a Bot list active, blocked and closed cards in the current scope with `task_board list(scope="all")`. Listing grants no new access or review authority.
+
 ## v18.45.83 - Keep priority changes at safe step boundaries
 
 - Record a Bot's importance and urgency with a plan, progress update, step, block or submission. Commit both changes together after validation.

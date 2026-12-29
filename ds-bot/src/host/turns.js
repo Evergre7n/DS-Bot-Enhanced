@@ -1632,7 +1632,7 @@ export function install(rt) {
   // of the providers that read it; one whose provider names no key, or that failed on
   // a provider not known, lifts on any key. A host that only reads the team leaves it
   // to the one that holds it.
-  function unblockBots({ ref, signedIn = false, keyed, localAgentRoute, autoResume = false } = {}) {
+  function unblockBots({ ref, signedIn = false, keyed, localAgentRoute, verifiedLocalBlocks, autoResume = false } = {}) {
     if (rt.readOnly?.() !== undefined) return
     let refs
     try { refs = ref === undefined ? undefined : rt.keyRefs?.() } catch {}
@@ -1641,7 +1641,8 @@ export function install(rt) {
       || (code === 'MISSING_CREDENTIAL' && provider !== undefined && keyed?.has(provider) === true)
       || (localAgentRoute !== undefined && LOCAL_AGENT_SWAP_CODES.has(code)
         && (provider === localAgentRoute || splitRef(bot?.appliedModel ?? bot?.model)?.provider === localAgentRoute))
-    const lifted = Object.values(state.bots ?? {}).filter(bot => bot.blocked !== undefined && fixes(bot.blocked, bot))
+    const lifted = Object.values(state.bots ?? {}).filter(bot => bot.blocked !== undefined &&
+      (!verifiedLocalBlocks || verifiedLocalBlocks.has(bot.blocked)) && fixes(bot.blocked, bot))
     if (lifted.length === 0) return
     const priorCodes = new Map(lifted.map(bot => [bot.id, bot.blocked?.code]))
     for (const bot of lifted) delete bot.blocked

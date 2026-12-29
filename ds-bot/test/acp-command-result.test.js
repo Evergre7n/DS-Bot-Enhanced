@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
-import { engineOf } from '../src/host/local-agents/engines.js'
+import { engineOf, validateCustom } from '../src/host/local-agents/engines.js'
+import { findExecutable, launchOf } from '../src/host/local-agents/discover.js'
 
 function fixture(custom = true) {
   const route = custom ? 'local-acp-sample' : 'local-devin-cli'
@@ -101,4 +102,26 @@ test('empty terminal metadata does not reset an already reported exit', () => {
   f.send({ status: 'completed', rawOutput: {} })
   f.send({ status: 'completed', rawOutput: { exitCode: 7 } })
   assert.equal(f.activities().filter(e => e.text.includes('exit code 7')).length, 1)
+})
+
+test('Windows custom ACP accepts a single executable path and rejects embedded arguments', () => {
+  const validate = command => validateCustom({ name: 'Local', command, args: ['acp', 'one argument'] })
+  for (const path of ['X:\\Program Files\\Example\\Example CLI.exe', 'D:/Agent Tools/本地软件/agent.EXE']) {
+    assert.deepEqual(validate(path), { name: 'Local', command: path, args: ['acp','one argument'] })
+  }
+  for (const path of ['agent acp', 'a b', 'X:\\Program Files\\a.exe --arg', 'X:\\Tool\\a.exe b.exe',
+    '"X:\\Program Files\\a.exe"', 'X:\\Program Files\\a.cmd', 'agent.exe\n', 'a\0b',
+    'X:\\Program Files\\agent\rb.exe', 'X:\\Program Files\\a|b.exe', 'X:\\Program Files\\a?b.exe']) {
+    assert.throws(() => validate(path), /Command must be a program name/)
+  }
+})
+
+test('an executable path with spaces stays one argument through lookup and direct launch', () => {
+  const exe = 'D:\\Program Files (x86)\\Sample Agent\\adapter.exe'
+  const item = validateCustom({ name: 'Example', command: exe, args: ['acp', 'one argument'] })
+  const path = findExecutable(item.command, { platform:'win32', isFile: file => file === exe })
+  const launch = launchOf(path, item.args, { platform:'win32', readFile:assert.fail })
+  assert.equal(launch.file, exe)
+  assert.deepEqual(launch.args, ['acp','one argument'])
+  assert.equal(launch.options?.shell, undefined)
 })
