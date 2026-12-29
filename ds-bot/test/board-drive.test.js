@@ -1,0 +1,538 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createTaskBoard } from '../src/host/task-board.js'
+
+const user={user:true}, owner={botId:'worker'}
+async function setup(t) {
+  const home=await mkdtemp(join(tmpdir(),'board-loop-'))
+  t.after(()=>rm(home,{recursive:true,force:true}))
+  let now=1800000000000, n=0, writes=0
+  const roster=new Map(['chief','worker','issuer','peer'].map(id=>[id,{id}]))
+  const policy={session:(actor,room)=>roster.has(actor) ? actor+(room??'') : undefined,
+    leader:()=> 'chief', approvals:new Map()}
+  const open=()=>createTaskBoard({home,bot:id=>roster.get(id),inRoom:()=>true,
+    now:()=>now, changed:()=>writes++, routing:policy})
+  const store=open(), {drive}=store
+  async function add(input={},close=true) {
+    const botId=input.botId??owner.botId
+    const who={botId,roomId:input.roomId}
+    const row={inputId:'input-'+ ++n,source:'user',botId,title:'Sensitive title: never forward',sessionId:policy.session(botId,input.roomId),
+      steps:['first','second'], ...input}
+    const {id}=await store.offer(row)
+    await store.act(who,{id,action:'register'})
+    const receipt={id,runId:'run'+n,turn:n,sessionId:row.sessionId,inputId:row.inputId,checkedAt:now,messageId:'message'+n}
+    await store.admit(who,receipt)
+    await store.act(who,{id,action:'step',index:0,outcome:'private file and source'})
+    if(close) await store.closeout(who,[receipt])
+    now+=100
+    return id
+  }
+  return {store,drive,open,add,policy,roster,home,advance:ms=>{now+=ms},writes:()=>writes}
+}
+
+test('one durable claim for the best actionable card, same authority at consumption, no heartbeat as progress',async t=>{
+  const {store,drive,add,writes}=await setup(t)
+  const low=await add(), high=await add(), running=await add({},false)
+  await store.act(user,{id:high,action:'edit',importance:91,urgency:50})
+  await store.act(user,{id:running,action:'edit',importance:100,urgency:100})
+  const before=await store.get(user,high), n=writes()
+  const choices=await drive.scan()
+  assert.deepEqual(choices.map(row=>row.id),[high,low])
+  assert.equal(choices[0].score,74.6)
+  assert.equal(writes(),n)
+  assert.equal(await drive.reserve(choices[1]),undefined)
+  const claims=(await Promise.all([drive.reserve(choices[0]),drive.reserve(choices[0])])).filter(Boolean)
+  assert.equal(claims.length,1)
+  const ticket=claims[0]
+  assert.equal(await drive.begin(ticket,'issuer','issuer'),undefined)
+  assert.equal(await drive.begin(ticket,'worker','other'),undefined)
+  assert.equal(await drive.begin({...ticket,token:'bogus'},'worker','worker'),undefined)
+  assert.deepEqual((await drive.begin(ticket,'worker','worker')).indexes,[1])
+  assert.equal(await drive.begin(ticket,'worker','worker'),undefined)
+  assert.equal((await drive.scan()).length,0)
+  const shown=await store.get(user,high)
+  assert.equal(shown.drive,undefined)
+  assert.equal(shown.lastProgressAt,before.lastProgressAt)
+  await store.act(owner,{id:high,action:'step',index:1,outcome:'second result'})
+  await drive.finish(ticket,'ok')
+  assert.equal((await drive.scan())[0].id,high,'allow final delivery')
+})
+
+test('a different score, approval, stopped assignment or changed session invalidates reservation before use',async t=>{
+  const {store,drive,add,policy}=await setup(t)
+  const id=await add(), other=await add()
+  const old=(await drive.scan())[0]
+  await store.act(user,{id:other,action:'edit',importance:100,urgency:100})
+  assert.equal(await drive.reserve(old),undefined)
+  const ticket=await drive.reserve((await drive.scan())[0])
+  await store.act(user,{id:other,action:'pause'})
+  assert.equal(await drive.begin(ticket,'worker','worker'),undefined)
+  await drive.finish(ticket,'withdrawn')
+  const row=(await drive.scan())[0]
+  assert.equal(row.id,id)
+  policy.session=()=> 'different'
+  assert.equal(await drive.reserve(row),undefined)
+})
+
+test('no repeated model wake from status prose, no unverified manager disclosure, no guessed fallback',async t=>{
+  const {store,drive,add,advance,roster}=await setup(t)
+  const id=await add({source:'bot',issuerId:'issuer'})
+  const ticket=await drive.reserve((await drive.scan())[0])
+  await drive.begin(ticket,'worker','worker')
+  await store.act(owner,{id,action:'progress',outcome:'still working'})
+  await drive.finish(ticket,'ok')
+  await drive.finish(ticket,'ok')
+  advance(3600000)
+  const issue=(await drive.scan())[0]
+  assert.equal(issue.actor,'issuer')
+  assert.equal(issue.kind,'resolve')
+  const relay=await drive.reserve(issue)
+  await drive.begin(relay,'issuer','issuer')
+  await drive.finish(relay,'ok')
+  advance(3600000)
+  const department=(await drive.scan())[0]
+  assert.equal(department.actor,'chief')
+  assert.equal(department.kind,'coordinate')
+  const summary=await drive.begin(await drive.reserve(department),'chief','chief')
+  assert.doesNotMatch(JSON.stringify(summary),/Sensitive|private|file|input-|message|issuer/)
+  assert.equal(await store.get({botId:'chief'},id),undefined)
+  roster.delete('chief')
+  assert.equal((await drive.scan()).length,0)
+})
+
+test('a crash after queue insertion cannot retry the same owner action',async t=>{
+  const {drive,store,open,add,advance,roster}=await setup(t)
+  const id=await add()
+  const ticket=await drive.reserve((await drive.scan())[0])
+  await store.settled(true)
+  const copy=open()
+  assert.equal(await copy.drive.begin(ticket,'worker','worker'),undefined)
+  advance(3600000)
+  roster.get('chief').role='已冻结'
+  assert.equal((await copy.drive.scan()).length,0)
+  assert.equal((await copy.get(user,id)).followUp.state,'unassigned')
+})
+
+test('pre-upgrade cards need an exact source and version match before automated work',async t=>{
+  const {store,open,add,home,policy}=await setup(t)
+  const id=await add()
+  await store.settled(true)
+  const file=join(home,'task-board-v1.json')
+  const db=JSON.parse(await readFile(file,'utf8'))
+  delete db.cards[0].flowVersion
+  await writeFile(file,JSON.stringify(db))
+  const copy=open()
+  assert.equal((await copy.drive.scan()).length,0)
+  const old=(await copy.drive.audit())[0]
+  assert.equal(old.id,id)
+  assert.equal(old.state,'verify')
+  policy.approvals.set(id,'mismatch')
+  assert.equal((await copy.drive.scan()).length,0)
+  policy.approvals.set(id,old.version)
+  assert.equal((await copy.drive.scan())[0].id,id)
+  await copy.act(owner,{id,action:'plan',steps:['new version']})
+  assert.equal((await copy.drive.scan()).length,0)
+})
+
+test('the safe point is consumption, even when a score changes after the inbox was flushed',async t=>{
+  const {drive,add,store}=await setup(t)
+  const first=await add(),other=await add()
+  await store.act(user,{action:'edit',id:first,importance:80,urgency:80})
+  const ticket=await drive.reserve((await drive.scan())[0])
+  assert.equal(ticket.id,first)
+  await store.act(user,{action:'edit',id:other,importance:100,urgency:100})
+  assert.equal(await drive.begin(ticket,'worker','worker'),undefined)
+  await drive.finish(ticket,'withdrawn')
+  const urgent=await drive.reserve((await drive.scan())[0])
+  assert.equal(urgent.id,other)
+  assert.equal((await drive.begin(urgent,'worker','worker')).id,other)
+  await store.act(user,{action:'edit',id:other,importance:1,urgency:1})
+  assert.deepEqual(await drive.scan(),[])
+  await store.act(owner,{id:other,action:'step',index:1,outcome:'safe checkpoint'})
+  await drive.finish(urgent,'ok')
+  assert.equal((await drive.scan())[0].id,first)
+})
+
+test('a changed child or parent cannot reuse earlier permission to perform work',async t=>{
+  const {drive,add,store}=await setup(t)
+  const root=await add()
+  const token=await drive.reserve((await drive.scan())[0])
+  const child=await add({source:'bot',issuerId:'worker',botId:'peer',parentId:root})
+  assert.ok(child)
+  assert.equal(await drive.begin(token,'worker','worker'),undefined)
+  await drive.finish(token,'withdrawn')
+  const jobs=await drive.scan()
+  const childJob=jobs.find(j=>j.id===child)
+  assert.ok(childJob)
+  const claim=await drive.reserve(childJob)
+  await store.act(user,{id:root,action:'pause'})
+  assert.equal(await drive.begin(claim,'peer','peer'),undefined)
+})
+
+async function escalation(t,initial={source:'bot',issuerId:'issuer'}) {
+  const base=await setup(t)
+  const {drive,add,advance}=base
+  const id=await add(initial)
+  const first=await drive.reserve((await drive.scan())[0])
+  await drive.begin(first,'worker','worker')
+  await drive.finish(first,'ok')
+  advance(300001)
+  const next=(await drive.scan())[0]
+  const ticket=await drive.reserve(next)
+  const summary=await drive.begin(ticket,next.actor,next.sessionId)
+  return {...base,id,ticket,summary,handle:args=>drive.intervene(ticket,next.actor,next.sessionId,args)}
+}
+test('a stalled peer assignment takes a scoped issuer decision once, then escalates on a second stall',async t=>{
+  const {id,store,drive,advance,ticket,summary,handle}=await escalation(t)
+  assert.equal(summary.kind,'resolve')
+  const retry={decision:'retry',waitKind:'capacity'}
+  const before=await store.get(user,id)
+  await assert.rejects(drive.intervene(ticket,'worker','issuer',retry))
+  await assert.rejects(drive.intervene({...ticket,token:'bad'},'issuer','issuer',retry))
+  await assert.rejects(drive.intervene(ticket,'issuer','another',retry))
+  await assert.rejects(handle({decision:'retry'}))
+  assert.deepEqual(await handle(retry),{decision:'retry'})
+  await assert.rejects(handle(retry))
+  assert.deepEqual(await drive.scan(),[])
+  await drive.finish(ticket,'ok')
+  const card=await store.get(user,id)
+  assert.equal(card.lastProgressAt,before.lastProgressAt)
+  assert.equal(card.events.at(-1).action,'intervene')
+  assert.equal(card.botId,before.botId)
+  assert.equal(card.issuerId,before.issuerId)
+  const [row]=await drive.scan()
+  assert.equal(row.actor,'worker')
+  const attempt=await drive.reserve(row)
+  await drive.begin(attempt,'worker','worker')
+  await drive.finish(attempt,'ok')
+  advance(300001)
+  assert.equal((await drive.scan())[0].actor,'chief')
+})
+test('only the configured lead can coordinate, using fixed categories with no private text or card identifiers',async t=>{
+  const {id,drive,store,advance,roster,ticket,handle,summary}=await escalation(t,{})
+  assert.equal(summary.kind,'coordinate')
+  assert.doesNotMatch(JSON.stringify(summary),new RegExp(id+'|worker|Sensitive'))
+  await assert.rejects(handle({decision:'defer',waitKind:'external',reviewInMinutes:0}))
+  await assert.rejects(handle({decision:'refer',waitKind:'anything'}))
+  roster.get('chief').frozen=true
+  await assert.rejects(handle({decision:'refer',waitKind:'capacity'}))
+  roster.get('chief').frozen=false
+  const value=await handle({decision:'defer',waitKind:'external',reviewInMinutes:12,reason:'never transfer this secret'})
+  assert.deepEqual(Object.keys(value).sort(),['decision','reviewAt'])
+  await drive.finish(ticket,'ok')
+  assert.equal((await store.get(user,id)).followUp.state,'scheduled')
+  advance(719999)
+  assert.deepEqual(await drive.scan(),[])
+  advance(1)
+  assert.equal((await store.get(user,id)).followUp.state,'unassigned')
+  assert.deepEqual(await drive.scan(),[])
+  assert.doesNotMatch(JSON.stringify(await store.get(user,id)),/never transfer/)
+})
+test('escalation cannot clear a wait, approve itself, resume after cancellation or accept a different version',async t=>{
+  const {drive,store,id,ticket,handle}=await escalation(t)
+  await assert.rejects(handle({decision:'approve',waitKind:'approval'}))
+  await store.act(owner,{id,action:'block',reason:'Permission required',releaseWhen:'approved by user',waitKind:'approval',allSteps:true,reviewInMinutes:50})
+  await assert.rejects(handle({decision:'retry',waitKind:'capacity'}))
+  await drive.finish(ticket,'ok')
+  assert.equal((await store.get(user,id)).followUp.state,'decision')
+  assert.deepEqual(await drive.scan(),[])
+})
+test('requesting a user decision is explicit and the assigned worker cannot lift it',async t=>{
+  const {store,id,ticket,handle,drive}=await escalation(t)
+  await assert.rejects(handle({decision:'user',waitKind:'external'}))
+  await assert.rejects(handle({decision:'user',waitKind:'approval'}))
+  assert.deepEqual(await handle({decision:'user',waitKind:'approval',reason:'Need a deployment decision',
+    releaseWhen:'User confirmed the deployment window',reviewInMinutes:25}),{decision:'user'})
+  await drive.finish(ticket,'ok')
+  const card=await store.get(user,id)
+  assert.equal(card.status,'blocked')
+  assert.equal(card.blockage.kind,'approval')
+  await assert.rejects(store.act(owner,{id,action:'resume'}))
+  assert.deepEqual(await drive.scan(),[])
+  await store.act(user,{id,action:'release',heldSince:card.blockage.at,reason:'Rechecked the current conditions'})
+  assert.equal((await drive.scan())[0].actor,'worker')
+})
+
+test('the drive accounts for open cards without treating missing linkage as permission',async t=>{
+  const {store,drive,add,policy,writes}=await setup(t)
+  const pending=await store.offer({source:'bot',botId:'worker',issuerId:'issuer',inputId:'new',sessionId:'worker',title:'waiting'})
+  const ongoing=await add({},false)
+  const moved=await add({botId:'peer'})
+  const controlled=await add()
+  await store.act(user,{id:controlled,action:'pause'})
+  policy.session=id=>id==='peer'?'replacement':id
+  const before=writes()
+  const audit=await drive.audit()
+  const expected=new Map([[pending.id,'intake'],[ongoing,'closeout'],[moved,'session'],[controlled,'control']])
+  assert.equal(audit.length,expected.size)
+  for (const [id,hint] of expected) {
+    assert.equal(audit.find(x=>x.id===id)?.state,hint)
+    const view=await store.get(user,id)
+    assert.equal(view.followUp.state,hint)
+    assert.equal((await store.get({botId:view.botId},id)).followUp,undefined)
+  }
+  assert.deepEqual(await drive.scan(),[])
+  assert.equal(writes(),before)
+})
+
+test('legacy blocker with missing instructions goes to its issuer only after exact verification',async t=>{
+  const {store,open,home,policy,add}=await setup(t)
+  const id=await add({source:'bot',issuerId:'issuer'})
+  await store.act(owner,{id,action:'block',reason:'a prior hold'})
+  await store.settled(true)
+  const file=join(home,'task-board-v1.json')
+  const data=JSON.parse(await readFile(file,'utf8'))
+  delete data.cards[0].flowVersion
+  delete data.cards[0].blockage
+  await writeFile(file,JSON.stringify(data))
+  const copy=open()
+  const [prior]=await copy.drive.audit()
+  assert.equal(prior.state,'verify')
+  assert.deepEqual(await copy.drive.scan(),[])
+  policy.approvals.set(id,prior.version)
+  const [row]=await copy.drive.scan()
+  assert.equal(row?.kind,'resolve')
+  assert.equal(row?.actor,'issuer')
+  const ticket=await copy.drive.reserve(row)
+  assert.equal((await copy.drive.begin(ticket,'issuer','issuer')).reason,'incomplete')
+  assert.equal((await copy.get(user,id)).status,'blocked')
+  await assert.rejects(copy.drive.intervene(ticket,'issuer','issuer',{decision:'retry',waitKind:'capacity'}))
+})
+
+test('a local route loaded before it existed honors later addition, deletion, replacement and repair',async t=>{
+  const home=await mkdtemp(join(tmpdir(),'board-route-'))
+  t.after(()=>rm(home,{recursive:true,force:true}))
+  const target=join(home,'board-routing-v1.json')
+  const { createRouting }=await import('../src/host/board-pump.js')
+  const routing=createRouting({home,botOf:()=>({sectionId:'group'})})
+  const config={version:1,leaders:[{botId:'worker',leaderId:'chief',sectionId:'group'}],
+    approvals:[{id:'old',version:'a'.repeat(64)}]}
+  await routing.load()
+  assert.equal(routing.leader('worker'),undefined)
+  await writeFile(target,JSON.stringify(config))
+  await Promise.all([routing.load(),routing.load()])
+  assert.equal(routing.leader('worker'),'chief')
+  assert.equal(routing.approvals.get('old'),'a'.repeat(64))
+  await writeFile(target,'not JSON')
+  await assert.rejects(routing.load(),/JSON/)
+  assert.equal(routing.approvals.size,0)
+  assert.equal(routing.leader('worker'),undefined)
+  config.approvals[0].version='b'.repeat(64)
+  await writeFile(target,JSON.stringify(config))
+  await routing.load()
+  assert.equal(routing.approvals.get('old'),'b'.repeat(64))
+  await rm(target)
+  await routing.load()
+  assert.equal(routing.leader('worker'),undefined)
+  assert.equal(routing.approvals.size,0)
+})
+
+test('new owner instructions in notes invalidate the previously approved legacy version',async t=>{
+  const {store,open,add,home,policy}=await setup(t)
+  const id=await add()
+  await store.settled(true)
+  const file=join(home,'task-board-v1.json')
+  const db=JSON.parse(await readFile(file,'utf8'))
+  delete db.cards[0].flowVersion
+  await writeFile(file,JSON.stringify(db))
+  const copy=open()
+  policy.approvals.set(id,(await copy.drive.audit())[0].version)
+  const ticket=await copy.drive.reserve((await copy.drive.scan())[0])
+  assert.ok(ticket)
+  await copy.act(user,{action:'edit',id,notes:'Updated contract for the next step'})
+  assert.equal(await copy.drive.begin(ticket,'worker','worker'),undefined)
+  await copy.drive.finish(ticket,'withdrawn')
+  assert.equal((await copy.drive.audit())[0].state,'verify')
+})
+
+for(const mode of ['old-chat','old-read','both','new-chat','new-no-read','no-session','different-thread',
+    'wrong-issuer','wrong-endorsement','changed-checklist','foreign-proof','unbound-input','moved-worker',
+    'active-switch','authority-removed','archived-owner','group','user']) {
+  test('review after the worker changes parts: '+mode,async t=>{
+    const {store,open,home,policy,add,roster}=await setup(t)
+    const source=mode==='user'?'user':mode==='group'?'room':'bot'
+    const id=await add({source,...(source==='bot'?{issuerId:'issuer'}:{}),...(mode==='group'?{roomId:'g'}:{})})
+    const who={...owner,...(mode==='group'?{roomId:'g'}:{})}
+    if(mode!=='moved-worker'){
+      await store.act(who,{action:'step',id,index:1,outcome:'Second manifest checked.'})
+      await store.act(who,{action:'submit',id,sessionId:policy.session('worker',who.roomId),summary:'All entries agree.',evidence:['message:result']})
+    }
+    await store.settled(true)
+    const file=join(home,'task-board-v1.json')
+    const db=JSON.parse(await readFile(file,'utf8'))
+    const card=db.cards[0], delivery=card.deliveries[0]
+    card.messageId='message1'
+    if(!mode.startsWith('new-'))delete card.flowVersion
+    if(['old-read','both','new-no-read'].includes(mode)){delete card.runs[0].checkedAt;delete card.runs[0].closeout}
+    if(mode==='wrong-issuer')card.events.find(e=>e.action==='submit').by='issuer'
+    if(mode==='wrong-endorsement')card.events.find(e=>e.action==='submit').detail='elsewhere'
+    if(mode==='changed-checklist')card.steps[1].text='A different target'
+    if(mode==='foreign-proof')delivery.sessionId='another'
+    if(mode==='unbound-input')card.messageId='different'
+    if(mode==='archived-owner')roster.get('worker').frozen=true
+    await writeFile(file,JSON.stringify(db))
+    const current=policy.session
+    if(!['old-read','new-no-read'].includes(mode)){
+      policy.session=(id,room)=>id==='worker'?(mode==='no-session'?undefined:'worker-new'):current(id,room)
+      policy.ownsEarlierPart=(id,sid)=>mode!=='different-thread'&&id==='worker'&&sid==='worker'
+    }
+    const copy=open(), {drive}=copy
+    const [row]=await drive.audit()
+    if(!mode.startsWith('new-')) {
+      assert.deepEqual(await drive.scan(),[])
+      if(row?.version)policy.approvals.set(id,row.version)
+    }
+    const next=await drive.scan()
+    if(!['both','old-chat','old-read','new-chat','active-switch','authority-removed'].includes(mode)){
+      assert.deepEqual(next,[])
+      return
+    }
+    assert.equal(next.length,1)
+    assert.equal(next[0].kind,'review')
+    assert.equal(next[0].actor,'issuer')
+    const ticket=await drive.reserve(next[0])
+    if(mode==='active-switch')policy.ownsEarlierPart=()=>false
+    if(mode==='authority-removed')policy.approvals.clear()
+    const order=await drive.begin(ticket,'issuer','issuer')
+    if(['active-switch','authority-removed'].includes(mode)){
+      assert.equal(order,undefined)
+      await drive.finish(ticket,'withdrawn')
+      return
+    }
+    assert.equal(order.deliveryId,delivery.id)
+    const prior=await copy.get(user,id)
+    assert.equal(prior.status,'review')
+    assert.equal(prior.sessionId,'worker')
+    assert.equal(prior.runs.length,1)
+    await assert.rejects(copy.act(owner,{id,action:'accept',deliveryId:delivery.id}))
+    await copy.act({botId:'issuer'},{id,action:'accept',deliveryId:delivery.id})
+    assert.equal(await drive.finish(ticket,'ok'),'progress')
+    assert.deepEqual(await drive.scan(),[])
+  })
+}
+
+test('a previous private part must have one consistent owner in the live indexes',async ()=>{
+  const {createRouting}=await import('../src/host/board-pump.js')
+  const bots={worker:{id:'worker',sessionId:'current',segments:[{sessionId:'past'}]},issuer:{id:'issuer'}}
+  const rt={state:{bots},botOf:id=>bots[id],pastOwners:new Map([['past',{botId:'worker'}]]),
+    taskOwners:new Map(),groupOwners:new Map(),roomOwners:new Map(),chatOwners:new Map([['current','worker']])}
+  const {ownsEarlierPart}=createRouting(rt)
+  const check=value=>assert.equal(ownsEarlierPart('worker','past'),value)
+  check(true)
+  for(const map of [rt.chatOwners,rt.roomOwners,rt.taskOwners,rt.groupOwners]){
+    map.set('past','stale')
+    check(false)
+    map.delete('past')
+  }
+  for (const entry of [undefined,{botId:'issuer'},{roomId:'r',botId:'worker'}]){
+    rt.pastOwners.set('past',entry)
+    check(false)
+  }
+  rt.pastOwners.set('past',{botId:'worker'})
+  bots.worker.tasks=[{sessionId:'past'}]
+  check(false)
+  delete bots.worker.tasks
+  bots.issuer.segments=[{sessionId:'past'}]
+  check(false)
+  delete bots.issuer.segments
+  bots.worker.segments.push({sessionId:'past'})
+  check(false)
+  bots.worker.segments.pop()
+  check(true)
+})
+
+test('a stalled historical review can be coordinated without revealing the owner or letting the lead accept',async t=>{
+  const {store,add,drive,roster,policy,advance}=await setup(t)
+  const id=await add({source:'bot',issuerId:'issuer',messageId:'message1'})
+  await store.act(owner,{action:'step',id,index:1,outcome:'Second manifest checked.'})
+  await store.act(owner,{action:'submit',id,sessionId:'worker',summary:'Verified both results.',evidence:['message:r']})
+  policy.session=actor=>actor==='worker'?'fresh':actor
+  policy.ownsEarlierPart=(actor,sid)=>actor==='worker'&&sid==='worker'
+  const [request]=await drive.scan()
+  assert.equal(request?.kind,'review')
+  const ticket=await drive.reserve(request)
+  const review=await drive.begin(ticket,'issuer','issuer')
+  assert.equal(review.kind,'review')
+  assert.equal(await drive.finish(ticket,'ok'),'stalled')
+  advance(360000)
+  const [escalate]=await drive.scan()
+  assert.equal(escalate?.kind,'coordinate')
+  assert.equal(escalate.actor,'chief')
+  const lead=await drive.reserve(escalate)
+  const scope=await drive.begin(lead,'chief','chief')
+  assert.deepEqual(Object.keys(scope).sort(),['done','kind','reason','total'])
+  await assert.rejects(store.act({botId:'chief'},{id,action:'accept',deliveryId:review.deliveryId}))
+  await assert.rejects(drive.intervene(lead,'chief','chief',{decision:'retry',waitKind:'capacity'}))
+  roster.get('worker').frozen=true
+  await assert.rejects(drive.intervene(lead,'chief','chief',{decision:'refer',waitKind:'external'}))
+  delete roster.get('worker').frozen
+  await drive.intervene(lead,'chief','chief',{decision:'refer',waitKind:'external'})
+  await drive.finish(lead,'ok')
+  advance(1200000)
+  assert.deepEqual(await drive.scan(),[])
+  assert.equal((await store.get(user,id)).status,'review')
+})
+
+for(const reason of ['error','user-abort','unknown-end','paused','current','older','revoked','wrong-marker','bound-elsewhere','unregistered']) {
+  test('aborted work with no closeout is never rerun from the title: '+reason,async t=>{
+    const {store,home,add,open,policy,advance}=await setup(t)
+    const id=await add({source:'bot',issuerId:'issuer',messageId:'message1'},false)
+    if(reason!=='current')await store.interrupted('run1',[id],reason==='user-abort'?'aborted':'error')
+    if(reason==='paused')await store.act(user,{action:'pause',id})
+    await store.settled(true)
+    const file=join(home,'task-board-v1.json')
+    const data=JSON.parse(await readFile(file,'utf8')),c=data.cards[0]
+    if(reason==='older'||reason==='revoked'){
+      delete c.flowVersion
+      delete c.runs[0].checkedAt
+    }
+    if(reason==='wrong-marker')c.events.at(-1).by='worker'
+    if(reason==='unknown-end')c.events.at(-1).detail=c.reason='Waiting for an external response'
+    if(reason==='bound-elsewhere')c.runs[0].messageId='other'
+    if(reason==='unregistered')delete c.registeredAt
+    await writeFile(file,JSON.stringify(data))
+    const db=open()
+    if(reason==='older'||reason==='revoked'){
+      assert.deepEqual(await db.drive.scan(),[])
+      const [current]=await db.drive.audit()
+      assert.equal(current.state,'verify')
+      policy.approvals.set(id,current.version)
+    }
+    const todo=await db.drive.scan()
+    if(!['error','older','revoked'].includes(reason)){
+      assert.deepEqual(todo,[])
+      return
+    }
+    assert.equal(todo.length,1)
+    assert.equal(todo[0].actor,'issuer')
+    assert.equal(todo[0].kind,'resolve')
+    const ticket=await db.drive.reserve(todo[0])
+    if(reason==='revoked')policy.approvals.clear()
+    const action=await db.drive.begin(ticket,'issuer','issuer')
+    if(reason==='revoked'){assert.equal(action,undefined);return}
+    assert.equal(action.reason,'failed-run')
+    await assert.rejects(db.drive.intervene(ticket,'issuer','issuer',{decision:'retry',waitKind:'capacity'}))
+    assert.equal((await db.get(user,id)).status,'blocked')
+    await db.drive.intervene(ticket,'issuer','issuer',{decision:'defer',waitKind:'external',reviewInMinutes:10})
+    await db.drive.finish(ticket,'ok')
+    assert.deepEqual(await db.drive.scan(),[])
+    const after=await db.get(user,id)
+    assert.equal(after.status,'blocked')
+    assert.equal(after.runs.at(-1).closeout,undefined)
+    assert.deepEqual(after.steps.map(s=>!!s.done),[true,false])
+    advance(600001)
+    const [due]=await db.drive.scan()
+    assert.equal(due.kind,'coordinate')
+    const lead=await db.drive.reserve(due)
+    const checked=await db.drive.begin(lead,'chief','chief')
+    assert.equal(checked?.kind,'coordinate')
+    assert.equal(checked.id,undefined)
+    await db.drive.finish(lead,'ok')
+    advance(600001)
+    assert.deepEqual(await db.drive.scan(),[])
+    assert.equal((await db.get(user,id)).status,'blocked')
+  })
+}

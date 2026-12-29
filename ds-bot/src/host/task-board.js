@@ -5,6 +5,8 @@ import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { boardStats, initialRating, rankTasks, taskScore, validScore } from '../shared/board-stats.js'
 import { replaceFile } from './files.js'
+import { blockingPlan, stepAvailable, FAILED_RUN_REASON } from './board-flow.js'
+import { createBoardDrive } from './board-drive.js'
 
 // 仅在已验证负责人和会话范围后使用。提交核查与写入可跨越验收，必须按当前状态再判断。
 export function checkWorkState(card) {
@@ -252,7 +254,7 @@ function record(card, action, by, at, detail = '', progress = true) {
 }
 
 export function createTaskBoard({
-  home, bot, now = Date.now, writable = () => true, changed = () => {}, previousRequest,
+  home, bot, now = Date.now, writable = () => true, changed = () => {}, previousRequest, routing,
   inRoom = () => false, isolated = () => false, isolatedOrder = () => false, generation = () => 0, owns = writable,
 }) {
   // 允许仅构造工具清单的客户端，没有工作目录时拒绝实际读写。
@@ -480,11 +482,24 @@ export function createTaskBoard({
     }
     return data
   }
-  function command(run) {
+  function command(run, claim) {
     if (stopping) return Promise.reject(new Error('Task board is closing'))
     sequence++
     const result = tail.then(async () => {
       const base = await load()
+      // 自动续办等待串行队列时，原授权、交付内容和人员关系仍可能改变。
+      let withdrawn=false
+      const privateGrant=claim?.ticket.verified || claim?.ticket.kind==='coordinate'
+      const verify = () => {
+        if (claim && (!validClaim(base,claim.ticket,claim.who) ||
+            privateGrant && routing.stillCurrent && !routing.stillCurrent())) {
+          withdrawn=true
+          if (['coordinate','resolve'].includes(claim.ticket.kind)) throw new Error('协调资格或任务状态已变化，请核对原卡。')
+          throw new Error('续办范围已变化。请核对原卡。')
+        }
+      }
+      if (privateGrant) await routing.load?.(true)
+      verify()
       const validWriter = () => base === committed && generation() === loadedAt && writable() && owns()
       check(validWriter(), 'Task board is read-only')
       const draft = { ...base, cards: base.cards.slice() }
@@ -507,16 +522,21 @@ export function createTaskBoard({
         const bytes = small ? JSON.stringify({ version: 1, revision: draft.revision, base: baseRevision, first: draft.cards[0].id,
           length: baseLength, size: draft.cards.length, rows: [...dirty].map(i => [i, draft.cards[i]]) }) : snapshot(draft)
         await writeFile(tmp, bytes, { flush: true, mode: 0o600, flag: 'wx' })
+        if (privateGrant) {
+          try { await routing.load?.(true) } catch (error) { withdrawn=true; throw error }
+        }
+        verify()
         check(validWriter(), 'Task board is read-only')
         // Windows 读取者可暂时阻止替换。仅重试已落盘的同一份临时文件，每次重验写权限，限制串行队列等待。
         const deadline = performance.now() + 900
         await replaceFile(tmp, target, () => {
+          verify()
           check(validWriter(), 'Task board is read-only')
           check(performance.now() < deadline, 'Task board file is busy. Try again after the reader releases it.')
         })
         saveError = undefined
       } catch (error) {
-        saveError = error
+        if (!withdrawn) saveError = error
         await unlink(tmp).catch(() => {})
         throw error
       }
@@ -572,7 +592,15 @@ export function createTaskBoard({
     })
     const items = [...card.steps, ...dependencies.filter(row => row.required)]
     const result = { ...card, dueAt:deadline(card), deliveryId: reviewId(card, who), dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
+    delete result.drive
+    delete result.flowVersion
     if (stopped) result.stoppedRequired = stopped
+    // 原单类型来自持久化派单关系。读卡和最后一步共用这条提示，不提前发放完成权。
+    if (card.status === 'doing' && isOwner(card,who) && card.roomId === who.roomId &&
+        !card.isolatedOrder && !isolated(card.botId) && !card.control && !card.command && !card.reminderOf) {
+      if (ownsUserOrder(card,who)) result.submitRule = 'For verified user work, submit with complete:true or omit it for user review.'
+      else if (card.issuerId) result.submitRule = 'Omit complete on submit. Only the assigning Bot may accept.'
+    }
     if (result.deliveryId && ownsUserOrder(card,who) && !isolated(card.botId)) result.canComplete = true
     if (selfCompleted(card)) result.selfCompleted = true
     if (!card.isolatedOrder && (who.user || isOwner(card,who))) result.ranking = taskScore(result,now())
@@ -639,7 +667,7 @@ export function createTaskBoard({
       const parent = mutable(db, parentId)
       const at = now()
       const card = {
-        id: key(), title: required(input.title, 200), criteria: input.criteria ? required(input.criteria, 4000) : '',
+        id: key(), flowVersion:1, title: required(input.title, 200), criteria: input.criteria ? required(input.criteria, 4000) : '',
         botId, source, issuerId, sessionId, roomId, inputId, goalKey, parentId, required: Boolean(parentId),
         messageId: input.messageId, reason: input.reason, links: structuredClone(input.links ?? []), additions: [], runs: [],
         ...(input.roomSeq ? { roomSeq: input.roomSeq } : {}),
@@ -647,6 +675,10 @@ export function createTaskBoard({
         ...(source === 'bot' && Number.isSafeInteger(input.expiresAt) && input.expiresAt > 0 ? { expiresAt: input.expiresAt } : {}),
         status: 'pending', delivery: input.delivery ?? 'delivered', priority: 'normal', dueAt: declaredDeadline(input.title), notes: '',
         steps: checklist(input.steps ?? []), deliveries: [], events: [], createdAt: at, updatedAt: at, lastProgressAt: at,
+      }
+      if (input.reviewFirst) {
+        check(source === 'user' && !issuerId && !roomId && card.steps.length === 2, 'Invalid checklist')
+        card.reviewFirst = true
       }
       record(card, 'offer', issuerId || 'user', at)
       db.cards.push(card)
@@ -712,6 +744,11 @@ export function createTaskBoard({
       }
       const card = mutable(db, id)
       check(visible(card, who) && isOwner(card, who) && !closed(card) && !card.command && !card.control, 'Task unavailable')
+      if (args.continuationOnly) {
+        check(args.reference === card.id && args.sessionId === card.sessionId && card.source === 'user' &&
+          !card.roomId && !card.issuerId && active(card) && !card.blockage && !card.proposal &&
+          !card.links.length && card.delivery === 'delivered' && Number.isSafeInteger(card.registeredAt), 'Task unavailable')
+      }
       if (args.continuing) {
         // 续接不等于打回。前面读卡之后可能已提交，写入队列内再次核对原始派单与当前状态。
         // 原卡可能是子任务。归属与父卡状态只在这里核对，不向执行席暴露上级任务。
@@ -726,6 +763,18 @@ export function createTaskBoard({
       if (card.inputId !== inputId && !card.additions.some(row => row.inputId === inputId)) {
         const at = now()
         const text = required(args.text, 6000)
+        if (args.afterInput) {
+          check(args.reference === card.id && card.reviewFirst && args.afterInput === card.inputId &&
+            card.sessionId === args.sessionId && card.source === 'user' && !card.roomId && !card.issuerId &&
+            !card.proposal && !card.blockage && !card.additions.length && !card.deliveries.length &&
+            card.steps[1] && !card.steps[1].done && ['doing','ready'].includes(card.status) &&
+            card.delivery === 'delivered' && Number.isSafeInteger(card.registeredAt), 'Task unavailable')
+          // 原文保留在补充中。未获得检查证据之前，时间本身不会解除后续步骤的限制。
+          card.blockage = { at, kind:'external', reason:text, releaseWhen:text, reviewAt:at,
+            needsReviewTime:true, indexes:[1], incomplete:false, all:card.steps[0].done }
+          card.reason = text
+          if (card.blockage.all) card.status = 'blocked'
+        }
         delete card.proposal
         card.additions.push({ inputId, text, at, sessionId: args.sessionId, messageId: args.messageId,
           ...(card.status === 'pending' ? { awaitingOriginal:true } : {}) })
@@ -945,7 +994,7 @@ export function createTaskBoard({
             (resumedBy.get(previous) ?? latest?.recovery?.runId ?? latest?.runId) !== runId) continue
         const card = mutable(db, id)
         card.status = 'blocked'
-        card.reason = kind === 'aborted' ? '执行回合中断，请核对已完成的步骤。' : '执行回合异常结束，请核对失败原因和已完成的步骤。'
+        card.reason = kind === 'aborted' ? '执行回合中断，请核对已完成的步骤。' : FAILED_RUN_REASON
         record(card, 'block', 'host', now(), card.reason, false)
       }
     })
@@ -974,7 +1023,7 @@ export function createTaskBoard({
       }
     })
   }
-  function act(who, args, guardReply, continuation) {
+  function act(who, args, guardReply, continuation, ticket) {
     return command(db => {
       const priorVersion = continuation && find(db,args.id)
       const card = mutable(db, args.id)
@@ -1050,6 +1099,7 @@ export function createTaskBoard({
           break
         }
         case 'plan': {
+          check(!card.blockage, '有受阻步骤。先核对解除条件，不能用重排清单跳过。')
           check(owner && active(card), 'Not an active task')
           const incoming = checklist(args.steps)
           const items = new Set(card.steps.map(step => step.text))
@@ -1100,7 +1150,9 @@ export function createTaskBoard({
           check(owner, 'Only the receiving bot can register')
           if (card.registeredAt !== undefined) return view(db, card, who)
           check(card.status === 'pending' && card.delivery === 'delivered', 'Assignment has not been delivered')
-          if (args.steps?.length || !card.steps.length) card.steps = checklist(args.steps ?? [])
+          if (card.reviewFirst && args.steps?.length) {
+            check(args.steps.length === card.steps.length && card.steps.every((item,i) => item.text === args.steps[i]), '不能覆盖先审后做的原始清单。')
+          } else if (args.steps?.length || !card.steps.length) card.steps = checklist(args.steps ?? [])
           card.registeredAt = at
           if (!card.isolatedOrder && !isolated(card.botId)) card.rating = { ...intakeRating(card), by, at, automatic:true }
           card.status = 'ready'
@@ -1110,20 +1162,53 @@ export function createTaskBoard({
           check(owner && card.status === 'ready', 'A registration receipt is required')
           card.status = 'doing'
           break
-        case 'block':
+        case 'block': {
           check(owner && active(card), 'Not an active task')
           detail = required(args.reason)
-          if (card.status === 'blocked' && detail === card.reason) return view(db, card, who)
-          card.status = 'blocked'
+          const plan = blockingPlan(card,args,at,deps(db,card))
+          if (card.blockage && detail === card.reason &&
+              JSON.stringify({ ...card.blockage, at }) === JSON.stringify(plan)) return view(db, card, who)
+          const prior = card.blockage
+          if (prior && prior.kind && prior.kind !== 'capacity') {
+            check(!plan.incomplete && plan.kind === prior.kind && (!prior.releaseWhen || plan.releaseWhen === prior.releaseWhen) &&
+              (!prior.afterTaskId || plan.afterTaskId === prior.afterTaskId) && prior.indexes.every(index => plan.indexes.includes(index)),
+              '需核实原有条件后再解除，不能用改报阻塞绕过。')
+          }
+          if (prior) plan.at = Math.max(at,prior.at+1)
+          card.blockage = plan
+          card.status = plan.incomplete || plan.all ? 'blocked' : 'doing'
           card.reason = detail
           break
-        case 'resume':
-          check(owner && card.status === 'blocked', 'Not a blocked task')
+        }
+        case 'release':
+          check(who.user && active(card) && card.blockage && card.blockage.at === args.heldSince &&
+            ['user','approval'].includes(card.blockage.kind), '等待条件已变化，请重新核对原卡。')
+          detail = required(args.reason)
+          delete card.blockage
+          delete card.reason
           card.status = 'doing'
+          break
+        case 'resume':
+          check(owner && (card.status === 'blocked' || card.status === 'doing' && card.blockage), 'Not a blocked task')
+          if (card.blockage) {
+            const { kind, afterTaskId } = card.blockage
+            check(!['user','approval'].includes(kind), '等待用户确认，执行席不能自行解除。')
+            if (kind === 'dependency') check(deps(db,card).some(child => child.id === afterTaskId &&
+              (child.status === 'done' || !child.required && child.waiver)), '必需子卡尚未通过或正式豁免。')
+            if (kind === 'external') {
+              check(typeof args.outcome === 'string' && args.outcome.trim(), '请在 outcome 提供解除外部阻塞的核实结果。')
+              detail = required(args.outcome)
+            }
+          }
+          card.status = 'doing'
+          delete card.blockage
           delete card.reason
           break
         case 'waive':
-          check(issuer && card.parentId && card.required && active(find(db, card.parentId)), 'Only the issuer can change an open dependency')
+          check(issuer, 'Only the issuer can change an open dependency')
+          check(card.parentId, '该卡没有父任务。免除依赖只适用于必需子卡。')
+          check(card.required, '该子卡已不是必需依赖。')
+          check(active(find(db, card.parentId)), '请先核对父任务状态，当前不能免除依赖。')
           detail = required(args.reason)
           card.required = false
           card.waiver = detail
@@ -1144,16 +1229,26 @@ export function createTaskBoard({
           check(Number.isInteger(args.index) && item, card.steps.length
             ? 'Invalid task step. Use get(id) and a zero-based index from 0 to ' + (card.steps.length - 1) + '.'
             : 'Invalid task step. No checklist exists. Use progress(id,outcome) or plan(id,steps) first.')
+          if (card.reviewFirst && args.index === 1) check(card.steps[0].done && card.steps[0].reviewPassed === true, '请先核实审核已通过，再执行下一步。')
+          check(stepAvailable(card,args.index), '这一步仍在等待。解除条件满足后先 resume，再记录完成。')
           const outcome = required(args.outcome)
           // 迟到的重复回执既不撤销新评分，也不是当前步骤的安全切换点。
           if (item.done && item.outcome === outcome) return { ...view(db, card, who), stepUnchanged:true }
+          if (card.reviewFirst && args.index === 0) {
+            check(args.reviewPassed === true, '仅在核实审核通过时传 reviewPassed:true，否则保留未完成并报告阻塞。')
+            item.reviewPassed = true
+          }
           saveRating?.()
           item.outcome = outcome
           item.done = true
+          if (card.blockage && card.steps.every((step,i) => step.done || card.blockage.indexes.includes(i))) {
+            card.status = 'blocked'
+          }
           detail = String(args.index + 1) + ' · ' + outcome
           break
         }
         case 'submit': {
+          check(!card.blockage, '仍有受阻步骤，请核对解除条件。')
           check(owner && card.status === 'doing' && (!args.pendingId || args.pendingId === card.proposal?.id), 'Only the working bot can submit')
           const finish = args.pendingId ? card.proposal?.complete === true : args.complete === true
           if (finish) check(ownsUserOrder(card,who) && !isolated(card.botId) && !card.command && !card.control,
@@ -1260,7 +1355,7 @@ export function createTaskBoard({
         }
       }
       return view(db, card, who)
-    })
+    }, ticket ? { ticket,who } : undefined)
   }
   // 只在传输层确认排队后改变返工状态。进程中断留下操作编号，以便核对；不会自动重发。
   function complete(id, op, result) {
@@ -1304,6 +1399,7 @@ export function createTaskBoard({
     return { id, botId, issuerId, status, title, priority, dueAt:deadline(card), delivery, deliveryId: reviewId(card, who), lastProgressAt, roomId, updatedAt,
       reviewAt:card.status === 'review' && Number.isSafeInteger(card.deliveries.at(-1)?.at) ? card.deliveries.at(-1).at : undefined,
       selfCompleted:selfCompleted(card) || undefined,
+      ...(card.blockage ? { checkAt:card.blockage.reviewAt, missingBlockDetails:card.blockage.incomplete } : {}),
       reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
       ...(card.status === 'pending' && card.expiresAt ? { expiresAt:card.expiresAt } : {}),
       createdAt, reason, messageId, inputId, source, progress: { done, total }, control: control && { ...control },
@@ -1390,6 +1486,7 @@ export function createTaskBoard({
     const visibleCard = view(db, card, who)
     if (card.isolatedOrder && isIssuer(card,who)) return visibleCard
     Object.assign(visibleCard,related(db,card,who))
+    if (who.user && routing) visibleCard.followUp=describe(db,card)
     // 先按可见范围过滤，再按已展示记录的位置向前取。追加事件不会挤走上次翻页的边界。
     // 详情只需最后一次执行。证据核对和写入仍然使用完整原卡和原始交付编号。
     if (history && typeof history === 'object') {
@@ -1447,7 +1544,8 @@ export function createTaskBoard({
           card.reportDue || recoveryPending(card) || needsCloseout(card,bootAt) ||
           !visible(card,who) || noticeReview(db,card) || related(db,card,who)?.foldedInto || reminderOnly(db,card,who) ||
           card.links.some(r => r.kind === 'background')) continue
-      const unstarted = card.steps.some(step => !step.done)
+      const unstarted = card.steps.some((step,i) => !step.done && stepAvailable(card,i))
+      if (card.blockage && (!unstarted || card.blockage.incomplete)) continue
       if (ids && !ids.has(card.id)) {
         if (card.status !== 'doing' || !sameAudience(card) || !unstarted || card.links.length ||
             !card.steps.some(step => step.done)) continue
@@ -1491,6 +1589,13 @@ export function createTaskBoard({
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
   }
-  return { preparePeerWork, pendingPeerWork, offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
+  const { drive,describe,validClaim }=createBoardDrive({
+    read:async()=>{await tail;return load()},
+    command,find,mutable,deps,now,bot,visible,isolated,deadline,record,routing,
+    skip:(db,card)=>recoveryPending(card) && 'recovery' || needsCloseout(card,bootAt) && 'closeout' ||
+      noticeReview(db,card) && 'notice' || related(db,card,{user:true})?.foldedInto && 'linked' ||
+      reminderOnly(db,card,{botId:card.botId,roomId:card.roomId}) && 'linked',
+  })
+  return { drive, preparePeerWork, pendingPeerWork, offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

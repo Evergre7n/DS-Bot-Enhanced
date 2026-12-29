@@ -4,7 +4,7 @@
 
 **Production-grade multi-agent desktop orchestration for 20+ persistent Bots across heterogeneous model APIs and native local CLI harnesses.**
 
-[**Windows x64 · Download v18.45.86**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.86/DS-Bot-Enhanced-18.45.86-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.86/SHA256SUMS.txt) · [Files-only upgrade for strict Defender ASR devices](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
+[**Windows x64 · Download v18.45.87**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.87/DS-Bot-Enhanced-18.45.87-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.87/SHA256SUMS.txt) · [Files-only upgrade for strict Defender ASR devices](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
 
 English | [中文](README.zh.md) · [Modifications Ledger](MODIFICATIONS.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md)
 
@@ -36,6 +36,10 @@ While upstream DS Bot provides a clean foundation for lightweight chat bots, rea
 The board ranks work by importance (60%) and urgency (40%). Expand **Priority score** in the task details to see the calculation or adjust either value from 0 to 100. The deadline can increase urgency. Bots can rate a task in the same call that records a plan, progress or delivery. When another task moves ahead, the Bot saves the current step and waits for tracked tools to finish before switching. Changing the display order only affects your view.
 
 Open **Task board** in the sidebar for the whole team or use the task shortcut in a chat. Choose a Bot, enter the goal and acceptance criteria, then preview and dispatch. Check a card's details for its source, required subtasks, evidence and previous deliveries. For tasks you assign, the responsible Bot can mark a verified delivery complete. The timeline identifies the Bot that closed it. You can request a revision from the closed task. For work assigned by another Bot, the original issuer still reviews the result. A pending control means the Bot still needs to save a safe checkpoint. Reminders never run on a timer.
+
+An idle Bot can continue eligible work in priority order after the current step finishes safely. Open the card for the next action, blocking condition and review time. Independent steps can proceed while other steps wait. Pauses, permission requirements and external conditions remain in force. Older work requires a check of the original request, current authorization and delivery version.
+
+Board checks and reminders run locally. Actual work and reviews may use the configured model. The original issuer reviews peer submissions. Only a configured coordinator can help with a stalled handoff.
 
 Every Bot reads and registers its own assignments before work starts. Open **Report needed** to find cards that lack progress or delivery evidence. The owner receives a prompt during the next normal turn in the same conversation. This does not trigger a new model request or resend the assignment.
 
@@ -90,7 +94,7 @@ Tell your analyst in a direct chat to count only paid orders this week. Mention 
 - [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) selects the history visible to the model. The [local adapter](ds-bot/src/host/local-agents/adapter.js) reuses the native thread for the active conversation part. The Enhanced Windows installer includes the matching runtime components.
 - The [eight-route regression suite](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js) covers Direct API, MiniMax Code, Codex, Antigravity, ZCode, DSH, Grok Build / Cursor and OpenCode. Additional suites verify [stall recovery & debloat](ds-bot/test/v18-45-stall-and-debloat.test.js), [Grok Build integration](ds-bot/test/v18-45-3-grok-build.test.js), [renderer freeze & blank-pane guards](ds-bot/test/v18-45-4-frontend-freeze.test.js), [bloated ACP rotation & Windows EPERM persistence](ds-bot/test/v18-45-5-consolidated-fixes.test.js), [per-session MCP identity isolation](ds-bot/test/v18-45-15-mcp-session-isolation.test.js), [smart work-step folding & multi-seat residency](ds-bot/test/v18-45-16-agy-stability-and-smart-step-fold.test.js), [authoritative ACP keep-alive, tool circuit breaker & 5-slot compaction](ds-bot/test/v18-45-17-host-5items-and-acp-keepalive.test.js), [in-queue alert auto-coalescing & ZCode busy retry](ds-bot/test/v18-45-18-alert-coalesce-and-zcode-busy.test.js), [sub-2s cold-start instant open](ds-bot/test/v18-45-20-cold-start-instant-open.test.js), [single-flight ACP preemption & busy guard](ds-bot/test/v18-45-22-acp-preempt-settle-and-busy-guard.test.js), and [breaker epoch isolation, handoff audience & header TDZ guards](ds-bot/test/v18-45-23-breaker-epoch-liveness-pulse-and-usage.test.js).
 
-[Full Engineering Modifications Ledger](MODIFICATIONS.md) · [Windows Release & Quiet-Exit Guide](docs/windows-release.md) · [Release Notes & Checksums](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.45.86)
+[Full Engineering Modifications Ledger](MODIFICATIONS.md) · [Windows Release & Quiet-Exit Guide](docs/windows-release.md) · [Release Notes & Checksums](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.45.87)
 
 ![Say one sentence to Chief, and it sets up the bots and the group chat](docs/images/team.png)
 

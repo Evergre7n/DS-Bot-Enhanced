@@ -7,7 +7,7 @@ import { fakeContext } from './fake-ctx.js'
 import { install } from '../src/host/resume.js'
 
 // 运行真正的恢复入口。模拟繁忙席位和已经结束的回合，不向模型发起请求。
-async function startup(t,{queue=false,damaged=false,finished=false,peer=false}={}) {
+async function startup(t,{queue=false,damaged=false,finished=false,peer=false,check}={}) {
   const home = await mkdtemp(join(tmpdir(), 'board-resume-order-'))
   const record = (botId,turn) => ({ botId,turn,startSeq:turn*100,since:Date.now()-1000,
     ...(botId==='human'?{}:{trigger:{role:'request',exchangeId:botId+'-'+turn,senderSessionId:'lead'}}) })
@@ -57,6 +57,7 @@ async function startup(t,{queue=false,damaged=false,finished=false,peer=false}={
   if (finished) rt.state.views={working:{}}
   install(rt)
   await done.promise
+  check?.(rt)
   await ctx.dispose()
   assert.deepEqual(failures,[])
   const saved=JSON.parse(await readFile(file,'utf8'))
@@ -107,6 +108,28 @@ test('resume priority: every worker must claim a real session after yielding',as
   const {order,invalid}=await startup(t)
   assert.equal(order.length,8)
   assert.deepEqual(invalid,[])
+})
+
+test('a retained older turn protects its own work without monopolizing all later board tasks on the seat', async t=>{
+  let checked=false
+  await startup(t,{queue:true,check:rt=>{
+    assert.equal(rt.boardQueueClear(),true)
+    assert.equal(rt.boardQueueClear('waiting'),false)
+    const free=rt.live.get('history')
+    free.status='idle'
+    assert.equal(rt.boardQueueClear('history'),true)
+    const base={botId:'history',sessionId:'history',inputId:'new',messageId:'new-message',
+      runs:[{inputId:'new',turn:35,sessionId:'history'}],additions:[]}
+    assert.equal(rt.boardRecoveryConflict(base),false)
+    assert.equal(rt.boardRecoveryConflict({...base,inputId:'history-4'}),true)
+    assert.equal(rt.boardRecoveryConflict({...base,runs:[{turn:3,sessionId:'history'}]}),true)
+    assert.equal(rt.boardRecoveryConflict({...base,additions:[{inputId:'history-7'}]}),true)
+    assert.equal(rt.boardRecoveryConflict({...base,runs:[{turn:2,sessionId:'other-chat'}]}),false)
+    rt.state.questions={history:{id:'approval'}}
+    assert.equal(rt.boardQueueClear('history'),false)
+    checked=true
+  }})
+  assert.equal(checked,true)
 })
 
 for (const [label,code,keep] of [

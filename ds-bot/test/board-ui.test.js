@@ -208,3 +208,38 @@ test('the board uses the execution score, re-ranks as deadlines approach and kee
   const face=renderToStaticMarkup(h(TaskTile,{card:b,roster}))
   assert.doesNotMatch(face,/Importance|Urgency|Priority score|96\/100/)
 })
+
+test('follow-up details explain a hold without implying execution or changing either task tile', async () => {
+  const {followUpText}=await import('../src/client/board-sheet.js')
+  const notes=[
+    [{state:'session'},/conversation/],
+    [{state:'verify'},/original assignment/],
+    [{state:'closeout'},/turn results/],
+    [{state:'ready',kind:'review'},/available reviewer/],
+    [{state:'ready',kind:'coordinate'},/coordination/],
+    [{state:'ready',kind:'work'},/available seat/],
+    [{state:'unassigned'},/Assignment needed/],
+  ]
+  for(const [followUp,pattern] of notes) {
+    const card={...row,followUp}
+    assert.match(followUpText(card),pattern)
+    for(const compact of [false,true]) {
+      const tile=card=>{
+        const html=renderToStaticMarkup(h(TaskTile,{card,roster,compact}))
+        // SVG 遮罩每次创建均有独立编号，先验证遮罩及引用成对，再逐字比较其余标记。
+        const mask=html.match(/<mask id="(bt-mark-\d+)"/)?.[1]
+        assert.ok(mask && html.includes('mask="url(#'+mask+')"'))
+        assert.equal(html.split(mask).length,3)
+        return html.replaceAll(mask,'mask-pair')
+      }
+      assert.equal(tile(row),tile(card))
+      assert.notEqual(tile(row),tile({...card,title:'A different objective'}))
+    }
+    assert.equal(followUpText({...card,status:'done'}),undefined)
+    assert.equal(followUpText({...card,recoveryQueued:true}),undefined)
+    assert.equal(followUpText({...card,control:{type:'pause'}}),undefined)
+  }
+  assert.equal(followUpText({...row,followUp:{state:'waiting',at:11},blockage:{reviewAt:11}}),undefined)
+  assert.equal(followUpText({...row,followUp:{state:'unknown-private-value'}}),undefined)
+  assert.equal(followUpText({...row,followUp:{state:'constructor'}}),undefined)
+})

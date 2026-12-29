@@ -1,0 +1,340 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { blockingPlan, chooseWork, nextAction, FAILED_RUN_REASON } from './board-flow.js'
+
+const open = card => ['doing','ready','blocked','review'].includes(card.status)
+const digest = fields => createHash('sha256').update(JSON.stringify(fields)).digest('hex')
+const held = d => d?.state === 'reserved' || d?.state === 'running'
+const same = (record,ticket) => record && ticket?.token && record.token === ticket.token &&
+  record.actor === ticket.actor && record.sessionId === ticket.sessionId
+const regular = new Set(['work','release','finish','review'])
+const minutes = 60000
+
+// 只在确实完成步骤、交付版本变化、收到新要求或依赖解除后开始下一段。
+// 编辑、调分、同义进展、重复唤醒和普通心跳都不提供新的执行许可。
+function milestone(card,children) {
+  return digest([card.id,card.botId,card.sessionId,card.issuerId,card.roomId,card.inputId,
+    card.runs.at(-1)?.inputId,card.additions.map(a=>a.inputId),
+    card.steps.flatMap((item,i)=>item.done?[i]:[]),card.deliveries.map(d=>[d.id,d.returnedAt,d.acceptedAt]),
+    children.flatMap(c=>c.status==='done'||!c.required&&c.waiver?[c.id]:[]),
+    card.events.findLast(e=>['release','unpause'].includes(e.action))?.at])
+}
+
+// 旧卡的核准不能仅凭标题。受托人、原始消息、补充要求、范围、交付、阶段和控制历史共同绑定。
+export function taskVersion(card,children,key=milestone(card,children)) {
+  return digest([key,card.source,card.createdAt,card.registeredAt,card.parentId,
+    card.goalKey,card.messageId,card.title,card.criteria,card.notes,card.reviewFirst,card.additions,card.steps,card.runs,
+    card.deliveries,card.status,card.reason,card.blockage,card.control,card.command,card.lastCommand,
+    card.proposal,card.waiver,card.links,card.events.filter(e=>!['score','edit'].includes(e.action)),
+    children.map(c=>[c.id,c.status,c.required,c.deliveries.at(-1)?.id])])
+}
+
+// 仅核对宿主写下的异常结束。主动停止、暂停和外部等待都不能由这条路径解除。
+function unclosedFailure(card,last,run) {
+  if(card.status!=='blocked' || card.blockage || card.source!=='bot' || !card.issuerId ||
+     card.botId===card.issuerId || card.roomId || card.reason!==FAILED_RUN_REASON ||
+     !card.messageId || last.inputId!==card.inputId || card.messageId!==run?.messageId ||
+     !Number.isSafeInteger(run.at) || run.at<card.registeredAt || run.closeout ||
+     card.deliveries.length || card.additions.length) return false
+  const status=card.events.findLast(e=>!['score','edit','intervene'].includes(e.action))
+  return status?.by==='host' && status.action==='block' && status.detail===FAILED_RUN_REASON && status.at>=run.at
+}
+
+// 允许原派单席核对已交付的这一版。不切回旧会话，不给执行席恢复业务的权限。
+function submittedByOwner(card,last,run) {
+  if(card.status!=='review' || card.source!=='bot' || !card.issuerId || card.botId===card.issuerId ||
+     card.roomId || !card.messageId || card.messageId!==run?.messageId || last.inputId!==card.inputId ||
+     !Number.isSafeInteger(run.at) || run.at<card.registeredAt) return false
+  const proof=card.deliveries.at(-1)
+  if(!proof?.id || proof.sessionId!==card.sessionId || !Number.isSafeInteger(proof.at) || proof.at<run.at ||
+     proof.acceptedAt || proof.returnedAt || proof.completedAt || !proof.summary || !proof.evidence?.length ||
+     proof.evidence.includes('message:next') || !card.steps.every(item=>item.done) ||
+     JSON.stringify(proof.steps)!==JSON.stringify(card.steps)) return false
+  const submitted=card.events.findLast(e=>e.action==='submit')
+  return submitted?.by===card.botId && submitted.at===proof.at && submitted.detail===proof.id
+}
+
+export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible,isolated,deadline,skip,record,routing}) {
+  const boot=randomUUID()
+  // 看板以写时复制替换卡片。只缓存与时间无关的版本，子卡、权限和分数仍在每次领取时核对。
+  const versions=new WeakMap()
+  function versionsOf(card,children) {
+    const saved=versions.get(card)
+    if(saved && saved.children.length===children.length && children.every((child,i)=>saved.children[i]===child)) return saved
+    const key=milestone(card,children)
+    const current={key,version:taskVersion(card,children,key),children}
+    versions.set(card,current)
+    return current
+  }
+  const enabled=id=>{
+    const b=id && bot(id)
+    return Boolean(b && !b.frozen && !b.disabled && !b.archived && b.role!=='已冻结' && !isolated(id))
+  }
+  function route(card,actor,kind,reason) {
+    const roomId=kind==='coordinate'?undefined:card.roomId
+    if(!enabled(actor) || kind!=='coordinate' && !visible(card,{botId:actor,roomId})) return {state:'unassigned'}
+    const sessionId=routing.session(actor,roomId)
+    if(!sessionId || actor===card.botId && sessionId!==card.sessionId) return {state:'unassigned'}
+    return {state:'ready',kind,actor,sessionId,roomId,reason}
+  }
+
+  function escalate(card,prior,reason) {
+    if(!prior || regular.has(prior.kind) && !prior.escalated) {
+      if(card.issuerId && card.issuerId!==card.botId && card.issuerId!==prior?.actor && enabled(card.issuerId)) {
+        return route(card,card.issuerId,'resolve',reason)
+      }
+    }
+    if(prior?.kind==='coordinate' || prior?.escalated==='coordinate') return {state:'unassigned',reason}
+    const lead=routing.leader?.(card.botId)
+    if(!lead || [card.botId,card.issuerId].includes(lead)) return {state:'unassigned',reason}
+    return route(card,lead,'coordinate',reason)
+  }
+
+  function inspect(db,card,at,claim) {
+    if(!routing || !['pending','paused','doing','ready','blocked','review'].includes(card.status)) return
+    if(card.isolatedOrder || isolated(card.botId) || card.issuerId && isolated(card.issuerId)) return {state:'isolated'}
+    if(card.control || card.command) return {state:'control'}
+    if(card.status==='paused') return {state:'paused'}
+    if(card.proposal) return {state:'proof'}
+    if(card.status==='pending' || card.delivery!=='delivered' || !Number.isSafeInteger(card.registeredAt)) return {state:'intake'}
+    const d=card.drive
+    if(!enabled(card.botId)) return {state:'unassigned'}
+    if(!visible(card,{botId:card.botId,roomId:card.roomId})) return {state:'session'}
+    const ownerSession=routing.session(card.botId,card.roomId)
+    const moved=ownerSession!==card.sessionId
+    if(!ownerSession || moved && (card.status!=='review' || card.roomId ||
+        !routing.ownsEarlierPart?.(card.botId,card.sessionId))) return {state:'session'}
+    const excluded=skip(db,card)
+    if(excluded) return {state:typeof excluded==='string'?excluded:'held'}
+    if(routing.recovering?.(card)) return {state:'recovery'}
+    if(!card.runs.some(row=>row.inputId===card.inputId && row.sessionId===card.sessionId)) return {state:'intake'}
+    const last=card.runs.at(-1), run=last.recovery??last
+    const prior=claim ? d?.previous : d
+    const oldRead=!Number.isSafeInteger(run.checkedAt)
+    const failedRun=unclosedFailure(card,last,run)
+    if(last.sessionId!==card.sessionId || !run.messageId || !Number.isSafeInteger(run.turn) ||
+       oldRead && card.flowVersion===1 && !(failedRun && prior?.decision) ||
+       !run.closeout && card.status!=='review' && !failedRun) return {state:'closeout'}
+    // 早期版本没有记录读卡时间。仍须有原始消息、对应提交和本机逐卡核准，不能只凭状态放行。
+    const reviewOnly=moved || oldRead && !failedRun
+    if(reviewOnly && !submittedByOwner(card,last,run)) return {state:moved?'session':'closeout'}
+    if(card.links.some(r=>['background','schedule'].includes(r.kind))) return {state:'linked'}
+    if(card.additions.some(row=>!card.runs.some(r=>r.inputId===row.inputId)) ||
+        card.lastCommand?.type==='rework' && !card.runs.some(r=>r.inputId===card.lastCommand.inputId)) return {state:'intake'}
+    if(card.parentId) {
+      const parent=find(db,card.parentId)
+      if(!parent || parent.control || parent.command || !open(parent) || !card.required && card.waiver) return {state:'parent'}
+    }
+    const children=deps(db,card)
+    const {key,version}=versionsOf(card,children)
+    const order=prior?.key===key ? prior : undefined
+    if(!claim && held(d) && d.boot===boot) return {state:d.state}
+    if(order?.state==='stopped') return {state:'stopped'}
+    const info={version,key,id:card.id}
+    const legacy=card.flowVersion!==1 && routing.approvals?.get(card.id)!==version
+    if(legacy) return {...info,state:'verify'}
+    const action=nextAction(card,children,at)
+    if(reviewOnly && action?.kind!=='review') return {...info,state:'held'}
+    // 历史报阻缺少范围，核准版本只允许复核，不推定已经解除。
+    const b=card.blockage ?? (card.status==='blocked'?{incomplete:true}:undefined)
+    if(!action && (b?.kind==='user'||b?.kind==='approval')) {
+      return {...info,state:'decision',at:b.reviewAt}
+    }
+    if(!action && (!b || !b.incomplete && b.reviewAt>at)) {
+      return {...info,state:b?'waiting':'held',at:b?.reviewAt}
+    }
+    if(order?.notBefore>at) return {...info,state:'scheduled',at:order.notBefore}
+    if(order && (held(order) || ['stalled','failed'].includes(order.state))) {
+      return {...info,...escalate(card,order,held(order)?'interrupted':order.state)}
+    }
+    if(!action) return {...info,...escalate(card,null,failedRun?'failed-run':b.incomplete?'incomplete':'overdue')}
+    return {...info,...route(card,action.actor,action.kind,action.kind==='resolve'?'dependency':undefined),
+      indexes:action.indexes,deliveryId:action.deliveryId,children:action.children}
+  }
+
+  function describe(db,card) {
+    const info=inspect(db,card,now())
+    if(!info) return
+    const {state,kind,reason,at}=info
+    return {state,kind,reason,at}
+  }
+  function rows(db,at,recheck) {
+    const taken=new Set(), result=[]
+    for(const card of db.cards) {
+      if(card!==recheck && card.drive?.boot===boot && held(card.drive)) taken.add(card.drive.actor)
+    }
+    for(const card of db.cards) {
+      const item=inspect(db,card,at,card===recheck)
+      if(item?.state!=='ready' || taken.has(item.actor) || recheck && item.actor!==recheck.drive.actor) continue
+      const {priority,rating,scoreOverride,createdAt,status}=card
+      result.push({...item,priority,rating,scoreOverride,createdAt,status,dueAt:deadline(card)})
+    }
+    return chooseWork(result,at)
+  }
+  async function audit() {
+    const db=await read(), at=now()
+    return db.cards.flatMap(card=>{
+      const info=inspect(db,card,at)
+      return info?[{...info,id:card.id}]:[]
+    })
+  }
+  async function scan() {
+    const db=await read()
+    return rows(db,now())
+  }
+
+  // 落盘之前重排。串行事务保证同一席位、同一卡在整个宿主只有一张在途凭据。
+  function reserve(row) {
+    return command(db=>{
+      const at=now()
+      const current=rows(db,at).find(item=>item.actor===row.actor)
+      if(!current || current.id!==row.id || current.kind!==row.kind ||
+         current.sessionId!==row.sessionId || current.version!==row.version) return
+      const card=mutable(db,current.id)
+      const {id,key,version,actor,sessionId,kind,roomId}=current
+      const token=randomUUID()
+      const previous=card.drive
+      card.drive={token,boot,key,version,actor,sessionId,kind,at,state:'reserved',
+        escalated:!regular.has(kind)?kind:previous?.key===key?previous.escalated:undefined,
+        previous:previous && {...previous,previous:undefined}}
+      return {id,actor,sessionId,kind,roomId,token,owner:card.botId,verified:card.flowVersion!==1?version:undefined}
+    })
+  }
+
+  function begin(ticket,actor,sessionId) {
+    return command(db=>{
+      const raw=find(db,ticket.id), before=raw?.drive
+      if(!same(before,ticket) || before.boot!==boot || before.actor!==actor ||
+          before.sessionId!==sessionId || before.state!=='reserved') return
+      // 排队和真正开工之间可能调分、到期或插入急件。只在开始前换单，不打断已工作的席位。
+      const at=now(), item=rows(db,at,raw)[0]
+      if(item?.id!==raw.id || item.version!==before.version || item.actor!==actor ||
+        item.sessionId!==sessionId || item.kind!==before.kind || item.roomId!==ticket.roomId) return
+      const card=mutable(db,raw.id), drive=card.drive
+      drive.state='running'
+      drive.started=at
+      delete drive.previous
+      if(item.kind==='release') {
+        delete card.blockage
+        delete card.reason
+        card.status='doing'
+        record(card,'resume','host',at,'',false)
+      }
+      const {kind,reason,deliveryId,indexes}=item
+      if(kind==='coordinate') {
+        const steps=card.steps
+        return {kind,reason,done:steps.filter(step=>step.done).length,total:steps.length}
+      }
+      return {kind,id:card.id,reason,deliveryId,indexes,children:item.children,reviewFirst:card.reviewFirst}
+    })
+  }
+
+  // 已转入新分段时仍可协调原交付的验收，不能据此变更原卡、解除等待或复跑。
+  function sameAuthority(card,kind) {
+    const current=routing.session(card.botId,card.roomId)
+    if(!current) return false
+    if(current===card.sessionId) return true
+    const last=card.runs.at(-1)
+    return (kind==='coordinate' || kind==='review') && last?.sessionId===card.sessionId &&
+      routing.ownsEarlierPart?.(card.botId,card.sessionId) && submittedByOwner(card,last,last.recovery??last)
+  }
+
+  // 自动续办的一轮只绑定原操作者与原会话。验收还要绑定交付内容和依赖版本。
+  function validClaim(db,ticket,who) {
+    const card=find(db,ticket.id), d=card?.drive
+    if(!same(d,ticket) || d.boot!==boot || d.state!=='running' || d.kind!==ticket.kind ||
+       d.actor!==who.botId || d.sessionId!==who.sessionId || ticket.roomId!==who.roomId ||
+       !enabled(d.actor) || !enabled(card.botId) || card.issuerId && !enabled(card.issuerId) ||
+       d.kind!=='coordinate' && (!visible(card,who) || card.roomId!==who.roomId) || !open(card) ||
+       routing.session(d.actor,who.roomId)!==d.sessionId ||
+       ticket.verified && routing.approvals.get(card.id)!==ticket.verified) return false
+    if(d.kind==='coordinate') return !ticket.roomId && !card.control && !card.command &&
+      routing.leader?.(card.botId)===d.actor && ![card.botId,card.issuerId].includes(d.actor) &&
+      sameAuthority(card,d.kind) && versionsOf(card,deps(db,card)).version===d.version
+    if(d.kind!=='review' && d.kind!=='finish') return routing.session(card.botId,card.roomId)===card.sessionId
+    if(card.status!=='review' || card.control || card.command || card.proposal ||
+       !sameAuthority(card,d.kind) || skip(db,card) || routing.recovering?.(card)) return false
+    const parent=card.parentId && find(db,card.parentId)
+    if(card.parentId && (!parent || !open(parent) || parent.control || parent.command || !card.required && card.waiver)) return false
+    const children=deps(db,card), action=nextAction(card,children,now())
+    return action?.kind===d.kind && action.actor===d.actor && versionsOf(card,children).version===d.version
+  }
+
+  // 处理真实停滞才签发一次决策资格。负责人拿不到任务号，也不能代为验收、改派或解除原有条件。
+  function intervene(ticket,actor,sessionId,args) {
+    return command(db=>{
+      const prior=find(db,ticket?.id),d=prior?.drive
+      const invalid=()=>{throw new Error('协调资格或任务状态已变化，请核对原卡。')}
+      if(!same(d,ticket) || d.boot!==boot || d.actor!==actor || d.sessionId!==sessionId ||
+         d.state!=='running' || ticket.verified && routing.approvals?.get(ticket.id)!==ticket.verified || d.decision || !['resolve','coordinate'].includes(d.kind) ||
+         !enabled(actor) || !enabled(prior.botId) || prior.issuerId && !enabled(prior.issuerId) ||
+         !open(prior) || prior.control || prior.command || prior.proposal ||
+         routing.session(actor,ticket.roomId)!==sessionId ||
+         !sameAuthority(prior,d.kind) ||
+         !visible(prior,{botId:prior.botId,roomId:prior.roomId}) || skip(db,prior) || routing.recovering?.(prior)) invalid()
+      if(d.kind==='coordinate') {
+        if(ticket.roomId || routing.leader?.(prior.botId)!==actor || [prior.botId,prior.issuerId].includes(actor)) invalid()
+      } else if(ticket.roomId!==prior.roomId || ![prior.issuerId,prior.botId].includes(actor) ||
+                !visible(prior,{botId:actor,roomId:ticket.roomId})) invalid()
+      const children=deps(db,prior), at=now()
+      if(versionsOf(prior,children).version!==d.version) invalid()
+      const parent=prior.parentId && find(db,prior.parentId)
+      if(prior.parentId && (!parent || !open(parent) || parent.control || parent.command)) invalid()
+      const {decision,waitKind,reviewInMinutes}=args
+      if(!['retry','refer','defer','user'].includes(decision) ||
+         !['external','user','approval','capacity','dependency'].includes(waitKind)) {
+        throw new Error('请明确协调决定和等待类别。')
+      }
+      const card=mutable(db,prior.id)
+      const result={decision}
+      if(decision==='retry') {
+        // 只重排仍可做的步骤，等待授权、外部条件及待验收的结果不在此处放行。
+        if(waitKind!=='capacity' || nextAction(card,children,at)?.kind!=='work' || card.blockage) invalid()
+      } else if(decision==='defer' || decision==='user') {
+        if(!Number.isSafeInteger(reviewInMinutes) || reviewInMinutes<=0 ||
+           at+reviewInMinutes*minutes>8640000000000000) throw new Error('请指定正整数分钟后复核。')
+        if(decision==='defer') result.reviewAt=at+reviewInMinutes*minutes
+        else {
+          if(d.kind!=='resolve' || actor!==card.issuerId || !['user','approval'].includes(waitKind) ||
+             !['doing','ready'].includes(card.status) || card.blockage || card.deliveries.length ||
+             typeof args.reason!=='string' || !args.reason.trim() || args.reason.length>1000) invalid()
+          const plan=blockingPlan(card,{...args,reason:args.reason,allSteps:true},at,children)
+          if(plan.incomplete || !plan.all) invalid()
+          card.blockage=plan
+          card.reason=plan.reason
+          card.status='blocked'
+        }
+      }
+      card.drive.decision={...result,kind:waitKind,at}
+      record(card,'intervene',actor,at,decision+'/'+waitKind,false)
+      return result
+    }, ticket ? {ticket,who:{botId:actor,sessionId,roomId:ticket.roomId}} : undefined)
+  }
+
+  function finish(ticket,outcome) {
+    return command(db=>{
+      const current=find(db,ticket.id)
+      if(!same(current?.drive,ticket) || current.drive.boot!==boot || !held(current.drive)) return
+      const card=mutable(db,current.id), d=card.drive
+      if(outcome==='withdrawn' && d.state==='reserved') {
+        if(d.previous) card.drive=d.previous
+        else delete card.drive
+        return
+      }
+      const at=now()
+      delete d.previous
+      d.ended=at
+      d.state=outcome==='stopped'?'stopped':outcome!=='ok'?'failed':
+        !open(card)||d.key!==milestone(card,deps(db,card))?'progress':'stalled'
+      // 历史授权不能在刚领取时永久转正。原版本仍获准且已有有效进展或协调决定才承接。
+      if(ticket.verified && outcome==='ok' && routing.approvals?.get(card.id)===ticket.verified &&
+          (d.state==='progress' || d.decision)) card.flowVersion=1
+      if(d.state==='failed'||d.state==='stalled') {
+        if(d.decision?.decision==='retry') d.state='retry'
+        else if(d.decision?.decision==='defer') d.notBefore=d.decision.reviewAt
+        else if(!d.decision) d.notBefore=at+5*minutes
+      }
+      return d.state
+    })
+  }
+  return {drive:{scan,audit,reserve,begin,finish,intervene},describe,validClaim}
+}

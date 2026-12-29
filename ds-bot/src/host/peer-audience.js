@@ -513,3 +513,74 @@ function textOfPeerInput(message) {
   return (message.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('')
 }
 
+
+// 只撤下被正式回执替代的旧版停止通知。不补发消息、补写投递位或变更业务状态。
+export const stoppedPeerNotice = name => name + ' was stopped before it completed your message. Its partial output was retained and was not delivered as an answer.'
+
+export function replacedStopReceipt(rt,session,record,book) {
+  const { botId:owner, trigger:t }=record
+  const from=t?.senderSessionId, request=t?.replyTo, old=t?.exchangeId
+  if (!string(from) || from===owner || !string(request) || !string(old) ||
+      t.role!=='reply' || t.work || t.abandoned || t.resumed || t.retried || t.deferred || t.audience || t.senderRoomId ||
+      record.approval || record.roomId || !Number.isSafeInteger(record.turn) || !Number.isSafeInteger(record.startSeq) ||
+      rt.chatOwners.get(session.id)!==owner || rt.chatOf(owner)!==session.id ||
+      rt.groupOwners.has(session.id) || rt.taskOwners?.has(session.id) ||
+      [owner,from].some(key=>!rt.botOf(key) || rt.isPrivate?.(key) || isProtectedBot(rt.botOf(key))) ||
+      rt.state.canceledDirectReplies?.[request] || rt.state.stagedPrivateReplySettlements?.[request] ||
+      rt.state.questions?.[session.id] || rt.state.views?.[session.id] || rt.state.works?.[request] ||
+      Object.values(rt.state.works??{}).some(w=>w.parent===request||w.open?.includes(request))) return false
+  const sender=rt.botOf(from).name
+  const deliveries=book.filter(m=>m.event===undefined && m.replyTo===request)
+  const [stop,reply]=deliveries
+  if (deliveries.length!==2 || stop.id!==old || stop.text!==stoppedPeerNotice(sender) || stop.delivered ||
+      !string(reply.id) || new Set([old,reply.id,request]).size!==3 || !substantivePeerReply(reply.text) ||
+      deliveries.some(m=>m.from!==from || m.to!==owner || m.role!=='reply' || m.roomId || m.audience ||
+        m.parentExchangeId || m.work || m.images?.length || m.files?.length || m.length || m.peerNotice) ||
+      book.some(m=>m.id===old && m.event!==undefined)) return false
+  const ask=rt.exchangeOf(request,owner,from)
+  const delivered=rt.deliveredReplyOf(from,owner,request)
+  const marks=book.filter(m=>m.event==='delivered' && m.id===reply.id)
+  if (ask?.id!==request || ask.role!=='request' || ask.from!==owner || ask.to!==from || ask.roomId || ask.audience ||
+      delivered?.id!==reply.id || delivered.text!==reply.text || marks.length!==1 || marks[0].sessionId!==session.id ||
+      marks[0].failureRequestId || marks[0].work || book.indexOf(marks[0])<=book.indexOf(reply)) return false
+
+  const events=session.snapshotEvents()
+  if (events.length!==session.seq || events.some((e,i)=>e.seq!==i)) return false
+  const belongs=s=>s?.exchangeId===old || s?.exchangeId===reply.id || s?.replyTo===request
+  if (events.some(({type,data})=>(type==='user/message' || type.startsWith('plugin:ds-bot/')) &&
+      (belongs(data?.source?.routing?.info) || belongs(data?.routing?.info) ||
+       data?.lane==='exchange:'+old || data?.source?.lane==='exchange:'+old))) return false
+  const inputs=events.filter(({type,data})=>type==='user/message' &&
+    (data.source?.replyTo===request || data.source?.exchangeId===old || data.source?.exchangeId===reply.id))
+  if (inputs.length!==2 || !inputs[0].data.id || !inputs[1].data.id || inputs[0].data.id===inputs[1].data.id) return false
+  let prefix
+  for (const [i,item] of inputs.entries()) {
+    const source=item.data.source, entry=deliveries[i], block=item.data.content?.[0]
+    if (!privatePeerReply(source) || source.exchangeId!==entry.id || source.senderSessionId!==from ||
+        source.senderName!==sender || source.replyTo!==request || source.deferred || source.peerNotice ||
+        source.parentExchangeId || item.data.content.length!==1 || block?.type!=='text' ||
+        !string(block.text) || !block.text.endsWith('\n'+entry.text)) return false
+    const heading=block.text.slice(0,-entry.text.length-1)
+    if (i===0) prefix=heading
+    if (heading!==prefix || !heading.startsWith('[Internal peer receipt from '+sender+' · ') ||
+        /[\r\n]/.test(heading)) return false
+    const start=events.findLast(e=>e.seq<item.seq && e.type==='turn/start')
+    const end=events.find(e=>e.seq>item.seq && (e.type==='turn/start'||e.type==='turn/end'))
+    if (!start || end?.type!=='turn/end' || start.data.turn!==end.data.turn) return false
+    const span=events.slice(start.seq+1,end.seq)
+    if (span.filter(e=>e.type==='user/message').length!==1) return false
+    if (!i) {
+      if (start.seq!==record.startSeq || start.data.turn!==record.turn ||
+          end.data.reason?.kind!=='aborted' || end.data.reason.reason?.kind!=='disposed' ||
+          span.some(e=>e.type==='tool/call'||e.type==='tool/result'||e.type==='assistant/message'||
+            e.type.startsWith('plugin:')&&e.type!=='plugin:ds-bot/shutdown-drain')) return false
+    } else {
+      const final=span.findLast(e=>e.type==='assistant/message')?.data?.message
+      const last=final?.content?.at(-1)
+      if (start.data.turn<=record.turn || end.data.reason?.kind!=='completed' || final?.interrupted ||
+          last?.type!=='text' || last.text?.trim()!=='[PASS]' ||
+          final.content.slice(0,-1).some(b=>b.type!=='reasoning')) return false
+    }
+  }
+  return true
+}

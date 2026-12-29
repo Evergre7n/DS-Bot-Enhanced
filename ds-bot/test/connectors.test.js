@@ -234,3 +234,21 @@ test('a GitHub address without https refuses to send the token', async (t) => {
   assert.equal(asked, false)
   assert.equal(mounts.length, 0)
 })
+
+test('Enhanced keeps private issue drafts local even with a connected GitHub account', async t => {
+  const {ctx,home,rt}=setup({github:{}})
+  t.after(async()=>{await ctx.dispose();rmSync(home,{recursive:true,force:true,maxRetries:5})})
+  const calls=[]
+  t.mock.method(globalThis,'fetch',async (url, options)=>{
+    calls.push([url,options?.method])
+    return url==='https://api.github.com/user'?answer(200,{login:'fixture'}):answer(201,{number:42})
+  })
+  await rt.load()
+  const connected=await call(ctx,'connector-connect',{id:'github',token:fresh()})
+  assert.equal(connected.ok,true)
+  assert.equal(rt.connectorsView().connectors.find(c=>c.id==='github').state,'ready')
+  assert.equal(calls.length,1)
+  assert.equal(calls[0][0],'https://api.github.com/user')
+  assert.equal(await rt.publishDsBotIssue('m1',{title:'Fixture',body:'Local diagnostics only'}),undefined)
+  assert.equal(calls.length,1)
+})

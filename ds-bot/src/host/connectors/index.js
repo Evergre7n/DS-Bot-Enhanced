@@ -201,22 +201,29 @@ export function install(rt) {
   }
 
   const mountFailureBackoff = new Map()
+  const retrying = new Map()
+  // 配置成功不代表工具已经就绪。启动失败时只保留指纹用于退避。
+  const stateFor = id => statuses.get(id)?.state ?? (!hasCredential(id) ? 'off'
+    : mounts.get(id)?.ready ? 'ready' : mountFailureBackoff.has(id) ? 'error' : 'connecting')
+  const ready = id => stateFor(id) === 'ready'
   const BACKOFF_BASE_MS = 15 * 60_000
   const BACKOFF_MAX_MS = 60 * 60_000
 
   async function mountOne(id, { force = false } = {}) {
     const fp = await fingerprint(id)
-    if (mounts.get(id)?.fp === fp && statuses.get(id)?.state === undefined) return
+    if (stopped || !hasCredential(id) || (!force && mounts.get(id)?.fp === fp && ready(id))) return
     if (!force) {
       const priorFail = mountFailureBackoff.get(id)
       if (priorFail && priorFail.fp === fp && Date.now() < priorFail.nextRetryAt) return
     }
     await unmount(id)
+    if (stopped || !hasCredential(id)) return
     statuses.set(id, { state: 'connecting' })
     try {
       const plugin = await loadMcpPlugin()
-      if (stopped) return
+      if (stopped || !hasCredential(id)) return
       const config = { ...(await configFor(id)), failOnStartupError: true }
+      if (stopped || !hasCredential(id)) return
       const fiber = ctx.plugin(plugin, config)
       const mount = { fp, fiber }
       mounts.set(id, mount)
@@ -233,11 +240,14 @@ export function install(rt) {
         clearTimeout(mountTimer)
       }
       if (stopped || mounts.get(id) !== mount) return
+      if (!hasCredential(id)) return unmount(id)
+      mount.ready = true
       mountFailureBackoff.delete(id)
       statuses.delete(id)
       settleRequests(id)
     } catch (error) {
       await unmount(id)
+      if (stopped || !hasCredential(id)) return
       mounts.set(id, { fp })
       const errText = reason(error)
       statuses.set(id, { state: 'error', error: errText })
@@ -251,7 +261,7 @@ export function install(rt) {
     }
   }
 
-  async function reconcile(force = false) {
+  async function reconcile() {
     for (const id of mounts.keys()) {
       if (!hasCredential(id)) {
         mountFailureBackoff.delete(id)
@@ -266,19 +276,28 @@ export function install(rt) {
     await Promise.all(Array.from({ length: concurrency }, async () => {
       while (cursor < candidates.length && !stopped) {
         const next = candidates[cursor++]
-        await mountOne(next.id, { force })
+        await mountOne(next.id)
       }
     }))
   }
-  const sync = (force = false) => {
+  const sync = (target) => {
     queue = queue.then(async () => {
-      if (force) {
-        mountFailureBackoff.clear()
-        for (const id of mounts.keys()) await unmount(id)
+      if (stopped) return
+      if (target === undefined) return reconcile()
+      // 重试、重新登录、导入仅调整指定项，避免打断其他席位正在使用的连接。
+      for (const id of Array.isArray(target) ? target : [target]) {
+        if (!stopped && hasCredential(id)) await mountOne(id, { force: true })
       }
-      await reconcile(force)
     }).catch(error => rt.warn('ds-bot: connectors: %s', reason(error)))
     return queue
+  }
+
+  function retry(id) {
+    if (retrying.has(id)) return retrying.get(id)
+    refreshCooldownUntil.delete(id)
+    const job = sync(id).finally(() => retrying.delete(id))
+    retrying.set(id, job)
+    return job
   }
 
   // --- secrets ----------------------------------------------------------
@@ -430,7 +449,7 @@ export function install(rt) {
       const tokens = await oauth.exchange(pending.discovery, pending.clientInformation, { code: result.code, codeVerifier: pending.codeVerifier, redirectUri: pending.redirectUri, iss: result.iss ?? undefined })
       await endPending(id)
       await finishTokens(id, entry, tokens)
-      await sync(true)
+      await sync(id)
     } catch (error) {
       await endPending(id, { state: 'error', error: reason(error) })
     }
@@ -450,7 +469,7 @@ export function install(rt) {
           await writeSecret(GITHUB_SECRET, step.token, 'GitHub connector')
           const account = await readAccount(id, entry, step.token).catch(() => undefined)
           await saveState(id, { account, connectedAt: Date.now() })
-          await sync(true)
+          await sync(id)
           return
         }
         if (step.state === 'error') { await endPending(id, { state: 'error', error: reason(step.error) }); return }
@@ -603,7 +622,7 @@ export function install(rt) {
       const rows = entries().filter(entry => entry.id !== 'mail' || mailHasAccounts())
       if (rows.length === 0) return 'No connectors are set up.'
       const lines = rows.map((entry) => {
-        const connected = entry.id === 'mail' ? mailHasAccounts() : (statuses.get(entry.id)?.state === undefined && mounts.has(entry.id)) || hasCredential(entry.id)
+        const connected = entry.id === 'mail' ? mailHasAccounts() : ready(entry.id)
         const usable = !isDisabledFor(entry.id, bot.id)
         return `- ${entry.name} (${entry.id}) — ${entry.about} — ${connected ? 'connected' : 'not connected'}${usable ? '' : '; turned off for you'}`
       })
@@ -629,6 +648,11 @@ export function install(rt) {
       if (bot === undefined) return 'Only Bots on the team can use request_connector.'
       const connected = id === 'mail' ? mailHasAccounts() : hasCredential(id)
       const signIn = statuses.get(id)?.state === 'needs-sign-in'
+      if (connected && !signIn && id !== 'mail' && !isDisabledFor(id, bot.id) && !ready(id)) {
+        return stateFor(id) === 'error'
+          ? `${entry.name} is configured but unavailable. Try again in Connectors.`
+          : `${entry.name} is still connecting. Wait for its tools to become available.`
+      }
       if (connected && !signIn && !isDisabledFor(id, bot.id)) return `${entry.name} is already connected; use its tools (mcp__${id}__*).`
       if (isDisabledFor(id, bot.id)) return `${entry.name} is turned off for you. The user can turn it on in your details.`
       if (rt.taskOwners?.has(agentId)) return 'Background tasks cannot show connector cards. Finish or report back to your own chat so it can ask the user.'
@@ -727,7 +751,7 @@ export function install(rt) {
     const status = statuses.get(entry.id)
     const connected = hasCredential(entry.id)
     const remote = entry.custom === undefined || entry.custom.url !== undefined
-    const state_ = status?.state ?? (connected && mounts.has(entry.id) ? 'ready' : connected ? 'connecting' : 'off')
+    const state_ = stateFor(entry.id)
     return {
       id: entry.id,
       name: entry.name,
@@ -820,15 +844,12 @@ export function install(rt) {
     },
     async 'connector-retry'(body) {
       const entry = known(body.id)
-      refreshCooldownUntil.delete(entry.id)
-      statuses.delete(entry.id)
-      await rt.loadSecrets()
-      await sync(true)
+      await retry(entry.id)
       return connectorsView()
     },
     async 'connector-cancel'(body) {
       const entry = known(body.id)
-      await endPending(entry.id, { state: hasCredential(entry.id) ? 'ready' : 'off' })
+      await endPending(entry.id, hasCredential(entry.id) ? undefined : { state: 'off' })
       return connectorsView()
     },
     async 'connector-sign-in-code'(body) {
@@ -888,7 +909,7 @@ export function install(rt) {
         ? { name, url, headers: body.headers && typeof body.headers === 'object' ? body.headers : {}, ...(oauth ? { oauth: true } : {}) }
         : { name, command, args: Array.isArray(body.args) ? body.args.map(String) : [], env: body.env && typeof body.env === 'object' ? body.env : {} }
       await saveState(id, { custom, connectedAt: Date.now() })
-      await sync(true)
+      await sync(id)
       return connectorsView()
     },
     async 'connector-remove'(body) {
@@ -928,7 +949,7 @@ export function install(rt) {
         await saveState(id, { custom, connectedAt: Date.now() })
         created.push(id)
       }
-      await sync(true)
+      await sync(created)
       return { view: connectorsView(), created }
     },
     async 'connector-request-cancel'(body) {

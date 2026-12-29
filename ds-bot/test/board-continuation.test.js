@@ -1,0 +1,625 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { setTimeout as wait } from 'node:timers/promises'
+import { Context } from '@deepseek-ai/cordis'
+import { LlmAdapter, createSystemMessage, createUserMessage, isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { installDSBotGate } from '../src/host/gate/dsbot-host.js'
+import { install } from '../src/host/board-runtime.js'
+
+const actor={botId:'owner',sessionId:'seat'}
+async function setup(t,execute) {
+  const ctx=new Context(), home=await mkdtemp(join(tmpdir(),'dsb-board-continue-'))
+  t.after(async()=>{await ctx.fiber.dispose();await rm(home,{recursive:true,force:true,maxRetries:5})})
+  await mkdir(join(home,'config'))
+  await mkdir(join(home,'repo'))
+  const configPath=join(home,'config','policy-gate.json')
+  await writeFile(join(home,'contract'),'{}')
+  await writeFile(configPath,JSON.stringify({version:1,limitBytes:8192,repositoryRoot:join(home,'repo'),
+    contractPath:join(home,'contract'),boundBotIds:[],boundWorkspaceRoots:[]}))
+  await mountAgentLoopTestDependencies(ctx)
+  const provider='direct-api',calls=[],warnings=[],results=[],events=[],reads=[]
+  const bot={id:'owner',name:'Example',model:provider+'/default',sessionId:'seat'}
+  const rt={ctx,home,harnessRoot:home,teamTools:[],config:{},state:{bots:{owner:bot},rooms:{},localAgents:{sessions:{}}},
+    botOf:id=>id==='owner'?bot:undefined,selfOf:id=>id==='seat'?'owner':undefined,
+    isBotSession:id=>id==='seat',chatOf:()=> 'seat',roomOf:()=>undefined,groupOwners:new Map(),live:new Map(),
+    readOnly:()=>undefined,isPrivate:()=>false,isMain:()=>false,load:async()=>{},save:async()=>{},isLocalAgentRoute:()=>false,
+    ownsBoardStorage:()=>true,boardQueueClear:()=>true,warn:(...args)=>warnings.push(args)}
+  let agent
+  class Direct extends LlmAdapter {
+    async *stream(options) {
+      const prompt=JSON.stringify(options.messages)
+      calls.push(prompt)
+      await execute?.({prompt,agent,rt,results,reads,calls})
+      const text='Work recorded on the requested card.'
+      yield {type:'block-start',index:0,blockType:'text'}
+      yield {type:'text-delta',index:0,text}
+      yield {type:'block-end',index:0,block:{type:'text',text}}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }
+  }
+  ctx.on('session/flush', async session=>{
+    const file=join(home,'journal.json')
+    const data=JSON.stringify(session.snapshotEvents())
+    await writeFile(file,data,{flush:true})
+    if(data!==await readFile(file,'utf8')) throw new Error('journal mismatch')
+  })
+  ctx.llm.registerAdapter([provider],new Direct())
+  await mountAgentLoopTestHarness(ctx)
+  agent=await ctx.agentLoop.create(SessionId('seat'), {provider,model:'default'})
+  rt.resolveAgent=async id=>{assert.equal(id,agent.id);return agent}
+  installDSBotGate(rt,{createSystemMessage,isAgentLoopRequest,configPath})
+  install(rt)
+  ctx.on('session/event',(s,e)=>{if(s===agent.session)events.push(e)})
+  const tool=rt.teamTools.find(t=>t.name==='task_board')
+  const real=tool.execute
+  tool.execute=async(args,exec)=>{
+    const response=await real(args,exec)
+    if(args.action==='get') reads.push(args.id)
+    return response
+  }
+  ctx.tools.register(tool)
+  const {store}=rt.board
+  async function add(input='one') {
+    const {id}=await store.offer({source:'user',inputId:input,sessionId:agent.id,botId:bot.id,
+      title:'A goal that must never be copied to other seats',steps:['Start','Finish']})
+    await store.act(actor,{id,action:'register'})
+    const row={id,inputId:input,runId:'old-'+input,turn:1,sessionId:agent.id,checkedAt:Date.now(),messageId:'input-'+input}
+    await store.admit(actor,row)
+    await store.act(actor,{id,action:'step',index:0,outcome:'First artifact verified'})
+    await store.closeout(actor,[row])
+    return id
+  }
+  async function idle() {
+    const until=Date.now()+4500
+    while(!events.some(e=>e.type==='turn/end') && Date.now()<until) await wait(15)
+    await rt.board.settled(true)
+    const reason=events.findLast(e=>e.type==='turn/end')?.data?.reason
+    assert.equal(reason?.kind,'completed',JSON.stringify({reason,warnings,active:agent.status,phase:agent.phase?.kind,
+      events:events.slice(-10).map(e=>e.type),history:await store.drive.audit()}))
+  }
+  return {rt,ctx,agent,store,bot,tool,events,add,idle,calls,warnings,results,reads}
+}
+
+test('an idle DSH seat really wakes, reads its own card and persists the next verified step exactly once',async t=>{
+  let id
+  const {rt,store,add,idle,calls,events,reads}=await setup(t,async({prompt,agent,rt,reads})=>{
+    assert.deepEqual(reads,[id])
+    assert.ok(prompt.includes(id))
+    assert.doesNotMatch(prompt,/A goal that must never/)
+    const result=await rt.teamTools[0].execute({action:'step',id,index:1,outcome:'Second artifact verified'}, {agent})
+    assert.equal(JSON.parse(result).id,id)
+  })
+  id=await add()
+  await Promise.all([rt.board.pollDrive(),rt.board.pollDrive()])
+  await idle()
+  assert.equal(calls.length,1)
+  assert.deepEqual(reads,[id])
+  const card=await store.get(actor,id)
+  assert.deepEqual(card.progress,{done:2,total:2})
+  assert.equal(card.runs.length,1)
+  assert.equal(events.filter(e=>e.type==='user/message'&&e.data.source?.role==='board').length,1)
+  assert.equal((await store.list({user:true})).length,1)
+})
+
+test('a busy queue, an unanswered prompt, stopped card and a frozen seat are not woken by checks',async t=>{
+  const {rt,agent,bot,store,add,calls,events}=await setup(t)
+  const id=await add()
+  rt.boardQueueClear=id=>!id
+  await rt.board.pollDrive()
+  rt.boardQueueClear=()=>true
+  rt.state.questions={seat:{id:'consent'}}
+  await rt.board.pollDrive()
+  rt.state.questions={}
+  bot.role='已冻结'
+  await rt.board.pollDrive()
+  bot.role='ready'
+  await store.act({user:true},{id,action:'pause'})
+  await rt.board.pollDrive()
+  assert.equal(calls.length,0)
+  assert.equal(events.filter(e=>e.type==='turn/start').length,0)
+  assert.equal(agent.inbox.hasPending,false)
+})
+
+test('a department lead can record only the pending decision with no private identifiers, messages or files', async t=>{
+  let target
+  const {rt,store,idle,calls,bot,tool,agent,events}=await setup(t,async({prompt,agent,rt})=>{
+    assert.ok(prompt.includes('intervene'))
+    assert.doesNotMatch(prompt,new RegExp('Private objective|Confidential exception|hidden-actor|'+target))
+    const call=args=>rt.teamTools[0].execute(args,{agent})
+    await assert.rejects(call({action:'list'}))
+    await assert.rejects(call({action:'get',id:target}))
+    await assert.rejects(call({action:'intervene',id:target,decision:'refer',waitKind:'external'}))
+    const decision=JSON.parse(await call({action:'intervene',decision:'refer',waitKind:'external'}))
+    assert.deepEqual(decision,{decision:'refer'})
+    await assert.rejects(call({action:'intervene',decision:'refer',waitKind:'external'}))
+  })
+  bot.sectionId='team'
+  const worker={id:'hidden-actor',name:'Example 2',sectionId:'team',sessionId:'other',model:bot.model}
+  const owner={botId:worker.id}, original=rt.selfOf
+  rt.state.bots[worker.id]=worker
+  rt.selfOf=sid=>sid==='other'?worker.id:original(sid)
+  rt.botOf=id=>rt.state.bots[id]
+  rt.chatOf=id=>rt.botOf(id)?.sessionId
+  await writeFile(join(rt.home,'board-routing-v1.json'),JSON.stringify({version:1,approvals:[],
+    leaders:[{botId:worker.id,leaderId:bot.id,sectionId:'team'}]}))
+  const {id}=await store.offer({source:'user',sessionId:'other',botId:worker.id,inputId:'order',title:'Private objective',
+    steps:['A','B']})
+  target=id
+  await store.act(owner,{id,action:'register'})
+  const receipt={id,inputId:'order',runId:'worker-task',turn:7,sessionId:'other',messageId:'msg',checkedAt:Date.now()}
+  await store.admit(owner,receipt)
+  await store.act(owner,{id,action:'block',reason:'Confidential exception'})
+  await store.closeout(owner,[receipt])
+  await rt.board.pollDrive()
+  await idle()
+  assert.equal(calls.length,1)
+  assert.equal((await store.get({user:true},id)).followUp.state,'unassigned')
+  assert.equal(await store.get(actor,id),undefined)
+  assert.equal(events.filter(e=>e.type==='turn/start').length,1)
+  await assert.rejects(tool.execute({action:'intervene',decision:'retry',waitKind:'capacity'},{agent}))
+})
+
+test('the unified room continuation retains its room and cannot touch private tasks in the same seat',async t=>{
+  let id,disabled
+  const {rt,store,add,idle,calls,bot}=await setup(t,async({prompt,agent,rt})=>{
+    assert.ok(prompt.includes(id))
+    assert.ok(!prompt.includes(disabled))
+    const call=async args=>JSON.parse(await rt.teamTools[0].execute(args,{agent}))
+    await assert.rejects(call({action:'get',id:disabled}))
+    await assert.rejects(call({action:'step',id:disabled,index:1,outcome:'unrelated'}))
+    assert.equal((await call({action:'get',id})).roomId,'team')
+    await call({action:'step',id,index:1,outcome:'room-only update'})
+  })
+  disabled=await add()
+  await store.act({user:true},{id:disabled,action:'pause'})
+  rt.roomOf=key=>key==='team'?{id:'team',members:[bot.id]}:undefined
+  rt.canUnifyGroupSession=()=>true
+  const owner={botId:bot.id,roomId:'team'}
+  const task=await store.offer({...owner,source:'room',sessionId:'seat',inputId:'room:team:1',
+    title:'Room objective',steps:['A','B']})
+  id=task.id
+  await store.act(owner,{id,action:'register'})
+  const row={id,inputId:'room:team:1',runId:'group',turn:9,sessionId:'seat',messageId:'m',checkedAt:Date.now()}
+  await store.admit(owner,row)
+  await store.act(owner,{id,action:'step',index:0,outcome:'checked room'})
+  await store.closeout(owner,[row])
+  await rt.board.pollDrive()
+  await idle()
+  assert.equal(calls.length,1)
+  assert.equal((await store.get(owner,id)).steps[1].done,true)
+  assert.equal((await store.get(actor,disabled)).steps[1].done,false)
+})
+
+test('a verified capacity wait really hands the remaining step to the loop and cannot turn into an empty prompt',async t=>{
+  let id
+  const {rt,store,add,idle,calls}=await setup(t,async({prompt,agent,rt})=>{
+    assert.ok(prompt.includes(id))
+    assert.match(prompt,/可执行清单序号 1/u)
+    const result=await rt.teamTools[0].execute({action:'step',id,index:1,outcome:'observed result'},{agent})
+    assert.equal(JSON.parse(result).progress.done,2)
+  })
+  id=await add()
+  await store.act(actor,{action:'block',id,reason:'awaiting capacity',waitKind:'capacity',allSteps:true,
+    releaseWhen:'worker is idle',reviewAt:Date.now()+80})
+  await wait(110)
+  await rt.board.pollDrive()
+  await idle()
+  assert.equal(calls.length,1)
+  assert.equal((await store.get(actor,id)).steps[1].done,true)
+})
+
+test('an actual user message arriving while a board step is in progress keeps its own audience and runs once',async t=>{
+  let id
+  const started=Promise.withResolvers(),release=Promise.withResolvers()
+  const {rt,store,add,agent,calls,events}=await setup(t,async({prompt,calls,agent,rt})=>{
+    if(calls.length===1) {
+      assert.ok(prompt.includes(id))
+      started.resolve()
+      await release.promise
+      await rt.teamTools[0].execute({action:'step',id,index:1,outcome:'Safe final write'}, {agent})
+    }
+  })
+  id=await add()
+  await rt.board.pollDrive()
+  const timeout=AbortSignal.timeout(5000)
+  await Promise.race([started.promise,new Promise((_,reject)=>timeout.addEventListener('abort',()=>reject(Error('no board turn'))))])
+  const text='How is the local UI?'
+  const input=createUserMessage({content:[{type:'text',text}],source:{kind:'user',rpcId:'real-followup'}})
+  try {agent.steer(input)} finally {release.resolve()}
+  const until=Date.now()+4800
+  while(events.filter(e=>e.type==='turn/end').length<2 && Date.now()<until) await wait(15)
+  await rt.board.settled(true)
+  assert.equal((await store.get(actor,id)).steps[1].outcome,'Safe final write')
+  assert.deepEqual(events.filter(e=>e.type==='turn/end').map(e=>e.data.reason.kind),['completed','completed'],
+    JSON.stringify({calls:calls.length,inbox:[agent.inbox.nextStep.length,agent.inbox.nextTurn.length],
+      state:agent.status,actual:calls.map(p=>[p.includes(text),p.includes('本轮仅处理已获授权的原卡')]),
+      eventOrder:events.map(e=>[e.type,e.data?.turn,e.data?.source?.kind,e.data?.target])}))
+  assert.equal(events.filter(e=>e.type==='user/message' && e.data.id===input.id).length,1)
+  assert.equal(calls.length,2)
+  assert.ok(!calls[0].includes(text))
+  assert.ok(calls[1].includes(text))
+  assert.doesNotMatch(calls[1],/本轮仅处理已获授权的原卡/u)
+  assert.equal((await store.list({user:true})).length,1)
+})
+test('a stale durable board marker cannot generate an error loop or wake a model after restart',async t=>{
+  const {agent,events,idle,calls,store}=await setup(t)
+  const marker=createUserMessage({content:[{type:'text',text:'[task_board] stale work marker'}],
+    source:{kind:'bot',role:'board',form:'relay',exchangeId:'board-dead'}})
+  agent.followup(marker)
+  await idle()
+  assert.equal(calls.length,0)
+  assert.equal(events.filter(e=>e.type==='turn/end').length,1)
+  assert.equal((await store.list({user:true})).length,0)
+})
+test('maintenance failure cannot leave a pending native message or permit a model call',async t=>{
+  const {rt,agent,add,store,calls}=await setup(t)
+  const id=await add()
+  const previous=agent.runMaintenance.bind(agent)
+  agent.runMaintenance=async fn=>{await previous(async signal=>{await rt.board.store.act({user:true},{action:'pause',id});await fn(signal)})}
+  await rt.board.pollDrive()
+  await wait(150)
+  await rt.board.settled(true)
+  assert.equal(calls.length,0)
+  assert.equal(agent.inbox.hasPending,false)
+  assert.ok((await store.get({user:true},id)).control || (await store.get({user:true},id)).status==='paused')
+})
+
+for(const source of [
+  {kind:'user-question-reply',rpcId:'answer'},
+  {kind:'bot',role:'reply',form:'relay',exchangeId:'receipt',senderSessionId:'observer'},
+  {kind:'bot',role:'room',form:'relay',roomId:'other',exchangeId:'room-order'},
+  {kind:'schedule',id:'schedule-message'},
+]) test('board follow-up keeps the next input separate and restores normal routing: '+(source.role??source.kind),async t=>{
+  let id
+  const {agent,rt,add,calls,events}=await setup(t,async({agent,calls,rt})=>{
+    if(calls.length===1) {
+      agent.steer(createUserMessage({source,content:[{type:'text',text:'fixture-other-input'}]}))
+      await rt.teamTools[0].execute({action:'step',id,index:1,outcome:'Finalized before switching'},{agent})
+    }
+  })
+  const original=agent.inbox.splice
+  id=await add()
+  await rt.board.pollDrive()
+  const until=Date.now()+4000
+  while(events.filter(e=>e.type==='turn/end').length<2 && Date.now()<until) await wait(15)
+  await rt.board.settled(true)
+  assert.equal(calls.length,2)
+  assert.deepEqual(events.filter(e=>e.type==='turn/end').map(e=>e.data.reason.kind),['completed','completed'])
+  assert.equal(events.filter(e=>e.type==='user/message' && e.data.content?.[0]?.text==='fixture-other-input').length,1)
+  assert.equal(agent.inbox.splice,original)
+  assert.equal(agent.inbox.hasPending,false)
+  assert.doesNotMatch(calls[1],/本轮仅处理已获授权的原卡/u)
+})
+
+for (const moment of ['prepare','stream','writeback']) test('board preserves the public inbox and the original user input during '+moment, async t=>{
+  const input=createUserMessage({content:[{type:'text',text:'Can you show my queue?'}],
+    source:{kind:'user',rpcId:'manual-during-'+moment}})
+  let id,original,prepared=false,unchanged=true,inserted=false
+  const steer=agent=>{assert.equal(inserted,false); inserted=true;agent.steer(input)}
+  const {agent,rt,add,calls,events,store,ctx}=await setup(t,async({agent,calls,rt})=>{
+    unchanged &&= agent.inbox.splice===original
+    if(calls.length!==1) return
+    if(moment==='stream') steer(agent)
+    await rt.teamTools[0].execute({action:'step',id,index:1,outcome:'Safe write boundary'}, {agent})
+    if(moment==='writeback') steer(agent)
+  })
+  original=agent.inbox.splice
+  if(moment==='prepare') ctx.on('agent/pre-step',(payload,next)=>{
+    if(!prepared && payload.agent===agent && payload.messages.some(m=>m.source?.role==='board')){
+      prepared=true
+      steer(agent)
+    }
+    return next()
+  })
+  id=await add()
+  await rt.board.pollDrive()
+  const until=Date.now()+4500
+  while(events.filter(e=>e.type==='turn/end').length<2 && Date.now()<until) await wait(15)
+  await rt.board.settled(true)
+  assert.ok(inserted)
+  assert.equal(calls.length,2)
+  assert.equal((await store.get(actor,id)).steps[1].outcome,'Safe write boundary')
+  assert.equal(events.filter(e=>e.type==='user/message'&&e.data.id===input.id).length,1)
+  assert.equal(events.filter(e=>e.type==='turn/end'&&e.data.reason.kind==='completed').length,2)
+  assert.ok(!calls[0].includes(input.source.rpcId))
+  assert.ok(calls[1].includes('Can you show my queue?'))
+  assert.doesNotMatch(calls[1],/本轮仅处理已获授权的原卡/u)
+  assert.equal(agent.inbox.hasPending,false)
+  assert.ok(unchanged,'the board must not replace inbox methods during a live step')
+})
+
+test('several independent inputs keep their ids, order and audience at the end of a board step',async t=>{
+  let id
+  const batch=['Where is my report?','What is the deadline?'].map((text,i)=>createUserMessage({
+    source:{kind:'user',rpcId:'user-batch-'+i},content:[{type:'text',text}],
+  }))
+  const {rt,agent,add,calls,events,store}=await setup(t,async({agent,calls,rt})=>{
+    if(calls.length!==1) return
+    for(const message of batch) agent.steer(message)
+    await rt.teamTools[0].execute({action:'step',id,index:1,outcome:'Committed once'}, {agent})
+  })
+  id=await add()
+  await rt.board.pollDrive()
+  await agent.whenIdle()
+  await rt.board.settled(true)
+  const log=events.filter(e=>e.type==='user/message')
+  assert.deepEqual(log.filter(e=>e.data.source?.kind==='user').map(e=>e.data.id),batch.map(m=>m.id))
+  const finish=events.findIndex(e=>e.type==='turn/end')
+  assert.ok(finish>=0)
+  assert.ok(events.findIndex(e=>e.type==='user/message'&&e.data.id===batch[0].id)>finish)
+  assert.ok(calls.length>=2)
+  assert.equal(calls.filter(p=>p.includes('本轮仅处理已获授权的原卡')).length,1)
+  assert.equal(agent.inbox.hasPending,false)
+  assert.equal((await store.get(actor,id)).steps[1].outcome,'Committed once')
+})
+
+test('stopping a board turn preserves separately queued user work and never reclaims the same step',async t=>{
+  const input=createUserMessage({source:{kind:'user',rpcId:'queued-user'},content:[{type:'text',text:'Did the report arrive?'}]})
+  const {rt,agent,store,add,calls,events}=await setup(t,async({agent,calls})=>{
+    if(calls.length!==1) return
+    agent.followup(input)
+    agent.cancel({kind:'user'},{keepInbox:true})
+  })
+  const id=await add()
+  await rt.board.pollDrive()
+  const deadline=Date.now()+3500
+  while(!events.some(e=>e.type==='turn/end') && Date.now()<deadline) await wait(15)
+  await rt.board.settled(true)
+  await rt.board.pollDrive()
+  await rt.board.settled(true)
+  const entered=events.filter(e=>e.type==='user/message'&&e.data.id===input.id).length
+  const waiting=[...agent.inbox.nextTurn,...agent.inbox.nextStep].filter(m=>m.id===input.id).length
+  assert.equal(entered+waiting,1)
+  assert.equal(events.filter(e=>e.type==='turn/start').length,entered+1)
+  assert.equal(events.filter(e=>e.type==='turn/end')[0].data.reason.kind,'aborted')
+  assert.equal((await store.get(actor,id)).steps[1].done,false)
+  assert.ok(!(await store.drive.scan()).some(row=>row.id===id))
+  assert.equal(calls.filter(p=>p.includes('本轮仅处理已获授权的原卡')).length,1)
+})
+
+test('retiring a conversation before turn end does not strand a running board claim',async t=>{
+  const {rt,agent,store,add}=await setup(t,async({rt})=>{rt.isBotSession=()=>false})
+  const id=await add()
+  await rt.board.pollDrive()
+  await agent.whenIdle()
+  await rt.board.settled(true)
+  rt.isBotSession=sid=>sid===agent.id
+  const row=(await store.drive.audit()).find(c=>c.id===id)
+  assert.ok(row)
+  assert.equal(row.state,'scheduled')
+})
+
+test('loss of the owning seat during claim persistence never reaches the model',async t=>{
+  const {rt,agent,store,add,calls}=await setup(t)
+  const id=await add()
+  const begin=store.drive.begin
+  store.drive.begin=async(...args)=>{
+    const result=await begin(...args)
+    assert.ok(result)
+    rt.isBotSession=()=>false
+    return result
+  }
+  await rt.board.pollDrive()
+  await agent.whenIdle()
+  await rt.board.settled(true)
+  rt.isBotSession=sid=>sid===agent.id
+  assert.equal(calls.length,0)
+  assert.equal((await store.get(actor,id)).steps[1].done,false)
+  assert.equal((await store.drive.audit()).find(card=>card.id===id)?.state,'scheduled')
+})
+
+for (const mode of ['rejected','ignored']) test('driver '+mode+' the board wake: no lost owner lock, marker, or model call',async t=>{
+  const {rt,agent,store,add,calls}=await setup(t)
+  const id=await add()
+  t.mock.method(agent,'wakeDriver',()=>{
+    if(mode==='rejected') throw new Error('Fixture refused the wake')
+  })
+  await rt.board.pollDrive()
+  await rt.board.pollDrive()
+  await rt.board.settled(true)
+  assert.equal(agent.inbox.hasPending,false)
+  assert.equal(calls.length,0)
+  assert.ok(rt.board.warnings.size>0)
+  const record=(await store.drive.audit()).find(item=>item.id===id)
+  assert.equal(record.state,'scheduled')
+  assert.equal((await store.get(actor,id)).steps[1].done,false)
+})
+
+test('a failed session write is unwound inside maintenance without waking a driver',async t=>{
+  const {rt,agent,store,add,calls}=await setup(t)
+  const id=await add()
+  const original=rt.ctx.sessions.flush.bind(rt.ctx.sessions)
+  let failed=false
+  t.mock.method(rt.ctx.sessions,'flush',async session=>{
+    if(!failed&&session===agent.session&&agent.inbox.nextTurn.some(m=>m.source?.role==='board')){
+      failed=true
+      throw new Error('Test write refused')
+    }
+    return original(session)
+  })
+  await rt.board.pollDrive()
+  await agent.whenIdle()
+  await rt.board.settled(true)
+  assert.equal(failed,true)
+  assert.equal(calls.length,0)
+  assert.equal(agent.inbox.hasPending,false)
+  assert.equal((await store.drive.audit()).find(v=>v.id===id).state,'scheduled')
+})
+
+for(const withdrawAt of ['persist','prepared','decision']) test('a coordinator loses only its own restricted grant at '+withdrawAt,async t=>{
+  let refused=false
+  const file=()=>join(rt.home,'board-routing-v1.json')
+  const revoke=()=>writeFile(file(),JSON.stringify({version:1,leaders:[],approvals:[]}))
+  const {rt,store,bot,calls,agent}=await setup(t,async({rt,agent})=>{
+    if(withdrawAt!=='decision') return
+    await revoke()
+    await assert.rejects(rt.teamTools[0].execute({action:'intervene',decision:'refer',waitKind:'external'},{agent}))
+    refused=true
+  })
+  bot.sectionId='team'
+  const member={id:'member',sectionId:'team',sessionId:'worker',model:bot.model}
+  rt.state.bots[member.id]=member
+  const self=rt.selfOf
+  rt.selfOf=sid=>sid===member.sessionId?member.id:self(sid)
+  rt.botOf=id=>rt.state.bots[id]
+  rt.chatOf=id=>rt.botOf(id)?.sessionId
+  await writeFile(file(),JSON.stringify({version:1,leaders:[{botId:'member',leaderId:bot.id,sectionId:'team'}],approvals:[]}))
+  const who={botId:member.id}
+  const {id}=await store.offer({source:'user',sessionId:'worker',botId:member.id,inputId:'req',title:'Private original',steps:['A','B']})
+  await store.act(who,{id,action:'register'})
+  const row={id,inputId:'req',runId:'real',turn:1,sessionId:'worker',messageId:'source',checkedAt:Date.now()}
+  await store.admit(who,row)
+  await store.act(who,{id,action:'block',reason:'Private reason'})
+  await store.closeout(who,[row])
+  let changed=false
+  if(withdrawAt==='persist'){
+    const flush=rt.ctx.sessions.flush.bind(rt.ctx.sessions)
+    t.mock.method(rt.ctx.sessions,'flush',async session=>{
+      if(!changed&&session===agent.session&&agent.inbox.nextTurn.some(m=>m.source.role==='board')){
+        await revoke()
+        changed=true
+      }
+      return flush(session)
+    })
+  } else if(withdrawAt==='prepared'){
+    const begin=store.drive.begin
+    store.drive.begin=async(...args)=>{
+      const result=await begin(...args)
+      assert.equal(result.kind,'coordinate')
+      await revoke()
+      changed=true
+      return result
+    }
+  }
+  await rt.board.pollDrive()
+  await agent.whenIdle()
+  await rt.board.settled(true)
+  assert.equal(refused||changed,true)
+  assert.equal(calls.length,withdrawAt==='decision'?1:0)
+  assert.equal(await store.get(actor,id),undefined)
+  const card=await store.get({user:true},id)
+  assert.ok(!card.events.some(e=>e.action==='intervene'))
+  assert.deepEqual(card.steps.map(s=>!!s.done),[false,false])
+})
+
+test('a failed finish is retried as a write, never as a second model run',async t=>{
+  const {rt,agent,add,calls,store}=await setup(t)
+  const id=await add()
+  const finish=store.drive.finish
+  let writes=0
+  store.drive.finish=(ticket,outcome)=>{
+    if(writes++===0) throw new Error('Injected loss before recording the outcome')
+    return finish(ticket,outcome)
+  }
+  await rt.board.pollDrive()
+  await agent.whenIdle()
+  await rt.board.settled(false)
+  assert.equal(calls.length,1)
+  await rt.board.pollDrive()
+  await rt.board.settled(true)
+  assert.equal(writes,2)
+  assert.equal(calls.length,1)
+  assert.equal((await store.drive.audit()).find(row=>row.id===id).state,'scheduled')
+})
+
+for(const mode of ['accept','withdraw','new-instruction','changed-owner','frozen','wrong-group','before-write','after-write','after-withdrawal']) {
+ test('a claimed legacy review stays bound to its original scope at decision time: '+mode,async t=>{
+  const {createTaskBoard}=await import('../src/host/task-board.js')
+  const {taskVersion}=await import('../src/host/board-drive.js')
+  const {boardFile}=await import('../src/host/board-files.js')
+  let id,verified,attempted=0,refused=0,stored,sawTemp=false
+  const {rt,bot,store,tool,calls,idle}=await setup(t,async({agent,rt,prompt})=>{
+    assert.match(prompt,/原派单方/)
+    const invoke=args=>tool.execute(args,{agent})
+    const detail=JSON.parse(await invoke({action:'get',id}))
+    assert.equal(detail.deliveryId,stored)
+    assert.equal(detail.deliveries.at(-1).restricted,0)
+    assert.ok(detail.reviewRef)
+    assert.equal(detail.status,'review')
+    if(mode==='withdraw')await writeFile(join(rt.home,'board-routing-v1.json'),JSON.stringify({version:1,leaders:[],approvals:[]}))
+    if(mode==='new-instruction')await store.act({user:true},{id,action:'edit',notes:'Wait for the updated signed result.'})
+    if(mode==='changed-owner')rt.pastOwners.set('prior',{botId:'foreign'})
+    if(mode==='wrong-group')rt.pastOwners.set('prior',{botId:'member',roomId:'other'})
+    if(mode==='frozen')rt.state.bots.member.frozen=true
+    if(mode==='after-write'||mode==='after-withdrawal'){
+      const {readdirSync,writeFileSync}=await import('node:fs')
+      const resolve=rt.botOf
+      t.mock.method(rt,'botOf',key=>{
+        if(!sawTemp && readdirSync(rt.home).some(f=>/^task-board-v1\.json\..+\.tmp$/u.test(f))){
+          sawTemp=true
+          if(mode==='after-write')rt.state.bots.member.frozen=true
+          else writeFileSync(join(rt.home,'board-routing-v1.json'),JSON.stringify({version:1,leaders:[],approvals:[]}))
+        }
+        return resolve(key)
+      })
+    }
+    if(mode==='before-write'){
+      const act=store.act
+      t.mock.method(store,'act',async (...args)=>{
+        if(args[1].action==='accept')await act({user:true},{id,action:'edit',notes:'Updated directly before the write.'})
+        return await act(...args)
+      })
+    }
+    attempted++
+    try{
+      await invoke({id,action:'accept',deliveryId:detail.reviewRef})
+    }catch{refused++}
+  })
+  const worker={id:'member',sessionId:'current',segments:[{sessionId:'prior'}],model:bot.model}
+  rt.state.bots.member=worker
+  rt.botOf=id=>rt.state.bots[id]
+  rt.chatOf=id=>rt.botOf(id)?.sessionId
+  rt.pastOwners=new Map([['prior',{botId:'member'}]])
+  rt.selfOf=sid=>sid==='seat'?bot.id:['prior','current'].includes(sid)?worker.id:undefined
+  rt.workDirOf=()=>rt.home
+  rt.sessionFolder=()=>rt.home
+  rt.allowedBoardFile=async()=>true
+  const file=join(rt.home,'result.txt')
+  await writeFile(file,'The records agree.')
+  const local={botId:worker.id,sessionId:'prior'}
+  const proof=await boardFile(rt,local,{id:'prior'},file)
+  assert.ok(proof)
+  const seed=createTaskBoard({home:rt.home,bot:rt.botOf})
+  const base={source:'bot',botId:worker.id,issuerId:bot.id,title:'Compare records',sessionId:'prior',inputId:'order',messageId:'original',steps:['Check']}
+  id=(await seed.offer(base)).id
+  await seed.act(local,{id,action:'register'})
+  const receipt={id,sessionId:'prior',inputId:base.inputId,runId:'official',turn:16,messageId:base.messageId,checkedAt:Date.now()}
+  await seed.admit(local,receipt)
+  await seed.act(local,{id,action:'step',index:0,outcome:'Read back both files.'})
+  const sent=await seed.act(local,{action:'submit',id,sessionId:'prior',summary:'The records agree.',evidence:['file:'+file],files:[{...proof.meta,index:0}]})
+  stored=sent.deliveries.at(-1).id
+  await seed.closeout(local,[receipt])
+  await seed.settled(true)
+  const dbpath=join(rt.home,'task-board-v1.json')
+  const db=JSON.parse(await readFile(dbpath,'utf8'))
+  const old=db.cards[0]
+  delete old.flowVersion
+  delete old.runs[0].checkedAt
+  verified=taskVersion(old,[])
+  await writeFile(dbpath,JSON.stringify(db))
+  await writeFile(join(rt.home,'board-routing-v1.json'),JSON.stringify({version:1,leaders:[],approvals:[{id,version:verified}]}))
+  await rt.board.pollDrive()
+  await idle()
+  assert.equal(calls.length,1)
+  assert.equal(attempted,1)
+  if(mode.startsWith('after-'))assert.equal(sawTemp,true)
+  assert.equal(refused,mode==='accept'?0:1)
+  const result=await store.get({user:true},id)
+  assert.equal(result.status,mode==='accept'?'done':'review')
+  assert.equal(result.events.filter(x=>x.action==='accept').length,mode==='accept'?1:0)
+  assert.equal(result.runs.length,1)
+  assert.equal(result.sessionId,'prior')
+  if(mode!=='accept'){
+    await store.act({user:true},{id,action:'edit',notes:'Verify a second local update succeeds.'})
+    await store.settled(true)
+    const accepted=JSON.parse(await readFile(dbpath,'utf8')).cards[0]
+    assert.equal(accepted.status,'review')
+    assert.equal(accepted.notes,'Verify a second local update succeeds.')
+  }
+ })
+}

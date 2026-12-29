@@ -4,6 +4,14 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.87 - Continue authorized tasks and verify handoffs
+
+- Let an idle Bot take the highest scoring eligible task at a safe boundary. Record one claim per Bot and recheck it when the Bot starts. Keep human input separate during a handoff.
+- Keep blocked steps separate from independent work. Require a release condition and a time to check again. Send unresolved issues only to the issuer or a configured coordinator within scope.
+- Route a verified submission to the original issuer even after a private conversation changes parts. Recheck authority before recording a decision. Keep incomplete histories for review.
+- Carry the urgent message count across restarts. Preserve ordinary queued work when a new burst arrives.
+- Retry the connection that the user selected. Keep other connections and their retry delays unchanged.
+
 ## v18.45.86 - Keep pending assignments linked through cleanup and recovery
 
 - Preserve pending requests while they are in a queue, awaiting a child result or recovering from an interrupted run. Load task references before retiring waits during startup.

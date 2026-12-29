@@ -7,7 +7,7 @@ import { bucket, dateLabel, dateTimeLocal, deliveryNames, duration, phase, phase
 const events = {
   'report-progress': 'Progress needed', 'report-delivery': 'Delivery needed', progress:'Progress reported',
   score:'Rating updated', offer: 'Assigned', register: 'Registered', start: 'Started', step: 'Checklist updated', submit: 'Submitted',
-  rework: 'Return for revision', accept: 'Accepted', complete: 'Completed by the bot', block: 'Blocked', resume: 'Resumed', waive: 'Optional',
+  rework: 'Return for revision', accept: 'Accepted', complete: 'Completed by the bot', release:'Decision recorded', block: 'Blocked', resume: 'Resumed', waive: 'Optional',
   checkpoint: 'Checkpoint', plan: 'Checklist', decline: 'Declined', append: 'Added requirement',
   dependency: 'Dependency', edit: 'Details updated', pause: 'Pause task', unpause: 'Resume task', cancel: 'Cancel task',
   delivered: 'Delivered', sent: 'Sent', failed: 'Send failed', stopped: 'Stopped', unsupported: 'Unsupported',
@@ -21,7 +21,7 @@ const recordNames = {
 }
 const commands = {
   accept: 'Accept delivery', rework: 'Return for revision', remind: 'Send reminder', pause: 'Pause task',
-  cancel: 'Cancel task', unpause: 'Resume task',
+  cancel: 'Cancel task', unpause: 'Resume task', release: 'Record decision',
 }
 const commandHelp = {
   accept: 'Accept the latest delivery and close this task?',
@@ -30,6 +30,7 @@ const commandHelp = {
   pause: 'Request a checkpoint for this task only?',
   unpause: 'Allow this task to continue at the next opportunity?',
   cancel: 'Request cancellation of this task only?',
+  release: 'Record your decision and release this task? Tool permissions stay unchanged.',
 }
 const cssButton = (text, onClick, cls = '', disabled = false) =>
   h('button', { type: 'button', className: cls, disabled, onClick }, text)
@@ -126,26 +127,29 @@ function EditMeta({ card, act, busy, now }) {
 function Execution({ card, busy, act, roster }) {
   const [confirmation, set] = useState(null)
   const [reason, explain] = useState('')
-  const submit = () => act(confirmation.action, { reason, confirmed: true, deliveryId: confirmation.deliveryId },
+  const submit = () => act(confirmation.action, { reason, confirmed: true, deliveryId: confirmation.deliveryId,
+    ...(confirmation.action === 'release' ? { heldSince:confirmation.heldSince } : {}) },
     () => { set(null); explain('') })
   const ask = action => {
     explain('')
-    set({ action, deliveryId: card.deliveries.at(-1)?.id })
+    set({ action, deliveryId: card.deliveries.at(-1)?.id, heldSince:card.blockage?.at })
   }
   if (card.command) return h('p', { role: 'status' }, t('Awaiting delivery confirmation'))
   const revision = card.deliveries.at(-1)?.id
   if (confirmation) {
     const { action, deliveryId } = confirmation
+    const explainAction = action === 'rework' || action === 'release'
+    const changed = revision !== deliveryId || action === 'release' && confirmation.heldSince !== card.blockage?.at
     return h('div', { className: 'bt-board-confirm' },
       h('b', null, t(commandHelp[action])),
       ['rework','remind'].includes(action) ? h('small', null, botName(roster,card.botId),
         card.roomId ? ' · ' + (roster.roomsById[card.roomId]?.name || t('Group chat')) : '') : null,
-      action === 'rework' ? field('Reason', h('textarea', { value: reason, rows: 4, required: true, maxLength: 2048, onChange: e => explain(e.target.value) })) : null,
-      revision !== deliveryId ? h('span', { role: 'alert' }, t('The delivery has changed. Review it again.')) : null,
+      explainAction ? field(action === 'release' ? 'Decision' : 'Reason', h('textarea', { value: reason, rows: 4, required: true, maxLength: 2048, onChange: e => explain(e.target.value) })) : null,
+      changed ? h('span', { role: 'alert' }, t('The delivery has changed. Review it again.')) : null,
       h('div', { className: 'bt-board-controls' },
         cssButton(t('Back'), () => set(null), '', busy),
         cssButton(t(commands[action]), submit, action === 'cancel' ? 'bt-board-destructive' : 'bt-board-primary',
-          busy || revision !== deliveryId || (action === 'rework' && !reason.trim()))))
+          busy || changed || (explainAction && !reason.trim()))))
   }
   const button = (action, cls) => cssButton(t(commands[action]), () => ask(action), cls, busy)
   if (card.selfCompleted && card.status === 'done') {
@@ -154,6 +158,8 @@ function Execution({ card, busy, act, roster }) {
   return h('div', { className: 'bt-board-controls' },
     card.status === 'review' && !card.issuerId && !card.control ? button('accept','bt-board-primary') : null,
     card.status === 'review' && !card.issuerId && !card.control ? button('rework') : null,
+    ['doing','blocked'].includes(card.status) && !card.control && ['user','approval'].includes(card.blockage?.kind)
+      ? button('release','bt-board-primary') : null,
     card.status !== 'paused' && !card.control ? button('remind') : null,
     card.status === 'paused' || card.control?.type === 'pause' ? button('unpause') : !card.control ? button('pause') : null,
     !card.control ? button('cancel','bt-board-danger') : null)
@@ -182,6 +188,27 @@ function Evidence({ delivery, inspect, proof }) {
       proof?.deliveryId === delivery.id && proof.value === value ? h(EvidenceDetail, { proof }) : null)),
     delivery.reason ? h('div', { className: 'bt-board-alert' }, t('Revision requested'), ' · ', delivery.reason) : null)
 }
+// 续办资格和任务状态是两件事。仅在详情说明下一步，不向卡面添加字段。
+const followUpLabels = {
+  verify:'Verify the original assignment', session:'Verify the conversation', closeout:'Waiting for turn results',
+  parent:'Check the parent task', linked:'Handled by a linked task', isolated:'Isolated assignment',
+  recovery:'Recovery under review', unassigned:'Assignment needed', held:'Review pending conditions',
+  intake:'Awaiting pickup', scheduled:'Recheck', waiting:'Recheck', decision:'Waiting for a decision',
+  running:'Follow-up in progress', stopped:'Follow-up stopped', reserved:'Awaiting confirmation',
+  proof:'Waiting for the final message',
+}
+export function followUpText(card) {
+  const state=card.followUp
+  if (!state || card.control || card.command || card.recoveryQueued || card.recoveryPending ||
+      card.needsCloseout || card.noticeReview || card.stoppedRequired || card.proposal ||
+      ['pending','paused','ended','done','cancelled'].includes(card.status)) return
+  const label = state.state==='ready'
+    ? ['resolve','coordinate'].includes(state.kind) ? 'Waiting for coordination'
+      : state.kind==='review' ? 'Waiting for an available reviewer' : 'Waiting for an available seat'
+    : Object.hasOwn(followUpLabels,state.state) ? followUpLabels[state.state] : undefined
+  if (!label || state.state==='waiting' && card.blockage?.reviewAt) return
+  return t(label) + (state.at && state.at!==card.blockage?.reviewAt ? ' · '+dateLabel(state.at) : '')
+}
 function CardBody({ data, roster, actions, choose, now, canChange, act, busy, inspect, proof, page, icon }) {
   const { origin, card } = data
   const live = bucket(card) !== 'archive'
@@ -191,6 +218,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
   const last = card.runs?.at(-1)
   const run = last?.recovery ?? last
   const report = card.status === 'doing' && !card.control && card.reportDue
+  const followUp = live ? followUpText(card) : undefined
   const ordinary = card.steps.length
   const assigned = card.dependencies.length
   const deliveryPage = card.history?.deliveries
@@ -215,6 +243,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       item('Delivery status', t(deliveryNames[card.delivery] ?? 'Unconfirmed')),
       card.expiresAt && ['pending','ended'].includes(card.status) ? item('Unread request expires',dateLabel(card.expiresAt)) : null,
       item('Last progress', dateLabel(card.lastProgressAt)),
+      followUp ? item('Automatic follow-up',followUp) : null,
       run?.checkedAt ? item('Task read',dateLabel(run.checkedAt)) : null,
       run?.closeout ? item('Turn checked',dateLabel(run.closeout.at)) : null,
       card.sameGoal ? item('Same deliverable', cssButton(card.sameGoal, () => choose(card.sameGoal), 'bt-board-link')) : null,
@@ -237,6 +266,12 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
     card.recoveryQueued && card.status === 'blocked' && !card.control && !card.command ? h('p',{ className:'bt-board-sub' },
       t('A request to resume this task was queued when these details loaded. Execution has not been confirmed.')) : null,
     card.reason ? h('p', { className: 'bt-board-alert' }, card.reason === 'Request expired' ? t('Request expired') : card.reason) : null,
+    card.blockage ? h('div', { className:'bt-board-sub' },
+      card.blockage.incomplete ? h('div',null,t('Owner must specify the condition and review time')) : null,
+      card.blockage.releaseWhen ? h('div',null,t('Resume when'), ' · ', card.blockage.releaseWhen) : null,
+      !card.blockage.all && card.blockage.indexes?.length ? h('div',null,t('Waiting steps'),' · ',
+        card.blockage.indexes.map(i => i + 1).join(', ')) : null,
+      card.blockage.reviewAt ? h('div',null,t('Recheck'),' · ',dateLabel(card.blockage.reviewAt)) : null) : null,
     card.control ? h('p', { className: 'bt-board-alert' }, t(commands[card.control.type]), ' · ', t('Awaiting confirmation')) : null,
     card.checkpoint ? h('p', { className: 'bt-board-sub' }, t('Checkpoint'), ' · ', card.checkpoint.detail) : null,
     card.lastCommand?.error ? h('p', { className: 'bt-board-alert' }, t('Send failed'), ' · ', card.lastCommand.error) : null,

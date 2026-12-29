@@ -13,12 +13,13 @@
 import { privateWorkReceiptStillPending, substantivePeerReply } from './peer-audience.js'
 import { finalScheduleReason, inspectScheduleHistory, isScheduleInput } from './schedule-lineage.js'
 import { scheduleDirectRecoveryIndex, assessScheduleDirectRecovery, missingDirectReplyRequestId, promptContentIdentity } from './dsh-compat.js'
+import { installPriorityGuard } from './main-priority.js'
 import { randomUUID } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, STEER_CUT } from './constants.js'
-import { expireUnread, pruneExpiredUnreadRequests, requestExpired } from './delivery.js'
+import { expireUnread, isSyntheticPeerFailure, pruneExpiredUnreadRequests, requestExpired } from './delivery.js'
 import { answerSender, cutOffText, failureLine, standalonePeerReceiptSource, turnFailure } from './turns.js'
 import { textOf } from './text.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
@@ -790,6 +791,27 @@ export function install(rt) {
   // 已送达的优先消息在内存中换位时，DSH 会同步发出 discarded。
   // 只忽略本次 remove 的精确消息。换位后真正的撤回仍按原流程清理。
   const moving = new Map()
+  function syncPriority(sessionId,rows) {
+    const notes = queued[sessionId]
+    if (!notes?.length || !rows?.length) return
+    const byId = new Map(notes.map(entry => [entry.args.exchangeId,entry]))
+    if (byId.size !== notes.length) return
+    const selected = new Set()
+    for (const {source} of rows) {
+      const item = byId.get(source?.exchangeId)
+      if (source?.kind !== SOURCE_KIND || !item || item.args.toId !== rt.selfOf(sessionId)) continue
+      if (selected.has(item)) return
+      selected.add(item)
+    }
+    if (selected.size < 2) return
+    const order = selected.values()
+    const next = notes.map(item => selected.has(item) ? order.next().value : item)
+    if (next.some((item,i) => item !== notes[i])) {
+      queued = { ...queued, [sessionId]:next }
+      persist()
+    }
+  }
+  installPriorityGuard(rt,moving,() => !stopped && rt.readOnly() === undefined,syncPriority)
   rt.movePendingToFront = (sessionId, inbox, message) => {
     const exchangeId = message.source?.exchangeId
     try {
@@ -963,7 +985,13 @@ export function install(rt) {
   // A message is done with once a turn takes it up, or once it leaves the inbox untaken
   // while DS Bot runs: the user stopped the Bot, or DS Bot moved or withdrew it.
   ctx.on('agent/inbox/discarded', ({ message } = {}) => {
-    if (message?.id && moving.has(message.id) && moving.get(message.id) === message.source?.exchangeId) return
+    if (message?.id && moving.has(message.id)) {
+      const hold = moving.get(message.id)
+      if (hold === message.source?.exchangeId) return
+      // 同编号替换时仅忽略仍在收件箱的消息。订阅者同步撤回时原件已不在队内。
+      if (hold?.exchangeId === message.source?.exchangeId && hold?.inbox?.nextTurn?.some(m =>
+        m.id === message.id && m.source?.exchangeId === hold.exchangeId)) return
+    }
     const recovery = message?.source?.scheduleRecovery, sid = message?.source?.sessionId
     if (recovery?.version === 1 && sid && scheduleRecoveries[sid]?.[recovery.originMessageId]) {
       delete scheduleRecoveries[sid][recovery.originMessageId]
@@ -1417,6 +1445,12 @@ export function install(rt) {
     if (!input) return
     const request = rt.exchangeOf?.(trigger.replyTo, record.botId, trigger.senderSessionId)
     const reply = rt.exchangeOf?.(trigger.exchangeId, record.botId, trigger.senderSessionId)
+    // 原停止提示确已进入本会话，却未写下投递位。后续正式回复须另有完整收件和结束证据。
+    if (!reply && request && ![...agent.inbox.nextTurn,...agent.inbox.nextStep].some(m=>
+        m.source?.exchangeId===trigger.exchangeId || m.source?.replyTo===trigger.replyTo ||
+        m.source?.routing?.info?.exchangeId===trigger.exchangeId) &&
+        !queued[sessionId]?.some(m=>m.args?.exchangeId===trigger.exchangeId || m.args?.replyTo===trigger.replyTo) &&
+        rt.replacedStopReceipt?.(agent.session,record)) return 'superseded'
     if (request?.role !== 'request' || request.from !== record.botId || request.to !== trigger.senderSessionId ||
         reply?.role !== 'reply' || reply.from !== request.to || reply.to !== request.from || reply.replyTo !== request.id ||
         request.roomId || reply.roomId || request.audience === 'user' || reply.audience === 'user') return 'uncertain'
@@ -1503,6 +1537,7 @@ export function install(rt) {
   }
 
   async function resumeTurn(sessionId, record) {
+    if (record.trigger?.role === 'board' && record.trigger.exchangeId?.startsWith('board-')) return true
     if (record.scheduleOrigin) return false
     const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
     if (!agent) return false
@@ -1537,9 +1572,9 @@ export function install(rt) {
           && retiredNativeApproval(sessionId, record, events, start, segment, state.localAgents?.sessions)) return true
       const peerOwner = peerReceiptOwner(sessionId, record, agent, events, segment)
       if (peerOwner) {
-        if (peerOwner === 'owned') {
+        if (peerOwner === 'owned' || peerOwner === 'superseded') {
           if (!await ctx.get('sessions').flush(agent.session) || stopped || rt.readOnly() !== undefined) return false
-          return peerReceiptOwner(sessionId, record, agent, agent.session.snapshotEvents(), segment) === 'owned'
+          return peerReceiptOwner(sessionId, record, agent, agent.session.snapshotEvents(), segment) === peerOwner
         }
         rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'PEER_RECEIPT_RECOVERY_REVIEW', sessionId,
           text: 'The private reply retained its original checkpoint. Verify its interrupted work before retrying.' })
@@ -1728,6 +1763,31 @@ export function install(rt) {
 
   const recoveredQueueWakes = new Set()
   const recoveryStoppedSessions = new Set()
+  // 先让启动恢复、在途投递、旧队列及人工问题完成。后台续办只接空闲席位。
+  // 启动核对后可能还有历史回合留待人工核实。保留旧记录，只拦截它所指的原消息、补充或回合。
+  // 不另存含原消息的恢复记录，结清后立即生效。
+  rt.boardRecoveryConflict = card => {
+    for (const {sessionId,record:past} of pendingRecoveryTurns.values()) {
+      if (sessionId !== card.sessionId) continue
+      if (!Number.isSafeInteger(past.turn) || past.approval !== undefined || past.botId !== card.botId) return true
+      if (card.runs.some(row => row.sessionId === card.sessionId &&
+          (row.turn === past.turn || row.recovery?.turn === past.turn))) return true
+      const input = past.trigger?.exchangeId
+      const msg = past.nativeHuman?.messageId
+      if (input && (card.inputId === input || card.lastCommand?.inputId === input) ||
+          msg && card.messageId === msg) return true
+      if ((input || msg) && [card.runs,card.additions].some(list => list.some(row =>
+          (input && row.inputId === input) || (msg && (row.messageId === msg || row.recovery?.messageId === msg))))) return true
+    }
+    return false
+  }
+  rt.boardQueueClear = id => {
+    if (!startupResumeSettled || stopped || rt.readOnly() !== undefined) return false
+    if (!id) return true
+    return !turns[id] && !queued[id]?.length &&
+      ![...inProgressDeliveries.values()].includes(id) && !recoveryApprovalSessions.has(id) &&
+      !state.questions?.[id] && !state.views?.[id]
+  }
   const recoveryApprovalSessions = new Set([...pendingRecoveryTurns.values()].filter(row => row.record?.approval !== undefined).map(row => row.sessionId))
   ctx.on('session/event', (session, event) => {
     const reason = event.type === 'turn/end' ? event.data?.reason : undefined
@@ -1759,6 +1819,7 @@ export function install(rt) {
     if (stopped || rt.readOnly() !== undefined) return
     await pruneExpiredUnreadRequests(rt, agent)
     if (!ready() || hasExpiredInput(agent)) return
+    rt.balancePriority(agent)
     recoveredQueueWakes.add(sessionId)
     agent.wakeDriver()
   }
@@ -2031,13 +2092,8 @@ export function install(rt) {
     const agent = await rt.resolveAgent(back).catch(() => undefined)
     if ([...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
       .some(message => message.source?.replyTo === exchangeId)) return false
-    const sent = await logOf(back, { replyTo: exchangeId })
-    if (sent !== undefined && answeredIn(sent, exchangeId)) return true
-    if (sent === undefined) {
-      rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'PEER_RECOVERY_UNCERTAIN',
-        text: 'Peer question recovery could not establish whether an answer already reached its sender; no duplicate answer was sent.', sessionId })
-      return false
-    }
+    const prior = await alreadyAnswered(record.botId, sender, back, undefined, undefined, exchangeId)
+    if (prior.unknown || prior.answered) return prior.answered
     const name = rt.botOf(record.botId)?.name ?? 'The other Bot'
     const events = await logOf(sessionId, { exchangeId })
     if (events === undefined) {
@@ -2097,21 +2153,80 @@ export function install(rt) {
     return { answered: true, text: prefix + stored.text }
   }
 
+  // 仅并发中的核对共用同一份只读快照。归还租约后不缓存会话正文或“未找到”的旧结论。
+  const readingReplies = new Map()
+  function replyIndex(events, cursor) {
+    if (!Array.isArray(events) || (cursor !== undefined && cursor !== events.length-1)) return
+    const entries = new Map()
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i]
+      if (e?.seq !== i || typeof e.type !== 'string') return
+      if (e.type !== 'user/message') continue
+      if (!e.data || typeof e.data !== 'object' || !Array.isArray(e.data.content)) return
+      const s = e.data.source
+      if (!s?.replyTo) continue
+      const raw = textOf(e.data?.content)
+      const body = raw.replace(/^\[(?:Reply from |Message from |Internal peer receipt)[^\r\n]*\]\r?\n/u,'')
+        .replace(/^\[Host instruction\] [^\r\n]*\r?\n\[Original peer result follows\.\]\r?\n/u,'').trim()
+      const sender = s.kind === SOURCE_KIND && s.role === 'reply' && !s.abandoned && s.audience !== 'user'
+        && !s.peerNotice && !s.workAlert && typeof s.exchangeId === 'string' && s.exchangeId !== ''
+        && substantivePeerReply(body) && !isSyntheticPeerFailure({ text:body },s)
+        ? s.senderSessionId : undefined
+      if (!sender || entries.has(s.replyTo) && entries.get(s.replyTo) !== sender) entries.set(s.replyTo,null)
+      else entries.set(s.replyTo,sender)
+    }
+    return entries
+  }
+  async function readReplies(id) {
+    const live = ctx.get('sessions')?.get?.(id) ?? ctx.get('agents')?.get?.(id)?.session
+    if (live?.id === id && typeof live.snapshotEvents === 'function') {
+      const found = replyIndex(live.snapshotEvents(),Number.isSafeInteger(live.seq) ? live.seq-1 : undefined)
+      if (found) return found
+    }
+    const query = ctx.get('sessionQuery')
+    if (typeof query?.observeSession !== 'function') return
+    const signal = AbortSignal.timeout(RESUME_LOG_TIMEOUT_MS)
+    const cut = await query.observeSession(id,{ signal,projectionMode:'none' })
+    try {
+      if (signal.aborted || cut.header?.id !== id || !Number.isSafeInteger(cut.cursor)) return
+      return replyIndex(cut.events,cut.cursor)
+    } finally { cut[Symbol.dispose]?.() }
+  }
+  async function hasReply(id,exchangeId,owner) {
+    let rows
+    try {
+      if (!readingReplies.has(id)) {
+        readingReplies.set(id,readReplies(id).finally(()=>readingReplies.delete(id)))
+      }
+      rows = await readingReplies.get(id)
+    } catch { /* 下方保留原有恢复记录。 */ }
+    if (rows) {
+      if (!rows.has(exchangeId)) return false
+      if (rows.get(exchangeId) === owner) return true
+    }
+    rt.noteFailure?.({ level:'warn', source:'turn', code:'PEER_RECOVERY_UNCERTAIN', sessionId:id,
+      text:'The original recipient history was incomplete or ambiguous. The checkpoint was retained without resending.' })
+    return undefined
+  }
   async function alreadyAnswered(botId, sender, where, back, roomId, workId) {
     const delivered = await deliveredAnswer(botId, sender, workId)
     if (delivered.answered) return delivered
-    if (where === undefined) return { answered: false }
-    const sent = await logOf(where, { replyTo: workId })
-    if (sent !== undefined && answeredIn(sent, workId)) return { answered: true }
+    if (where === undefined) return { answered:false, unknown:true }
+    let uncertain = false
     const segments = back === undefined
       ? (threadOfPart(rt.botOf(sender), where)?.segments ?? [])
       : (rt.roomOf(roomId)?.segments?.[sender] ?? [])
-    for (const segment of [...segments].reverse()) {
-      if (segment?.sessionId === undefined || segment.sessionId === where) continue
-      const earlier = await logOf(segment.sessionId, { replyTo: workId, quietMissing: true })
-      if (earlier !== undefined && answeredIn(earlier, workId)) return { answered: true }
+    const targets = new Set([where, ...segments.map(entry=>entry.sessionId).reverse()])
+    for (const id of targets) {
+      if (!id) { uncertain=true; continue }
+      const found = await hasReply(id,workId,botId)
+      if (found) return {answered:true}
+      if (found === undefined) uncertain=true
+      if (stopped || rt.readOnly() !== undefined) return {answered:false,unknown:true}
     }
-    return { answered: false }
+    // 查旧段期间正常路径可能已追加真实回执，提交前再查一次。
+    const updated = await deliveredAnswer(botId,sender,workId)
+    return updated.answered ? updated : {answered:false,unknown:uncertain}
   }
 
   // A turn that ended while DS Bot was not watching it: its answer may exist and never
@@ -2176,6 +2291,7 @@ export function install(rt) {
       // with what it said, and nothing is sent twice.
       const { sender, back, where } = whereFor(primaryAsker)
       const answered = await alreadyAnswered(record.botId, sender, where, back, primaryAsker.senderRoomId, workId)
+      if (answered.unknown) return false
       if (answered.answered) {
         rt.closeWork?.(workId, name, answered.text || rt.answerText(workId, said, name))
         primarySettled = true
@@ -2208,6 +2324,7 @@ export function install(rt) {
     if (reason.kind === 'error' || reason.kind === 'aborted') {
       if (!primarySettled) settleFailureOrAbort(primaryAsker)
       const seen = new Set([workId, exchangeId])
+      let unsettled = false
       for (const took of turn.took) {
         if (took?.kind !== SOURCE_KIND || (took.role !== 'request' && took.role !== 'stopped') || took.audience === 'user') continue
         const joinedId = took.exchangeId
@@ -2218,13 +2335,14 @@ export function install(rt) {
         const { sender, back, where } = whereFor(joinedAsker)
         if (sender === undefined || rt.botOf(sender) === undefined) continue
         const answered = await alreadyAnswered(record.botId, sender, where, back, joinedAsker.senderRoomId, joinedId)
+        if (answered.unknown) { unsettled=true; continue }
         if (answered.answered) {
           rt.closeWork?.(joinedId, name, answered.text || rt.answerText(joinedId, '', name))
           continue
         }
         settleFailureOrAbort(joinedAsker)
       }
-      return true
+      return !unsettled
     }
     if (!primarySettled) {
       const cutOff = reason?.kind === 'max-tokens'
@@ -2258,8 +2376,7 @@ export function install(rt) {
     }
     // A request that steered into this turn is answered in a turn of its own; a crash
     // after the completed turn/end but before that delivery left it open.
-    await recoverJoinedRequests(sessionId, record, turn, events, name)
-    return true
+    return await recoverJoinedRequests(sessionId, record, turn, events, name)
   }
 
   // Requests the turn read as steering are handed back to the Bot in a turn of their
@@ -2271,6 +2388,7 @@ export function install(rt) {
   async function recoverJoinedRequests(sessionId, record, turn, events, name) {
     const bot = rt.botOf(record.botId)
     if (bot === undefined) return
+    let unsettled = false
     const seen = new Set([rt.workOf?.(record.trigger), record.trigger?.exchangeId])
     for (const source of turn.took) {
       if (source?.kind !== SOURCE_KIND) continue
@@ -2297,6 +2415,7 @@ export function install(rt) {
         if (asker !== undefined) {
           const { back, where } = whereFor(asker)
           const answered = await alreadyAnswered(record.botId, sender, where, back, asker.senderRoomId, exchangeId)
+          if (answered.unknown) { unsettled=true; continue }
           if (answered.answered) {
             rt.closeWork?.(exchangeId, name, answered.text || rt.answerText(exchangeId, '', name))
             continue
@@ -2350,9 +2469,11 @@ export function install(rt) {
           ...(files.length > 0 ? { files } : {}),
         })
       } catch (error) {
+        unsettled=true
         rt.warn('ds-bot: handing a steered request back to %s failed: %s', name, error)
       }
     }
+    return !unsettled
   }
 
   // Checks whether the work or reply-expecting trigger a stale inflight turn names has
@@ -2370,6 +2491,7 @@ export function install(rt) {
       if (owns && asker !== undefined && sender !== undefined && rt.botOf(sender) !== undefined) {
         const { back, where } = whereFor(asker)
         const answered = await alreadyAnswered(record.botId, sender, where, back, asker.senderRoomId, workId)
+        if (answered.unknown) return 'unknown'
         if (answered.answered) {
           rt.closeWork?.(workId, name, answered.text || rt.answerText(workId, '', name))
           return true
@@ -2390,6 +2512,7 @@ export function install(rt) {
   }
 
   async function settleEnded(sessionId, record, ended, events) {
+    if (record.trigger?.role === 'board' && record.trigger.exchangeId?.startsWith('board-')) return true
     const task = rt.taskOwners?.has(sessionId)
     let reconciled = false
     if (!task || isTerminalReason(ended.reason)) {
@@ -2399,6 +2522,8 @@ export function install(rt) {
       }) === true
     }
     if (task) {
+      // 只确认了执行结束。派单方的收件状态尚不明时，保留原检查点和任务所有权。
+      if (!reconciled && (record.trigger?.role === 'request' || record.trigger?.work)) return false
       await rt.reconcileEndedTask?.(sessionId, ended).catch(error => rt.warn('ds-bot: settling task %s failed: %s', sessionId, error))
       if (isTerminalReason(ended.reason) && ended.reason?.kind !== 'yielded') return true
     }
@@ -2549,6 +2674,7 @@ export function install(rt) {
         if ((newInput?.seq ?? -1) <= end.seq) return
       }
       if (!stopped && !recoveredQueueWakes.has(id) && agent.inbox.hasPending && agent.phase.kind === 'idle') {
+        rt.balancePriority(agent)
         recoveredQueueWakes.add(id)
         agent.wakeDriver()
       }
@@ -2714,7 +2840,9 @@ export function install(rt) {
               }
               continue
             }
-            if (await settleDeliveredTrigger(restored, trigger)) {
+            const settlement = await settleDeliveredTrigger(restored, trigger)
+            if (settlement === 'unknown') continue
+            if (settlement === true) {
               pendingRecoveryTurns.delete(key)
               persist()
               continue
@@ -2784,6 +2912,11 @@ export function install(rt) {
     firstTurn = undefined
     taken = undefined
     if (!stopped && rt.readOnly() === undefined) {
+      for (const { sessionId, record } of pendingRecoveryTurns.values()) {
+        if (rt.taskOwners?.has(sessionId) && (record.trigger?.role === 'request' || record.trigger?.work)) {
+          keepTaskSessions.add(sessionId)
+        }
+      }
       await rt.reconcileTasksAfterRestart?.(keepTaskSessions).catch(error => rt.warn('ds-bot: reconciling background tasks failed: %s', error))
       await rt.settleRoomBatches?.()
       void Promise.resolve(rt.reconcileCanceledDirectWorks?.(logOf)).catch(error => rt.warn('ds-bot: canceled request recovery failed: %s', error))
@@ -2793,6 +2926,7 @@ export function install(rt) {
         .finally(() => {
           if (stopped || rt.readOnly() !== undefined) return
           startupResumeSettled = true
+          rt.board?.startDrive?.()
           try { rt.reconcileLostWorks?.() } catch (error) { rt.warn('ds-bot: post-resume work reconcile failed: %s', error) }
         })
     } else {

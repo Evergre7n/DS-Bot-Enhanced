@@ -42,3 +42,47 @@ export async function nativeProof(prompt, list) {
     return 'PROOF_FAILED ' + error.message
   }
 }
+
+export async function followProof(root,prompt,call) {
+  try {
+    assert.match(prompt,/本轮仅处理已获授权的原卡/u)
+    assert.doesNotMatch(prompt,/Private order stays within this audience/)
+    const match=/get\(id="(T-[\da-f-]{8,36})"\)/iu.exec(prompt)
+    assert.ok(match,'missing assigned id')
+    const id=match[1]
+    const read=async args=>{
+      const data=await call(args)
+      if(typeof data==='string')return JSON.parse(data)
+      assert.notEqual(data.isError,true,'native tool rejected')
+      return JSON.parse(data.content.find(c=>c.type==='text').text)
+    }
+    const card=await read({action:'get',id})
+    assert.equal(card.id,id)
+    assert.equal(card.steps[0].done,true)
+    assert.equal(card.steps[1].done,false)
+    const proof=await exercise(root,prompt)
+    const result=await read({action:'step',id,index:1,outcome:'Second step verified'})
+    assert.equal(result.progress.done,2)
+    return proof
+  } catch(error) {
+    return 'PROOF_FAILED '+ (error.code??error.name)
+  }
+}
+
+export async function codexFollowProof(root,prompt,server) {
+  return followProof(root,prompt,async args=>{
+    const url=new URL(server.url)
+    assert.equal(url.protocol,'http:')
+    assert.equal(url.hostname,'127.0.0.1')
+    assert.equal(url.pathname,'/mcp')
+    const send=async packet=>fetch(url,{method:'POST',signal:AbortSignal.timeout(5000),redirect:'error',
+      headers:{'content-type':'application/json',authorization:server.http_headers.Authorization},
+      body:JSON.stringify({jsonrpc:'2.0',...packet})})
+    const handshake=await send({id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'fixture',version:'1'}}})
+    await handshake.text()
+    const packet=await send({id:2,method:'tools/call',params:{name:'task_board',arguments:args}})
+    const data=await packet.text()
+    const line=data.split('\n').find(l=>l.startsWith('data: ') && l.includes('"result"'))
+    return JSON.parse(line.slice(6)).result
+  })
+}

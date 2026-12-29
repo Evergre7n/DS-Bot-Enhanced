@@ -153,6 +153,10 @@ async function runPrompt(session, prompt, requestId) {
     update(sessionId, { sessionUpdate: 'usage_update', used: session.used, size: WINDOW, _meta: { ...meta, 'cognition.ai/subagent_context': { parentAgentId: 'root' } } })
     reply(requestId, { stopReason: 'end_turn', usage: { totalTokens: session.used, inputTokens: session.used - 30, outputTokens: 30, cachedReadTokens: 9_000 } })
   }
+  if (process.argv.includes('--board-follow') && process.argv.includes('--board-proof')) {
+    const { followProof } = await import('./board-proof.mjs')
+    return finish(await followProof(process.argv[process.argv.indexOf('--board-proof')+1],text,args=>mcpCall(session.mcp,'task_board',args)))
+  }
   if (process.argv.includes('--board-proof') && text.includes('DSBOT-BOARD-PROBE')) {
     const { nativeProof } = await import('./board-proof.mjs')
     return finish(await nativeProof(text, () => mcpCall(session.mcp, 'task_board', { action:'list' })))

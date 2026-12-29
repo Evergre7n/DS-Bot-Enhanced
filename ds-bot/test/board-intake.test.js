@@ -851,3 +851,40 @@ test('委派的转述、否定、询问、未满足的假设都不触发接单',
     '让项目组清理标签页的建议已撤回', '让测试组汇总报告。只是举例', '让测试组清理完成后再说',
   ]) assert.notEqual(decide(message).kind, 'assign', message)
 })
+
+test('a requested delivery after a review is one job with an explicit prerequisite, not blanket permission',()=>{
+  for (const text of [
+    '新版考卷经过你仔细审核评判过关后给甲和乙开跑去重全套',
+    '新方案经你复核通过后，安排两组运行全部测试',
+    '请将验收用例交由你审核，确认合格后再交付报告',
+    '这份报告经你审核通过后再提交结果。',
+  ]) {
+    const order=decide(text)
+    assert.equal(order.kind,'assign',text)
+    assert.equal(order.reviewFirst,true,text)
+    assert.equal(order.steps.length,2)
+    assert.ok(order.steps[0].includes('核'))
+    assert.ok(/开跑|运行|交付|提交/u.test(order.steps[1]))
+  }
+  for (const text of [
+    '新版考卷经过你审核过关后给甲和乙开跑去重全套吗？',
+    '举例，新版考卷经过你审核过关后给甲开跑全套',
+    '报告经过你审核通过后已经提交结果',
+    '新版考卷经过你审核过关后不要开跑',
+    '如果新版考卷经过你审核通过后再提交报告',
+    '仅引用「新版考卷经过你审核过关后给甲开跑全套」',
+    '听说考卷经你审核通过后给班组开跑测评',
+    '考卷审核尚未通过',
+  ]) assert.notEqual(decide(text).reviewFirst,true,text)
+  for (const source of [{kind:'bot',role:'reply'},{kind:'schedule'},{kind:'user',handoff:true}]) {
+    assert.equal(decide('新版考卷经过你审核过关后给甲和乙开跑全套',source).kind,'chat')
+  }
+  for(const text of ['网关后','等网关上线后','等维护完成后再执行。']) {
+    const order=decide(text)
+    assert.equal(order.kind,'chat')
+    assert.ok(order.laterCondition)
+  }
+  for(const text of ['网关后面是什么','上线后会自动开始吗？','网关后门','网关后台','刚才已执行','等我批准后发给你','测试结束后不用继续']) {
+    assert.equal(decide(text).laterCondition,undefined,text)
+  }
+})

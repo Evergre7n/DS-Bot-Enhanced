@@ -92,6 +92,17 @@ test('v18.33-1: store.js 隔离闸严格放行内部群、硬拒 IsolatedBot6 / 
   rt.live.set('own-opsbot4', { turn: 100, info: undefined })
   assert.equal(rt.activeRoomOf('own-opsbot4'), undefined)
 
+  // 与群共用一个会话时，内部续办只接受宿主已经认领的那一张票据。
+  const driveInfo={kind:'bot',form:'relay',role:'board',roomId:'room-internal',unifiedBrain:true,exchangeId:'board-valid'}
+  const currentBoard=rt.board
+  assert.equal(rt.activeRoomOf('own-opsbot4',driveInfo),undefined)
+  rt.board={ownsRoomContinuation:(id,src)=>id==='own-opsbot4' && src.exchangeId==='board-valid'}
+  assert.deepEqual(rt.activeRoomOf('own-opsbot4',driveInfo),{botId:'bot-opsbot4',roomId:'room-internal',unified:true})
+  for (const change of [{roomId:'room-external'},{unifiedBrain:false},{senderSessionId:'other'},{exchangeId:'stale'},{abandoned:true}]) {
+    assert.equal(rt.activeRoomOf('own-opsbot4',{...driveInfo,...change}),undefined)
+  }
+  rt.board=currentBoard
+
   // 无损归档旧群会话
   assert.equal(rt.archiveUnifiedGroupSession(rt.state.rooms['room-internal'], 'bot-opsbot4'), true)
   assert.equal(rt.state.rooms['room-internal'].sessions['bot-opsbot4'], undefined)
@@ -260,9 +271,15 @@ test('v18.33-5: 静态回归守卫 — groups.js / turns.js / tools.js / deliver
   assert.match(groupsSrc, /const shouldSteer = busy && \(!unified \|\| liveActiveRoom\?\.roomId === room\.id\)/)
   assert.match(groupsSrc, /unified \? \{ unifiedBrain: true \} : \{\}/)
   assert.match(turnsSrc, /info\?\.role !== 'room'/)
-  assert.match(turnsSrc, /const ownsThisTurn = rt\.groupOwners\.has\(sessionId\) \|\| entryBefore\?\.info\?\.exchangeId === exchangeId/)
-  assert.match(turnsSrc, /entry\.info\?\.role === 'room' && entry\.info\.unifiedBrain === true \? undefined : entry\.info/)
-  assert.match(turnsSrc, /if \(entry\.info\?\.role === 'room' && entry\.info\.unifiedBrain === true\) entry\.info = undefined/)
+  // 独立群里也可能正在执行下一条消息。旧轮停止只能影响同一请求或没有在跑回合的专属会话。
+  // 正反向执行和收件箱检查见 group-disposal.test.js。
+  assert.match(turnsSrc, /const dedicated = rt\.groupOwners\.get\(sessionId\)/)
+  assert.match(turnsSrc, /const ownsThisTurn = entryBefore\?\.info\?\.exchangeId === exchangeId \|\| \(dedicated !== undefined && entryBefore\?\.turn === undefined\)/)
+  assert.match(turnsSrc, /if \(ownsThisTurn\) await stopSubagents\(sessionId\)/)
+  assert.match(turnsSrc, /if \(entry\?\.turn !== undefined && entry\.info\?\.exchangeId === exchangeId\)/)
+  assert.match(turnsSrc, /const unifiedRoomTurn = info => info\?\.unifiedBrain === true &&\s+\(info\.role === 'room' \|\| \(info\.role === 'task-report' && Boolean\(info\.roomId\)\)\)/)
+  assert.match(turnsSrc, /const carryInfo = unifiedRoomTurn\(entry\.info\) \? undefined : entry\.info/)
+  assert.match(turnsSrc, /if \(unifiedRoomTurn\(entry\.info\)\) entry\.info = undefined/)
   assert.match(steerSrc, /const roomTurn = source\?\.kind === 'bot' && source\.role === 'room'/)
   assert.match(steerSrc, /if \(entry\.info\?\.kind === 'bot' && entry\.info\.role === 'room'\) return/)
   assert.match(toolsSrc, /liveTurnEntry\?\.info\?\.role === 'room'/)

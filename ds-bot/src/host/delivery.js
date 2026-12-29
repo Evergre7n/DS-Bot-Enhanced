@@ -1,7 +1,7 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { mainBotPreemptEnabled } from './main-priority.js'
 import { absoluteLinks } from './links.js'
-import { privateReplyAttachmentTarget, privateReplyActorFromStage, stagedPrivateReplyAttachments, stagedReplyCanceled, stagedReplyTerminal } from './peer-audience.js'
+import { replacedStopReceipt, privateReplyAttachmentTarget, privateReplyActorFromStage, stagedPrivateReplyAttachments, stagedReplyCanceled, stagedReplyTerminal } from './peer-audience.js'
 import { peerOriginContext, peerOriginForReply } from './peer-origin.js'
 // Delivery: how one Bot, the user, or DS Bot itself puts a message into a Bot Session.
 import { createHash, randomUUID } from 'node:crypto'
@@ -40,6 +40,12 @@ export function pruneExpiredUnreadRequests(rt, agent, now = Date.now()) {
   }
   if (writes.length) return Promise.all(writes)
 }
+
+// 台账与接收席会话使用同一判定，系统生成的失败通知不代表交付。
+const SYNTHETIC_PEER_FAILURE = /^[^\r\n]+ (?:could not answer your message(?: after automatic retries)?:|was stopped before it (?:completed your message|could answer your message)\.|was interrupted by a restart before it could answer your message\.|could not recover the answer to your question because its session log could not be read\.|ended without answering your question\.)/u
+export const isSyntheticPeerFailure = (record, mark) => mark?.failureRequestId !== undefined
+  || record?.workAlert === true || record?.abandoned === true
+  || (typeof record?.text === 'string' && (record.text.trim() === '[PASS]' || SYNTHETIC_PEER_FAILURE.test(record.text)))
 
 export function install(rt) {
   const { ctx, state } = rt
@@ -146,10 +152,6 @@ export function install(rt) {
     }
     return true
   }
-
-  const SYNTHETIC_PEER_FAILURE = /^[^\r\n]+ (?:could not answer your message:|was stopped before it completed your message\.|ended without answering your question\.)/u
-  const isSyntheticPeerFailure = (record, mark) => mark?.failureRequestId !== undefined
-    || (typeof record?.text === 'string' && SYNTHETIC_PEER_FAILURE.test(record.text))
 
   function latestSubstantivePairReply(fromId, toId, replyTo) {
     const { shown, marks } = pairRecords(fromId, toId)
@@ -465,7 +467,9 @@ export function install(rt) {
     const humanUrgentFollowup = audience === 'user' && (resumed === true || role === 'continue')
     const enqueue = () => {
       if (steer) agent.steer(message)
-      else if ((humanUrgentFollowup || mainBotPriority) && typeof agent.inbox?.prepend === 'function') {
+      else if (mainBotPriority && !humanUrgentFollowup && rt.holdMainPriority?.(agent)) {
+        agent.followup({ ...message, source: { ...message.source, mainBotPriority:false } })
+      } else if ((humanUrgentFollowup || mainBotPriority) && typeof agent.inbox?.prepend === 'function') {
         agent.followup(message)
         const inNextTurn = agent.inbox.nextTurn ?? []
         if (inNextTurn.length > 1 && inNextTurn[0]?.id !== message.id) {
@@ -896,6 +900,8 @@ export function install(rt) {
   Object.assign(rt, {
     resolveAgent, deliver, confirmWorkReview, exchangeText, attachLong, fileText, exchangesOf, exchangeOf,
     deliveredReplyOf, wasReplyDelivered, deliveredFailuresOf, wasFailureRequestDelivered,
+    replacedStopReceipt: (session,record) => replacedStopReceipt(rt,session,record,
+      rt.ledger.records(pairBook(record.botId,record.trigger.senderSessionId))),
     finishStagedPrivateReply, recoverStagedPrivateReplies, retireStagedPrivateReply, hasDeliveredStagedPrivateReply, markStagedPrivateReceiptStop,
   })
 }

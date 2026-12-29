@@ -484,3 +484,86 @@ test('mine, active and blocked let a returning seat find its unfinished work wit
   assert.equal((await exec('blocked'))[0].status,'blocked')
   assert.deepEqual(await exec('next'),[])
 })
+
+for (const provider of ['direct-api','local-acp-agent-zcode1','local-codex-cli']) {
+  test(provider+' can read nextTask without an id without moving the current write or touching another sender',async t=>{
+    const {rt,ctx,agent,begin,emit,home}=await team(t)
+    const tool=ctx.registeredTools.get('task_board')
+    const read=(args={action:'nextTask'})=>tool.execute(args,{agent}).then(JSON.parse)
+    const messages=['请复核安装包','查明原因并给出结论'].map((text,i)=>({
+      role:'user',id:'visible-'+i,source:{kind:'user',rpcId:'visible-'+i},content:[{type:'text',text}],
+    }))
+    begin(messages[0])
+    emit('user/message',messages[1])
+    await rt.board.beforeModel(agent,{provider,sessionId:agent.id,messages})
+    const [first,second]=await read({action:'list',scope:'next'})
+    await read({action:'plan',id:first.id,steps:['write','check']})
+    await rt.board.store.act({user:true},{action:'edit',id:second.id,importance:100,urgency:100})
+    const mark=rt.board.store.sequence()
+    const next=await read()
+    assert.deepEqual(next,{nextTask:{id:first.id,score:first.score,waiting:1,switchAfterStep:true}})
+    assert.deepEqual(await read(),next)
+    assert.equal(rt.board.store.sequence(),mark)
+    await read({action:'step',id:first.id,index:0,outcome:'first result'})
+    assert.deepEqual((await read()).nextTask,{id:second.id,score:100,waiting:1})
+    await rt.board.store.act({user:true},{action:'pause',id:second.id})
+    const readable=await read()
+    assert.ok(readable.nextTask?.id===first.id || readable.nextTask===null)
+    assert.ok(!JSON.stringify(readable).includes(second.id))
+    const later=await team(t,home)
+    const check=later.ctx.registeredTools.get('task_board')
+    assert.deepEqual(JSON.parse(await check.execute({action:'nextTask'},{agent:later.agent})),{nextTask:null})
+    await assert.rejects(read({action:'get'}),/Missing task id/)
+    await assert.rejects(read({action:'submit'}),/Missing task id/)
+  })
+}
+
+test('nextTask does not reveal the previous task in a new receipt turn',async t=>{
+  const {ctx,agent,begin,admit,emit}=await team(t)
+  const tool=ctx.registeredTools.get('task_board')
+  const input={id:'specific',role:'user',source:{kind:'user',rpcId:'specific'},content:[{type:'text',text:'请修复排版并验证'}]}
+  begin(input)
+  await admit('local-acp-agent-zcode1',input)
+  const query=()=>tool.execute({action:'nextTask'},{agent}).then(JSON.parse)
+  assert.ok((await query()).nextTask?.id)
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  const follow={id:'other',role:'user',source:{kind:'bot',role:'reply',form:'relay',senderSessionId:'peer',exchangeId:'ack'},content:[{type:'text',text:'OK'}]}
+  begin(follow,2)
+  await admit('local-acp-agent-zcode1',follow)
+  assert.deepEqual(await query(),{nextTask:null})
+})
+
+for (const source of ['user','bot']) test('the owner sees the correct submission rule on lookup and on the last step: '+source, async t=>{
+  const {rt,ctx,agent}=await team(t)
+  const store=rt.board.store, owner={botId:'lead'}
+  const exec=async args=>JSON.parse(await ctx.registeredTools.get('task_board').execute(args,{agent}))
+  const {id}=await store.offer({source, inputId:'origin',botId:'lead',sessionId:'s',title:'Verify two items',
+    ...(source==='bot'?{issuerId:'peer'}:{})})
+  await store.act(owner,{action:'register',id})
+  await store.admit(owner,{id,inputId:'origin',runId:'work',sessionId:'s'})
+  const first=await exec({action:'get',id})
+  assert.match(first.submitRule,source==='bot'?/omit complete.*assigning Bot/iu:/verified.*complete:true/iu)
+  assert.equal(first.canComplete,undefined)
+  const plan=await exec({action:'plan',steps:['Read manifest','Check result'],id})
+  assert.equal(plan.submitRule,undefined)
+  const before=await exec({action:'step',id,index:0,outcome:'Read both input entries.'})
+  assert.equal(before.submitRule,undefined)
+  const last=await exec({action:'step',id,index:1,outcome:'Both entries match their results.'})
+  assert.equal(last.submitRule,first.submitRule)
+  const args={action:'submit',id,summary:'Both results match.',evidence:['message:m1']}
+  if(source==='bot'){
+    const issuer={botId:'peer'}
+    assert.equal((await store.get(issuer,id)).submitRule,undefined)
+    await assert.rejects(store.act(owner,{...args,complete:true}),/Only the assigned bot can complete a user task/u)
+    assert.equal((await store.get(owner,id)).deliveries.length,0)
+    const sent=await store.act(owner,args)
+    assert.equal(sent.status,'review')
+    assert.equal(sent.submitRule,undefined)
+    const deliveryId=sent.deliveries[0].id
+    assert.equal((await store.act(issuer,{action:'accept',id,deliveryId})).status,'done')
+  }else{
+    const done=await store.act(owner,{...args,complete:true})
+    assert.equal(done.status,'done')
+    assert.equal(done.submitRule,undefined)
+  }
+})

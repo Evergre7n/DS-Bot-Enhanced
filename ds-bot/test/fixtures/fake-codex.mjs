@@ -65,6 +65,14 @@ async function elicitTurn(thread, turnId, text) {
 }
 
 function runTurn(thread, turnId, text, effort, images = []) {
+  if (process.argv.includes('--board-follow') && process.argv.includes('--board-proof')) {
+    const home=process.argv[process.argv.indexOf('--board-proof')+1]
+    return void import('./board-proof.mjs').then(proof=>proof.codexFollowProof(home,text,thread.params.config.mcp_servers.dsbot)).then(answer=>{
+      notice('item/completed',{threadId:thread.id,turnId,item:{id:'continued',type:'agentMessage',text:answer}})
+      thread.turn=undefined
+      notice('turn/completed',{threadId:thread.id,turn:{id:turnId,status:'completed'}})
+    })
+  }
   if (process.argv.includes('--board-proof') && text.includes('DSBOT-BOARD-PROBE')) {
     return void import('./board-proof.mjs').then(proof => proof.nativeProof(text)).then(answer => {
       notice('item/completed', { threadId:thread.id, turnId, item:{ id:'proof', type:'agentMessage', text:answer } })

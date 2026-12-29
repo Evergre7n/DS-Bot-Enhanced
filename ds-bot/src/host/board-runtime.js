@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { pickNext } from '../shared/board-stats.js'
+import { createBoardPump, createRouting } from './board-pump.js'
 import { createTaskBoard, SUMMARY_LIMIT, OUTCOME_LIMIT } from './task-board.js'
 import { resumeText } from './resume.js'
 import { canonicalTeamToolName } from './turns.js'
@@ -38,7 +39,7 @@ function checklistReceipt(card, who, args) {
 const user = { user: true }
 const textOf = message => (message?.content ?? []).filter(p => p.type === 'text').map(p => p.text).join('\n').trim()
 const inputOf = m => m.source?.rpcId || m.source?.exchangeId || m.id
-const business = m => m?.source?.kind === 'user' || (m?.source?.kind === 'bot' && (['request', 'room'].includes(m.source.role) ||
+const business = m => m?.source?.kind === 'user' || (m?.source?.kind === 'bot' && (['request', 'room', 'board'].includes(m.source.role) ||
   (m.source.role === 'resume' && m.source.resumed === true && m.source.form === 'relay')))
 const isOpen = card => !['done','ended','cancelled'].includes(card.status)
 const refused = error => Object.assign(new Error(String(error?.message ?? error), { cause:error }), { code:'BOARD_DELIVERY_REFUSED' })
@@ -360,14 +361,17 @@ export function install(rt) {
   const runs = new Map()
   const generations = new WeakMap()
   const warnings = new RecentWarnings()
+  const routing=createRouting(rt)
+  let pump
   const store = createTaskBoard({
+    routing,
     home: rt.home, bot: id => rt.botOf(id),
     inRoom: (roomId, id) => rt.roomOf(roomId)?.members?.includes(id),
     isolated: id => boardIsolated(rt, id),
     isolatedOrder,
     writable: () => rt.readOnly() === undefined,
     generation: rt.boardGeneration, owns: rt.ownsBoardStorage, previousRequest,
-    changed: () => rt.changed?.(),
+    changed: () => {rt.changed?.();pump?.schedule()},
   })
   const api = createBoardApi(rt, store, warnings)
   const links = createTaskLinks(rt, store)
@@ -403,7 +407,11 @@ export function install(rt) {
     } while (ongoing.size || mark !== sequence())
     if (verify && failures !== prior) throw new Error('Task board write failed')
   }
-  const shutdown = () => closing ??= settled(true).finally(() => store.shutdown())
+  pump=createBoardPump(rt,{drive:store.drive,routing,warn,observe,clearWarning:key=>warnings.delete(key)})
+  const shutdown = () => {
+    pump.stop()
+    return closing ??= settled(true).finally(() => store.shutdown())
+  }
   function writing(fn) {
     return (...args) => closing ? Promise.reject(new Error('Task board is closing')) : observe(fn(...args))
   }
@@ -470,7 +478,11 @@ export function install(rt) {
     const id = agent?.id
     const botId = rt.selfOf?.(id)
     if (!id || id !== agent.session?.id || !botId || !rt.botOf(botId)) throw new Error('Task scope unavailable')
-    const roomId = rt.activeRoomOf?.(id)?.roomId ?? rt.groupOwners?.get(id)?.roomId ?? rt.taskOwners?.get(id)?.roomId
+    const current = rt.activeRoomOf?.(id)?.roomId ?? rt.groupOwners?.get(id)?.roomId ?? rt.taskOwners?.get(id)?.roomId
+    const ticket = runs.get(id)?.dispatch?.ticket
+    if (ticket && (current && current !== ticket.roomId || ticket.actor !== botId || ticket.sessionId !== id ||
+        routing.session(botId,ticket.roomId) !== id)) throw new Error('Task scope changed')
+    const roomId = ticket?.roomId ?? current
     return { botId, sessionId:id, ...(roomId ? { roomId } : {}) }
   }
   const scoped = (agent, roomId) => {
@@ -544,20 +556,22 @@ export function install(rt) {
     if (!state || ['paused','ended','cancelled'].includes(state.status)) return id + ' 已暂停或结束。'
   }
   // 模型续步和原生工具回执走同一选择。不挪动收件箱、不扩大收件范围。
-  function nextWork(run, agent) {
+  function nextWork(run, agent, preview=false) {
     if (!run?.cards.size || runs.get(agent.id) !== run || generations.get(agent.session) !== run.id ||
         !canEnforce(run.provider) || rt.taskOwners?.has(agent.id)) return
     const who = principal(agent)
-    const recipient = !run.recipient?.changed && run.fresh &&
+    const recipient = !run.dispatch && !run.recipient?.changed && run.fresh &&
       (who.roomId === run.recipient?.roomId) && (who.roomId || agent.id === rt.chatOf(who.botId))
       ? run.recipient : undefined
     const rows = store.executionOrder(who, { sessionId:agent.id, ids:run.cards, recipient })
     const pending = run.tools?.size || run.untrackedTool
     if (pending && run.focus && !rows.some(item => item.id === run.focus)) return
     const next = pickNext(rows,run.focus,!run.stepStarted && !pending)
-    run.competing = rows.length > 1
-    run.focus = next?.id
-    if (!next) return
+    if (!preview) {
+      run.competing = rows.length > 1
+      run.focus = next?.id
+    }
+    if (!next || (run.dispatch && run.dispatch.ticket.id!==next.id)) return
     return { id:next.id, score:next.score, waiting:rows.length-1, ...(next.id !== rows[0].id ? { switchAfterStep:true } : {}) }
   }
   function orderNotice(run,agent) {
@@ -569,17 +583,25 @@ export function install(rt) {
   }
   const definition = defineTool({
     name: 'task_board',
-    description: 'Rate each assignment with score(id,importance,urgency), whole numbers 0 to 100. Work in descending 60/40 order at safe step boundaries. list (scope: next for ranked work, reviews for your decisions, completions for your submitted user orders, history for closed tasks), get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome). Match each outcome to its own step. Check checklist.openIndexes and remainingRequired before submitting. Use progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL). For a verified user assignment only, explicitly pass complete:true on submit or use get(id) then complete(id, deliveryId) if canComplete. Never self-complete a peer assignment. Issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
+    description: 'Rate each assignment with score(id,importance,urgency), whole numbers 0 to 100. Work in 60/40 order at safe boundaries. nextTask() reads this turn only. list (scope: next for ranked work, reviews for your decisions, completions for your submitted user orders, history for closed tasks), get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome). Match each outcome to its own step. Check checklist.openIndexes and remainingRequired before submitting. Use progress(id, outcome), block(id, reason, releaseWhen, waitKind, reviewInMinutes, blockedIndexes or allSteps), resume(id) only when cleared, submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL). For a verified user assignment only, explicitly pass complete:true on submit or use get(id) then complete(id, deliveryId) if canComplete. Never self-complete a peer assignment. Issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
     parameters: {
       action: { type: 'string', required: true },
+      decision: { type:'string', description:'intervene only in your assigned coordination turn. retry for available work, defer with reviewInMinutes, refer to escalate, or issuer-only user for an actual decision. Include waitKind.' },
       scope: { type:'string', description:'For list: next (runnable), open (default). In this chat: mine (assigned to you, unfinished), active (all unfinished), blocked, reviews, completions, history or all.' },
       importance: { type:'number', description:'Impact, integer 0-100. Include with urgency in score or your first plan, step, progress, block or submit.' },
       urgency: { type:'number', description:'Time pressure, integer 0-100. The deadline floor is applied separately.' },
       after: { type:'string', description:'For list, copy the last row\'s next field to continue in the same scope.' },
-      id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: { ...strings, description:'Plan steps in order as plain strings, one per item.' }, index: { type: 'number' },
+      id: { type: 'string', description: 'Task id from list. Omit for list, nextTask, backlog, backfill and intervene.' }, steps: { ...strings, description:'Plan steps in order as plain strings, one per item.' }, index: { type: 'number' },
       outcome: { type: 'string', description: 'One step or progress update, up to ' + OUTCOME_LIMIT + ' UTF-16 units.' },
       summary: { type: 'string', description: 'Summarize the verified outcome. Up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
       evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. Use message:next only for the task addressed by this reply. Never put unrelated results in the answer.' }, reason: { type: 'string' },
+      waitKind: { type:'string', description:'Block only: external, approval, user, dependency or capacity. Time never releases an external hold.' },
+      releaseWhen: { type:'string', description:'Block only: state the verifiable condition that permits resuming.' },
+      blockedIndexes: { type:'array', items:{ type:'number' }, description:'Only blocked zero-based steps. Continue the others.' },
+      allSteps: { type:'boolean', description:'Set true only if no independent work remains.' },
+      afterTaskId: { type:'string', description:'For dependency, the required child id.' },
+      reviewInMinutes: { type:'number', description:'Block only: positive integer minutes until reassessment.' },
+      reviewPassed: { type:'boolean', description:'For reviewFirst tasks only. Set true on step 0 only after verifying and recording a passing review.' },
       complete: { type:'boolean', description:'Submit only, true to mark your verified user-assigned task complete once its evidence is recorded. Omit to request user review.' },
       deliveryId: { type: 'string', description: 'Required for accept, rework and complete. After verifying get(id), copy its short reviewRef here if present, or copy the exact deliveryId. Never repair or guess an ID.' },
       controlId: { type: 'string', description: 'Checkpoint only. Keep the task id in id.' },
@@ -590,6 +612,30 @@ export function install(rt) {
     async execute(args, exec) {
       const who = exec[internal] ? scoped(exec.agent, exec[internal].roomId) : principal(exec.agent)
       const run = runs.get(exec.agent.id)
+      if (!exec[internal] && (run?.dispatch || args.action === 'intervene')) {
+        const dispatch = run?.dispatch
+        if (!dispatch || generations.get(exec.agent.session) !== run.id ||
+            dispatch.ticket.actor !== who.botId || dispatch.ticket.sessionId !== exec.agent.id ||
+            dispatch.ticket.roomId !== who.roomId || run.closed || run.pending.size ||
+            routing.session(who.botId,who.roomId) !== exec.agent.id) hold('续办范围已变化。')
+        const {ticket,result} = dispatch
+        const {kind,id} = result
+        if (args.action === 'intervene') {
+          if (!['resolve','coordinate'].includes(kind) || args.id !== undefined && args.id !== id) hold('本轮没有对应的协调资格。')
+          if(kind==='coordinate' || ticket.verified) await routing.load(true)
+          return JSON.stringify(await store.drive.intervene(ticket,who.botId,exec.agent.id,args))
+        }
+        if (kind === 'coordinate') hold('协调轮仅能提交本次协调决定。')
+        const permitted = kind === 'review' ? ['get','accept','rework']
+          : kind === 'finish' ? ['get','complete']
+          : kind === 'resolve' ? ['get']
+          : ['get','score','plan','start','step','block','progress','resume','submit','checkpoint','complete']
+        const dependency = kind === 'resolve' && result.children?.includes(args.id) &&
+          ['get','waive'].includes(args.action)
+        const inspectNext=args.action==='nextTask' && ['work','release'].includes(kind) && id &&
+          (args.id===undefined || args.id===id)
+        if (!dependency && !inspectNext && (!id || args.id !== id || !permitted.includes(args.action))) hold('本轮只允许处理已核实的原卡。')
+      }
       if (args.action === 'closeout') {
         const items = exec[internal]?.items
         if (!items?.length || items.some(item => item.sessionId !== exec.agent.id)) throw new Error('Internal task check only')
@@ -614,6 +660,11 @@ export function install(rt) {
         })
         if (card.runs?.some(item => item.runId === run.id)) rememberRun(exec.agent,run,card)
         return JSON.stringify({ id:card.id, status:card.status })
+      }
+      // 仅查看本次登记和原受众允许的下一步，沿用写入边界。查询不改变焦点、评分或进度。
+      if (args.action === 'nextTask') {
+        const next = !run?.closed && !run?.pending.size ? nextWork(run,exec.agent,true) : undefined
+        return JSON.stringify({ nextTask:next ?? null })
       }
       if (args.action !== 'list' && (typeof args.id !== 'string' || !args.id.trim())) {
         throw new Error('Missing task id. Use list and pass the relevant task id as id, including for get and submit.')
@@ -683,7 +734,8 @@ export function install(rt) {
           (action.action === 'resume' || (run.continuation && ['plan','step','progress'].includes(action.action)))) {
         continuation = run.continuation ??= { runId:run.id, turn:run.turn, sessionId:exec.agent.id, ids:new Set() }
       }
-      let result = await store.act(who, action, guardReply, continuation)
+      const ticket = !exec[internal] ? run?.dispatch?.ticket : undefined
+      let result = await store.act(who, action, guardReply, continuation, ticket)
       if (draft && result.proposal) {
         if (!canUseReply(run, exec.agent, result)) throw new Error('message:next reply changed. Leave this result on the original card.')
         remember(who, result, exec.agent.id, run)
@@ -718,6 +770,11 @@ export function install(rt) {
       return JSON.stringify({ ...(args.action === 'score' || args.importance !== undefined ? { ranking:result.ranking } : {}), ...(nextTask ? { nextTask } : {}),
         id: result.id, status: result.status, progress: result.progress, deliveryId: result.status === 'review' ? result.deliveries.at(-1)?.id : undefined,
         checklist: checklistReceipt(result, who, args),
+        submitRule: args.action === 'step' && result.progress?.done === result.progress?.total && !result.stepUnchanged
+          ? result.submitRule : undefined,
+        ...(result.blockage ? { blockage:result.blockage, ...(result.blockage.incomplete ? {
+          required:'Report waitKind, releaseWhen, reviewInMinutes and blockedIndexes or allSteps via block before ending the turn.',
+        } : {}) } : {}),
         ...(result.selfCompleted ? { selfCompleted:true } : result.canComplete ? { canComplete:true } : {}),
         ...(draft && result.proposal ? { awaitingConclusion: true, next: 'Repeat the exact summary in the final answer.' } : {}) })
     },
@@ -910,7 +967,16 @@ export function install(rt) {
       'Do not rerun work, send reminders or describe these tasks in an unrelated reply.\n'
   }
 
+  function finishDispatch(run,reason,retired=false) {
+    if (!run?.dispatch) return
+    const { ticket } = run.dispatch
+    const stopped = reason?.kind==='aborted' && ['user','parent'].includes(reason.reason?.kind)
+    const outcome = stopped ? 'stopped' : !retired && reason?.kind==='completed' ? 'ok' : 'interrupted'
+    trackWrite('auto:'+ticket.sessionId,ticket.actor,pump.settle(ticket,outcome))
+  }
   function newRun(id, turn, session) {
+    // 旧分段可能在 turn/end 以前就卸载。只归还其本次续办资格，不重发原任务。
+    finishDispatch(runs.get(id),undefined,true)
     // 上次群回复可能晚于 turn/end，但绝不能被下一轮的同文误认。
     forget(id)
     const run = { turn, id: randomUUID(), pending: new Map(), consumed: new Set(), cards: new Set(), binding: new Map(), reads: new Map(), closed: true }
@@ -928,6 +994,7 @@ export function install(rt) {
     const session = agent?.session
     const run = runs.get(session?.id)
     if (!run || generations.get(session) !== run.id) return
+    finishDispatch(run,undefined,true)
     forget(session.id)
     runs.delete(session.id)
   })
@@ -938,6 +1005,7 @@ export function install(rt) {
       const prior = runs.get(id)
       if (event.type === 'turn/end' && prior && generations.get(session) === prior.id &&
           (prior.turn == null || prior.turn === event.data?.turn)) {
+        finishDispatch(prior,event.data?.reason,true)
         forget(id)
         runs.delete(id)
       }
@@ -982,6 +1050,8 @@ export function install(rt) {
           (run.turn != null && event.data?.turn != null && run.turn !== event.data.turn))) return
       const answer = run?.answer
       const kind = event.data?.reason?.kind
+      finishDispatch(run,event.data?.reason)
+      pump.schedule()
       if (run && (run.cards.size || run.continuation) && ['aborted','error'].includes(kind)) {
         const resumed = run.turn === event.data?.turn ? run.continuation?.ids : undefined
         trackWrite('interrupted:' + id, rt.selfOf(id), store.interrupted(run.id, [...run.cards], kind, resumed))
@@ -1009,9 +1079,10 @@ export function install(rt) {
     if (!run || exec.name === 'task_board') return
     if (run.closed && run.pending.size) return 'Task intake pending · 任务尚未登记，执行已拦截。'
     if (run.unsupported) return '接入端尚未通过登记验证。'
+    if (run.dispatch?.result.kind==='coordinate') return '此协调轮仅允许调用任务看板。'
     return barrier(run)
   })
-  ctx.effect(() => () => { dispose?.(); runs.clear(); conclusions.clear(); nextReport.clear(); nextReview.clear(); notified.clear(); warnings.clear() }, 'ds-bot: task intake')
+  ctx.effect(() => () => { pump.stop(); dispose?.(); runs.clear(); conclusions.clear(); nextReport.clear(); nextReview.clear(); notified.clear(); warnings.clear() }, 'ds-bot: task intake')
 
   // 原单被重启打断后，执行席可能已在另一个正常回合继续并交付。只对唯一且完整匹配的私聊续办
   // 给出状态回执。保留原派单方验收权，不展开结果，不写新登记，不在队列里删除其他输入。
@@ -1147,7 +1218,113 @@ export function install(rt) {
     }
   }
 
+  // 续办的会话里只提供本次任务。没有原消息受众，禁止借用聊天正文提交或转发。
+  async function acceptDrive(agent,run,message,provider,single) {
+    const work=await pump.receive(agent,message,single && !run.dispatch && !run.cards.size,provider)
+    if(!work) {
+      // 已撤销或上一进程的标记没有业务正文，不重放，也不把失效标记变成接入端报错。
+      if(single) throw new Clarify('[PASS]')
+      return []
+    }
+    const {ticket,result}=work
+    if (runs.get(agent.id)!==run || generations.get(agent.session)!==run.id ||
+        !rt.isBotSession?.(agent.id) || rt.selfOf(agent.id)!==ticket.actor ||
+        routing.session(ticket.actor,ticket.roomId)!==agent.id || rt.readOnly?.()!==undefined) {
+      await pump.settle(ticket,'interrupted')
+      throw new Clarify('[PASS]')
+    }
+    run.dispatch=work
+    const {id,kind}=result
+    if(kind==='coordinate') return []
+    const who=scoped(agent,ticket.roomId)
+    if(['work','release','finish'].includes(kind)) {
+      await checkIn(agent,run,id,ticket.roomId)
+      run.cards.add(id)
+    } else {
+      const card=JSON.parse(await toolOf(agent).execute({action:'get',id},{agent,[internal]:who}))
+      if(card.id!==id || (result.deliveryId && result.deliveryId!==card.deliveryId)) hold('待核验版本已变化。')
+    }
+    return []
+  }
+
+  function driveNotice(run) {
+    const {result:r}=run.dispatch
+    const intro='[task_board] 本轮仅处理已获授权的原卡。没有新授权。不要代发消息、重跑已完成步骤或把本轮回复作为交付证据。'
+    const decide='用 task_board intervene 只记录一次决定，省略 id。waitKind 选 capacity、external、dependency、approval 或 user。decision 可选 retry（只重排已有权限的独立工作，waitKind 为 capacity）、defer（同时给 reviewInMinutes）或 refer（交下一级核实）。'
+    if(r.kind==='coordinate') return intro+'受托的归口协调。完成 '+r.done+'/'+r.total+'，问题类别 '+r.reason+
+      '。仅按现有分工处理协调，不查阅原卡或私聊，不代替执行或审批。'+decide
+    const read='用 task_board get(id="'+r.id+'") 核对原指令、补充要求和当前版本。'
+    if(r.kind==='review') return intro+read+'作为原派单方核实交付物和必要依赖。依据充分才对原 deliveryId 验收，需返工则写明理由并在原卡 rework。不得代做。'
+    if(r.kind==='finish') return intro+read+'只核对已交付的这一版。确实满足本人交办及交付条件才可 complete(id, deliveryId)。不得重做。'
+    if(r.kind==='resolve' && r.reason==='failed-run') return intro+read+'原执行回合异常结束，收尾未确认。核对已做的步骤、回传与解除条件。只用 task_board intervene（不填 id）选择 defer（填 waitKind 和 reviewInMinutes）或 refer（填 waitKind）。不重派、不重试、不代签。'
+    if(r.kind==='resolve') return intro+read+'处理停滞或未通过的依赖，先核对阻塞范围。仅在原要求确实取消后可 waive 并说明依据。'+decide+'原派单方确实需用户决定时才可选 user，并填 reason、releaseWhen、reviewInMinutes。'
+    return intro+read+'仅推进仍未交付且当前可做的步骤，先核对已完成结果。'+
+      (r.reviewFirst?'先核实审核内容。仅通过后用 step(index:0,reviewPassed:true,outcome) 记录，还须核对外部条件。':'')+
+      (r.indexes?.length?'可执行清单序号 '+r.indexes.join(',')+'。':'如有交付结果直接核验，禁止按标题重新执行。')+
+      '安全步骤结束后用 step 记录。等待时用 block 报 reason、waitKind、releaseWhen、reviewInMinutes、blockedIndexes 或 allSteps。'+
+      '交付请用 submit 和可核验的真实文件、消息或链接。已核验的用户任务可传 complete:true。'
+  }
+
+  // 简短的续办请求仅提示同一私聊上一失败轮已登记的同事原单。
+  // 不把用户改成派单方，不自动解锁，也不把这一轮的用户回复当成同事收件凭证。
+  function failedPeer(agent, run, card) {
+    const last = card.runs.at(-1)
+    const row = last?.recovery ?? last
+    const block = card.events.findLast(e => !['score','edit'].includes(e.action))
+    if (card.source !== 'bot' || !card.issuerId || !rt.botOf(card.issuerId) || card.roomId ||
+        card.sessionId !== agent.id || last?.sessionId !== agent.id || card.status !== 'blocked' ||
+        block?.action !== 'block' || block.by !== 'host' || block.detail !== card.reason ||
+        card.isolatedOrder || card.blockage || card.waiver || card.links.length || card.deliveries.length ||
+        card.additions.length || card.proposal || card.control || card.command || card.lastCommand ||
+        card.delivery !== 'delivered' || !Number.isSafeInteger(card.registeredAt) ||
+        !Number.isSafeInteger(row.turn) || !Number.isSafeInteger(row.checkedAt) ||
+        !Number.isSafeInteger(run.turn) || row.turn >= run.turn || last.inputId !== card.inputId ||
+        rt.state.canceledDirectReplies?.[card.inputId]) return false
+    const log = agent.session.snapshotEvents?.()
+    if (!Array.isArray(log)) return false
+    const end = log.findLastIndex(e => e.type === 'turn/end')
+    const exit = log[end]
+    if (exit?.data.reason?.kind !== 'error' || exit.data.turn + 1 !== run.turn ||
+        exit.data.turn < row.turn || !Number.isFinite(exit.time) || exit.time > block.at) return false
+    let original = false, resumed = false
+    const receipts = new Set()
+    for (let i = end - 1; i >= 0; i--) {
+      const { type, data } = log[i]
+      if (type === 'turn/start') {
+        if (data.turn < row.turn) break
+        if (data.turn === row.turn) return original && (row.turn === exit.data.turn || resumed)
+        continue
+      }
+      if (type === 'user/message' && data.id === row.messageId) {
+        if (original || !privateOrder(data.source) || data.source.exchangeId !== card.inputId ||
+            data.source.senderSessionId !== card.issuerId || data.source.senderChatSessionId &&
+            data.source.senderChatSessionId !== rt.chatOf(card.issuerId)) return false
+        original = true
+      }
+      if (data?.turn !== exit.data.turn) continue
+      if (type === 'tool/result') {
+        const r = data.message
+        if (data.error || !r?.toolCallId || r.isError !== false || r.role !== 'tool' ||
+            r.source?.kind !== 'tool' || r.source.callId !== r.toolCallId || r.content?.length !== 1) continue
+        const part = r.content[0]
+        if (part?.type !== 'text' || typeof part.text !== 'string' || part.text.length > 4096) continue
+        let result
+        try { result = JSON.parse(part.text) } catch { continue }
+        if (result?.id === card.id && result.status === 'doing') receipts.add(r.toolCallId)
+      } else if (type === 'tool/call' && receipts.delete(data.callId) && data.name === 'task_board') {
+        let args = data.arguments
+        if (typeof args === 'string') {
+          if (args.length > 65536) return false
+          try { args = JSON.parse(args) } catch { return false }
+        }
+        if (args?.action === 'resume' && args.id === card.id) resumed = true
+      }
+    }
+    return false
+  }
+
   async function receive(agent, run, message, provider, waiting, single, diagnostic) {
+    if(pump.isCandidate(message.source)) return acceptDrive(agent,run,message,provider,single && diagnostic.only())
     const source = message.source
     const inputId = inputOf(message)
     const roomId = source.roomId
@@ -1266,6 +1443,36 @@ export function install(rt) {
         known.push(card)
       }
     }
+    if (!known.length && plan.laterCondition && source.kind === 'user' && !roomId && !issuerId &&
+        single && diagnostic.only() && run.fresh === message.id && source.rpcId && !source.resumed &&
+        !source.deferred && !source.retried && message.content.length === 1 && !rt.taskOwners?.has(agent.id) &&
+        rt.chatOf(botId) === agent.id && !boardIsolated(rt,botId)) {
+      // 时间限制只允许关联紧邻的本人交办。不能按标题、最后活跃时间或唯一未结卡猜目标。
+      const entries = agent.session.snapshotEvents?.()
+      const current = entries?.findLastIndex(e => e.type === 'user/message' && e.data?.id === message.id)
+      let original
+      for (let i = current - 1; i >= 0; i--) {
+        const e = entries[i]
+        if (e.type !== 'user/message' || !['user','user-question-reply'].includes(e.data?.source?.kind)) continue
+        if (e.data.source.kind === 'user' && !e.data.source.roomId && e.data.source.rpcId) original = e.data
+        break
+      }
+      if (original && original.id !== message.id && inputOf(original) !== inputId) {
+        const targets = await store.list(who,{ ownerId:botId, limit:2, filter:c=>c.reviewFirst &&
+          !c.roomId && c.source === 'user' && !c.issuerId && c.sessionId === agent.id &&
+          c.messageId===original.id && c.inputId===inputOf(original) })
+        if (targets.length) {
+          const [target] = targets
+          if (targets.length !== 1 || target.control || target.command || target.proposal || target.blockage ||
+              target.additions.length || target.deliveries.length || target.steps[1]?.done ||
+              !['doing','ready'].includes(target.status)) throw new Clarify('上一项任务状态已变化，请确认需要增加时间限制的卡号。')
+          if (!canEnforce(provider)) hold('接入端尚未通过登记验证。')
+          const linked = await store.extend(who,{ ...origin, text, reference:target.id, afterInput:target.inputId })
+          if (linked?.id !== target.id) hold('未能核实原始条件。')
+          known.push(linked)
+        }
+      }
+    }
     if (!known.length && plan.kind === 'chat') return []
     if (!known.length && plan.kind === 'clarify') throw new Clarify(/[一-鿿]/u.test(text)
       ? '你希望我解释一下现象、调查后给出结论，还是直接修复并验证？请明确期望的交付结果。'
@@ -1289,15 +1496,37 @@ export function install(rt) {
         known.push(same)
       }
     }
+    if (!known.length && plan.continuation) {
+      const clarify = () => { throw new Clarify('请提供要继续的任务编号或明确的交付目标。已提交、暂停或取消的任务不会重跑。') }
+      if (!single || !diagnostic.only() || run.cards.size || run.fresh !== message.id || message.content.length !== 1 ||
+          source.resumed || source.retried || source.deferred || !source.rpcId || source.roomId ||
+          rt.chatOf(botId) !== agent.id || rt.taskOwners?.has(agent.id) || boardIsolated(rt,botId)) clarify()
+      const rows = await store.list(who, { ownerId:botId, limit:2, filter:card => !card.roomId &&
+        card.sessionId === agent.id && isOpen(card) && card.status !== 'review' })
+      const [card] = rows
+      if (rows.length !== 1 || card.control || card.command || card.proposal || card.blockage ||
+          !['ready','doing','blocked'].includes(card.status) || card.links.length ||
+          card.delivery !== 'delivered' || !Number.isSafeInteger(card.registeredAt)) clarify()
+      if (!canEnforce(provider)) hold('接入端尚未通过登记验证。')
+      if (card.source === 'bot' && failedPeer(agent,run,card)) {
+        await checkIn(agent,run,card.id)
+        run.cards.add(card.id)
+        run.followUp = '[task_board] The previous turn failed on peer order '+card.id+
+          '. Verify saved results and current authorization with get before resume. Do not re-register, repeat work, disclose peer content or change the issuer. Keep delivery on the original card.\n'
+        return []
+      }
+      if (card.source !== 'user' || card.issuerId) clarify()
+      plan = { ...plan, reference:card.id }
+    }
     if (!known.length && plan.kind === 'append') {
-      const ref = taskReference(requestText(text))?.toLowerCase()
-      const card = await store.extend(who, { ...origin, reference: ref, text })
+      const ref = plan.reference ?? taskReference(requestText(text))?.toLowerCase()
+      const card = await store.extend(who, { ...origin, reference: ref, text, continuationOnly:plan.continuation })
       if (card?.id) known.push(card)
       else if (ref) hold('请明确补充要求对应的任务编号。')
       else if (card?.ambiguous || !plan.deliverable) throw new Clarify('你希望继续哪项任务？请提供任务编号或明确的交付目标。')
     }
     if (!known.length) known.push(...await store.offer((plan.goals ?? [plan]).map(goal => ({
-      ...origin, title:goal.title, steps:goal.steps, goalKey:goal.goalKey,
+      ...origin, title:goal.title, steps:goal.steps, goalKey:goal.goalKey, reviewFirst:goal.reviewFirst,
       // 旧队列首次在收件端补卡时，保留原请求的投递期限。任务截止日另行设置。
       expiresAt: source.kind === 'bot' && source.role === 'request' && !roomId &&
         !source.resumed && !source.deferred ? source.expiresAt : undefined,
@@ -1352,7 +1581,9 @@ export function install(rt) {
       /^(?:可以|好的?|行|嗯)?[，, ]*(?:请)?(?:把|将)[^。；;，,！？?!\n]{0,70}(?:清单|建议|结论|报告|明细|结果|方案|摘要|进度|问题)(?:发给我|发我|列出来|告诉我|给我)[。！! ]*$/u.test(card.title)
   }
   function context(run,agent,first) {
-    let notice = reportNotice(run,agent) + (run?.notice ?? '')
+    let notice = (run?.followUp ?? '') + reportNotice(run,agent) + (run?.notice ?? '')
+    if (run?.reviewFirst) notice += '[task_board] 先审核。仅在核实通过后用 step(index:0,reviewPassed:true,outcome) 记录，再核对执行条件。未通过不运行后续步骤。\n'
+    if (run?.timing) notice += '[task_board] 已将用户补充的等待条件放在第 2 步。先用 get 核对后用 block 记录原 releaseWhen、复核时间与等待范围，不得因时间到自动开始。\n'
     if (run?.settledContinuations?.size) notice += '[task_board] Do not repeat the continuation for ' +
       [...run.settledContinuations].join(', ') + '. Already submitted or closed. Handle other assigned tasks only.\n'
     // 只在接单席原本就要收到消息时带上暂停或取消请求。卡片状态变化后旧编号立即失效。
@@ -1376,7 +1607,7 @@ export function install(rt) {
     const selected = run.focus && run.cards.has(run.focus) ? [run.focus,...[...run.cards].filter(id => id !== run.focus)] : [...run.cards]
     const reads = selected.map(id => JSON.stringify({ action:'get', id }))
     return notice + '[DS Bot task_board] Your Bot registered these tasks. ' +
-      'If task_board is hidden, use tool_search to find it. Rate work with score(id,importance,urgency) 0-100 before choosing among tasks. For one task include both numbers in your first plan, step, progress, block or submit. Follow nextTask after each saved step. Read criteria and additions before working with ' + reads.join(' and ') + '. ' +
+      'If task_board is hidden, use tool_search to find it. Rate work with score(id,importance,urgency) 0-100 before choosing among tasks. For one task include both numbers in your first plan, step, progress, block or submit. Use nextTask.id after a saved step, or query nextTask() without an id. Read criteria and additions before working with ' + reads.join(' and ') + '. ' +
       'Keep that id in each call. For one result with no checklist, submit directly. For multi-step work use plan(id, steps) for missing steps and step(id, index, outcome) as each finishes (index starts at 0). ' +
       'If progress is outside the checklist use progress(id, outcome). If blocked, use block(id, reason), then resume(id) on recovery. ' +
       'Before reporting completion, call submit(id, summary, evidence) with an array of file:<path>, https URL or message:<id> references. ' +
@@ -1511,6 +1742,7 @@ export function install(rt) {
     if (run.unsupported) hold('接入端尚未通过登记验证。')
     const reason = barrier(run)
     if (reason) hold(reason)
+    if(run.dispatch) return driveNotice(run)
     let backlog = ''
     try { backlog = reviewBacklog(run,agent,last) } catch (e) { warn('review:' + agent.id,rt.selfOf(agent.id),e) }
     try { backlog += completionHint(run, agent, last) } catch (e) { warn('completions:' + agent.id,rt.selfOf(agent.id),e) }
@@ -1593,6 +1825,8 @@ export function install(rt) {
         const cards = batch.length ? await store.admit(principal(agent), batch) : []
         for (const card of cards) {
           rememberRun(agent,run,card)
+          if (card.reviewFirst) run.reviewFirst = true
+          if (card.blockage?.needsReviewTime) run.timing = true
           warnings.delete('recovery:' + card.id)
         }
         for (const message of inputs) {
@@ -1600,7 +1834,7 @@ export function install(rt) {
           run.pending.delete(message.id)
         }
         let prior = ''
-        if (canEnforce(options.provider)) {
+        if (canEnforce(options.provider) && !run.dispatch) {
           const who = principal(agent)
           await checkReports(agent,run,last?.source?.roomId).catch(e => warn('closeout:' + id,who.botId,e))
           const key = JSON.stringify([who.botId, who.roomId])
@@ -1907,7 +2141,14 @@ export function install(rt) {
   const change = writing(api.handle)
   rt.board = { store, beforeModel, beforeLocal, warnings, transmit:writing(transmit), stopped:writing(stopped), withdrawn,
     roomInputs:writing(roomInputs), stopRoomOffers:writing(stopRoomOffers), roomLine, settled, shutdown, sequence, attach:writing(attach),
-    reconcileExit:writing(reconcileExit),
+    reconcileExit:writing(reconcileExit), startDrive:pump.start, pollDrive:pump.poll,
+    ownsRoomContinuation(id,info) {
+      const dispatch=runs.get(id)?.dispatch
+      const ticket=dispatch?.ticket
+      return Boolean(ticket?.roomId && ticket.sessionId===id && ticket.actor===rt.selfOf(id) &&
+        ticket.roomId===info.roomId && info.exchangeId==='board-'+ticket.token &&
+        routing.session(ticket.actor,ticket.roomId)===id)
+    },
     handle: (name, ...args) => ['board-dispatch','board-action'].includes(name)
       ? change(name,...args) : api.handle(name,...args) }
 }

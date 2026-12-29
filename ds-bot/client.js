@@ -14754,6 +14754,30 @@ var DSH_DE = {
 
 // src/client/locales/board.js
 var rows = [
+  ["Automatic follow-up", "自动续办", "自動フォロー", "자동 후속 처리", "Seguimiento automático", "Suivi automatique", "Automatische Fortsetzung"],
+  ["Verify the original assignment", "待核对原指令和当前授权", "元の依頼と権限を確認", "원래 요청과 권한 확인", "Revisar encargo y permisos", "Vérifier la demande et les droits", "Auftrag und Rechte prüfen"],
+  ["Verify the conversation", "待核对原会话", "元の会話を確認", "원래 대화 확인", "Verificar conversación", "Vérifier la conversation", "Unterhaltung prüfen"],
+  ["Waiting for turn results", "等待回合结论", "ターンの結果待ち", "턴 결과 대기", "Esperando el resultado del turno", "En attente du résultat du tour", "Warten auf das Ergebnis"],
+  ["Check the parent task", "待核对主任务", "親タスクを確認", "상위 작업 확인", "Revisar tarea principal", "Vérifier la tâche parente", "Hauptaufgabe prüfen"],
+  ["Handled by a linked task", "由关联任务处理", "関連タスクで処理", "연결된 작업에서 처리", "Se gestiona en una tarea vinculada", "Traité par une tâche liée", "Über verknüpfte Aufgabe"],
+  ["Waiting for an available seat", "等待空闲席位", "担当の空き待ち", "담당자 대기 중", "Esperando disponibilidad", "En attente de disponibilité", "Warten auf freie Kapazität"],
+  ["Waiting for an available reviewer", "等待验收方空闲", "承認者の空き待ち", "검토자 대기 중", "Esperando al revisor", "En attente du responsable de la validation", "Warten auf Prüfung"],
+  ["Waiting for coordination", "待协调", "調整待ち", "조율 대기", "Pendiente de coordinación", "En attente de coordination", "Abstimmung ausstehend"],
+  ["Assignment needed", "待指定负责人", "担当者の指定待ち", "담당자 지정 필요", "Falta responsable", "Responsable à désigner", "Zuständigkeit offen"],
+  ["Recovery under review", "核对恢复记录中", "復旧記録を確認中", "복구 기록 확인 중", "Revisando la recuperación", "Vérification de la reprise", "Wiederherstellung wird geprüft"],
+  ["Follow-up in progress", "正在续办", "続行中", "후속 처리 중", "Seguimiento en curso", "Suivi en cours", "Fortsetzung läuft"],
+  ["Follow-up stopped", "续办已停止", "自動フォロー停止", "후속 처리 중지됨", "Seguimiento detenido", "Suivi arrêté", "Fortsetzung gestoppt"],
+  ["Waiting for a decision", "等待明确决定", "決定待ち", "결정 대기 중", "Pendiente de decisión", "En attente de décision", "Entscheidung ausstehend"],
+  ["Review pending conditions", "待核对前置条件", "前提条件を確認", "선행 조건 확인", "Revisar condiciones", "Vérifier les conditions", "Voraussetzungen prüfen"],
+  ["Isolated assignment", "按隔离规则处理", "分離された依頼", "격리된 작업", "Encargo aislado", "Tâche isolée", "Isolierte Aufgabe"],
+  ["Decision recorded", "已记录决定", "判断を記録しました", "결정 기록됨", "Decisión registrada", "Décision enregistrée", "Entscheidung erfasst"],
+  ["Record decision", "记录决定", "判断を記録", "결정 기록", "Registrar decisión", "Enregistrer la décision", "Entscheidung erfassen"],
+  ["Decision", "决定", "判断", "결정", "Decisión", "Décision", "Entscheidung"],
+  ["Record your decision and release this task? Tool permissions stay unchanged.", "记录决定并解除当前任务的等待？工具权限保持不变。", "判断を記録して待機を解除しますか？ツール権限は変わりません。", "결정을 기록하고 대기를 해제할까요? 도구 권한은 그대로 유지됩니다.", "¿Registrar la decisión y reanudar la tarea? Los permisos no cambian.", "Enregistrer la décision et reprendre la tâche ? Les autorisations restent inchangées.", "Entscheidung erfassen und Aufgabe freigeben? Toolrechte bleiben unverändert."],
+  ["Owner must specify the condition and review time", "待负责人补充解除条件和复查时间", "担当者が解除条件と次回の確認日時を入力してください", "담당자가 해제 조건과 재확인 시각을 입력해야 합니다", "Faltan la condición y la hora de revisión", "Le responsable doit préciser la condition et la date de contrôle", "Bedingung und Prüfzeit fehlen"],
+  ["Resume when", "解除条件", "再開条件", "재개 조건", "Reanudar cuando", "Condition de reprise", "Bedingung zur Fortsetzung"],
+  ["Waiting steps", "等待中的步骤", "待機中の手順", "대기 중인 단계", "Pasos pendientes", "Étapes en attente", "Wartende Schritte"],
+  ["Recheck", "复查时间", "再確認", "재확인", "Revisar", "Revérifier", "Erneut prüfen"],
   ["Highest score first", "综合分从高到低", "スコアが高い順", "높은 점수순", "Puntuación más alta", "Score décroissant", "Höchste Punktzahl zuerst"],
   ["Earliest deadline", "最早截止", "期限が早い順", "마감 빠른 순", "Vencimiento más próximo", "Échéance la plus proche", "Früheste Frist"],
   ["Recently updated", "最近更新", "最近の更新順", "최근 변경순", "Actualización reciente", "Mise à jour récente", "Zuletzt aktualisiert"],
@@ -38846,6 +38870,7 @@ var events = {
   rework: "Return for revision",
   accept: "Accepted",
   complete: "Completed by the bot",
+  release: "Decision recorded",
   block: "Blocked",
   resume: "Resumed",
   waive: "Optional",
@@ -38886,7 +38911,8 @@ var commands = {
   remind: "Send reminder",
   pause: "Pause task",
   cancel: "Cancel task",
-  unpause: "Resume task"
+  unpause: "Resume task",
+  release: "Record decision"
 };
 var commandHelp = {
   accept: "Accept the latest delivery and close this task?",
@@ -38894,7 +38920,8 @@ var commandHelp = {
   remind: "Send a reminder to the owner of this task?",
   pause: "Request a checkpoint for this task only?",
   unpause: "Allow this task to continue at the next opportunity?",
-  cancel: "Request cancellation of this task only?"
+  cancel: "Request cancellation of this task only?",
+  release: "Record your decision and release this task? Tool permissions stay unchanged."
 };
 var cssButton = (text, onClick, cls = "", disabled = false) => (0, import_react37.createElement)("button", { type: "button", className: cls, disabled, onClick }, text);
 var item = (name, value) => (0, import_react37.createElement)("div", { className: "bt-board-kv" }, (0, import_react37.createElement)("dt", null, t(name)), (0, import_react37.createElement)("dd", null, value));
@@ -39043,7 +39070,12 @@ function Execution({ card, busy, act, roster }) {
   const [reason, explain] = (0, import_react37.useState)("");
   const submit = () => act(
     confirmation.action,
-    { reason, confirmed: true, deliveryId: confirmation.deliveryId },
+    {
+      reason,
+      confirmed: true,
+      deliveryId: confirmation.deliveryId,
+      ...confirmation.action === "release" ? { heldSince: confirmation.heldSince } : {}
+    },
     () => {
       set(null);
       explain("");
@@ -39051,12 +39083,14 @@ function Execution({ card, busy, act, roster }) {
   );
   const ask = (action) => {
     explain("");
-    set({ action, deliveryId: card.deliveries.at(-1)?.id });
+    set({ action, deliveryId: card.deliveries.at(-1)?.id, heldSince: card.blockage?.at });
   };
   if (card.command) return (0, import_react37.createElement)("p", { role: "status" }, t("Awaiting delivery confirmation"));
   const revision = card.deliveries.at(-1)?.id;
   if (confirmation) {
     const { action, deliveryId } = confirmation;
+    const explainAction = action === "rework" || action === "release";
+    const changed = revision !== deliveryId || action === "release" && confirmation.heldSince !== card.blockage?.at;
     return (0, import_react37.createElement)(
       "div",
       { className: "bt-board-confirm" },
@@ -39067,8 +39101,8 @@ function Execution({ card, busy, act, roster }) {
         botName(roster, card.botId),
         card.roomId ? " · " + (roster.roomsById[card.roomId]?.name || t("Group chat")) : ""
       ) : null,
-      action === "rework" ? field("Reason", (0, import_react37.createElement)("textarea", { value: reason, rows: 4, required: true, maxLength: 2048, onChange: (e) => explain(e.target.value) })) : null,
-      revision !== deliveryId ? (0, import_react37.createElement)("span", { role: "alert" }, t("The delivery has changed. Review it again.")) : null,
+      explainAction ? field(action === "release" ? "Decision" : "Reason", (0, import_react37.createElement)("textarea", { value: reason, rows: 4, required: true, maxLength: 2048, onChange: (e) => explain(e.target.value) })) : null,
+      changed ? (0, import_react37.createElement)("span", { role: "alert" }, t("The delivery has changed. Review it again.")) : null,
       (0, import_react37.createElement)(
         "div",
         { className: "bt-board-controls" },
@@ -39077,7 +39111,7 @@ function Execution({ card, busy, act, roster }) {
           t(commands[action]),
           submit,
           action === "cancel" ? "bt-board-destructive" : "bt-board-primary",
-          busy || revision !== deliveryId || action === "rework" && !reason.trim()
+          busy || changed || explainAction && !reason.trim()
         )
       )
     );
@@ -39091,6 +39125,7 @@ function Execution({ card, busy, act, roster }) {
     { className: "bt-board-controls" },
     card.status === "review" && !card.issuerId && !card.control ? button("accept", "bt-board-primary") : null,
     card.status === "review" && !card.issuerId && !card.control ? button("rework") : null,
+    ["doing", "blocked"].includes(card.status) && !card.control && ["user", "approval"].includes(card.blockage?.kind) ? button("release", "bt-board-primary") : null,
     card.status !== "paused" && !card.control ? button("remind") : null,
     card.status === "paused" || card.control?.type === "pause" ? button("unpause") : !card.control ? button("pause") : null,
     !card.control ? button("cancel", "bt-board-danger") : null
@@ -39126,6 +39161,32 @@ function Evidence({ delivery, inspect, proof }) {
     delivery.reason ? (0, import_react37.createElement)("div", { className: "bt-board-alert" }, t("Revision requested"), " · ", delivery.reason) : null
   );
 }
+var followUpLabels = {
+  verify: "Verify the original assignment",
+  session: "Verify the conversation",
+  closeout: "Waiting for turn results",
+  parent: "Check the parent task",
+  linked: "Handled by a linked task",
+  isolated: "Isolated assignment",
+  recovery: "Recovery under review",
+  unassigned: "Assignment needed",
+  held: "Review pending conditions",
+  intake: "Awaiting pickup",
+  scheduled: "Recheck",
+  waiting: "Recheck",
+  decision: "Waiting for a decision",
+  running: "Follow-up in progress",
+  stopped: "Follow-up stopped",
+  reserved: "Awaiting confirmation",
+  proof: "Waiting for the final message"
+};
+function followUpText(card) {
+  const state = card.followUp;
+  if (!state || card.control || card.command || card.recoveryQueued || card.recoveryPending || card.needsCloseout || card.noticeReview || card.stoppedRequired || card.proposal || ["pending", "paused", "ended", "done", "cancelled"].includes(card.status)) return;
+  const label = state.state === "ready" ? ["resolve", "coordinate"].includes(state.kind) ? "Waiting for coordination" : state.kind === "review" ? "Waiting for an available reviewer" : "Waiting for an available seat" : Object.hasOwn(followUpLabels, state.state) ? followUpLabels[state.state] : void 0;
+  if (!label || state.state === "waiting" && card.blockage?.reviewAt) return;
+  return t(label) + (state.at && state.at !== card.blockage?.reviewAt ? " · " + dateLabel(state.at) : "");
+}
 function CardBody({ data, roster, actions, choose, now, canChange, act, busy, inspect, proof, page, icon: icon3 }) {
   const { origin, card } = data;
   const live = bucket(card) !== "archive";
@@ -39135,6 +39196,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
   const last = card.runs?.at(-1);
   const run2 = last?.recovery ?? last;
   const report2 = card.status === "doing" && !card.control && card.reportDue;
+  const followUp = live ? followUpText(card) : void 0;
   const ordinary = card.steps.length;
   const assigned = card.dependencies.length;
   const deliveryPage = card.history?.deliveries;
@@ -39176,6 +39238,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       item("Delivery status", t(deliveryNames[card.delivery] ?? "Unconfirmed")),
       card.expiresAt && ["pending", "ended"].includes(card.status) ? item("Unread request expires", dateLabel(card.expiresAt)) : null,
       item("Last progress", dateLabel(card.lastProgressAt)),
+      followUp ? item("Automatic follow-up", followUp) : null,
       run2?.checkedAt ? item("Task read", dateLabel(run2.checkedAt)) : null,
       run2?.closeout ? item("Turn checked", dateLabel(run2.closeout.at)) : null,
       card.sameGoal ? item("Same deliverable", cssButton(card.sameGoal, () => choose(card.sameGoal), "bt-board-link")) : null,
@@ -39217,6 +39280,20 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       t("A request to resume this task was queued when these details loaded. Execution has not been confirmed.")
     ) : null,
     card.reason ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, card.reason === "Request expired" ? t("Request expired") : card.reason) : null,
+    card.blockage ? (0, import_react37.createElement)(
+      "div",
+      { className: "bt-board-sub" },
+      card.blockage.incomplete ? (0, import_react37.createElement)("div", null, t("Owner must specify the condition and review time")) : null,
+      card.blockage.releaseWhen ? (0, import_react37.createElement)("div", null, t("Resume when"), " · ", card.blockage.releaseWhen) : null,
+      !card.blockage.all && card.blockage.indexes?.length ? (0, import_react37.createElement)(
+        "div",
+        null,
+        t("Waiting steps"),
+        " · ",
+        card.blockage.indexes.map((i) => i + 1).join(", ")
+      ) : null,
+      card.blockage.reviewAt ? (0, import_react37.createElement)("div", null, t("Recheck"), " · ", dateLabel(card.blockage.reviewAt)) : null
+    ) : null,
     card.control ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t(commands[card.control.type]), " · ", t("Awaiting confirmation")) : null,
     card.checkpoint ? (0, import_react37.createElement)("p", { className: "bt-board-sub" }, t("Checkpoint"), " · ", card.checkpoint.detail) : null,
     card.lastCommand?.error ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("Send failed"), " · ", card.lastCommand.error) : null,

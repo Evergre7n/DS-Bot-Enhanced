@@ -176,7 +176,11 @@ async function createLoopRig(t, seed = baseSeed()) {
 async function createRestartHost(t, home, logs, services) {
   const agents = new Map()
   const sessions = { get: id => agents.get(id)?.session, flush: async () => true }
-  const sessionQuery = { observeSession: async id => ({ events: logs.get(id) ?? [], [Symbol.dispose]() {} }) }
+  // 使用生产读取器提供的会话和末尾游标。缺字段、错会话、缺页另以独立负例校验。
+  const sessionQuery = { observeSession: async id => {
+    const events = logs.get(id) ?? []
+    return { source:'prepared', header:{ id }, events, cursor:events.length-1, [Symbol.dispose]() {} }
+  } }
   const ctx = fakeContext({ services: { agents, sessions, sessionQuery, ...services } })
   const agentOf = (sessionId) => {
     if (!agents.has(sessionId)) {
@@ -1643,3 +1647,394 @@ for (const [when, activePriority, priority, explicit] of [
     assert.equal(deliveries.filter(row => row.source.exchangeId === input).length, 1)
   })
 }
+
+test('a busy receiver actually admits three priority orders then an older one and checks in exactly once per input',async t=>{
+  const seed=baseSeed()
+  seed.prefs.mainBotPreempt=true
+  const {rt,agents,tool,stepGate,modes,deliveries}=await createLoopRig(t,seed)
+  t.after(()=>stepGate.resolve())
+  const b=agents.get('b')
+  b.ctx.on('agent/inbox/claimed',payload=>{
+    for(const listener of rt.ctx.listeners.get('agent/inbox/claimed')??[]) listener(payload)
+  })
+  await tool('message_bot',{to:'Writer',message:'Prepare a fixture report',assignment:true},'a')
+  await settle(()=>modes.callCount>=1&&rt.live.get('b')?.tool==='wait_step')
+  const requests=['first','second','p1','p2','p3','p4','p5','p6','p7']
+  const send=exchangeId=>rt.deliver({fromId:'a',toId:'b',text:'Produce the fixture report '+exchangeId,
+    role:'request',exchangeId,priority:exchangeId.startsWith('p'),steer:false,independentRequest:true,
+    boardAssignment:{assignment:true}})
+  for(const id of requests) await send(id)
+  const order=()=>deliveries.filter(row=>row.sessionId==='b'&&requests.includes(row.source.exchangeId)).map(x=>x.source.exchangeId)
+  assert.deepEqual(order(),[])
+  assert.equal(b.inbox.nextTurn.filter(m=>m.source.mainBotPriority===true).length,3)
+  modes.b='success'
+  stepGate.resolve()
+  await settle(()=>order().length===requests.length,7500)
+  assert.deepEqual(order(),['p1','p2','p3','first','p4','p5','p6','second','p7'])
+  await settle(()=>!rt.unreadOf('b').some(x=>requests.includes(x.exchangeId)))
+  await rt.board.settled()
+  const cards=await rt.board.store.list({user:true})
+  for(const id of requests) {
+    const bound=cards.filter(x=>x.inputId===id)
+    assert.equal(bound.length,1)
+    const live=await rt.board.store.get({user:true},bound[0].id)
+    assert.equal(live.runs.filter(x=>x.inputId===id&&Number.isSafeInteger(x.checkedAt)).length,1)
+    assert.equal(live.delivery,'delivered')
+  }
+})
+
+test('ordinary work arriving in an existing burst does not starve on the real receiving loop',async t=>{
+  const seed=baseSeed()
+  seed.prefs.mainBotPreempt=true
+  const {rt,agents,tool,stepGate,modes,deliveries}=await createLoopRig(t,seed)
+  t.after(()=>stepGate.resolve())
+  const b=agents.get('b')
+  b.ctx.on('agent/inbox/claimed',payload=>{
+    for(const listener of rt.ctx.listeners.get('agent/inbox/claimed')??[]) listener(payload)
+  })
+  await tool('message_bot',{to:'Writer',message:'Prepare a fixture report',assignment:true},'a')
+  await settle(()=>modes.callCount>=1&&rt.live.get('b')?.tool==='wait_step')
+  const requests=['p1','p2','p3','p4','p5','p6','p7','first','second']
+  const send=exchangeId=>rt.deliver({fromId:'a',toId:'b',text:'Produce the fixture report '+exchangeId,
+    role:'request',exchangeId,priority:exchangeId.startsWith('p'),steer:false,independentRequest:true,
+    boardAssignment:{assignment:true}})
+  for(const id of requests) await send(id)
+  const order=()=>deliveries.filter(row=>row.sessionId==='b'&&requests.includes(row.source.exchangeId)).map(x=>x.source.exchangeId)
+  assert.deepEqual(order(),[])
+  assert.equal(b.inbox.nextTurn.length,9)
+  modes.b='success'
+  stepGate.resolve()
+  await settle(()=>order().length===requests.length,7500)
+  assert.deepEqual(order(),['p1','p2','p3','first','p4','p5','p6','second','p7'])
+  await settle(()=>!rt.unreadOf('b').some(x=>requests.includes(x.exchangeId)))
+  await rt.board.settled()
+  const recorded=b.session.snapshotEvents().filter(e=>e.type==='plugin:ds-bot/priority-rotation')
+  assert.equal(recorded.length,1)
+  assert.doesNotMatch(JSON.stringify(recorded),/fixture report/)
+  const cards=await rt.board.store.list({user:true})
+  for(const id of requests) {
+    const bound=cards.filter(x=>x.inputId===id)
+    assert.equal(bound.length,1)
+    const live=await rt.board.store.get({user:true},bound[0].id)
+    assert.equal(live.runs.filter(x=>x.inputId===id&&Number.isSafeInteger(x.checkedAt)).length,1)
+    assert.equal(live.delivery,'delivered')
+  }
+})
+
+for(const mode of ['complete','missing','expired','wrong-target']) test('cold stop notice verification '+mode+' neither resends nor changes the peer ledger',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const home=mkdtempSync(join(tmpdir(),'ds-stop-verified-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true,maxRetries:4}))
+  const state=baseSeed()
+  const ask={id:'ask',role:'request',from:'a',to:'b',time:10,text:'Report one result'}
+  const early={id:'early',role:'reply',from:'b',to:'a',replyTo:'ask',time:20,text:'Writer was stopped before it completed your message. Its partial output was retained and was not delivered as an answer.'}
+  const later={...early,id:'later',time:40,text:'Final verified answer'}
+  const book=[ask,{id:'ask',event:'delivered',sessionId:'b',time:11},early,later]
+  if(mode!=='missing')book.push({id:'later',event:'delivered',sessionId:mode==='wrong-target'?'b':'a',time:41})
+  mkdirSync(join(home,'ledger'))
+  const path=join(home,'ledger','pair-a-b.jsonl')
+  const initial=book.map(row=>JSON.stringify(row)).join('\n')+'\n'
+  writeFileSync(path,initial)
+  const entries=[]
+  const emit=(type,data)=>entries.push({type,data,seq:entries.length,time:23+entries.length*4})
+  function take(record,turn){
+    const message={role:'user',id:'msg-'+record.id,source:{kind:'bot',form:'relay',role:'reply',senderSessionId:'b',
+      senderName:'Writer',exchangeId:record.id,replyTo:record.replyTo},content:[{type:'text',
+      text:'[Internal peer receipt from Writer · the original exchange is closed.]\n'+record.text}]}
+    emit('agent/inbox/spliced',{target:'next-turn',start:0,inserted:[message]})
+    emit('turn/start',{turn})
+    emit('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:1,inserted:[]})
+    emit('user/message',message)
+  }
+  take(early,3)
+  emit('turn/end',{turn:3,reason:{kind:'aborted',reason:{kind:'disposed'}}})
+  take(later,4)
+  emit('assistant/message',{turn:4,message:{role:'assistant',content:[{type:'reasoning',text:'local test'},{type:'text',text:'[PASS]'}]}})
+  emit('turn/end',{turn:4,reason:{kind:mode==='expired'?'error':'completed'}})
+  const retained={sessionId:'a',record:{botId:'a',turn:3,startSeq:1,since:27,trigger:{role:'reply',exchangeId:'early',replyTo:'ask',senderSessionId:'b'}}}
+  const journal=join(home,'inflight.json')
+  writeFileSync(journal,JSON.stringify({turns:{},queued:{},recoveryTurns:[retained]}))
+  writeFileSync(join(home,'state.json'),JSON.stringify(state))
+  const host=await createRestartHost(t,home,new Map([['a',entries],['b',[]]]))
+  host.agentOf('a').session.seq=entries.length
+  try {
+    t.mock.timers.tick(3000)
+    await settle(()=>host.rt.boardQueueClear())
+    assert.equal(host.agentOf('a').calls.length,0)
+    assert.equal(host.agentOf('b').calls.length,0)
+  } finally { await host.stop() }
+  const saved=JSON.parse(readFileSync(journal,'utf8'))
+  assert.deepEqual(saved.recoveryTurns,mode==='complete'?[]:[retained])
+  assert.equal(readFileSync(path,'utf8'),initial)
+})
+
+for(const shape of ['unavailable','truncated','budget','already','empty'])test('an archived reply history that is '+shape+' preserves the correct recovery obligation',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const home=mkdtempSync(join(tmpdir(),'ds-recover-cut-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true,maxRetries:4}))
+  const seed=baseSeed(),exchangeId='ex-archive',prior='a-previous'
+  seed.bots.a.segments=[{sessionId:prior,endedAt:29}]
+  seed.works={[exchangeId]:{from:'a',to:'b',open:[],results:[],at:1}}
+  const trigger={role:'request',exchangeId,senderSessionId:'a'}
+  const retained={sessionId:'b',record:{botId:'b',since:3,turn:1,startSeq:0,trigger}}
+  const journal=join(home,'inflight.json')
+  writeFileSync(join(home,'state.json'),JSON.stringify(seed))
+  writeFileSync(journal,JSON.stringify({turns:{},queued:{},recoveryTurns:[retained]}))
+  const entries=[
+    {type:'turn/start',time:3,seq:0,data:{turn:1}},
+    {type:'user/message',time:4,seq:1,data:{id:'held',source:{kind:'bot',form:'relay',senderName:'Chief',...trigger},content:[{type:'text',text:'[Message from Chief]\nCheck A'}]}},
+    {type:'assistant/message',time:11,seq:2,data:{message:{content:[{type:'text',text:'The result A'}]}}},
+    {type:'turn/end',time:12,seq:3,data:{turn:1,reason:{kind:'completed'}}},
+  ]
+  const stamp={type:'user/message',time:13,seq:0,data:{id:'reply',content:[{type:'text',text:'The result A'}],source:{
+    kind:'bot',form:'relay',senderSessionId:'b',replyTo:exchangeId,exchangeId:'returned',role:'reply'}}}
+  const logs=new Map([['a',[]],['b',entries]])
+  let reads=0
+  const priorEvents=shape==='already'?[stamp]:shape==='truncated'?[{...stamp,seq:9,data:{}}]:[]
+  const sessionQuery={observeSession:async id=>{
+    if(id===prior){
+      reads++
+      if(['unavailable','budget'].includes(shape))throw new Error('fixture archive unavailable')
+    }
+    const events=id===prior?priorEvents:logs.get(id)??[]
+    return {header:{id},source:'prepared',events,cursor:events.length-1,[Symbol.dispose](){}}
+  }}
+  const host=await createRestartHost(t,home,logs,{sessionQuery})
+  host.ctx.sessionController.page=async({address,beforeSeq})=>{
+    if(address.sessionId!==prior)return {cursor:-1,records:[],hasMore:false}
+    reads++
+    if(shape==='unavailable')throw new Error('simulated timeout')
+    if(shape==='budget')return {cursor:500,records:[{event:{type:'step/start',seq:(beforeSeq??501)-1,data:{}}}],hasMore:true}
+    return {cursor:priorEvents.at(-1)?.seq??-1,records:priorEvents.map(event=>({event})),hasMore:false}
+  }
+  let calls
+  try {
+    t.mock.timers.tick(3000)
+    await settle(()=>host.rt.boardQueueClear())
+    calls=host.agentOf('a').calls
+    assert.equal(host.agentOf('b').calls.length,0)
+  }finally{await host.stop()}
+  assert.ok(reads>0,'the declared older conversation was consulted')
+  assert.equal(calls.length,shape==='empty'?1:0)
+  assert.deepEqual(JSON.parse(readFileSync(journal,'utf8')).recoveryTurns,
+    ['empty','already'].includes(shape)?[]:[retained])
+})
+
+for (const mode of ['shared','concurrent-ledger','invalid-cursor','wrong-session','wrong-owner','canceled-notice','abort-header','retries','no-answer','placeholder','work-alert','replay-empty','no-header','no-cursor','interrupted-notice','peer-already','peer-incomplete']) {
+  test('concurrent recovery qualified by recipient history: '+mode,async t=>{
+    t.mock.timers.enable({apis:['setTimeout']})
+    const home=mkdtempSync(join(tmpdir(),'ds-twin-recovery-'))
+    t.after(()=>rmSync(home,{recursive:true,force:true,maxRetries:4}))
+    const seed=baseSeed(),prior='a-before'
+    seed.bots.a.segments=[{sessionId:prior,endedAt:61}]
+    seed.bots.c={id:'c',name:'Judge',role:'Check',sessionId:'c',createdAt:4}
+    const logs=new Map([['a',[]]])
+    const retained=[]
+    seed.works={}
+    for (const id of ['b','c']){
+      const exchangeId='ask-'+id
+      const trigger={role:'request',exchangeId,senderSessionId:'a',...(mode.startsWith('peer-')?{peerRequest:true}:{})}
+      retained.push({sessionId:id,record:{botId:id,since:4,turn:1,startSeq:0,trigger}})
+      if(!mode.startsWith('peer-'))seed.works[exchangeId]={from:'a',to:id,open:[],results:[],at:2}
+      logs.set(id,[
+        {seq:0,time:4,type:'turn/start',data:{turn:1}},
+        {seq:1,time:5,type:'user/message',data:{id:'in-'+id,source:{kind:'bot',form:'relay',senderName:'Chief',...trigger},content:[{type:'text',text:'[Message from Chief]\nPlease check'}]}},
+        {seq:2,time:15,type:'assistant/message',data:{message:{content:[{type:'text',text:'Verified '+id}]}}},
+        {seq:3,time:16,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}},
+      ])
+    }
+    const journal=join(home,'inflight.json')
+    writeFileSync(journal,JSON.stringify({turns:{},queued:{},recoveryTurns:retained}))
+    writeFileSync(join(home,'state.json'),JSON.stringify(seed))
+    const begun=Promise.withResolvers(),allow=Promise.withResolvers()
+    let count=0,released=0
+    const sessionQuery={observeSession:async (id,options)=>{
+      if(id!==prior)return {source:'prepared',header:{id},cursor:(logs.get(id)??[]).length-1,events:logs.get(id)??[],[Symbol.dispose](){}}
+      assert.equal(options.projectionMode,'none')
+      count++
+      begun.resolve()
+      await allow.promise
+      const resultOf=id=>{
+        const result=mode==='canceled-notice'?seed.bots[id].name+' was stopped before it completed your message. Its partial output was retained and was not delivered as an answer.'
+        :mode==='abort-header'?'[Reply from Writer]\nWriter was stopped before it could answer your message.'
+        :mode==='interrupted-notice'?'[Reply from Writer]\nWriter was interrupted by a restart before it could answer your message.'
+        :mode==='retries'?'[Internal peer receipt from Writer · recovery]\nWriter could not answer your message after automatic retries: its model call failed (err).'
+        :mode==='no-answer'?'[Reply from Writer]\nWriter ended without answering your question. No substantive answer was produced; the original work remains unfinished.'
+        :mode==='placeholder'?'[Internal peer receipt from Writer · the original exchange is closed.]\n[PASS]'
+        :mode==='work-alert'?'[Work alert from Writer · the assignment is still open.]\nPlease check'
+        :mode==='replay-empty'?'[Internal peer receipt · recovery of the same delivered reply]\n[Host instruction] This exchange is closed.\n[Original peer result follows.]\n[PASS]'
+        :'Verified '+id
+        return result
+      }
+      const events=mode==='concurrent-ledger'?[]:['b','c'].map((from,seq)=>({
+        seq,time:20+seq,type:'user/message',data:{id:'reply-'+from,source:{kind:'bot',form:'relay',
+          role:'reply',exchangeId:'ok-'+from,replyTo:'ask-'+from,senderSessionId:mode==='wrong-owner'?'other':from,...(mode==='work-alert'?{workAlert:true}:{})},
+          content:[{type:'text',text:resultOf(from)}]}
+      }))
+      return {source:'prepared',header:mode==='no-header'?undefined:{id:mode==='wrong-session'?'elsewhere':id},events,
+        cursor:mode==='no-cursor'?undefined:['invalid-cursor','peer-incomplete'].includes(mode)?10:events.length-1,[Symbol.dispose](){released++}}
+    }}
+    const host=await createRestartHost(t,home,logs,{sessionQuery})
+    try {
+      t.mock.timers.tick(3000)
+      await Promise.race([begun.promise,realDelay(600)])
+      assert.equal(count,1)
+      await realDelay(35)
+      assert.equal(count,1)
+      if(mode==='concurrent-ledger') {
+        for(const from of ['b','c']){
+          const book='pair-a-'+from
+          const item={from,to:'a',id:'new-'+from,text:'Verified '+from,time:35,role:'reply',replyTo:'ask-'+from}
+          host.rt.ledger.append(book,item)
+          host.rt.ledger.append(book,{id:item.id,event:'delivered',time:36,sessionId:'a'})
+        }
+        await host.rt.ledger.flush()
+      }
+      allow.resolve()
+      await settle(()=>host.rt.boardQueueClear())
+      assert.equal(count,1)
+      assert.equal(released,1)
+      for(const id of ['a','b','c'])assert.equal(host.agentOf(id).calls.length,0)
+    }finally{allow.resolve();await host.stop()}
+    const saved=JSON.parse(readFileSync(journal,'utf8')).recoveryTurns
+    assert.deepEqual(saved.map(x=>x.sessionId).sort(),['shared','concurrent-ledger','peer-already'].includes(mode)?[]:['b','c'])
+  })
+}
+
+for(const cause of ['busy','wrong-target','missing-cursor','incomplete-claim'])test('a peer background task remains unsettled without a reliable receipt cut: '+cause, async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const home=mkdtempSync(join(tmpdir(),'ds-receipt-task-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true,maxRetries:5,retryDelay:20}))
+  const seed=baseSeed()
+  seed.bots.b.tasks=[{id:'t1',sessionId:'b-task',title:'Peer request',origin:'bot-handoff',status:'running',exchangeId:'child'}]
+  seed.works={child:{from:'a',to:'b',open:[],results:[],at:1}}
+  seed.bots.a.segments=[{sessionId:'previous',endedAt:1}]
+  const trigger={kind:'bot',role:'request',exchangeId:'child',senderSessionId:'a'}
+  const logs=new Map([['b-task',[
+    {seq:0,type:'turn/start',time:1,data:{turn:1}},
+    {seq:1,type:'user/message',time:2,data:{id:'q',source:trigger}},
+    {seq:2,type:'assistant/message',time:3,data:{message:{content:[{type:'text',text:'Subtask completed.'}]}}},
+    {seq:3,type:'turn/end',time:4,data:{turn:1,reason:{kind:'completed'}}},
+  ]]])
+  const journal=join(home,'inflight.json')
+  const checkpoint={sessionId:'b-task',record:{botId:'b',turn:1,since:1,startSeq:0,trigger}}
+  writeFileSync(join(home,'state.json'),JSON.stringify(seed))
+  writeFileSync(journal,JSON.stringify({turns:{},queued:{},recoveryTurns:[checkpoint]}))
+  let attempts=0,broken=true
+  const sessionQuery={observeSession:async id=>{
+    const events=logs.get(id)??[]
+    const suspect=broken && id==='previous'
+    if(suspect){
+      attempts++
+      if(cause==='busy')throw Error('fixture busy')
+      if(cause==='incomplete-claim')return {source:'prepared',header:{id},cursor:0,events:[{seq:0,type:'user/message'}],[Symbol.dispose](){}}
+    }
+    return {source:'prepared',header:{id:suspect&&cause==='wrong-target'?'somewhere':id},
+      cursor:suspect&&cause==='missing-cursor'?undefined:events.length-1,events,[Symbol.dispose](){}}
+  }}
+  const first=await createRestartHost(t,home,logs,{sessionQuery})
+  try {
+    t.mock.timers.tick(3000)
+    await settle(()=>attempts>0 && first.rt.boardQueueClear())
+    assert.equal(first.agentOf('a').calls.length,0,'no duplicate sent to origin')
+    assert.equal(first.agentOf('b-task').calls.length,0,'work must not restart')
+    assert.equal(first.rt.state.bots.b.tasks[0].status,'running','owner checkpoint remains pending')
+    assert.ok(first.rt.state.works.child)
+  }finally{await first.stop()}
+  assert.deepEqual(JSON.parse(readFileSync(journal,'utf8')).recoveryTurns,[checkpoint])
+  broken=false
+  const next=await createRestartHost(t,home,logs,{sessionQuery})
+  try{
+    t.mock.timers.tick(3000)
+    await settle(()=>next.rt.state.bots.b.tasks[0].status==='completed' && next.agentOf('a').calls.length>0 && next.rt.boardQueueClear())
+    await next.rt.ledger.flush()
+    assert.equal(next.rt.deliveredReplyOf('b','a','child')?.text,'Subtask completed.')
+    assert.equal(next.agentOf('a').calls.length,1)
+    assert.match(textOf(next.agentOf('a').calls[0]),/Subtask completed\./)
+    assert.equal(next.agentOf('b-task').calls.length,0)
+  }finally{await next.stop()}
+  assert.equal(JSON.parse(readFileSync(journal,'utf8')).recoveryTurns.length,0)
+})
+
+for(const stage of ['before-state','after-state','after-receipt','not-queued'])test('handoff receipt remains recoverable when the host closes at '+stage, async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const home=mkdtempSync(join(tmpdir(),'ds-restart-handoff-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true,maxRetries:5,retryDelay:20}))
+  const seed=baseSeed()
+  seed.bots.b.tasks=[{id:'t1',sessionId:'b-task',title:'Report',origin:'bot-handoff',status:'running',exchangeId:'child'}]
+  seed.works={child:{from:'a',to:'b',open:[],results:[],at:1}}
+  const trigger={kind:'bot',role:'request',exchangeId:'child',senderSessionId:'a'}
+  const logs=new Map([['b-task',[
+    {seq:0,type:'turn/start',time:1,data:{turn:1}},
+    {seq:1,type:'user/message',time:2,data:{id:'q',source:trigger}},
+    {seq:2,type:'assistant/message',time:3,data:{message:{content:[{type:'text',text:'Subtask completed.'}]}}},
+    {seq:3,type:'turn/end',time:4,data:{turn:1,reason:{kind:'completed'}}},
+  ]]])
+  const journal=join(home,'inflight.json')
+  const checkpoint={sessionId:'b-task',record:{botId:'b',turn:1,since:1,startSeq:0,trigger}}
+  writeFileSync(join(home,'state.json'),JSON.stringify(seed))
+  writeFileSync(journal,JSON.stringify({turns:{},queued:{},recoveryTurns:[checkpoint]}))
+  const held=Promise.withResolvers(),release=Promise.withResolvers(),resumed=Promise.withResolvers()
+  const first=await createRestartHost(t,home,logs)
+  let input,reached=false
+  const claimed=delivery=>{
+    assert.ok(delivery?.source?.exchangeId)
+    assert.equal(delivery?.source.replyTo,'child')
+    assert.equal(delivery?.source.senderSessionId,'b')
+    assert.match(textOf(delivery),/Subtask completed\./)
+    logs.set('a',[
+      {seq:0,time:9,type:'turn/start',data:{turn:1}},
+      {seq:1,time:10,type:'user/message',data:delivery},
+      {seq:2,time:11,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}},
+    ])
+  }
+  try{
+    const settleTask=first.rt.reconcileEndedTask
+    t.mock.method(first.rt,'reconcileEndedTask',async (...args)=>{
+      const result=stage==='before-state'?undefined:await settleTask(...args)
+      reached=true
+      held.resolve()
+      await release.promise
+      resumed.resolve()
+      return result
+    })
+    t.mock.timers.tick(3000)
+    await Promise.race([held.promise,realDelay(1200)])
+    assert.equal(reached,true)
+    // 结算与投递可以并发，观察到任务状态时收件方不一定已经落盘。
+    await settle(()=>first.rt.deliveredReplyOf('b','a','child')?.text==='Subtask completed.')
+    await first.rt.ledger.flush()
+    assert.equal(first.agentOf('a').calls.length,1)
+    input=first.agentOf('a').calls[0]
+    assert.equal(first.agentOf('b-task').calls.length,0)
+    if(stage==='before-state' || stage==='after-state')claimed(input)
+    assert.equal(JSON.parse(readFileSync(journal,'utf8')).recoveryTurns.length,1)
+  }finally{await first.stop();release.resolve()}
+  await resumed.promise
+  const saved=JSON.parse(readFileSync(journal,'utf8'))
+  assert.equal(saved.recoveryTurns.length,1)
+  assert.equal(saved.queued.a.length,1)
+  assert.equal(saved.queued.a[0].args.exchangeId,input.source.exchangeId)
+  for(let boot=2;boot<=3;boot++){
+    const next=await createRestartHost(t,home,logs)
+    try{
+      if(boot===2 && stage==='after-receipt')next.agentOf('a').inbox.nextTurn.push(input)
+      t.mock.timers.tick(3000)
+      await settle(()=>next.rt.boardQueueClear())
+      if(boot===2 && stage==='not-queued'){
+        await settle(()=>next.agentOf('a').calls.length>0)
+        assert.equal(next.agentOf('a').calls.length,1)
+        assert.equal(next.agentOf('a').calls[0].source.exchangeId,input.source.exchangeId)
+        claimed(next.agentOf('a').calls[0])
+      }else assert.equal(next.agentOf('a').calls.length,0)
+      if(boot===2 && stage==='after-receipt')claimed(input)
+      assert.equal(next.agentOf('b-task').calls.length,0)
+      assert.equal(next.agentOf('b').calls.length,0)
+      assert.equal(next.rt.state.bots.b.tasks[0].status,'completed')
+      assert.equal(next.rt.state.works.child,undefined)
+    }finally{await next.stop()}
+    const final=JSON.parse(readFileSync(journal,'utf8'))
+    assert.equal(final.recoveryTurns.length,0)
+    if(boot===3)assert.deepEqual(final.queued,{})
+  }
+})

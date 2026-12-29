@@ -1115,3 +1115,128 @@ test('loading oauth does not load @modelcontextprotocol/client at import time', 
   `
   await execFileP(process.execPath, ['--input-type=module', '-e', script])
 })
+
+async function connectorPair(t) {
+  const home=teamHome()
+  const plugin={name:'mcp-fixture',apply(){}}
+  const loader={import:async()=>({default:plugin}),unwrapExports:e=>e.default}
+  const ctx=fakeContext({services:{loader}})
+  const calls=[], work={fail:true}
+  ctx.plugin=(given,config)=>{
+    assert.equal(given,plugin)
+    const item={name:config.command,disposed:false}
+    calls.push(item)
+    return {
+      await:async()=>{
+        if (config.command==='fixture-unavailable') {
+          if (work.wait) await work.wait
+          if (work.fail) throw new Error('upstream temporarily unavailable')
+        }
+      },
+      dispose:()=>{item.disposed=true},
+    }
+  }
+  const rt=createRuntime(ctx,{home,github:false})
+  t.after(async()=>{await ctx.dispose();rmSync(home,{recursive:true,force:true})})
+  await rt.load()
+  const add=(name,command)=>rt.connectorEndpoint('connector-add',{name,command})
+  const first=await add('Saved reports','fixture-stable')
+  const second=await add('Data catalog','fixture-unavailable')
+  const id=second.connectors.find(r=>r.name==='Data catalog').id
+  const healthy=first.connectors.find(r=>r.name==='Saved reports').id
+  const run=(name,args={})=>rt.teamTools.find(t=>t.name===name).execute(args,{agent:{id:'m1'}})
+  const retry=()=>rt.connectorEndpoint('connector-retry',{id})
+  const listed=async()=>String(await run('list_connectors')).split('\n').find(line=>line.includes('Data catalog'))
+  const row=()=>rt.connectorsView().connectors.find(r=>r.id===id)
+  return {rt,ctx,id,calls,healthy,work,retry,listed,row,run,add}
+}
+
+test('adding a connector and retrying it leave the other running client intact',async t=>{
+  const {calls,work,retry,row}=await connectorPair(t)
+  assert.equal(row().state,'error')
+  assert.equal(calls[0].disposed,false)
+  assert.equal(calls.length,2)
+  work.fail=false
+  await retry()
+  assert.equal(row().state,'ready')
+  assert.equal(calls.filter(c=>c.name==='fixture-stable').length,1)
+  assert.equal(calls[0].disposed,false)
+})
+
+test('a saved connector that failed to start never promises usable tools to a Bot',async t=>{
+  const {listed,run,id,work,retry,row}=await connectorPair(t)
+  assert.equal(row().state,'error')
+  assert.doesNotMatch(await listed(),/— connected(?:$|;)/)
+  const detail=await run('request_connector',{id,purpose:'Check one fixture'})
+  assert.doesNotMatch(detail,/already connected|upstream temporarily unavailable/)
+  assert.match(detail,/retry|try again/i)
+  work.fail=false
+  await retry()
+  assert.match(await listed(),/— connected(?:$|;)/)
+})
+
+test('two simultaneous retries share one attempt and do not restart healthy peers',async t=>{
+  const {calls,work,retry,row}=await connectorPair(t)
+  const before=calls.length
+  work.fail=false
+  const latch=Promise.withResolvers()
+  work.wait=latch.promise
+  const a=retry(), b=retry()
+  await new Promise(resolve=>setImmediate(resolve))
+  latch.resolve()
+  await Promise.all([a,b])
+  assert.equal(row().state,'ready')
+  assert.deepEqual(calls.slice(before).map(item=>item.name),['fixture-unavailable'])
+})
+
+test('a pending connector stays unavailable to the Bot until its own client is ready',async t=>{
+  const {calls,work,row,retry,listed,run,id}=await connectorPair(t)
+  const latch=Promise.withResolvers()
+  work.wait=latch.promise
+  work.fail=false
+  const before=calls.length
+  const request=retry()
+  try {
+    for(let i=0;i<40&&calls.length===before;i++) await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(calls.length,before+1)
+    assert.equal(row().state,'connecting')
+    assert.doesNotMatch(await listed(),/— connected(?:$|;)/)
+    assert.match(await run('request_connector',{id,purpose:'Check one fixture'}),/connecting/i)
+  } finally {latch.resolve();await request}
+  assert.equal(row().state,'ready')
+})
+
+test('a client removed during a failed retry cannot return or displace the healthy client',async t=>{
+  const {calls,work,row,rt,id,retry}=await connectorPair(t)
+  const latch=Promise.withResolvers()
+  work.wait=latch.promise
+  const before=calls.length
+  const request=retry()
+  let removal
+  try {
+    for(let i=0;i<40&&calls.length===before;i++) await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(calls.length,before+1)
+    removal=rt.connectorEndpoint('connector-remove',{id})
+    for(let i=0;i<40&&row();i++) await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(row(),undefined)
+  } finally {latch.resolve();await Promise.all([request,removal])}
+  assert.equal(calls[0].disposed,false)
+  assert.equal(calls.at(-1).disposed,true)
+  assert.equal(rt.connectorsInternals.mounts.has(id),false)
+  assert.equal(rt.connectorsInternals.statuses.has(id),false)
+})
+
+test('a retry attempt that fails after disposal cannot recreate a mounted connector',async t=>{
+  const {calls,work,rt,ctx,retry}=await connectorPair(t)
+  const latch=Promise.withResolvers()
+  work.wait=latch.promise
+  const before=calls.length
+  const request=retry()
+  try {
+    for(let i=0;i<40&&calls.length===before;i++) await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(calls.length,before+1)
+    await ctx.dispose()
+  } finally {latch.resolve();await request}
+  assert.ok(calls.every(m=>m.disposed))
+  assert.equal(rt.connectorsInternals.mounts.size,0)
+})

@@ -4956,3 +4956,194 @@ test('brief delivery: older reviews stay searchable and eligible recent ones sha
   }
   assert.equal((await exec({action:'list'})).find(c=>c.id===id).status,'review')
 })
+
+async function failedPeerFollowUp(t, text, options={}) {
+  const {rt,ctx,agent,begin,admit,emit}=await team(t)
+  const order=oldRequest(Date.now()+60000)
+  const log=[{type:'turn/start',data:{turn:3}},{type:'user/message',data:order}]
+  agent.session.snapshotEvents=()=>log
+  begin(order,3)
+  await admit('local-codex-cli',order)
+  const {store}=rt.board
+  const [first]=await store.list({user:true})
+  const call=async (action,extra={})=>JSON.parse(await ctx.registeredTools.get('task_board')
+    .execute({action,id:first.id,...extra},{agent}))
+  await call('plan',{steps:['check original','deliver']})
+  const exit={turn:3,reason:{kind:options.abort?'aborted':'error'}}
+  log.push({type:'turn/end',data:exit,time:Date.now()})
+  emit('turn/end',exit)
+  await rt.board.settled()
+  const read=()=>store.get({user:true},first.id)
+  const before=await read()
+  assert.equal(before.status,'blocked')
+  if (options.later) log.push({type:'turn/start',data:{turn:4}},{type:'turn/end',data:{turn:4,reason:{kind:'completed'}}})
+  if (options.cancelled) rt.state.canceledDirectReplies={[before.inputId]:true}
+  if (options.wrong) log[1].data={...order,source:{...order.source,exchangeId:'another'}}
+  if (options.empty) log.length=0
+  if (options.stopped) await store.act({user:true},{action:'cancel',id:first.id})
+  const input=msg(text,'follow')
+  const turn=options.later?5:4
+  begin(input,turn)
+  log.push({type:'turn/start',data:{turn}},{type:'user/message',data:input})
+  const message=await admit('local-acp-agent-zcode1',input)
+  return {before,message,read,call,store}
+}
+
+for (const text of ['继续','请继续','请继续。','继续做','continue']) test('a direct short request after an adapter error can find the exact registered peer order: '+text, async t=>{
+  const {before,message,read,call,store}=await failedPeerFollowUp(t,text)
+  assert.equal(typeof message,'string')
+  assert.ok(message.includes(before.id))
+  assert.match(message,/resume/)
+  assert.deepEqual(await read(),before)
+  await call('get')
+  await call('resume')
+  await call('step',{index:0,outcome:'checked saved result'})
+  assert.equal((await read()).steps[0].done,true)
+  assert.equal((await read()).issuerId,'peer')
+  assert.equal((await read()).runs.length,before.runs.length)
+  assert.equal((await store.list({user:true})).length,1)
+})
+for (const reason of ['wrong','cancelled','stopped','later','abort','empty']) test('short request cannot bind an unsafe peer order after '+reason,async t=>{
+  const {message,read,before}=await failedPeerFollowUp(t,'请继续',{[reason]:true})
+  assert.ok(message.clarification)
+  assert.ok(!JSON.stringify(message).includes(before.id))
+  const after=await read()
+  assert.equal(after.runs.length,1)
+  assert.ok(!after.additions.length)
+})
+for (const text of ['继续','请继续','continue']) test('a short continuation cannot return a submitted result as rework: '+text, async t=>{
+  const {rt,begin,admit}=await team(t)
+  const {store}=rt.board,owner={botId:'lead'}
+  const {id}=await store.offer({source:'user',inputId:'orig',sessionId:'s',botId:'lead',title:'Write report'})
+  await store.act(owner,{id,action:'register'})
+  await store.admit(owner,{id,inputId:'orig',runId:'earlier',sessionId:'s'})
+  const before=await store.act(owner,{id,action:'submit',sessionId:'s',summary:'Result',evidence:['message:original']})
+  const input=msg(text,'follow')
+  begin(input,2)
+  const result=await admit(routes[0],input)
+  assert.ok(result.clarification)
+  const current=await store.get(owner,id)
+  assert.equal(current.status,'review')
+  assert.equal(current.deliveries[0].id,before.deliveries[0].id)
+  assert.equal(current.deliveries[0].returnedAt,undefined)
+  assert.equal(current.additions.length,0)
+})
+
+for (const change of ['verified','failed-resume','other-card','revoked','stale-session','malformed']) test('manual peer recovery before another model change needs the same successful resume: '+change, async t=>{
+  const {rt,agent,begin,admit,call,read,first,finish}=await manualHandoff(t)
+  const order=oldRequest(Date.now()+60000)
+  const log=[{type:'turn/start',data:{turn:4}},{type:'user/message',data:order},{type:'turn/end',data:{turn:4,reason:{kind:'error'}}}]
+  const action={action:'resume',id:first.id}
+  await call('resume')
+  const reply={id:change==='other-card'?first.id+'more':first.id,status:'doing'}
+  const exitAt=Date.now()
+  await finish(6,'error')
+  const saved=await read()
+  assert.equal(saved.status,'blocked')
+  log.push({type:'turn/start',data:{turn:6}},
+    {type:'tool/call',data:{turn:6,callId:'c',name:'task_board',arguments:change==='malformed'?'{':JSON.stringify(action)}},
+    {type:'tool/result',data:{turn:6,message:{role:'tool',source:{kind:'tool',callId:'c'},toolCallId:'c',isError:change==='failed-resume',
+      content:[{type:'text',text:JSON.stringify(reply)}]}}},
+    {type:'turn/end',time:exitAt,data:{turn:6,reason:{kind:'error'}}})
+  if(change==='revoked')rt.state.canceledDirectReplies={[first.inputId]:true}
+  if(change==='stale-session')log[1].data={...order,source:{...order.source,senderChatSessionId:'closed-peer-session'}}
+  const input=msg('请继续','manual')
+  begin(input,7)
+  log.push({type:'turn/start',data:{turn:7}},{type:'user/message',data:input})
+  agent.session.snapshotEvents=()=>log
+  const context=await admit('local-acp-agent-zcode1',input)
+  if(change==='verified') assert.ok(typeof context==='string' && context.includes(first.id))
+  else assert.ok(context.clarification)
+  assert.deepEqual(await read(),saved)
+})
+
+test('a user can continue their current registered order without touching other rooms, subscriptions or older segments',async t=>{
+  const {rt,agent,ctx,begin,admit,emit}=await team(t)
+  const orig=msg('编写回归报告','orig')
+  begin(orig,1)
+  await admit('local-codex-cli',orig)
+  const {store}=rt.board
+  const [before]=await store.list({user:true})
+  const tool=ctx.registeredTools.get('task_board')
+  await tool.execute({action:'plan',id:before.id,steps:['check','write']},{agent})
+  await tool.execute({action:'step',id:before.id,index:0,outcome:'verified'},{agent})
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const other=await store.offer({botId:'lead',sessionId:'old',inputId:'old',title:'Old request',source:'user'})
+  const input=msg('请继续','next')
+  begin(input,2)
+  const context=await admit('local-acp-agent-zcode1',input)
+  assert.ok(typeof context==='string' && context.includes(before.id) && !context.includes(other.id))
+  assert.equal((await store.get({user:true},before.id)).steps[0].done,true)
+  assert.equal((await store.get({user:true},other.id)).status,'pending')
+})
+
+async function conditionalAssignment(t) {
+  const kit=await team(t)
+  const {agent,rt,begin,admit,ctx,emit}=kit
+  const original=msg('新版考卷经过你仔细审核评判过关后给甲和乙开跑去重全套','paper')
+  const log=[]
+  agent.session.snapshotEvents=()=>log
+  const send=async (input,n)=>{
+    log.push({type:'turn/start',data:{turn:n}},{type:'user/message',data:input})
+    begin(input,n)
+    return admit('local-codex-cli',input)
+  }
+  const end=async turn=>{
+    const data={turn,reason:{kind:'completed'}}
+    emit('turn/end',data);log.push({type:'turn/end',data})
+    await rt.board.settled()
+  }
+  const first=await send(original,1)
+  const store=rt.board.store
+  const [card]=await store.list({user:true})
+  assert.ok(card && first.includes(card.id))
+  const tool=ctx.registeredTools.get('task_board')
+  const call=async (action,args={})=>JSON.parse(await tool.execute({action,id:card.id,...args},{agent}))
+  return {...kit,original,first,send,end,log,store,card,call}
+}
+test('a later timing requirement binds to the exact preceding conditional task, blocks execution but permits the review',async t=>{
+  const {first,card,call,end,send,store}=await conditionalAssignment(t)
+  assert.match(first,/reviewPassed/)
+  assert.equal(card.steps.length,2)
+  await assert.rejects(call('step',{index:1,outcome:'started run'}),/先.*审核/)
+  await assert.rejects(call('step',{index:0,outcome:'still checking'}),/reviewPassed/)
+  await call('progress',{outcome:'review in progress'})
+  await end(1)
+  const ctx=await send(msg('网关后','constraint'),2)
+  assert.ok(ctx.includes(card.id))
+  const detail=await call('get')
+  assert.equal(detail.additions.length,1)
+  assert.equal(detail.blockage.kind,'external')
+  assert.deepEqual(detail.blockage.indexes,[1])
+  assert.equal(detail.status,'doing')
+  await call('block',{reason:'Waiting for gateway',waitKind:'external',releaseWhen:detail.blockage.releaseWhen,reviewInMinutes:18,blockedIndexes:[1]})
+  await call('step',{index:0,reviewPassed:true,outcome:'review findings verified'})
+  assert.equal((await call('get')).status,'blocked')
+  await assert.rejects(call('resume'))
+  await assert.rejects(call('step',{index:1,outcome:'attempt'}))
+  await end(2)
+  assert.deepEqual(await store.drive.scan(),[])
+  assert.equal((await store.list({user:true})).length,1)
+  const next=msg('进展怎样','question')
+  await send(next,3)
+  await call('resume',{outcome:'gateway release independently verified'})
+  await call('step',{index:1,outcome:'verified end result'})
+  assert.deepEqual((await call('get')).progress,{done:2,total:2})
+})
+test('neither an intervening question nor a missing source permits a guessed timing change',async t=>{
+  const {original,card,call,end,send,store,log}=await conditionalAssignment(t)
+  await call('progress',{outcome:'checking'})
+  await end(1)
+  await send(msg('现在几点？','separate'),2)
+  await end(2)
+  await send(msg('网关后','constraint'),3)
+  await end(3)
+  log.length=0
+  await send(msg('维护完成后','no-source'),4)
+  const [saved]=await store.list({user:true})
+  assert.equal(saved.id,card.id)
+  assert.equal(saved.messageId,original.id)
+  assert.equal(saved.additions.length,0)
+  assert.equal(saved.blockage,undefined)
+})

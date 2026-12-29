@@ -935,6 +935,16 @@ export function install(rt) {
     const staticOwner = groupOwners.get(sessionId)
     if (staticOwner !== undefined) return staticOwner
     const activeInfo = info ?? rt.live?.get(sessionId)?.info
+    if (activeInfo?.role === 'board' && activeInfo.kind === 'bot' && activeInfo.form === 'relay' &&
+        activeInfo.unifiedBrain === true && activeInfo.roomId && !activeInfo.abandoned &&
+        !activeInfo.senderSessionId && !activeInfo.senderRoomId && !activeInfo.audience &&
+        rt.board?.ownsRoomContinuation?.(sessionId,activeInfo)) {
+      const botId = selfOf(sessionId)
+      const room = roomOf(activeInfo.roomId)
+      if (botId && chatOf(botId) === sessionId && canUnifyGroupSession(room,botOf(botId))) {
+        return { botId, roomId:room.id, unified:true }
+      }
+    }
     if (activeInfo?.role === 'task-report' && activeInfo.kind === 'bot' && activeInfo.form === 'relay'
         && activeInfo.unifiedBrain === true && !activeInfo.senderSessionId && !activeInfo.audience
         && activeInfo.roomId && !activeInfo.abandoned && !activeInfo.senderRoomId) {

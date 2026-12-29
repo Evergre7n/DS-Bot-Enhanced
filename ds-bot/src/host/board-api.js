@@ -9,7 +9,7 @@ const clean = (value, limit) => {
   check(typeof value === 'string' && value.trim().length > 0 && value.length <= limit, '请填写内容，最多 ' + limit + ' 字。')
   return value.trim()
 }
-const allowed = new Set(['edit','accept','rework','remind','pause','unpause','cancel','waive'])
+const allowed = new Set(['edit','accept','rework','remind','pause','unpause','cancel','waive','release'])
 const textOf = value => value?.content?.filter(p => p.type === 'text').map(p => p.text).join('\n').trim()
 const failure = { available: false }
 

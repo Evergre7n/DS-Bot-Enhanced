@@ -18,7 +18,7 @@ import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
 import { AntigravityEngine } from '../src/host/local-agents/antigravity.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
-import { exercise } from './fixtures/board-proof.mjs'
+import { exercise, followProof } from './fixtures/board-proof.mjs'
 
 const routes = ['direct-api','local-codex-cli','local-antigravity','local-acp-agent-zcode1',
   'local-acp-agent-minimax1','local-cursor-cli','local-opencode','local-acp-agent-dsh1','local-minimax-code']
@@ -49,7 +49,11 @@ for (const provider of routes) {
   }
 }
 
-async function verify(t, provider, missing) {
+for (const provider of ['direct-api','local-codex-cli','local-antigravity','local-acp-agent-zcode1','local-acp-agent-minimax1']) {
+  test(provider+' continues one verified step on the same card through its real local tool route',t=>verify(t,provider,false,true))
+}
+
+async function verify(t, provider, missing, automatic=false) {
   const home = await mkdtemp(join(tmpdir(), 'dsb-board-native-'))
   const ctx = new Context()
   const vars = ['HOME','USERPROFILE','DS_BOT_HOST_ROOT', 'DS_BOT_APP_EXEC', 'CURSOR_CONFIG_DIR', 'CODEX_HOME', 'DSBOT_POLICY_GATE_FILENAME']
@@ -109,7 +113,7 @@ async function verify(t, provider, missing) {
     await writeFile(marker, '')
     const entry = join(home, managed === 'zcode' ? 'zcode-launch.mjs' : 'minimax-fixture.mjs')
     await writeFile(entry,'import ' + JSON.stringify(new URL('./fixtures/fake-acp.mjs', import.meta.url).href))
-    const spec = { command:process.execPath, args:[entry,'--board-proof',home,...(missing ? [] : ['--managed-acp'])], environment:{} }
+    const spec = { command:process.execPath, args:[entry,'--board-proof',home,...(missing ? [] : ['--managed-acp']),...(automatic?['--board-follow']:[])], environment:{} }
     await writeFile(join(home,'config','harnesses.json'), JSON.stringify({ version:1, instances:{ [managed]:spec } }))
     Object.assign(agents.find(agent => 'local-acp-' + agent.id === provider), spec)
   }
@@ -132,7 +136,9 @@ async function verify(t, provider, missing) {
   class Direct extends LlmAdapter {
     async *stream(options) {
       entered++
-      const text = await exercise(home, JSON.stringify(options.messages))
+      const text = automatic
+        ? await followProof(home, options.messages.flatMap(item=>item.content.map(p=>p.text ?? '')).join('\n'),args=>tool.execute(args,{agent}))
+        : await exercise(home, JSON.stringify(options.messages))
       yield { type:'block-start', index:0, blockType:'text' }
       yield { type:'text-delta', index:0, text }
       yield { type:'block-end', index:0, block:{ type:'text', text } }
@@ -152,7 +158,8 @@ async function verify(t, provider, missing) {
       if (managed) assert.equal(managed === 'zcode' ? spec.nativeZcode : spec.nativeMiniMax, true)
       const args = managed ? spec.args : [fixture(kind),'--board-proof',home]
       if (agy) args.push('--agy-modes')
-      if (kind === 'codex') args.push('--record',join(home,'codex-calls'))
+      if (automatic && !managed) args.push('--board-follow')
+      if (kind === 'codex' && !automatic) args.push('--record',join(home,'codex-calls'))
       return new Engine(endpoint, { ...spec, commands:[process.execPath], command:process.execPath, args },
         { antigravityPreflight:{ configPath, knownRoots:[home], script:'', python:'' },
           findExecutable:path => { assert.equal(path,process.execPath); return path } })
@@ -179,6 +186,41 @@ async function verify(t, provider, missing) {
     return execute(args, exec)
   }
   ctx.tools.register(tool)
+  if (automatic) {
+    fail=false
+    const {store}=rt.board
+    const owner={botId:'owner'}
+    const inputId='previous-order'
+    const {id}=await store.offer({source:'user',sessionId:agent.id,botId:'owner',inputId,
+      title:'Private order stays within this audience',steps:['Already delivered','Next step']})
+    await store.act(owner,{action:'register',id})
+    const original={id,inputId,sessionId:agent.id,runId:'original-turn',turn:11,checkedAt:Date.now(),messageId:'source'}
+    await store.admit(owner,original)
+    await store.act(owner,{action:'step',id,index:0,outcome:'Previous step verified'})
+    await store.closeout(owner,[original])
+    rt.ownsBoardStorage=()=>true
+    rt.boardQueueClear=()=>true
+    rt.live=new Map()
+    const before=agent.session.snapshotEvents().filter(e=>e.type==='turn/end').length
+    await Promise.all([rt.board.pollDrive(),rt.board.pollDrive()])
+    const until=Date.now()+11500
+    while(agent.session.snapshotEvents().filter(e=>e.type==='turn/end').length===before && Date.now()<until) await delay(20)
+    await rt.board.settled(true)
+    const log=agent.session.snapshotEvents()
+    const reason=log.findLast(e=>e.type==='turn/end')?.data.reason
+    assert.equal(reason?.kind,'completed',JSON.stringify({provider,reason,calls}))
+    assert.equal(log.filter(e=>e.type==='user/message' && e.data.source?.role==='board').length,1)
+    assert.deepEqual(calls,['get','get','step'])
+    assert.equal(requests,1)
+    assert.deepEqual(jobs,[id])
+    assert.equal(await readFile(join(home,'command-result'),'utf8'),id)
+    const cards=await store.list({user:true})
+    assert.equal(cards.length,1)
+    assert.equal(cards[0].runs.length,1)
+    assert.equal(cards[0].steps[0].outcome,'Previous step verified')
+    assert.equal(cards[0].steps[1].outcome,'Second step verified')
+    return
+  }
   const clarification = await send(ctx,agent,'看看这个报错','ambiguous')
   assert.equal(clarification.reason?.kind,'completed', JSON.stringify(clarification))
   assert.match(clarification.text,/您希望|你希望/)

@@ -75,11 +75,12 @@ function setup({ shared = false } = {}) {
     warn: (_msg, _room, error) => { throw error },
     ledger: { append: (_id, row) => ledger.push(row), flush: async () => {} },
   }
+  const stoppedChildren=[]
   const fixture = {
     rt, room, round, key, agent, cancelRoomAgent,
     ctx: { effect(fn) { dispose = fn() } },
     live: new Map([['member-session', { turn: 'active', info: { roomId: room.id, exchangeId: 'group-request' } }]]),
-    stopSubagents: async () => {},
+    stopSubagents: async id => { stoppedChildren.push(id) },
     runRound: () => gate.promise,
     groupRows: () => [],
     pendingStops: [],
@@ -92,7 +93,7 @@ function setup({ shared = false } = {}) {
     await finish
     await Promise.all(fixture.pendingStops)
   }
-  return { rt, round, agent, dispose, settle, ledger, calls, queued, goals: () => goals }
+  return { rt, round, agent, dispose, settle, ledger, calls, queued, goals: () => goals, live:fixture.live, stoppedChildren }
 }
 
 test('plugin disposal preserves all queued work and does not send the explicit stop hook', async () => {
@@ -158,4 +159,48 @@ test('an unaborted group round still runs its ordinary completion goal check', a
   assert.deepEqual(f.calls, [])
   assert.equal(f.ledger.at(-1).stopped, undefined)
   assert.equal(f.goals(), 1)
+})
+
+for (const shared of [false,true]) test('an older group stop leaves newer work, its tools and queued messages intact, shared='+shared, async()=>{
+  const f=setup({shared})
+  const sid='member-session'
+  const calls=[]
+  const pending=['old-input','new-input','other']
+  f.agent.inbox.nextTurn=pending.map((id,i)=>({id,source:{exchangeId:['group-request','board-new','different'][i]}}))
+  f.agent.inbox.remove=id=>{
+    const pos=f.agent.inbox.nextTurn.findIndex(row=>row.id===id)
+    if(pos===-1) return false
+    f.agent.inbox.nextTurn.splice(pos,1)
+    return true
+  }
+  f.live.set(sid,{turn:'new-turn',info:{role:'board',roomId:'room',exchangeId:'board-new'}})
+  f.rt.activeRoomOf=()=>({botId:'member',roomId:'room',unified:shared})
+  f.rt.stopMemberRoomTasks=async(...args)=>calls.push(args)
+  await f.rt.stopRoomTurn(sid,'group-request')
+  assert.deepEqual(f.agent.inbox.nextTurn.map(m=>m.id),pending.slice(1))
+  assert.equal(f.stoppedChildren.length,0)
+  assert.equal(f.calls.length,0)
+  assert.equal(calls.length,0)
+  await f.settle()
+})
+test('an exact dedicated room stop still stops the matching tools and children once',async()=>{
+  const f=setup()
+  const calls=[]
+  f.rt.stopMemberRoomTasks=async(...args)=>calls.push(args)
+  await f.rt.stopRoomTurn('member-session','group-request')
+  assert.equal(f.calls.length,1)
+  assert.equal(calls.length,1)
+  assert.deepEqual(f.stoppedChildren,['member-session'])
+  await f.settle()
+})
+test('a queued matching stop on a dedicated room with no active turn still settles its old children',async()=>{
+  const f=setup()
+  const calls=[]
+  f.rt.stopMemberRoomTasks=async(...args)=>calls.push(args)
+  f.live.delete('member-session')
+  await f.rt.stopRoomTurn('member-session','group-request')
+  assert.equal(f.calls.length,0)
+  assert.equal(calls.length,1)
+  assert.deepEqual(f.stoppedChildren,['member-session'])
+  await f.settle()
 })

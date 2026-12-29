@@ -1,5 +1,5 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
-import { privateChildReplyReady, privateReplyCanceled, privateWorkReceiptStillPending, stagedPrivateReplyAttachments, stagedReplyCanceled, substantivePeerReply } from './peer-audience.js'
+import { stoppedPeerNotice, privateChildReplyReady, privateReplyCanceled, privateWorkReceiptStillPending, stagedPrivateReplyAttachments, stagedReplyCanceled, substantivePeerReply } from './peer-audience.js'
 import { peerOriginForReply } from './peer-origin.js'
 import { resolveJobNotice } from './dsh-compat/job-audience.js'
 import { installCanceledDirectWorks, isCanceledDirectReceipt } from './canceled-direct-work.js'
@@ -1035,7 +1035,7 @@ export function install(rt) {
       void rt.save().catch(() => {})
       if (heldPeers.length > 0) {
         const stopName = stoppedBot.name ?? 'The other Bot'
-        const stopNotice = `${stopName} was stopped before it completed your message. Its partial output was retained and was not delivered as an answer.`
+        const stopNotice = stoppedPeerNotice(stopName)
         for (const heldSrc of heldPeers) {
           tellSender(sessionId, heldSrc, stopNotice)
         }
@@ -1219,7 +1219,7 @@ export function install(rt) {
     if (entry.turn !== undefined) unmarkExchangeTurn(id, entry.turn)
   }
   // A group Session (or a unified-brain session while running a room turn) speaks in its group.
-  const speaksInGroup = (id, info) => (rt.activeRoomOf?.(id, info) !== undefined || rt.groupOwners.has(id)) && !(info !== undefined && expectsReply(info))
+  const speaksInGroup = (id, info) => info?.role !== 'board' && (rt.activeRoomOf?.(id, info) !== undefined || rt.groupOwners.has(id)) && !(info !== undefined && expectsReply(info))
 
   // The group hears what the member says while it works. A text with a tool call goes
   // on at once; one without may be the turn's last, so it waits for the next text or the
@@ -1316,6 +1316,10 @@ export function install(rt) {
     // A turn that was stopped for a part switch brings its joined requests along.
     if (Array.isArray(info.joined) && info.joined.length > 0) {
       entry.joined = info.joined.filter(item => item?.info !== undefined && item.info !== null)
+    }
+    if (info?.role === 'board') {
+      markExchangeTurn(sessionId, entry.turn)
+      return
     }
     if (rt.groupOwners.has(sessionId)) return
     const work = rt.workOf?.(info)
@@ -1578,7 +1582,7 @@ export function install(rt) {
       at: now,
       ...(QUOTA_CODES.has(failure.code) ? { retryAfter: parseQuotaResetAtMs(failure.message, now) } : {}),
     }
-    rt.noteCodexSignInBlock?.(id, turn, bot.blocked)
+    if (failure.code === 'LOCAL_AGENT_SIGNIN' && provider === 'local-codex-cli') rt.noteCodexSignInBlock?.(id, turn, bot.blocked)
     void rt.save().catch(() => {})
     return true
   }
@@ -2672,7 +2676,7 @@ export function install(rt) {
           const blockedNow = blockBot(id, session, failure, turn)
           if (blockedNow && owner !== undefined && info?.role === 'kickoff') rt.holdKickoffAgain(owner)
           if (groupOwner !== undefined) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'failed', code: failure.code, ...(failure.status ? { status: failure.status } : {}) })
-          if (retryBot && ownsRetry) {
+          if (retryBot && ownsRetry && info?.role !== 'board') {
             const selfBot = retryBot
             if (selfBot !== undefined && !isPhysicallyIsolatedBot(selfBot) && !blockedNow && selfBot.blocked === undefined
               && isUpstreamRecoverableFailure(failure)) {
@@ -2903,7 +2907,7 @@ export function install(rt) {
             tellSender(id, source, `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`, undefined, { failure, dedupKey: turnDedupKey })
           } else if (reason?.kind === 'aborted') {
             // 取消后的半段正文留在原件中，不作为完成答案交给同事。
-            tellSender(id, source, `${name} was stopped before it completed your message. Its partial output was retained and was not delivered as an answer.`, undefined, turnDedupKey !== undefined ? { dedupKey: turnDedupKey } : undefined)
+            tellSender(id, source, stoppedPeerNotice(name), undefined, turnDedupKey !== undefined ? { dedupKey: turnDedupKey } : undefined)
           } else if (reply !== '') {
             const attachmentTerminal = reason?.kind === 'completed' && substantivePeerReply(reply) ? event.seq : undefined
             tellSender(id, source, reply, undefined, attachmentTerminal !== undefined ? { attachmentTerminal } : undefined)
@@ -3001,7 +3005,7 @@ export function install(rt) {
             if (failure !== undefined) {
               tellSender(id, heldSrc, `${name} could not answer your message after automatic retries: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`, undefined, { failure, dedupKey: turnDedupKey })
             } else if (reason?.kind === 'aborted') {
-              tellSender(id, heldSrc, `${name} was stopped before it completed your message. Its partial output was retained and was not delivered as an answer.`, undefined, turnDedupKey !== undefined ? { dedupKey: turnDedupKey } : undefined)
+              tellSender(id, heldSrc, stoppedPeerNotice(name), undefined, turnDedupKey !== undefined ? { dedupKey: turnDedupKey } : undefined)
             }
           }
         }

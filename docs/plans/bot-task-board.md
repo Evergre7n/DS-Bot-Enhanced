@@ -1,16 +1,32 @@
 # A task board for the Bot team
 
-The person who delegates work needs to see when a Bot accepted it, what remains, and which result is ready to review. A successful send establishes delivery. The receiving Bot registers the work under its own identity. Only the original issuer can approve a specific submission.
+The person who delegates work needs to see when a Bot accepted it, what remains, and which result is ready to review. A successful send establishes delivery. The receiving Bot registers the work under its own identity. The original issuer reviews a peer submission. The owner of a user assignment may also mark it complete once it has verified the result and recorded the evidence. The history distinguishes these actions.
+
+## Continuing an assignment
+
+The host checks for eligible work after startup recovery, when the board changes and while idle. Reading scores, registering tasks and displaying reminders are local operations. An actual continuation or review can use the assigned Bot’s configured model. Keep the desktop open to let the host run.
+
+The owner can call `nextTask()` to inspect the current turn. A new claim waits for pending input, approval and active tools. The host checks the card version, owner, recipient and priority at consumption. A message that arrives at that boundary keeps its own identity. The task face still shows the title, owner and progress. Open its details to see the next action or the reason it is on hold.
+
+Use `block` with a reason, `waitKind`, `releaseWhen`, `reviewInMinutes`, and either `blockedIndexes` or `allSteps`. Use zero-based indexes. A missing condition requires review. A review deadline by itself cannot clear an approval or external condition. The Bot can continue a separate step while some steps wait. A failed run with a verified host marker can go back to the issuer for a decision while the original task remains blocked.
+
+Submit evidence for the current delivery. For peer work, omit `complete` and let the issuer verify the result. The owner sees the submission rule in the card details and after the last checklist step. An issuer can review a matching delivery from an earlier part of the owner’s own chat. An ambiguous part, missing evidence or changed version calls for a fresh check. Never infer receipt from a stop notice.
+
+### Local routing and earlier assignments
+
+The private board directory can contain `board-routing-v1.json`. Its version is 1. Each entry in `leaders` identifies a `botId`, a `leaderId` and their shared `sectionId`. Configure only confirmed relationships. A coordinator receives progress counts and a reason category. It cannot read the card or approve a delivery on another Bot’s behalf. Unavailable, frozen or unconfigured coordinators leave the assignment pending.
+
+Each entry in `approvals` binds an existing card `id` to the exact `version` computed by the host for that card. Validate the original instruction, delivery, current authorization and dependencies before preparing an entry. A title match alone is insufficient. Older work stays available for manual review without a matching entry. The host rechecks local permissions on use. These settings belong to the local profile. Distribution packages contain no team mappings or approvals.
 
 ## Choosing the next task
 
 Each Bot records an initial rating at registration. Both axes are whole numbers between 0 and 100. The low, normal, high and urgent presets start at 20/15, 50/40, 80/70 and 95/95. An explicit user prefix such as `[urgent]` or `【紧急】` selects an initial preset. Other text keeps the ordinary preset. The owner can refine the two numbers with `task_board score(id, importance, urgency)`. A user override takes precedence on its own axis until the user clears it. The priority menu applies both numbers together. A rating change leaves progress and the delivery history intact.
 
-The score is 0.6 × importance + 0.4 × effective urgency. Effective urgency is the higher of the base value and a deadline floor. The floor rises from zero at seven days to 50 at 72 hours, 75 at 24 hours, 90 at six hours, 98 at one hour and 100 when due. Between these points the board interpolates linearly and rounds the floor down. A message expiry only governs delivery. No timer writes the task file or starts a model call. Equal scores use the earlier deadline, earlier creation and then the stable card identifier.
+The score is 0.6 × importance + 0.4 × effective urgency. Effective urgency is the higher of the base value and a deadline floor. The floor rises from zero at seven days to 50 at 72 hours, 75 at 24 hours, 90 at six hours, 98 at one hour and 100 when due. Between these points the board interpolates linearly and rounds the floor down. A message expiry only governs delivery. Computing a score does not write the task file or call a model. Equal scores use the earlier deadline, earlier creation and then the stable card identifier.
 
 The default board sorts within each lane. In the review lane, decisions awaiting the user stay together at the top. Closed work keeps its historical order. Display-only sorting by deadline or recent activity leaves execution unchanged. The compact task face retains the title, owner and progress. Expand the score in the details to see adjustments.
 
-The receiving Bot can read the eligible queue using `task_board list(scope="next")` in the same session and room. The host selects the highest eligible score for the next step and supplies the selection in task context and tool results. It retains the current step through a priority change. A saved step, a block or a completed handoff allows the next selection. It never cancels a running command or moves an inbox entry. Earlier work can participate on a fresh assignment for the same audience when a verified turn reported progress and left concrete checklist work open. A new rating alone cannot start a turn.
+The receiving Bot can read the eligible queue using `task_board list(scope="next")` in the same session and room. The host selects the highest eligible score for the next step and supplies the selection in task context and tool results. It retains the current step through a priority change. A saved step, a block or a completed handoff allows the next selection. A change in score leaves running commands and queued messages intact. Earlier work can participate on a fresh assignment for the same audience when a verified turn reported progress and left concrete checklist work open. A new rating alone cannot start a turn.
 
 Unregistered, paused, blocked, closed, isolated, unconfirmed, background and review tasks stay out of ordinary step selection. A task waiting only for required children cannot take the next step. A Bot must still use the original conversation for evidence and the original issuer for peer acceptance.
 

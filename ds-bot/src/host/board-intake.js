@@ -328,6 +328,14 @@ function headingIntent(signal, explicitLater, signoff) {
       !/^(?:请勿|请不要|不要|不用|禁止|无需)/u.test(body) && actionOf(strip(body))) return 'assign'
 }
 
+// 明确要求本人先验后做的任务保留两步。否定、引述、讨论和既成事实不能给出这种授权。
+function reviewedOrder(text) {
+  if (text.length > 160 || /[？?「」“”"<>【】\n：:]|^(?:仅|请问|举例|例如|如果|假如|据说|听说|转述|有人|你说|他|我|她|建议|假设|假定|是否|若)|(?:过去|已经?|尚未|不|别|避免|禁止|暂停|暂缓|考虑|计划|建议|可能|应该|能否|是否|如何|怎么|可否|可以|要不要)|(?:了|过|吗|呢|吧吗)[。！!]?$/u.test(text)) return
+  const parts = /^(.{1,80}?(?:经过你|经你|交由你|由你|请你)(?:亲自|先|仔细|独立|认真|严格|再次|进行){0,3}(?:审核|复核|核验|检查)(?:评判|评估|并评判)?[，, ]*(?:确认)?(?:合格|过关|通过))后[，, ]*(?:再|才)?(.{2,96}?)[。！!]?$/u.exec(text)
+  if (!parts || !/^(?:(?:给|交给|为|安排|让|把|将)[\p{L}\d._、+ /-]{1,48}?)?(?:开跑|执行|启动|运行|提交|交付|生成|汇总|部署|发布|上线|打包|导出|整理|重启|安排测试).{1,72}$/u.test(parts[2])) return
+  return { kind:'assign', title:text.slice(0,120), steps:[parts[1],parts[2]], reviewFirst:true }
+}
+
 export function decide(raw, source = { kind: 'user' }, single = false) {
   const chat = { kind: 'chat' }
   if (source.kind !== 'user' && !(source.kind === 'bot' && ['request', 'room'].includes(source.role))) return chat
@@ -342,7 +350,18 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     if (goals) return { kind:'assign', title:goals[0].title, steps:goals[0].steps, goals }
   }
   if (!source.assignment) {
+    if (source.kind === 'user' && /^(?:(?:请|麻烦)?继续(?:做|处理)?|接着做|(?:please\s+)?continue)[。.!！]?$/iu.test(raw.trim())) {
+      return { kind:'append', continuation:true, title }
+    }
     const named = taskReference(withoutQuotes)
+    if (source.kind === 'user' && !source.roomId && !named && text === raw.trim()) {
+      const job = reviewedOrder(text)
+      if (job) return job
+      // 只有原会话能核对到上一项附条件的交付时，才把简短的时间限制关联到那项工作。
+      if (/^(?:等|待)?(?:网关|维护|升级|更新|部署|发布|迁移|测试环境|服务)(?:上线|落地|完成|恢复|就绪|切换|结束)?(?:之|以)?后(?:再(?:执行|做|开始|开跑|运行|安排))?[。！!]?$/.test(text)) {
+        return { kind:'chat', laterCondition:text }
+      }
+    }
     // 标题后保留引号占位，避免把「其他人」已完成误当作本单回执。引文内容仍全部屏蔽。
     const masked = maskQuotes(text, /^(?:【|\[)/u.test(text)).trim().replace(/^请问(?:能否|可否|可以|能不能)(?=帮我|帮忙|请你)/u, '')
     const signal = source.kind === 'bot' ? peerNotice(masked, text) : masked
