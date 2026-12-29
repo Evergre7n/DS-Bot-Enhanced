@@ -3078,6 +3078,10 @@ test('reply scope: a reloaded draft with conflicting later input cannot be resto
   const mixed=reply(first+'\n\n---\n'+prior)
   const answer=[...start,...pair(other,prior,'other',10),...own,mixed,end]
   assert.deepEqual(verifiedHeadings(answer,[row]),[{...row,messageId:'r'}])
+  const metadata=clockAndCatalog().map(snapshot=>record('user/message',snapshot,37))
+  for (const content of [[...start,...own,...metadata,reply(first),end],[...answer.slice(0,-2),...metadata,mixed,end]]) {
+    assert.deepEqual(verifiedHeadings(content,[row]),[{...row,messageId:'r'}])
+  }
   mixed.data.message.content.push({type:'tool-call'})
   assert.deepEqual(verifiedHeadings(answer,[row]),[])
   const otherInput=record('user/message',assignedMessage('unrelated','other'),37)
@@ -3475,11 +3479,12 @@ async function goalPair(t, provider = routes[0], options = {}) {
   }
   const list = () => store.list(user)
   const original = options.original || priorGoal
-  await rt.board.transmit({...sendShape(original,'a'), assignment:true}, async()=>put(original,'a'))
+  const parent = options.parent && await store.offer({source:'user',botId:'peer',sessionId:'p',inputId:'parent',title:'检查产品并汇总'})
+  await rt.board.transmit({...sendShape(original,'a'), assignment:true, parentId:parent?.id}, async()=>put(original,'a'))
   const input = incomingGoal(original,'a')
   begin(input,11)
   await admit(provider,input)
-  const [first] = await list()
+  const [first] = parent ? await store.list(user,{ownerId:'lead'}) : await list()
   const call = (action,args={})=>tool.execute({action,id:first.id,...args},{agent})
   await call('plan',{steps:['one','two']})
   await call('step',{index:0,outcome:'first result'})
@@ -4289,4 +4294,274 @@ test('checklist receipt: a private view cannot edit a blocked group plan or echo
   rt.activeRoomOf = () => ({ roomId:'other' })
   await assert.rejects(exec({action:'step',index:0,outcome:'跨群回报'}),/Task unavailable/)
   assert.deepEqual((await store.get({user:true},id)).progress,{done:0,total:1})
+})
+
+const namedMerge = id => '【B 10:09 重启唤醒＋并案补充｜'+id+'】原任务 `'+id+'` 受阻，请继续处理并交付报告。\n' +
+  '同时请将样本「补充数据」的证据并入本次只读诊断，一并回传结论。'
+for (const provider of routes) test('named supplement: one child and one review on '+provider,async t=>{
+  const {first,send,take,call,finish,store,user,list}=await goalPair(t,provider,{parent:true,error:true})
+  const text=namedMerge(first.id)
+  assert.ok(first.parentId)
+  const initial=await list()
+  assert.equal(initial.length,2)
+  assert.equal(await send(text),'queued')
+  assert.deepEqual(await list(),initial)
+  const note=await take(text)
+  assert.ok(note.includes(first.id))
+  const get=()=>store.get(user,first.id)
+  const c=await get()
+  assert.equal(c.parentId,first.parentId)
+  assert.equal(c.required,true)
+  assert.equal(c.status,'blocked')
+  assert.deepEqual(c.additions.map(a=>[a.inputId,a.text]),[['b',text]])
+  assert.deepEqual(c.runs.map(a=>[a.turn,a.inputId]),[[11,'a'],[12,'b']])
+  assert.deepEqual(c.progress,{done:1,total:2})
+  assert.equal((await store.get({botId:'lead'},first.id)).parentId,undefined)
+  await call('resume')
+  await call('step',{index:1,outcome:'combined results'})
+  await assert.rejects(call('submit',{summary:'one report',evidence:['message:proof']}),/Task evidence unavailable/)
+  await call('submit',{summary:'one report',evidence:['https://example.test/report']})
+  await finish(12,'completed')
+  const out=await get()
+  assert.equal(out.status,'review')
+  assert.equal(out.deliveries.length,1)
+  assert.equal(out.events.filter(e=>e.action==='register').length,1)
+  assert.equal(store.reviewForReply({botId:'peer'},'lead','s','b',Date.now()+1),first.id)
+  assert.equal((await list()).length,2)
+})
+
+test('named supplement: a pending review stays with its issuer',async t=>{
+  const {first,send,take,store,list}=await goalPair(t)
+  const text=namedMerge(first.id)
+  await send(text)
+  const owner={botId:'lead'}
+  await store.act(owner,{action:'step',id:first.id,index:1,outcome:'ready'})
+  await store.act(owner,{action:'submit',id:first.id,sessionId:'s',summary:'done',evidence:['message:test']})
+  const snapshot=await list()
+  assert.equal(snapshot.length,1)
+  assert.ok((await take(text)).clarification)
+  assert.deepEqual(await list(),snapshot)
+})
+
+test('named supplement: evidence must match the original request exactly',async t=>{
+  for (const mutate of [
+    book=>book.splice(0), book=>book.push({...book[0]}), book=>{book[0].from='other'},
+    book=>{book[0].to='other'}, book=>{book[0].role='reply'}, book=>{book[0].text='changed'},
+  ]) {
+    const {first,book,send,list}=await goalPair(t)
+    mutate(book)
+    await send(namedMerge(first.id))
+    assert.equal((await list()).length,2)
+  }
+})
+
+test('named supplement: explicit separate work or ambiguous references stay separate',async t=>{
+  for (const modify of [
+    text=>text+'另建新卡，单独交付日志。',text=>text+'再交一份独立报告。',text=>text+'同时检查 T-0abcdefefabc。',
+    text=>text.replace('并入本次','不要并入本次'),text=>text.replace('并案补充','独立复核'),
+    text=>text.replace('并入本次','请勿合入本次'),text=>text+'请分别提交两份结果。',
+    text=>text.replace('同时请将','> 同时请将'),text=>text+'\n示例，另派新单。',
+  ]) {
+    const {first,send,list}=await goalPair(t)
+    await send(modify(namedMerge(first.id)))
+    assert.equal((await list()).length,2)
+  }
+})
+
+test('named supplement: failed transmission and explicit assignment preserve the original',async t=>{
+  const {rt,first,send,list,store,user}=await goalPair(t)
+  const text=namedMerge(first.id), before=await store.get(user,first.id)
+  await assert.rejects(rt.board.transmit(sendShape(text,'b'),async()=>{throw new Error('offline')}),/offline/)
+  assert.equal((await list()).length,1)
+  await send(text,{assignment:true})
+  assert.equal((await list()).length,2)
+  assert.deepEqual(await store.get(user,first.id),before)
+})
+
+async function historicalSupplement(t, option='') {
+  const {rt,first,store,home,send,take,list,lookup,user,finish}=await goalPair(t,routes[0],{parent:true,error:true})
+  const text=namedMerge(first.id)
+  delete rt.exchangesOf
+  await send(text)
+  await take(text)
+  const [parent,a,b]=await list()
+  assert.equal(a.id,first.id)
+  assert.equal(parent.id,a.parentId)
+  assert.equal(b.inputId,'b')
+  const owner={botId:'lead'},issuer={botId:'peer'}
+  await store.act(owner,{action:'resume',id:a.id})
+  await store.act(owner,{action:'step',id:a.id,index:1,outcome:'finished'})
+  for (const c of [b,a]) {
+    const file=c===a?'main':'extras'
+    await store.act(owner,{action:'submit',id:c.id,summary:'findings',sessionId:'s',
+      evidence:['file:common','file:'+file],files:[
+        {index:0,location:'common',stamp:option==='stale' && c===b?'v2':'v1'},
+        {index:1,location:file,stamp:file},
+      ]})
+  }
+  await finish(12,'completed')
+  const path=join(home,'task-board-v1.json')
+  const before=await readFile(path)
+  const fresh=await team(t,home)
+  const {install:requests}=await import('../src/host/requests.js')
+  requests(fresh.rt)
+  fresh.rt.exchangesOf=lookup
+  const stamp=fresh.rt.requestIdentity({caller:'peer',context:'chat',name:'merge-0021',payload:{
+    to:'lead',message:text,reply_to:'me',when:'now',priority:true,requires_reply:false,
+    ...(option==='separate'?{assignment:true}:{}),
+  }})
+  const receipt={fingerprint:stamp.print,outcome:'delivered',at:b.createdAt}
+  fresh.rt.state.requests=option==='missing'?{}:{[stamp.key]:receipt}
+  if (option==='cancelled') fresh.rt.state.canceledDirectReplies={a:true}
+  const unchanged=async()=>assert.deepEqual(await readFile(path),before)
+  return {a,b,issuer,owner,user,live:fresh.rt.board.store,unchanged}
+}
+
+test('named history: keep both decisions visible until both have been accepted',async t=>{
+  const {a,b,user,issuer,owner,live,unchanged}=await historicalSupplement(t)
+  const both=await live.workspace(user,{})
+  const main=await live.get(user,a.id), extra=await live.get(user,b.id)
+  assert.equal(main.sameGoal,b.id)
+  assert.equal(extra.sameGoal,a.id)
+  assert.equal(both.cards.some(c=>c.foldedInto),false)
+  assert.notDeepEqual(main.deliveries[0].evidence,extra.deliveries[0].evidence)
+  assert.equal((await live.get(owner,b.id)).sameGoal,undefined)
+  assert.equal((await live.get(issuer,b.id)).sameGoal,undefined)
+  assert.equal((await live.workspace(user,{countsOnly:true})).stats.review,2)
+  await unchanged()
+  await live.act(issuer,{action:'accept',id:a.id,deliveryId:main.deliveries[0].id})
+  assert.equal((await live.get(user,b.id)).foldedInto,undefined)
+  assert.equal((await live.workspace(user,{countsOnly:true})).stats.review,1)
+  const partial=await live.workspace(user,{})
+  await live.act(issuer,{action:'accept',id:b.id,deliveryId:extra.deliveries[0].id})
+  const last=await live.workspace(user,{incremental:true,since:partial.version})
+  assert.equal(last.patch.find(c=>c.id===b.id).foldedInto,a.id)
+  assert.ok(last.patch.some(c=>c.id===a.parentId))
+  assert.equal((await live.get(user,b.id)).deliveries[0].evidence[1],'file:extras')
+  assert.equal((await live.get(user,a.id)).sameGoal,b.id)
+  assert.equal((await live.workspace(user,{countsOnly:true})).stats.review,0)
+})
+for (const kind of ['separate','missing','stale','cancelled']) test('named history: no implicit link when '+kind,async t=>{
+  const {a,b,user,live,unchanged}=await historicalSupplement(t,kind)
+  assert.equal((await live.get(user,a.id)).sameGoal,undefined)
+  assert.equal((await live.get(user,b.id)).sameGoal,undefined)
+  assert.equal((await live.workspace(user,{countsOnly:true})).stats.review,2)
+  await unchanged()
+})
+
+const clockAndCatalog = () => [
+  { ...msg('time','clock'), source:{kind:'time-context',form:'snapshot',sections:[]} },
+  { ...msg('clock','local-clock'), source:{kind:'ds-bot-time-context',form:'snapshot',sections:[]} },
+  { ...msg('catalog','catalog'), source:{kind:'skill-catalog',form:'catalog',entries:[]} },
+  { ...msg('changed','update'), source:{kind:'skill-catalog',form:'catalog',entries:[],update:true} },
+]
+for (const provider of routes) test('board context: a clock snapshot does not displace a recovered request on '+provider,async t=>{
+  for (const accept of [true,false]) {
+    const {rt,next,read,emit,admit,card}=await laterDelivery(t,{accept})
+    emit('turn/start',{turn:8})
+    emit('user/message',next)
+    emit('user/message',clockAndCatalog()[0])
+    const before=await read()
+    const answer=await admit(provider,next)
+    const text=answer.clarification?.find(x=>x.type==='text-delta')?.text
+    assert.ok(text?.includes(card.id))
+    assert.match(text,accept?/已验收/u:/已提交/u)
+    assert.equal(rt.board.warnings.size,0)
+    assert.deepEqual(await read(),before)
+  }
+})
+test('board context: native clock and skill catalogs do not clear issuer review',async t=>{
+  for (const snapshot of clockAndCatalog()) {
+    const {rt,agent,begin,emit,store,issuer,id}=await receiptReview(t)
+    const input=privateReceipt()
+    const before=await store.get(issuer,id)
+    begin(input)
+    emit('user/message',snapshot)
+    const note=await rt.board.beforeModel(agent,{provider:routes[2],sessionId:agent.id,
+      messages:[input,snapshot],nativeDelivery:{admittedIds:[input.id]}})
+    assert.match(note,/issuer review/u)
+    assert.ok(note.includes(id))
+    assert.deepEqual(await store.get(issuer,id),before)
+  }
+})
+test('board context: catalog updates between admission and submit keep the original reply',async t=>{
+  const {current,submit,get,emit,finish}=await twoDeliveries(t,routes[3])
+  const summary='本次检查和报告已经完成'
+  for (const snapshot of clockAndCatalog()) emit('user/message',snapshot)
+  await submit(current.id,summary)
+  await finish(summary)
+  assert.equal((await get(current.id)).status,'review')
+})
+test('board context: do not ignore uncertain sources or a real later input',async t=>{
+  for (const source of [{kind:'other',form:'snapshot',sections:[]},
+    {kind:'skill-catalog',form:'update',entries:[]},{kind:'skill-catalog',form:'catalog'},
+    {kind:'time-context',form:'snapshot',sections:[],senderSessionId:'peer'},
+    {kind:'user-question-reply'},privateReceipt().source]) {
+    const {next,read,emit,admit}=await laterDelivery(t,{accept:true})
+    emit('turn/start',{turn:8})
+    emit('user/message',next)
+    emit('user/message',{...msg('other','other'),source})
+    emit('user/message',clockAndCatalog()[0])
+    const before=await read()
+    await assert.rejects(admit(routes[1],next),/Task board/u)
+    assert.deepEqual(await read(),before)
+  }
+})
+
+async function recoverMerged(t,option) {
+  const {rt,agent,begin,admit,emit,ctx}=await team(t)
+  const original=incomingGoal(priorGoal,'a')
+  const entries=[{id:'a',from:'peer',to:'lead',role:'request',text:priorGoal}]
+  rt.exchangesOf=()=>entries
+  begin(original,11)
+  await admit(routes[0],original)
+  const read=()=>rt.board.store.list({user:true})
+  const [first]=await read()
+  const exit={turn:11,reason:disposal}
+  emit('turn/end',exit)
+  await rt.board.settled()
+  const text=namedMerge(first.id)
+  await rt.board.transmit(sendShape(text,'b'),async()=>entries.push({...entries[0],id:'b',text}))
+  const extra=incomingGoal(text,'b')
+  begin(extra,12)
+  await admit(routes[0],extra)
+  const call=args=>ctx.registeredTools.get('task_board').execute({id:first.id,...args},{agent})
+  await call({action:'resume'})
+  await call({action:'submit',summary:'combined',evidence:['https://example.test/both']})
+  emit('turn/end',{turn:12,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const [submitted]=await read()
+  if (option==='accepted') await rt.board.store.act({botId:'peer'},
+    {id:first.id,action:'accept',deliveryId:submitted.deliveries[0].id})
+  if (option==='revoked') rt.state.canceledDirectReplies={b:true}
+  const log=[
+    {type:'turn/start',data:{turn:11}}, {type:'user/message',data:original},
+    {type:'turn/end',data:option==='regular'?{turn:11,reason:{kind:'completed'}}:exit},
+    {type:'turn/start',data:{turn:12}}, {type:'user/message',data:extra},
+    {type:'turn/end',data:{turn:12,reason:{kind:'completed'}}},
+    {type:'turn/start',data:{turn:13}},
+  ]
+  agent.session.snapshotEvents=()=>log
+  const recovery={...original,id:'recovered',source:{...original.source,resumed:true}}
+  begin(recovery,13)
+  emit('user/message',clockAndCatalog()[0])
+  return {rt,read,first,start:()=>admit(routes[1],recovery)}
+}
+for (const state of ['submitted','accepted']) test('merged recovery: '+state+' supplement retires the original queued restore',async t=>{
+  const {read,rt,first,start}=await recoverMerged(t,state)
+  const before=await read()
+  assert.equal(before.length,1)
+  assert.equal(before[0].runs.length,2)
+  const response=await start()
+  const text=response.clarification?.find(x=>x.type==='text-delta')?.text
+  assert.ok(text?.includes(first.id))
+  assert.match(text,state==='accepted'?/已验收/u:/已提交/u)
+  assert.equal(rt.board.warnings.size,0)
+  assert.deepEqual(await read(),before)
+})
+for (const state of ['revoked','regular']) test('merged recovery: leave unverified when '+state,async t=>{
+  const {read,start}=await recoverMerged(t,state)
+  const before=await read()
+  await assert.rejects(start(),/Task board/u)
+  assert.deepEqual(await read(),before)
 })

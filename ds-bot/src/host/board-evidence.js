@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { boardFile } from './board-files.js'
 import { checkWorkState, healthCheckOnly, checkSummary } from './task-board.js'
 import { message } from './board-api.js'
-import { approval, verdictText } from './board-intake.js'
+import { approval, boardContext, verdictText } from './board-intake.js'
 
 const flat = s => String(s ?? '').replace(/\s+/gu, ' ').trim()
 const quote = s => {
@@ -148,7 +148,7 @@ function originalAnswer(events, start, end, row) {
   let seen = false, call, receipt, answer
   for (let i = start + 1; i < end; i++) {
     const { type, data, time } = events[i]
-    if (type === 'user/message' && !['time-context','ds-bot-memory-recall','user-question-reply'].includes(data.source?.kind)) {
+    if (type === 'user/message' && !boardContext(data.source) && !['time-context','ds-bot-memory-recall','user-question-reply'].includes(data.source?.kind)) {
       if (seen || data.id !== messageId) return
       if (row.source === 'bot' && (data.source?.kind !== 'bot' || data.source.role !== 'request' ||
           data.source.senderSessionId !== row.issuerId || data.source.exchangeId !== row.inputId ||
@@ -205,7 +205,7 @@ function separatedAnswer(events, start, end, row) {
     const { type, data, time } = events[i]
     if (type === 'user/message') {
       const s = data.source
-      if (['time-context','ds-bot-memory-recall'].includes(s?.kind)) continue
+      if (boardContext(s) || ['time-context','ds-bot-memory-recall'].includes(s?.kind)) continue
       if (incoming || data.id !== row.messageId || s?.kind !== 'bot' || s.role !== 'request' ||
           s.form !== 'relay' || s.roomId || s.senderRoomId || s.resumed || s.abandoned ||
           s.exchangeId !== inputId || s.senderSessionId !== issuerId) return

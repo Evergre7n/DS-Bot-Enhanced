@@ -266,17 +266,18 @@ export function createTaskBoard({
   }
   // 旧版可能已把续接另存为第二张卡。只在用户视图叠放可证明同一交付的两份记录。
   // 仅缓存本次读取的历史行号，任何操作都保留两份独立的事件、交付、控制与验收权。
-  let initialRows = 0, companions, reminders
+  let initialRows = 0, companions, reminders, supplements
   function historicalPairs(db) {
     if (companions) return companions
     companions = new Map()
     reminders = new Set()
+    supplements = new Set()
     if (!previousRequest) return companions
     const links = new Map(), occupied = new Set()
     for (let i = 0; i < initialRows; i++) {
       const next = db.cards[i]
       if (next.roomId || next.source !== 'bot' || !next.issuerId || !next.sessionId) continue
-      const request = previousRequest(next)
+      const request = previousRequest(next,id => find(db,id))
       if (!request) continue
       const found = index(db).byOwner.get(next.botId).filter(j => {
         const prior = db.cards[j]
@@ -287,6 +288,10 @@ export function createTaskBoard({
       const [j] = found
       if (links.has(j)) occupied.add(j)
       if (links.has(i)) occupied.add(i)
+      if (request.supplement) {
+        if (request.supplement !== db.cards[j].id) continue
+        supplements.add(i)
+      }
       if (request.queuedReminder) reminders.add(i)
       links.set(j,i)
       links.set(i,j)
@@ -334,23 +339,35 @@ export function createTaskBoard({
       return who.user ? { sameGoal:next.id } : undefined
     }
     if (!who.user) return
+    const supplement = supplements.has(Math.max(i,j))
     for (const row of [prior,next]) {
       if (row.control || row.command || row.lastCommand || row.proposal || row.reportDue || row.notes || deadline(row) ||
-          row.goalKey !== 'primary' || row.priority !== 'normal' || row.criteria || row.parentId || deps(db,row).length ||
+          row.goalKey !== 'primary' || row.priority !== 'normal' || row.criteria || (row.parentId && (!supplement || row === next)) || deps(db,row).length ||
           row.links.length || row.additions.length || row.delivery !== 'delivered' || row.runs.length !== 1) return
     }
     const delivered = row => ['review','done'].includes(row.status) && row.deliveries.length === 1 &&
       row.deliveries[0].sessionId === row.sessionId && !row.deliveries[0].returnedAt &&
       (row.status === 'done') === Boolean(row.deliveries[0].acceptedAt)
     if (!delivered(next)) return
+    const sameFile = (a,b,p) => p.location && p.stamp && a.files.some(q => q.location === p.location &&
+      q.stamp === p.stamp && a.evidence[q.index] === b.evidence[p.index] && b.evidence[p.index]?.startsWith('file:'))
+    if (supplement) {
+      // 历史并案可能含独有证据。验收仍分开，双方都已验收才折叠，原卡与附件一直可查。
+      if (!delivered(prior)) return
+      const a = prior.deliveries[0], b = next.deliveries[0]
+      if (!a.files?.length || !b.files?.some(p => sameFile(a,b,p))) return
+      const accepted = row => row.status === 'done' && row.events.some(e => e.action === 'accept' &&
+        e.by === row.issuerId && e.at === row.deliveries[0].acceptedAt && e.detail === row.deliveries[0].id)
+      const fold = card.id === next.id && accepted(prior) && accepted(next)
+      return { sameGoal:other.id, ...(fold ? {foldedInto:prior.id} : {}) }
+    }
     let main
     if (prior.status === 'blocked' && !prior.deliveries.length && prior.updatedAt <= next.createdAt &&
         prior.events.at(-1)?.action === 'block' && prior.events.at(-1).by === 'host') main = next
     else if (delivered(prior)) {
       const a = prior.deliveries[0], b = next.deliveries[0]
       if (!a.files?.length || !b.files?.length || b.files.length !== b.evidence.length ||
-          !b.files.every(p => p.location && p.stamp && a.files.some(q => q.location === p.location &&
-            q.stamp === p.stamp && a.evidence[q.index] === b.evidence[p.index] && b.evidence[p.index]?.startsWith('file:')))) return
+          !b.files.every(p => sameFile(a,b,p))) return
       main = prior.status === 'done' && next.status === 'review' ? next : prior
     } else return
     return { sameGoal:other.id, ...(card.id !== main.id ? {foldedInto:main.id} : {}) }
@@ -639,9 +656,13 @@ export function createTaskBoard({
       check(visible(card, who) && isOwner(card, who) && !closed(card) && !card.command && !card.control, 'Task unavailable')
       if (args.continuing) {
         // 续接不等于打回。前面读卡之后可能已提交，写入队列内再次核对原始派单与当前状态。
+        // 原卡可能是子任务。归属与父卡状态只在这里核对，不向执行席暴露上级任务。
+        const parent = card.parentId && find(db,card.parentId)
+        const child = args.supplement === card.id && card.goalKey === 'primary' && parent &&
+          parent.botId === card.issuerId && !parent.control && (active(parent) || parent.status === 'pending')
         check(!who.roomId && !card.roomId && card.source === 'bot' && card.issuerId && card.issuerId === args.issuerId &&
           card.botId === args.botId && card.sessionId === args.sessionId && card.id === args.reference &&
-          card.inputId === args.continuing && !card.links.length && !card.parentId && !card.proposal &&
+          card.inputId === args.continuing && !card.links.length && (!card.parentId || child) && !card.proposal &&
           (active(card) || card.status === 'pending'), 'Task unavailable')
       }
       if (card.inputId !== inputId && !card.additions.some(row => row.inputId === inputId)) {

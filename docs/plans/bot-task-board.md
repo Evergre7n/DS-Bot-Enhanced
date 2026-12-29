@@ -96,6 +96,14 @@ On Windows both the full snapshot and its delta use the same bounded file replac
 
 The tray's optional wait for idle yields to a user message or a question reply until the Host seals its exit. Peer work remains queued during the wait. Cancelling reopens the original queues with their retry policies intact.
 
+## Supplemental evidence in a private assignment
+
+A private Bot request with an explicit merge heading, one task ID and a direct instruction to combine the evidence can continue a child task. The original requester, recipient, session and request must match. The board commits the extra message at intake, rechecks the task and its parent, and keeps the original checklist and reviewer. A separate assignment, a stale session or an ambiguous reference cannot use that shortcut.
+
+Older pairs are linked for the user only when the sender receipt, both private requests and shared file evidence agree. The board keeps both submissions visible for review. After each delivery has a matching issuer approval, the default archive shows one entry. Details retain both sets of evidence. No stored review or assignment is rewritten.
+
+Clock and memory snapshots and skill catalogs have known host formats. They can accompany a task without changing the reply recipient. A competing business message still invalidates a pending reply. A delayed recovery of an already submitted task must match the interrupted turn and the recorded submission.
+
 ## Interaction and performance
 
 For a checklist in the same conversation scope, the owner's `plan`, `step` and `resume` responses include the saved zero-based `openIndexes`, a preview of the first open step and a count of unfinished required subtasks. A step response also identifies the checked step. Each preview is limited to 96 Unicode code points. These values come from the committed card, so the Bot needs no extra read to see what remains. Subtask acceptance still belongs to the original issuer. The block on checklist updates applies in every view of a blocked task.

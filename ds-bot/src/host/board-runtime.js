@@ -6,7 +6,7 @@ import { createBoardApi, commandText } from './board-api.js'
 import { createTaskLinks, resolveLinks } from './board-links.js'
 import { boardFile } from './board-files.js'
 import { matchesConclusion, pinReview, reviewIntent, submission, verifiedHeadings } from './board-evidence.js'
-import { boardIsolated, canEnforce, continuationSource, decide, potentialContinuation, priorHandoff, requestText, taskReference, roomAssignments } from './board-intake.js'
+import { boardContext, boardIsolated, canEnforce, continuationSource, decide, potentialContinuation, supplementTarget, priorHandoff, requestText, taskReference, roomAssignments } from './board-intake.js'
 
 // 部分原生工具目录压缩了字段说明，接单和补报时也要给出同一组限制。
 const reportLimits = 'Use a few short sentences. Limits: outcome ' + OUTCOME_LIMIT +
@@ -224,7 +224,7 @@ export function install(rt) {
   // 结论只能随当前收件范围的回复交付。一次回合里出现不同收件目标时，不猜测最终回复属于哪一张卡。
   function noteRecipient(run, message) {
     const source = message?.source
-    if (!source || ['time-context','ds-bot-memory-recall','user-question-reply'].includes(source.kind)) return
+    if (!source || boardContext(source) || ['time-context','ds-bot-memory-recall','user-question-reply'].includes(source.kind)) return
     const user = source.kind === 'user' || (source.kind === 'bot' && source.role === 'resume' &&
       source.resumed === true && source.form === 'relay' && source.audience === 'user')
     const room = source.kind === 'bot' && source.role === 'room' && source.roomId
@@ -634,7 +634,7 @@ export function install(rt) {
       return
     }
     if (event.type === 'turn/start') newRun(id, event.data?.turn, session)
-    if (event.type === 'user/message') {
+    if (event.type === 'user/message' && !boardContext(event.data?.source)) {
       const run = runs.get(id) ?? newRun(id,undefined,session)
       run.fresh = event.data?.id
       const peer = privateReply(event.data)
@@ -703,7 +703,7 @@ export function install(rt) {
     if (!live || !eligible() || live.source !== 'bot' || live.botId !== who.botId || live.roomId ||
         live.issuerId !== src.senderSessionId || live.sessionId !== agent.id || live.inputId !== src.exchangeId ||
         live.delivery !== 'delivered' || !['review','done'].includes(live.status) || live.command || live.control ||
-        live.runs.length !== 1 || live.deliveries.length !== 1 || live.additions.length || live.runs[0].recovery) return
+        !live.runs.length || live.deliveries.length !== 1 || live.runs[0].recovery) return
     const [row] = live.runs, [proof] = live.deliveries
     if (!row.runId || !Number.isSafeInteger(row.eventIndex) || row.eventIndex < 0 ||
         !Number.isSafeInteger(row.checkedAt) || row.checkedAt > row.at ||
@@ -719,6 +719,24 @@ export function install(rt) {
     // 未留下阻塞和恢复记录时，核对原生退出时刻。回合结束前已提交还必须有工具成功回执。
     if (block < 0 ? resume >= 0 : after[block].by !== 'host' || resume <= block ||
         after[resume].by !== who.botId || submit <= resume) return
+    if (live.runs.length !== 1 || live.additions.length) {
+      // 接单席可能先在并案回合恢复并提交，然后原恢复请求才出队。只认一个已核实的后续回合。
+      const extra = live.runs[1], item = live.additions[0]
+      if (live.runs.length !== 2 || live.additions.length !== 1 || row.inputId !== src.exchangeId ||
+          !extra.runId || extra.runId === row.runId || extra.recovery || extra.sessionId !== agent.id ||
+          !Number.isSafeInteger(extra.turn) || extra.turn <= row.turn || extra.turn >= run.turn ||
+          !Number.isSafeInteger(extra.checkedAt) || extra.checkedAt > extra.at ||
+          !item.inputId || item.inputId === row.inputId || rt.state.canceledDirectReplies?.[item.inputId] ||
+          extra.inputId !== item.inputId || !item.messageId || extra.messageId !== item.messageId ||
+          item.sessionId !== agent.id || item.awaitingOriginal || supplementTarget(item.text) !== live.id ||
+          !Number.isSafeInteger(item.at) || !Number.isSafeInteger(extra.at) || item.at > extra.at ||
+          extra.at > proof.at || !Number.isSafeInteger(extra.eventIndex)) return
+      const append = after.findIndex(e => e.action === 'append' && e.by === live.issuerId &&
+        e.detail === item.inputId && e.at === item.at)
+      const admitted = extra.eventIndex - row.eventIndex
+      if (block < 0 || block >= append || append >= admitted || admitted > resume ||
+          after[block].at > item.at || after[resume].at < extra.at) return
+    }
     if (recoveryRun(agent,run,message,live,src.exchangeId,block < 0 ? proof : undefined) !== row.runId) return
     warnings.delete('recovery:' + live.id)
     throw new Clarify('【任务看板】原任务 ' + live.id + (live.status === 'done' ? ' 已验收。' : ' 已提交，请核对原卡。') +
@@ -835,7 +853,8 @@ export function install(rt) {
         if (original.control || original.command || original.status === 'paused' || original.proposal) {
           throw new Clarify('【任务看板】请先核对原任务 ' + original.id + ' 的当前状态。本次续接未执行。')
         }
-        const same = await store.extend(who,{...origin,text,reference:original.id,continuing:original.inputId})
+        const same = await store.extend(who,{...origin,text,reference:original.id,continuing:original.inputId,
+          supplement:supplementTarget(text)})
         if (same?.id !== original.id) hold('无法确认原任务编号，请核对后继续。')
         known.push(same)
       }
@@ -1144,14 +1163,21 @@ export function install(rt) {
     return run.preparing
   }
   // 只核对两名实际参与者的投递记录。旧标题曾在第 120 个字符处截断，不能靠它匹配编号。
-  function originalRequest({ botId, issuerId, sessionId, inputId }, text) {
+  function originalRequest({ botId, issuerId, sessionId, inputId }, text, namedInput) {
     if (!issuerId || issuerId === botId || !sessionId || rt.chatOf(botId) !== sessionId ||
         !rt.botOf(issuerId) || boardIsolated(rt,issuerId) || boardIsolated(rt,botId)) return
-    const prior = continuationSource(text, () => (rt.exchangesOf?.(issuerId,botId) ?? [])
-      .filter(item => item.from === issuerId && item.to === botId && item.id !== inputId))
+    const delivered = () => (rt.exchangesOf?.(issuerId,botId) ?? [])
+      .filter(item => item.from === issuerId && item.to === botId && item.id !== inputId)
+    if (namedInput) {
+      if (rt.state.canceledDirectReplies?.[namedInput] || rt.state.canceledDirectReplies?.[inputId]) return
+      const rows = delivered().filter(item => item.id === namedInput)
+      if (rows.length === 1 && rows[0].role === 'request' && typeof rows[0].text === 'string') return rows[0]
+      return
+    }
+    const prior = continuationSource(text, delivered)
     if (prior && !rt.state.canceledDirectReplies?.[prior.id]) return prior
   }
-  // 旧记录没有单独保存“这是催办”。只信原发送席的一份已投递回执，
+  // 旧记录没有单独保存催办、并案的身份。只信原发送席的一份已投递回执，
   // 并用原请求工具核验接收席、完整正文、优先级、无需回复且没有另派目标。
   function verifiedReminder(card, text) {
     if (!rt.requestIdentity || !rt.state.requests || card.sessionId !== rt.chatOf(card.botId)) return false
@@ -1168,7 +1194,7 @@ export function install(rt) {
     return found
   }
   let warnedHistory = false
-  function previousRequest(card) {
+  function previousRequest(card, lookup) {
     const { issuerId, botId, inputId } = card
     if (!potentialContinuation(card.title) || !issuerId || issuerId === botId ||
         !rt.botOf(issuerId) || !rt.botOf(botId) || boardIsolated(rt,issuerId) || boardIsolated(rt,botId)) return
@@ -1184,6 +1210,16 @@ export function install(rt) {
     const matches = rows.filter(r => r.id === inputId)
     if (matches.length !== 1 || !matches[0].text?.startsWith(card.title) || matches[0].files?.length ||
         rt.state.canceledDirectReplies?.[inputId]) return
+    const priorId = supplementTarget(matches[0].text)
+    if (priorId) {
+      const original = lookup(priorId)
+      if (!original || original.issuerId !== issuerId || original.botId !== botId || original.sessionId !== card.sessionId ||
+          original.roomId || original.source !== 'bot' || rt.state.canceledDirectReplies?.[original.inputId] ||
+          !verifiedReminder(card,matches[0].text)) return
+      const earlier = rows.filter(item => item.id === original.inputId)
+      if (earlier.length === 1 && earlier[0].text?.startsWith(original.title)) return { ...earlier[0], supplement:priorId }
+      return
+    }
     const prior = continuationSource(matches[0].text, () => rows.filter(item => item.id !== inputId))
     if (prior?.queuedReminder && !verifiedReminder(card,matches[0].text)) return
     if (prior && !rt.state.canceledDirectReplies?.[prior.id]) return prior
@@ -1193,17 +1229,28 @@ export function install(rt) {
         !senderSessionId || senderSessionId !== rt.chatOf(input.issuerId) ||
         rt.taskOwners?.has(senderSessionId) || rt.groupOwners?.has(senderSessionId) ||
         rt.taskOwners?.has(input.sessionId) || rt.groupOwners?.has(input.sessionId)) return
+    const target = supplementTarget(text)
     let prior
-    try { prior = originalRequest(input,text) }
-    catch { throw refused('无法核对原派单，请检查私聊投递记录。') }
+    try {
+      let named
+      if (target) {
+        if (rt.pastOwners?.has(senderSessionId) || rt.pastOwners?.has(input.sessionId)) return
+        named = await store.get({botId:input.botId},target)
+        if (!named || named.botId !== input.botId || named.issuerId !== input.issuerId ||
+            named.roomId || named.source !== 'bot' || named.sessionId !== input.sessionId) return
+      }
+      prior = originalRequest(input,text,named?.inputId)
+    } catch { throw refused('无法核对原派单，请检查私聊投递记录。') }
     if (!prior) return
     const cards = await store.list({botId:input.botId}, { ownerId:input.botId, limit:2,
       filter:card => !card.roomId && card.source === 'bot' && card.inputId === prior.id &&
         card.issuerId === input.issuerId })
     if (cards.length !== 1) return
     const [card] = cards
+    if (target && (rt.chatOf(input.issuerId) !== senderSessionId || rt.chatOf(input.botId) !== input.sessionId ||
+        rt.state.canceledDirectReplies?.[prior.id] || rt.state.canceledDirectReplies?.[input.inputId])) return
     if (card.sessionId === input.sessionId && card.goalKey === 'primary' && !card.links.length &&
-        !card.parentId && prior.text.startsWith(card.title)) return card
+        (target ? card.id === target : !card.parentId) && prior.text.startsWith(card.title)) return card
   }
 
   // 传输仍由原通道完成。此处只为目标保留待接单记录，不发重试，不冒充收件人登记。

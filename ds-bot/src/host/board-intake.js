@@ -9,6 +9,18 @@ export function canEnforce(provider) {
   return typeof provider === 'string' && provider.trim() !== '' && (!provider.startsWith('local-') || supported.has(provider))
 }
 
+// 宿主在真实输入后写入的时钟、记忆和技能目录不改变收件人。未知形状和路由信息仍按新输入处理。
+export function boardContext(source) {
+  if (!source) return false
+  if (source.kind === 'skill-catalog') {
+    return source.form === 'catalog' && Array.isArray(source.entries) &&
+      Object.keys(source).every(k => ['kind','form','entries','update','incomplete'].includes(k))
+  }
+  return ['time-context','ds-bot-time-context','ds-bot-memory-recall'].includes(source.kind) &&
+    source.form === 'snapshot' && Array.isArray(source.sections) &&
+    Object.keys(source).every(k => ['kind','form','sections','ids'].includes(k))
+}
+
 // 只判断当前真正交付的原文。引用、历史、续跑标记和调度消息不构成新授权。
 const ACTION = /^(?:翻译|译成|校对|润色|改写|归档|压缩|解压|编译|构建|导入|整理成|排版|绘制|画出|补测|核实|列明|跑一|重试|重建|替换|移除|回查|修补|编制|优化|提速|重构|解决|改造|梳理|复现|定位|排除|启动|整合|接入|评估|评审|审计|对账|汇总|收集|统计|写个|列一|输出|收尾|查原因|查明|调查|排查|核查|彻查|分析|修复|修好|修正|改进|改成|修改|更新|同步|调整|实现|执行|落实|制作|做一|做个|整理|完成|撰写|编写|开发|交付|提供|产出|提交|提交给|增加|添加|新增|设计|生成|发布|部署|上线|安装|打包|推送|合并|重启|重跑|验证|测试|复核|审核|审查|检查|验收|跟进|回填|回滚|迁移|排期|派发|负责|写出|写一|列出|导出|发送|通知|转发|创建|新建|删除|清理|开启|关闭|停止|配置|备份|监控|观察|给出|把|将|(?:translate|export|import|compile|convert|summari[sz]e|rewrite|package|archive|fix|optimi[sz]e|improve|refactor|resolve|build|make|investigate|review|run|test|update|write|prepare|verify|implement|publish|create|send|delete|change|draft|ship|deploy|check|complete|audit|produce|deliver|add|remove|restart|migrate)\b)/iu
 const RESULT = /(?:给(?:我|出)|提交|交付|产出|形成|提供|汇报|回传|写出|输出|返回).{0,24}(?:结论|结果|清单|报告|方案|分析|证据|意见|判断|原因|文档|文件|总结|答复)|(?:要求|负责|务必|必须|需要你|请你|希望|帮我|请|麻烦你).{0,45}(?:优化|提速|整合|排查|定位|核实|修复|解决|完成|执行|提交|交付|部署|验证|打包|重启|同步|合并|开发|实现|增加|复核|检查|查明|调查|发布|整理|收集|审查)|\b(?:report (?:the|your)|return (?:a|the)|deliver (?:a|the))\b/iu
@@ -350,7 +362,17 @@ export function continuationSource(text, delivered) {
   }
   return found
 }
-export const potentialContinuation = title => resumeHeading.test(title) || restartHeading.test(title) || queueHeading.test(title)
+// 只有标题点名一张卡、正文明确要求并入同一交付时，才尝试核对原始派单。
+const supplementHeading = /^【(?:[A-Za-z0-9_-]{1,32} +(?:(?:[01]\d|2[0-3]):[0-5]\d +)?)?(?:重启唤醒[＋+])?并案补充[｜|](T-[0-9a-f]{12})】/u
+export function supplementTarget(text) {
+  if (typeof text !== 'string' || text.length > 6000) return
+  const head = supplementHeading.exec(text)
+  if (!head || taskReference(text) !== head[1] || requestText(text) !== text ||
+      /另建|另开|另派|另交|另做|另行|再交|再执行|新卡|新单|新任务|新增任务|拆卡|单独|独立(?:交付|报告|提交|处理)|分别(?:交付|提交)|撤回|取消原|返工|示例|样例|转述|(?:禁止|不要|不应|不用|不可|无需|请勿|不|勿)(?:并入|合入)|改派|不再续/u.test(text)) return
+  const body = maskQuotes(text.slice(head[0].length))
+  if (/(?:^|[\s。；，])(?:同时)?请(?:把|将)[^。；！？\r\n]{1,500}(?:并入|合入)(?:本次|本单|原单|原卡|原任务)/u.test(body)) return head[1]
+}
+export const potentialContinuation = title => resumeHeading.test(title) || restartHeading.test(title) || queueHeading.test(title) || supplementHeading.test(title)
 
 // 仅从两端跳过分隔符。用未锚定的尾部正则会在大段空白上反复回溯。
 function stripEdges(text, mark, both = true) {

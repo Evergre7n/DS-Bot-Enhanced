@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.72 · Keep supplemental evidence with the original assignment
+
+- A private follow-up can name the original task and explicitly ask to combine evidence. The board checks the two participants, chat, original request and task before recording the supplement. Existing dependencies and review authority stay in place.
+- When an older pair of deliveries can be verified, both records remain accessible. Each needs its own review. Only after both approvals can the board fold the supplement into the original in the default view.
+- A time snapshot or skill catalog can arrive between a request and its reply. The board keeps track of the actual recipient and checks any queued recovery against the saved delivery.
+- [Regression tests](ds-bot/test/board-runtime.test.js) cover ambiguous references, separate assignments, missing evidence, competing replies and interrupted work.
+
 ## v18.45.71 · Check unfinished steps before handing in work
 
 - A Bot that plans, completes a step or resumes work can check the saved step numbers in the same tool response. Required subtasks have a separate count. Each still needs its issuer's decision.
