@@ -572,7 +572,7 @@ export function install(rt) {
     description: 'Rate each assignment with score(id,importance,urgency), whole numbers 0 to 100. Work in descending 60/40 order at safe step boundaries. list (scope: next for ranked work, reviews for your decisions, completions for your submitted user orders, history for closed tasks), get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome). Match each outcome to its own step. Check checklist.openIndexes and remainingRequired before submitting. Use progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL). For a verified user assignment only, explicitly pass complete:true on submit or use get(id) then complete(id, deliveryId) if canComplete. Never self-complete a peer assignment. Issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
     parameters: {
       action: { type: 'string', required: true },
-      scope: { type:'string', description:'For list: next, open (default), reviews, completions, history or all (current chat, including blocked and closed).' },
+      scope: { type:'string', description:'For list: next (runnable), open (default). In this chat: mine (assigned to you, unfinished), active (all unfinished), blocked, reviews, completions, history or all.' },
       importance: { type:'number', description:'Impact, integer 0-100. Include with urgency in score or your first plan, step, progress, block or submit.' },
       urgency: { type:'number', description:'Time pressure, integer 0-100. The deadline floor is applied separately.' },
       after: { type:'string', description:'For list, copy the last row\'s next field to continue in the same scope.' },
@@ -634,18 +634,24 @@ export function install(rt) {
             }
             return JSON.stringify(rows)
           }
-          if (!['open','reviews','completions','history','all'].includes(scope)) throw new Error('Unknown task list scope')
+          if (!['open','mine','active','blocked','reviews','completions','history','all'].includes(scope)) throw new Error('Unknown task list scope')
           // 显式查验收和历史只看当前范围。列表不签发验收引用，验收仍按这一版交付核对。
-          const filter = scope === 'open' ? isOpen : scope === 'all' ? card => card.roomId === who.roomId
-            : card => card.roomId === who.roomId && (scope === 'history'
-            ? !isOpen(card) : (scope === 'completions'
+          const filter = scope === 'open' ? isOpen : card => {
+            if (card.roomId !== who.roomId) return false
+            if (scope === 'all') return true
+            if (scope === 'history') return !isOpen(card)
+            if (scope === 'mine') return card.botId === who.botId && isOpen(card)
+            if (scope === 'active') return isOpen(card)
+            if (scope === 'blocked') return card.status === 'blocked'
+            return (scope === 'completions'
               ? card.botId === who.botId && !card.issuerId && !card.isolatedOrder && !boardIsolated(rt,who.botId) &&
                 (card.roomId ? card.source === 'room' : card.source === 'user')
               : card.issuerId === who.botId) && card.status === 'review' && !card.command &&
-              !card.control && Boolean(card.deliveries.at(-1)?.id))
+              !card.control && Boolean(card.deliveries.at(-1)?.id)
+          }
           const rows = await store.list(who, { compact:true, actionable:true, filter, after:args.after, limit:49 })
           const page = rows.slice(0,48).map(({ id, title, status, progress, control, deliveryId, reportDue, expiresAt, stoppedRequired, reviewAt }) =>
-            scope === 'reviews' || scope === 'completions' || scope === 'all' ? { id, title, status, progress, reviewAt } :
+            scope !== 'open' && scope !== 'history' ? { id, title, status, progress, reviewAt } :
               { id, title, status, progress, control, deliveryId, reportDue, expiresAt, stoppedRequired })
           if (rows.length > page.length) page.at(-1).next = { action:'list', after:page.at(-1).id,
             ...(scope === 'open' ? {} : {scope}) }

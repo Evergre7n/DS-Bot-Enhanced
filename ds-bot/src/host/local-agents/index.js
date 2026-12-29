@@ -20,7 +20,7 @@ import { LocalAgentAdapter } from './adapter.js'
 import { AcpEngine, nativeHarnessRoot } from './acp.js'
 import { AntigravityEngine, antigravityEnv } from './antigravity.js'
 import { AgyAccountManager, runAgyCliLogin } from './agy-accounts.js'
-import { CodexEngine, checkCodexSignIn } from './codex.js'
+import { CodexEngine, checkCodexSignIn, createCodexLoginWatch } from './codex.js'
 import { ClaudeEngine } from './claude.js'
 import { ENGINES, customRoute, engineOf as engineOfRoute, isLocalAgentRoute, signInFor, validateCustom } from './engines.js'
 import { isValidContextWindow, parseContextWindow } from '../../shared/context-window.js'
@@ -236,12 +236,14 @@ export function install(rt) {
 
   let adapter
   // 不监听凭据内容。仅有未解除的旧登录阻塞时才调用本地登录状态命令。
+  const codexLogin = createCodexLoginWatch(rt)
   let loginCheck, loginTimer, rejectedRevision, after = 0
   const checkLogin = () => {
     if (disposed || process.env.DS_BOT_CHECK || process.env.DS_BOT_NO_SYSTEM_ACCOUNTS === '1' || process.env.NODE_TEST_CONTEXT) return
     const entry = found.get('local-codex-cli')
     if (!entry || loginCheck || Date.now() < after) return loginCheck
     loginCheck = checkCodexSignIn(rt, {
+      staleLogin:codexLogin.staleLogin,
       active:() => !disposed && entry === found.get(entry.route) && !globalThis[Symbol.for('ds-bot.quiet-exit.v1')],
       probe:async revision => {
         if (revision === rejectedRevision) return false
@@ -313,6 +315,7 @@ export function install(rt) {
 
   adapter = new LocalAgentAdapter({
     rt,
+    trackCodexAttempt:codexLogin.attempt,
     mcpSecret,
     customAgents,
     findExecutable,
@@ -945,6 +948,7 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
+    noteCodexSignInBlock:codexLogin.block,
     isLocalAgentRoute, isLocalAgentRef, engineOf, engineOfBot, localAgentOf, isLocalAgentSession,
     localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels, refreshAllLocalAgentModels: () => warmCatalog({ rescan: true }),
     isLocalAgentAvailable: route => registeredRoutes.has(route),

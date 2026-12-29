@@ -275,13 +275,38 @@ export function codexLoginRevision(home) {
   }
 }
 
+// 切号发生在调用中途时，旧连接可能比新登录更晚报错。只在内存中关联同席、同一回合的连接与阻塞对象。
+// 不保存登录文件的内容、路径或身份，不给其他会话、模型和额度错误解除阻塞。
+export function createCodexLoginWatch(rt, home = process.env.CODEX_HOME || join(homedir(), '.codex')) {
+  const attempts = new WeakMap(), changed = new WeakMap()
+  function attempt(id, engine) {
+    const entry = rt.live?.get(id)
+    const botId = rt.selfOf?.(id)
+    if (!entry || !Number.isSafeInteger(entry.turn) || !botId || !engine) return
+    attempts.set(entry, { id, botId, turn:entry.turn, engine:new WeakRef(engine) })
+  }
+  function block(id, turn, marker) {
+    const entry = rt.live?.get(id)
+    const prior = entry && attempts.get(entry)
+    if (!prior || prior.id !== id || prior.turn !== turn || rt.selfOf?.(id) !== prior.botId ||
+        marker?.code !== 'LOCAL_AGENT_SIGNIN' || marker.provider !== 'local-codex-cli' ||
+        rt.state.bots?.[prior.botId]?.blocked !== marker) return
+    attempts.delete(entry)
+    const engine = prior.engine.deref()
+    if (!engine || engine.loginHome !== home || !engine.loginAtOpen) return
+    const revision = codexLoginRevision(home)
+    if (revision && revision !== 'absent' && revision !== engine.loginAtOpen) changed.set(marker, revision)
+  }
+  return { attempt, block, staleLogin:(marker,revision)=>changed.get(marker) === revision }
+}
+
 // 登录状态只解除相同登录目录、此前已有的登录阻塞。它不能证明额度、模型可用或业务已经执行。
-export async function checkCodexSignIn(rt, { home = process.env.CODEX_HOME || join(homedir(), '.codex'), probe, active }) {
+export async function checkCodexSignIn(rt, { home = process.env.CODEX_HOME || join(homedir(), '.codex'), probe, active, staleLogin }) {
   const route = 'local-codex-cli'
   const ready = () => active() && rt.readOnly?.() === undefined
   const eligible = bot => bot?.blocked?.code === 'LOCAL_AGENT_SIGNIN' && bot.blocked.provider === route &&
     (bot.appliedModel ?? bot.model)?.startsWith(route + '/') && (!bot.model || bot.model === bot.appliedModel || !bot.appliedModel) &&
-    !bot.kickoff && !bot.private && !bot.isPrivate && !bot.frozen && !bot.disabled && bot.role !== '已冻结' &&
+    !bot.kickoff && !bot.private && !bot.isPrivate && !bot.frozen && !bot.disabled && !bot.archived && bot.role !== '已冻结' &&
     !rt.isIsolatedForUnify?.(bot) && !rt.isPrivate?.(bot.id) && !bot.workDir
   if (!ready()) return
   const affected = Object.values(rt.state.bots ?? {}).filter(eligible)
@@ -289,7 +314,8 @@ export async function checkCodexSignIn(rt, { home = process.env.CODEX_HOME || jo
   const before = codexLoginRevision(home)
   if (!before || before === 'absent') return
   const modified = Number(before.split(':')[3]) / 1e6
-  const candidates = affected.filter(bot => Number.isSafeInteger(bot.blocked.at) && bot.blocked.at < modified)
+  const candidates = affected.filter(bot => Number.isSafeInteger(bot.blocked.at) &&
+    (bot.blocked.at < modified || staleLogin?.(bot.blocked,before) === true))
     .map(bot => [bot, bot.blocked])
   if (!candidates.length || await probe(before) !== true || !ready() || before !== codexLoginRevision(home)) return
   const verifiedLocalBlocks = new Set(candidates.filter(([bot, marker]) =>

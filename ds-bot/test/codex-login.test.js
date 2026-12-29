@@ -247,3 +247,65 @@ test('a concurrent Codex open with explicit receiver permissions shares one init
   assert.equal(a.peer,engine.peer)
   assert.equal((await f.calls()).filter(m=>m.method==='thread/start').length,2)
 })
+
+test('the refreshed login can predate a late error from an older in-flight CLI connection',async t=>{
+  const {createCodexLoginWatch,checkCodexSignIn}=await import('../src/host/local-agents/codex.js')
+  const f=await fixture(t)
+  await f.change('old')
+  const bot={id:'bot',model:provider+'/example'}
+  const entry={turn:7}
+  const rt={state:{bots:{bot}},live:new Map([['active',entry]]),selfOf:id=>id==='active'?'bot':undefined,
+    readOnly:()=>undefined}
+  const watcher=createCodexLoginWatch(rt,f.home)
+  f.adapter.deps.trackCodexAttempt=watcher.attempt
+  const {pending,live}=await held(f,t)
+  await f.change('new')
+  await live.engine.steer(live.engineSession,'fail stale login')
+  await assert.rejects(pending,{code:'LOCAL_AGENT_SIGNIN'})
+  bot.blocked={provider,code:'LOCAL_AGENT_SIGNIN',at:Date.now()+20}
+  const original=bot.blocked
+  entry.turn=undefined
+  watcher.block('active',7,original)
+  let count=0,unblocked
+  rt.unblockBots=options=>{unblocked=options}
+  const probe=async response=>checkCodexSignIn(rt,{home:f.home,active:()=>true,
+    staleLogin:watcher.staleLogin,probe:()=>{count++;return response}})
+  await probe(false)
+  assert.equal(count,1)
+  assert.equal(unblocked,undefined)
+  await probe(true)
+  assert.deepEqual([...unblocked.verifiedLocalBlocks],[original])
+  assert.notEqual(unblocked.autoResume,true)
+  const sequence=await f.calls()
+  assert.equal(sequence.filter(m=>m.method==='turn/start').length,1)
+  assert.equal(JSON.stringify(bot.blocked).includes('auth.json'),false)
+  bot.blocked={...original}
+  unblocked=undefined
+  await probe(true)
+  assert.equal(unblocked,undefined)
+  assert.equal(count,2)
+})
+
+test('an unrelated turn, another home or unchanged login never supplies a late failure proof',async t=>{
+  const {createCodexLoginWatch,codexLoginRevision,checkCodexSignIn}=await import('../src/host/local-agents/codex.js')
+  const f=await fixture(t)
+  await f.change('old')
+  const old=codexLoginRevision(f.home)
+  await f.change('new')
+  for(const fault of ['same','different','turn','seat','session','provider','billing','model','expired']) {
+    const bot={id:'bot',model:provider+'/example'}
+    const entry={turn:18}
+    const rt={state:{bots:{bot}},live:new Map([['active',entry]]),selfOf:()=>bot.id,readOnly:()=>undefined,
+      unblockBots:()=>assert.fail(fault)}
+    const watcher=createCodexLoginWatch(rt,f.home)
+    const engine={loginHome:fault==='different'?join(f.home,'other'):f.home,
+      loginAtOpen:fault==='same'?codexLoginRevision(f.home):fault==='expired'?undefined:old}
+    watcher.attempt('active',engine)
+    if(fault==='seat') rt.selfOf=()=> 'different-seat'
+    if(fault==='session') rt.live.set('active',{turn:18})
+    bot.blocked={provider:fault==='provider'?'different':provider,at:Date.now()+100,
+      code:fault==='billing'?'LOCAL_AGENT_QUOTA':fault==='model'?'LOCAL_AGENT_ACCOUNT_PERMISSION':'LOCAL_AGENT_SIGNIN'}
+    watcher.block('active',fault==='turn'?19:18,bot.blocked)
+    await checkCodexSignIn(rt,{home:f.home,active:()=>true,staleLogin:watcher.staleLogin,probe:()=>assert.fail(fault)})
+  }
+})

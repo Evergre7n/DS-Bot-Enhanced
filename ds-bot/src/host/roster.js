@@ -544,6 +544,10 @@ export function install(rt) {
         if (bot.upstreamRetry !== undefined) {
           fields.upstreamRetry = {
             ...bot.upstreamRetry,
+            probeExchangeId: undefined,
+            probeStartedAt: undefined,
+            writtenRetry: undefined,
+            writtenFor: undefined,
             attempts: 0,
             retryAfter: Date.now(),
             probing: false,

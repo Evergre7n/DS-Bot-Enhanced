@@ -77,6 +77,23 @@ test('v18.45.41: isUpstreamRecoverableFailure & upstreamBackoffMs classification
   assert.ok(BLOCKING_CODES.has('LOCAL_AGENT_ACCOUNT_PERMISSION'))
 })
 
+async function runRetry(h, id = 'childA') {
+  const bot = h.state.bots[id]
+  const pending = bot.upstreamRetry
+  const offset = h.deliveries.length
+  await h.rt.resumeBot(bot)
+  assert.equal(h.deliveries.length, offset + 1)
+  const next = h.deliveries.pop()
+  assert.equal(next.role, 'continue')
+  assert.equal(next.toId, id)
+  assert.equal(next.sessionId, id)
+  assert.equal(next.audience, undefined)
+  assert.equal(next.exchangeId, pending.probeExchangeId)
+  assert.ok(next.exchangeId)
+  assert.equal(pending.probing, true)
+  return { kind:'bot', form:'relay', role:next.role, exchangeId:next.exchangeId }
+}
+
 function createMockTurnsHarness() {
   const emitter = new EventEmitter()
   const cleanups = []
@@ -122,6 +139,7 @@ function createMockTurnsHarness() {
     noteFailure: () => {},
     userAnswered: () => {},
     userWrote: () => {},
+    releaseKickoff: async () => false,
     workOf: src => (src?.work ?? (src?.role === 'request' ? src.exchangeId : undefined)),
     ownsWork: (botId, workId) => Boolean(workId && state.works[workId]?.to === botId),
     workAsker: workId => state.works[workId]?.asker,
@@ -181,9 +199,10 @@ test('v18.45.41: Option 2 holds peer failure across attempts 1-2 and delivers re
     assert.equal(h.state.bots.childA.upstreamRetry.attempts, 1)
     assert.equal(h.state.bots.childA.upstreamRetry.heldPeers.length, 1)
 
+    const firstRetry = await runRetry(h)
     // Attempt 2 (role: continue) also fails with 503
     h.emitter.emit('session/event', sessA, { type: 'turn/start', seq: 4, data: { turn: 2 } })
-    h.emitter.emit('session/event', sessA, { type: 'user/message', seq: 5, data: { source: { kind: 'bot', role: 'continue', exchangeId: 'cont-1' }, content: [{ type: 'text', text: 'continue' }] } })
+    h.emitter.emit('session/event', sessA, { type: 'user/message', seq: 5, data: { source: firstRetry, content: [{ type: 'text', text: 'continue' }] } })
     h.emitter.emit('session/event', sessA, { type: 'turn/end', seq: 6, data: { turn: 2, reason: { kind: 'error', error: { code: '503', message: 'ZCode turn failed: 503 no healthy upstream' } } } })
 
     assert.equal(h.deliveries.length, 0, 'parent must NOT receive premature failure on attempt 2')
@@ -212,9 +231,11 @@ test('v18.45.41: Option 2 holds peer failure across attempts 1-2 and delivers re
       internalTurn: true,
     }
 
+    const secondRetry = await runRetry(h)
+    assert.notEqual(firstRetry.exchangeId, secondRetry.exchangeId)
     // Retry succeeds on turn 3 -> real answer delivered to parent AND same-model sibling woken after ~800ms
     h.emitter.emit('session/event', sessA, { type: 'turn/start', seq: 7, data: { turn: 3 } })
-    h.emitter.emit('session/event', sessA, { type: 'user/message', seq: 8, data: { source: { kind: 'bot', role: 'continue', exchangeId: 'cont-2' }, content: [{ type: 'text', text: 'continue' }] } })
+    h.emitter.emit('session/event', sessA, { type: 'user/message', seq: 8, data: { source: secondRetry, content: [{ type: 'text', text: 'continue' }] } })
     h.emitter.emit('session/event', sessA, { type: 'assistant/message', seq: 9, data: { message: { content: [{ type: 'text', text: 'All upstream checks passed.' }] } } })
     h.emitter.emit('session/event', sessA, { type: 'turn/end', seq: 10, data: { turn: 3, reason: { kind: 'completed' } } })
 
@@ -252,11 +273,12 @@ test('v18.45.41: Option 2 notifies parent on attempt 3 failure while continuing 
     h.state.works['ex-opt2-attempt3'] = { id: 'ex-opt2-attempt3', from: 'parent', to: 'childA', asker: reqSource }
 
     for (let turn = 1; turn <= 3; turn += 1) {
+      const source = turn === 1 ? reqSource : await runRetry(h)
       h.emitter.emit('session/event', sessA, { type: 'turn/start', seq: turn * 3 - 2, data: { turn } })
       h.emitter.emit('session/event', sessA, {
         type: 'user/message',
         seq: turn * 3 - 1,
-        data: { source: turn === 1 ? reqSource : { kind: 'bot', role: 'continue', exchangeId: `c-${turn}` }, content: [{ type: 'text', text: 'run' }] },
+        data: { source, content: [{ type: 'text', text: 'run' }] },
       })
       h.emitter.emit('session/event', sessA, {
         type: 'turn/end',

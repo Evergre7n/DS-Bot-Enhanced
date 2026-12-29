@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.85 - Keep retry replies with the original request
+
+- Match the exact retry, receiving session and sender before forwarding a recovered answer. Keep unrelated replies and decisions out of the original assignment. Retain the connection to the original task when the desktop restarts during a retry.
+- Check the current local Codex login when a retired connection reports a late sign-in error. Keep the original thread and model selection.
+- Support `mine`, `active` and `blocked` in the current conversation's task list with the existing visibility rules.
+
 ## v18.45.84 - Renew Codex connections after sign-in changes
 
 - Reopen an idle Codex connection when its own login file changes. Resume the same thread and keep the chosen model. Let other seats finish their current work.

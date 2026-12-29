@@ -228,6 +228,13 @@ process.stdin.on('data', (chunk) => {
         if (typeof params.expectedTurnId !== 'string') { replyError(id, 'missing field expectedTurnId'); break }
         if (thread?.turn === undefined || thread.turn !== params.expectedTurnId) { replyError(id, `no live turn ${params.expectedTurnId}`); break }
         const text = (params.input ?? []).map(item => item.text ?? '').join('\n')
+        if (text === 'fail stale login') {
+          thread.turn = undefined
+          reply(id, {})
+          notice('turn/completed', { threadId: thread.id, turn: { id: params.expectedTurnId, status:'failed',
+            error:{message:'Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.'} } })
+          break
+        }
         if (text === 'finish held turn') {
           thread.turn = undefined
           reply(id, {})

@@ -1895,6 +1895,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const taskReceipt = await this.deps.rt?.board?.beforeLocal(options)
     if (taskReceipt?.clarification) return yield* taskReceipt.clarification
     const live = await this.liveFor(options)
+    if (!aside && live.route === 'local-codex-cli' && live.spec.kind === 'codex') this.deps.trackCodexAttempt?.(sessionId, live.engine)
     if (!schedulerResume) {
       live.isMainBotPriorityTurn = control?.source?.mainBotPriority === true
       // v18.43.3：新的非续件回合（如主 Bot 优先插队或无缝接续）通过显式 schedulerContext 接管该会话时，

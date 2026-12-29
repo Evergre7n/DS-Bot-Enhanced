@@ -459,3 +459,28 @@ test('after an engine change list all includes blocked and finished assignments 
   assert.ok(all.every(card=>!card.reviewRef && !card.evidence && !card.deliveries && !card.deliveryId))
   await assert.rejects(exec({action:'list',scope:'global'}),/Unknown task list scope/)
 })
+
+test('mine, active and blocked let a returning seat find its unfinished work without revealing other rooms or granting review', async t=>{
+  const {ctx,rt,agent}=await team(t)
+  const {store}=rt.board
+  const exec=async scope=>JSON.parse(await ctx.registeredTools.get('task_board').execute({action:'list',scope},{agent}))
+  const more=async (botId,inputId,issuerId,roomId)=>store.offer({source:roomId?'room':issuerId?'bot':'user',botId,issuerId,
+    inputId,roomId,title:'Review '+inputId,sessionId:botId==='lead'?'s':'p'})
+  const own=await more('lead','waiting','peer')
+  await store.act({botId:'lead'},{id:own.id,action:'register'})
+  await store.act({botId:'lead'},{id:own.id,action:'block',reason:'Previous connection expired'})
+  const open=await more('lead','ready')
+  const sent=await more('peer','delegated','lead')
+  const ended=await more('lead','ended')
+  await store.act({user:true},{id:ended.id,action:'cancel'})
+  await more('peer','unrelated')
+  rt.roomOf=()=>({members:['lead','peer']})
+  await more('lead','private-room',undefined,'r')
+  for (const [name,ids] of [['mine',[own.id,open.id]],['active',[own.id,open.id,sent.id]],['blocked',[own.id]]]) {
+    const rows=await exec(name)
+    assert.deepEqual(new Set(rows.map(row=>row.id)),new Set(ids),name)
+    assert.ok(rows.every(row=>!row.reviewRef && !row.deliveryId && !row.evidence && !row.deliveries))
+  }
+  assert.equal((await exec('blocked'))[0].status,'blocked')
+  assert.deepEqual(await exec('next'),[])
+})

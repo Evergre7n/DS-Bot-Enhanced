@@ -256,6 +256,8 @@ test('the local DSH loop consumes only the late envelope without entering the ad
   const root = new Context()
   t.after(()=>root.fiber.dispose())
   await mountAgentLoopTestDependencies(root)
+  // 安装版在模型执行前要求会话检查点有持久化回执。实际写入本测试的临时目录。
+  root.on('session/flush', session => writeFile(join(rt.home,'late-events.json'), JSON.stringify(session.snapshotEvents()), {flush:true}))
   let calls = 0
   class Offline extends LlmAdapter {
     async resolveModel(provider,id) {
@@ -283,8 +285,13 @@ test('the local DSH loop consumes only the late envelope without entering the ad
     createSystemMessage:text=>({role:'system',content:[{type:'text',text}]})})
   let completed = Promise.withResolvers()
   root.on('session/event',(session,event)=>{
-    for (const fn of ctx.listeners.get('session/event')) fn(session,event)
-    if (event.type === 'turn/end') completed.resolve(event.data.reason)
+    try {
+      for (const fn of ctx.listeners.get('session/event')) fn(session,event)
+      if (event.type === 'turn/end') completed.resolve(event.data.reason)
+    } catch (error) {
+      completed.reject(error)
+      throw error
+    }
   })
   const order = {role:'request',exchangeId:'x',fromId:'a',toId:'b',fromPart:'chat-a',fromSessionId:'chat-a',text:'请复核发布报告'}
   await rt.deliver({...order,independentRequest:true,boardAssignment:{assignment:true,text:order.text,senderSessionId:'chat-a'}})
@@ -494,4 +501,61 @@ test('accepted private recovery: only a proven restart of that exact delivery ca
     assert.match(result.clarification[1].text,/已验收.*未重复执行/u,String(change))
   }
   assert.deepEqual(await rt.board.store.list({user:true}),before)
+})
+
+for (const alternate of [false,true]) test('host delivery scopes a held result to its own request on the same pair '+
+  (alternate?'with intervening work':'after a clean retry'), async t=>{
+  const {rt,ctx,agent,events,outgoing,agents,pending} = await host(t)
+  const diagnostics=[]
+  rt.noteFailure=d=>diagnostics.push(d.code)
+  rt.releaseKickoff=async()=>false
+  const emit=(type,data)=>{
+    const e={type,data,time:Date.now(),seq:events.length+1}
+    events.push(e)
+    for (const fn of ctx.listeners.get('session/event')) fn(agent.session,e)
+  }
+  const order=async key=>{
+    rt.openWork(key,{from:'a',to:'b',fromPart:'chat-a'})
+    await rt.deliver({role:'request',exchangeId:key,fromId:'a',toId:'b',fromSessionId:'chat-a',fromPart:'chat-a',
+      independentRequest:true,text:'Verify release '+key,
+      boardAssignment:{assignment:true,text:'Verify release '+key,senderSessionId:'chat-a'}})
+    return agent.inbox.nextTurn.shift()
+  }
+  const primary=await order('original')
+  emit('turn/start',{turn:1})
+  emit('user/message',primary)
+  emit('turn/end',{turn:1,reason:{kind:'error',error:{code:'503',message:'temporary upstream error'}}})
+  await rt.board.settled()
+  assert.ok(rt.state.works.original)
+  const bot=rt.state.bots.b
+  assert.equal(bot.upstreamRetry.heldPeers[0].senderPart,'chat-a')
+  assert.equal(bot.upstreamRetry.heldPeers[0].senderChatSessionId,'chat-a')
+  assert.equal(agents.get('chat-a').inbox.nextTurn.length,0)
+  let input
+  if (alternate) input=await order('next')
+  else {
+    await rt.resumeBot(bot)
+    input=agent.inbox.nextTurn.shift()
+    assert.equal(input.source.role,'continue')
+    assert.equal(input.source.exchangeId,bot.upstreamRetry.probeExchangeId)
+  }
+  emit('turn/start',{turn:2})
+  emit('user/message',input)
+  emit('assistant/message',{turn:2,message:{role:'assistant',id:'reply',content:[{type:'text',text:'Exact synthetic report.'}]}})
+  emit('turn/end',{turn:2,reason:{kind:'completed'}})
+  await Promise.all(pending)
+  await rt.board.settled()
+  const key=alternate?'next':'original'
+  assert.deepEqual(outgoing.filter(x=>x.role==='reply').map(x=>[x.toId,x.replyTo,x.text]),
+    [['a',key,'Exact synthetic report.']])
+  const [reply]=agents.get('chat-a').inbox.nextTurn
+  assert.equal(reply.source.replyTo,key)
+  assert.equal(reply.source.senderSessionId,'b')
+  assert.equal(rt.state.works[key],undefined)
+  assert.ok(rt.deliveredReplyOf('b','a',key))
+  if (alternate) {
+    assert.ok(rt.state.works.original)
+    assert.ok(diagnostics.includes('PEER_REPLY_INCOMPLETE'))
+    assert.equal(rt.deliveredReplyOf('b','a','original'),undefined)
+  } else assert.equal(bot.upstreamRetry,undefined)
 })
