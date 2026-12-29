@@ -2036,6 +2036,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         const earliest = admittedHere ? messages.findIndex(message => admittedHere.has(message.id)) : -1
         const start = earliest >= 0 ? earliest : messages.lastIndexOf(admitted)
         const handedIdx = live.handed === undefined ? -1 : messages.findIndex(message => message.id === live.handed)
+        // A steer can arrive while a card is open. Keep the delivery cursor and
+        // its pending results together so the next step consumes only new input.
+        const resumingApproval = handedIdx >= 0 && live.state === 'suspended'
+          && [...live.pending.values()].some(entry => entry.nativePermissionRequest === true)
         const reportWindowStart = handedIdx >= 0 ? handedIdx + 1 : 0
         const keepRecentScheduleReports = new Set(
           live.schedulerAudience === 'human' && start > reportWindowStart
@@ -2050,6 +2054,8 @@ export class LocalAgentAdapter extends LlmAdapter {
           && ['ds-bot-soul-sync', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall'].includes(message.source?.kind)
           && message.source.form === 'snapshot'
         messages = messages.filter((message, index) => message.role === 'system'
+          || resumingApproval && (index === handedIdx || index > handedIdx
+            && message.role === 'tool' && live.pending.get(message.toolCallId)?.nativePermissionRequest === true)
           || keepRecentScheduleReports.has(message)
           || isTurnPrefixSnapshot(message, index)
           || index >= start && (message === admitted || admittedHere?.has(message.id) || nativeContextMessage(message)))
