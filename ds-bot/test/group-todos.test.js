@@ -344,3 +344,58 @@ test('the list survives a reload of the same state.json', async (t) => {
   assert.equal(todos.length, 1)
   assert.equal(todos[0].text, 'Keep me')
 })
+
+test('review13 a rejected save followed by retry creates a single row', async t => {
+  const { rt, tool, exec, stop, call } = start(baseTeam())
+  t.after(stop)
+  await rt.load()
+  await rt.save({ required:true })
+  const save = rt.save
+  const add = () => tool('group_todo').execute({ group: 'Video Room', action: 'add', text: 'Check the report' }, exec('chief'))
+  let fails = 0
+  rt.save = async (...args) => {
+    if (rt.roomOf('r1').todos?.length && fails++ === 0) throw new Error('synthetic save failure')
+    return save(...args)
+  }
+  await assert.rejects(add(), /synthetic save failure/)
+  assert.equal(fails, 1)
+  rt.save = save
+  assert.match(await add(), /^Added /)
+  assert.equal((await todosOf(call)).length, 1)
+})
+
+test('review13 reject check remove and clear without changing the stored list, then keep a subsequent concurrent addition', async t => {
+  const seed = baseTeam()
+  seed.rooms.r1.todos = [
+    { id:'a', text:'One', done:false, createdAt:1 },
+    { id:'b', text:'Two', done:true, doneAt:2, createdAt:2 },
+  ]
+  const { rt, stop, home } = start(seed)
+  t.after(stop)
+  await rt.load()
+  await rt.save({ required:true })
+  const save = rt.save
+  const original = structuredClone(rt.roomOf('r1').todos)
+  const saved = () => JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).rooms.r1.todos
+  rt.save = async () => { throw new Error('synthetic save failure') }
+  for (const operation of [
+    () => rt.setRoomTodoDone('r1','a',true,'chief'),
+    () => rt.removeRoomTodo('r1','a'),
+    () => rt.clearDoneRoomTodos('r1'),
+  ]) {
+    await assert.rejects(operation(), /synthetic save failure/)
+    assert.deepEqual(rt.roomOf('r1').todos, original)
+    assert.deepEqual(saved(), original)
+  }
+  let first = true
+  rt.save = async (...args) => {
+    if (!first) return save(...args)
+    first = false
+    await new Promise(resolve => setImmediate(resolve))
+    throw new Error('synthetic save failure')
+  }
+  const results = await Promise.allSettled([rt.addRoomTodo('r1','Failed'), rt.addRoomTodo('r1','Kept')])
+  assert.deepEqual(results.map(r => r.status), ['rejected','fulfilled'])
+  assert.deepEqual(saved().map(row => row.text), ['One','Two','Kept'])
+  assert.deepEqual(rt.roomOf('r1').todos, saved())
+})

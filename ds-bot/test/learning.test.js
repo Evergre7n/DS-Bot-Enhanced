@@ -1067,3 +1067,42 @@ test('a learning review retries TRANSPORT and TIMEOUT failures on the same route
   assert.equal(proposals[0].name, 'release-checks')
   assert.equal(runtime.learningState().pending?.b2, undefined)
 })
+
+test('review15 a failed capability save cannot be settled by comparison to unsaved memory', async t => {
+  const { rt, call, teamState, learningState, original, proposal } = await sharedUpdate(t)
+  await rt.save({ required: true })
+  const save = rt.save
+  let fails = 0
+  rt.save = async (...args) => {
+    if (rt.state.capabilities.items.guide.content === proposal.content && fails++ === 0) throw new Error('synthetic save failure')
+    return save(...args)
+  }
+  const approve = () => call('learning-answer', { id: 'p', approve: true })
+  const failed = await approve()
+  assert.equal(failed.ok, false)
+  assert.equal(fails, 1)
+  assert.equal(teamState().capabilities.items.guide.content, original.content)
+  assert.ok(learningState().proposals.p)
+  rt.save = save
+  const retry = await approve()
+  assert.equal(retry.ok, true)
+  assert.equal(learningState().settled.p.outcome, 'approved')
+  assert.equal(teamState().capabilities.items.guide.content, proposal.content)
+})
+test('review15 an edit made while approval is held wins if it was persisted', async t => {
+  const { rt, call, original, teamState, learningState } = await sharedUpdate(t)
+  let start, resume
+  const started = new Promise(resolve => { start = resolve })
+  const held = new Promise(resolve => { resume = resolve })
+  const save = rt.capabilitySave
+  rt.capabilitySave = async (...args) => { start(); await held; return save(...args) }
+  const pending = call('learning-answer', { id: 'p', approve: true })
+  await started
+  const second = await call('learning-answer', { id: 'p', approve: false })
+  assert.equal(second.ok, false)
+  await save({ ...original, content:'Later edit' }, { ui: true })
+  resume()
+  assert.equal((await pending).ok, false)
+  assert.equal(teamState().capabilities.items.guide.content, 'Later edit')
+  assert.ok(learningState().proposals.p)
+})

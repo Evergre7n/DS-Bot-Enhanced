@@ -3287,7 +3287,9 @@ function roomLedgerInputs(roster, sessionId, inputs, calls) {
   try { range = JSON.parse(call.content[0].text) } catch { return inputs }
   if (!Number.isSafeInteger(range?.from) || range.from < 1 || typeof range.anchor !== 'string' ||
       !range.anchor.trim() || Object.keys(range).some(key => !['from', 'anchor'].includes(key))) return inputs
-  const other = inputs.filter(({ source }) => !(source?.kind === 'time-context' && source.form === 'snapshot'))
+  const other = inputs.filter(({ source }) => !(source.form === 'snapshot'
+    && ['time-context', 'runtime-context', 'ds-bot-group-memory'].includes(source.kind)
+    && source.lane == null && source.audience == null))
   if (other.length !== 1) return inputs
   const post = other[0].source
   if (post?.kind !== 'bot' || post.role !== 'post' || post.form !== 'relay' || post.ledgerPost !== true ||

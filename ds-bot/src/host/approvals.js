@@ -9,22 +9,21 @@ import { cleanText } from './diagnostics.js'
 
 const OUTCOMES = { allow: 'allowed-once', reject: 'rejected' }
 
-const REASON_LIMIT = 500
-export function approvalSummary(value, redact) {
+export function approvalSummary(value, redact, limit = 500) {
   const source = String(value ?? '')
-  const clean = text => cleanText(text, { redact, home: '', max: REASON_LIMIT + 2 })
+  const clean = text => cleanText(text, { redact, home: '', max: limit + 2 })
   const text = clean(source)
-  let end = Math.min(REASON_LIMIT, text.length)
-  if (source.length > REASON_LIMIT) {
+  let end = Math.min(limit, text.length)
+  if (source.length > limit) {
     // Only show text common to both redacted views. A secret can span the cut,
     // and shortening one earlier in the text must not reveal the hidden tail.
-    const visible = clean(source.slice(0, REASON_LIMIT))
+    const visible = clean(source.slice(0, limit))
     let shared = 0
     while (shared < end && visible[shared] === text[shared]) shared += 1
     end = shared
   }
   if (end < text.length) end = new Intl.Segmenter().segment(text).containing(end).index
-  return { reason: text.slice(0, end), reasonTruncated: source.length > REASON_LIMIT || end < text.length }
+  return { reason: text.slice(0, end), reasonTruncated: source.length > limit || end < text.length }
 }
 
 export function install(rt) {

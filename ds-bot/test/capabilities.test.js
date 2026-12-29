@@ -1055,3 +1055,25 @@ test('a failed HTTP MCP mount does not show the encoded secret from its URL', as
   assert.equal(status.state, 'error')
   assert.equal(status.error, 'Connection failed: fetch https://mcp.exa.test/mcp?apiKey=[secret:EXA_API_KEY]')
 })
+
+test('review14 invalid legacy descriptions stay visible before an agent starts and refresh on repair', async t => {
+  const state = team()
+  const guide = { name:'guide', kind:'skill', description:'  ', content:'Instructions' }
+  const pack = { name:'bundle', kind:'pack', items:['guide'] }
+  state.capabilities = { items: { guide, bundle: pack } }
+  state.bots.chief.capabilities = ['guide']
+  state.bots.worker.capabilities = ['bundle']
+  const env = await setup({ state })
+  t.after(() => env.dispose())
+  const { rt, mounts } = env
+  const invalid = rt.capabilityStatusesView()
+  assert.equal(mounts.length, 0)
+  assert.equal(invalid.chief.guide.state, 'error')
+  assert.match(invalid.chief.guide.error, /description/)
+  assert.equal(invalid.worker.bundle.state, 'error')
+  await rt.capabilityEndpoint('capability-save', { ...guide, description:'Use for reviews' })
+  const valid = rt.capabilityStatusesView()
+  assert.notEqual(valid.chief.guide?.state, 'error')
+  assert.notEqual(valid.worker.bundle?.state, 'error')
+  assert.equal(mounts.length, 0)
+})

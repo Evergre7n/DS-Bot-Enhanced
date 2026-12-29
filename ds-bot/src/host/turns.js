@@ -13,6 +13,7 @@ import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import { HANDOFF_ACK, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPLY_KIND, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { pruneExpiredUnreadRequests } from './delivery.js'
 import { cleanText } from './diagnostics.js'
+import { approvalSummary } from './approvals.js'
 import { absoluteLinks } from './links.js'
 import { splitRef, stripLegacyUserReportFooter, textOf } from './text.js'
 import { sameConversation, threadCurrentOfPart } from './threads.js'
@@ -1438,7 +1439,10 @@ export function install(rt) {
     const first = keys => keys.map(key => args?.[key]).find(value => typeof value === 'string' && value.trim() !== '')
     const text = first(['description', 'justification'])
     const code = first(['command', 'cmd', 'file_path', 'path', 'url', 'query'])
-    return { ...(text ? { text: text.trim().slice(0, 300) } : {}), ...(code ? { code: code.trim().slice(0, 400) } : {}) }
+    return {
+      ...(text ? { text: approvalSummary(text.trim(), rt.redactSecrets, 300).reason } : {}),
+      ...(code ? { code: approvalSummary(code.trim(), rt.redactSecrets, 400).reason } : {}),
+    }
   }
 
   // Where a Session speaks, for the diagnostics log.

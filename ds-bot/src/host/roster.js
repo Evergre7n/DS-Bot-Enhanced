@@ -957,6 +957,32 @@ export function install(rt) {
 
   // The shared to-do list of a group lives on the room, so every member reads the same
   // list and deleting the group deletes it with the rest of the room.
+  // 同一群的增删与勾选按顺序保存，避免失败回滚覆盖下一笔修改。
+  const todoWrites = new WeakMap()
+  const serializeTodo = change => async (id, ...args) => {
+    const room = rt.roomOf(id)
+    if (!room) throw new Error('Unknown group chat')
+    const previous = todoWrites.get(room) ?? Promise.resolve()
+    const pending = previous.then(async () => {
+      if (rt.roomOf(id) !== room) throw new Error('Unknown group chat')
+      const before = room.todos?.map(item => ({ ...item }))
+      try {
+        return await change(id, ...args)
+      } catch (error) {
+        if (before === undefined) delete room.todos
+        else room.todos = before
+        throw error
+      }
+    })
+    const tail = pending.catch(() => {})
+    todoWrites.set(room, tail)
+    try {
+      return await pending
+    } finally {
+      if (todoWrites.get(room) === tail) todoWrites.delete(room)
+    }
+  }
+
   async function addRoomTodo(id, text, by) {
     const room = rt.roomOf(id)
     if (room === undefined) throw new Error('Unknown group chat')
@@ -967,7 +993,7 @@ export function install(rt) {
     if (todos.length >= ROOM_TODO_MAX) throw new Error(`The shared to-do list is full (${ROOM_TODO_MAX}). Remove one or clear the completed items.`)
     const item = { id: randomUUID(), text: clean, done: false, createdAt: Date.now(), ...(by ? { createdBy: by } : {}) }
     todos.push(item)
-    await rt.save()
+    await rt.save({ required: true })
     return item
   }
 
@@ -988,7 +1014,7 @@ export function install(rt) {
         delete item.doneAt
         delete item.doneBy
       }
-      await rt.save()
+      await rt.save({ required: true })
     }
     return item
   }
@@ -1000,7 +1026,7 @@ export function install(rt) {
     const index = todos.findIndex(entry => entry.id === todoId)
     if (index === -1) throw new Error('That to-do is no longer on the list.')
     const [item] = todos.splice(index, 1)
-    await rt.save()
+    await rt.save({ required: true })
     return item
   }
 
@@ -1016,7 +1042,7 @@ export function install(rt) {
       if (todos[index].done === true) removed.push(todos.splice(index, 1)[0])
       else index += 1
     }
-    if (removed.length > 0) await rt.save()
+    if (removed.length > 0) await rt.save({ required: true })
     return removed
   }
 
@@ -1154,7 +1180,10 @@ export function install(rt) {
     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
     saveSection, reorderSections, deleteSection,
     withPrivacyTopology, roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom,
-    addRoomTodo, setRoomTodoDone, removeRoomTodo, clearDoneRoomTodos,
+    addRoomTodo: serializeTodo(addRoomTodo),
+    setRoomTodoDone: serializeTodo(setRoomTodoDone),
+    removeRoomTodo: serializeTodo(removeRoomTodo),
+    clearDoneRoomTodos: serializeTodo(clearDoneRoomTodos),
     setMain, deleteBot, bootstrap, releaseKickoff, greetingOut, holdKickoffAgain, userWrote, userAnswered,
   })
 }

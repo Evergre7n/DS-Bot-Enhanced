@@ -82,3 +82,23 @@ test('other routes, team calls and non-execute tools retain their original activ
     assert.equal(f.activities().length, 1)
   }
 })
+
+test('a final structured receipt follows preliminary output and an empty completion', () => {
+  const f = fixture()
+  f.start()
+  f.send({ status: 'in_progress', rawOutput: { exitCode: 7 } })
+  f.send({ status: 'completed' })
+  assert.equal(f.activities().length, 1)
+  f.send({ status: 'completed', rawOutput: { exitCode: 7 } })
+  f.send({ status: 'completed', rawOutput: { exitCode: 7 } })
+  assert.equal(f.activities().filter(e => e.text.includes('exit code 7')).length, 1)
+})
+
+test('empty terminal metadata does not reset an already reported exit', () => {
+  const f = fixture()
+  f.start()
+  f.send({ status: 'completed', rawOutput: { exitCode: 7 } })
+  f.send({ status: 'completed', rawOutput: {} })
+  f.send({ status: 'completed', rawOutput: { exitCode: 7 } })
+  assert.equal(f.activities().filter(e => e.text.includes('exit code 7')).length, 1)
+})

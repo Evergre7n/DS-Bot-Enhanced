@@ -39,8 +39,11 @@ export function expandCapabilityNames(capabilities, library) {
   return expanded
 }
 
+const SKILL_DESCRIPTION_ERROR = 'Enter a skill description in the Description field.'
+const hasSkillDescription = text => typeof text === 'string' && text.trim() !== ''
+
 function checkSkillDescription(description) {
-  if (typeof description !== 'string' || !description.trim()) throw new Error('Enter a skill description in the Description field.')
+  if (!hasSkillDescription(description)) throw new Error(SKILL_DESCRIPTION_ERROR)
 }
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
@@ -144,16 +147,30 @@ export function install(rt) {
       }
       item.items = names
     }
-    items[name] = item
-    return item
+    return { item, previous }
   }
   const capabilitySave = async (body, options = {}) => {
     await rt.load()
     writeCheck()
     // A queued approval may have gone stale while load() yielded.
     options.checkCurrent?.()
-    const item = itemInput(body ?? {}, options)
-    await rt.save()
+    const { item, previous } = itemInput(body ?? {}, options)
+    const items = library()
+    items[item.name] = item
+    if (item.kind !== 'skill') {
+      await rt.save()
+      return item
+    }
+    // 失败后不能留下未写入的正文，否则重试审批会误判为已保存。
+    try {
+      await rt.save({ required: true })
+    } catch (error) {
+      if (own(items, item.name) === item) {
+        if (previous === undefined) delete items[item.name]
+        else items[item.name] = previous
+      }
+      throw error
+    }
     return item
   }
   const capabilityDelete = async (name, { botId, ui } = {}) => {
@@ -252,7 +269,10 @@ export function install(rt) {
       if (byItem.size === 0) sessionStatuses.delete(botId)
     }
   }
+  const missingDescription = item => item?.kind === 'skill' && !hasSkillDescription(item.description)
   const statusFor = (botId, name) => {
+    // 冷会话尚未挂载也能判断旧定义缺少必填项。
+    if (missingDescription(own(library(), name))) return { state: 'error', error: SKILL_DESCRIPTION_ERROR }
     const values = [...(sessionStatuses.get(botId)?.get(name)?.values() ?? [])]
     if (values.some(status => status.state === 'error')) return values.find(status => status.state === 'error')
     if (values.some(status => status.state === 'needs-approval')) return { state: 'needs-approval' }
@@ -266,7 +286,9 @@ export function install(rt) {
     const key = JSON.stringify(Object.values(state.bots).map(bot => [bot.id,
       (bot.capabilities ?? []).map(name => {
         const item = own(library(), name)
-        return [name, item?.kind, item?.kind === 'pack' ? item.items : undefined]
+        return [name, item?.kind, item?.kind === 'pack'
+          ? (item.items ?? []).map(child => [child, missingDescription(own(library(), child))])
+          : missingDescription(item)]
       }),
     ]))
     if (statusesCache && statusesKey === key) return statusesCache

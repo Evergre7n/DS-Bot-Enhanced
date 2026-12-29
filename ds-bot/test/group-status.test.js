@@ -527,3 +527,22 @@ test('recorded Cursor ACP anonymous MCP placeholder defers counting until provid
   await settle(() => result() !== undefined)
   assert.deepEqual(result().replies.map(reply => [reply.kind, reply.name]), [['working', 'Writer']])
 })
+
+test('the approval API redacts both the reason and displayed call detail before clipping', async t => {
+  const host = await start()
+  t.after(host.stop)
+  host.emit('gb', 'turn/start', { turn: 1 })
+  const marker = 'fictional-private-value'
+  host.rt.redactSecrets = text => text.replaceAll(marker, '[hidden]')
+  program(host.emit, 'gb', 'k1')
+  dispatch(host.emit, 'gb', 'k1', 1, 'pwsh', { command: 'x'.repeat(392) + marker, description: 'Inspect ' + marker })
+  const pending = host.askApproval('gb', { callId: 'k1:ptc:1', reason: 'Sample ' + marker })
+  await settle(() => host.rt.approvalsView().length === 1)
+  const { value } = await host.call('state', {})
+  const [approval] = value.work.approvals
+  assert.equal(approval.reason, 'Sample [hidden]')
+  assert.equal(approval.detail.text, 'Inspect [hidden]')
+  assert.equal(approval.detail.code, 'x'.repeat(392))
+  host.rt.answerApproval(approval.id, 'reject')
+  assert.equal(await pending, 'rejected')
+})

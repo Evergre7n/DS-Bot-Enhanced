@@ -913,7 +913,9 @@ export class AcpEngine {
         const described = describeCall(call)
         const reported = id !== undefined && session.reportedToolCalls.has(id)
         const result = this.engine.custom && !team && call.kind === 'execute' ? commandResult(update) : undefined
-        if (result && !commandResult(known)) {
+        if (result && !known?.[COMMAND_RESULT_REPORTED]) {
+          // 合并后的旧输出不等于已经展示过的回执，后到的空对象也不能清掉标记。
+          call[COMMAND_RESULT_REPORTED] = true
           if (id !== undefined) session.reportedToolCalls.add(id)
           session.push({
             type: 'activity', text: `▸ ACP command — ${result}`,
@@ -3118,6 +3120,7 @@ const mergeCall = (known, update) => ({
     : {}),
 })
 const callOf = (session, toolCall) => mergeCall(toolCall?.toolCallId === undefined ? undefined : session.toolCalls.get(toolCall.toolCallId), toolCall ?? {})
+const COMMAND_RESULT_REPORTED = Symbol('command result reported')
 const CHANGE_KINDS = new Set(['edit', 'delete', 'move', 'execute'])
 const VERBS = { read: 'Read', edit: 'Edit', delete: 'Delete', move: 'Move', search: 'Search', execute: 'Run', think: 'Think', fetch: 'Fetch' }
 const inputOf = call => (call.rawInput !== null && typeof call.rawInput === 'object' ? call.rawInput : {})

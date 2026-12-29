@@ -48,9 +48,15 @@ From the repository root, run this offline check against a local UTF-8 log sampl
 ```powershell
 node app/scripts/summarize-crashpad.mjs .\debug.log
 node app/scripts/summarize-crashpad.mjs .\debug.log .\turn-times.txt
+node app/scripts/summarize-crashpad.mjs --year 2026 .\debug.log .\turn-times.txt
+node app/scripts/summarize-crashpad.mjs --year 2026-2027 .\debug.log .\turn-times.txt
 ```
 
-The optional second file contains only the turn start times for the same observation period, one local `MMDD/HHMMSS.mmm` per line, such as `0201/120000.042`. Keep the sample within one calendar year and UTC offset. The script reads only the named files. It prints counts and timing statistics without paths, log text, timestamps or process IDs.
+The optional second file contains only the turn start times for the same observation period, one local `MMDD/HHMMSS.mmm` per line, such as `0201/120000.042`. Use a single UTC offset throughout. The script reads only the named files. It prints counts and timing statistics without paths, log text, timestamps or process IDs.
+
+日志没有年份。同年样本可用 `--year 2026` 指定实际年份，以区分平年和闰年。跨年时，先把两份文件截取到前一年 12 月和后一年 1 月，再指定连续年份，如 `--year 2026-2027`。范围外或日期无效的日志时间计入 `invalidTimes`，轮次时间无效则停止统计。没有指定年份时，请仅用同年样本。如果 500 毫秒窗口内可能发生 2 月 28 日到 3 月 1 日或 12 月 31 日到 1 月 1 日的配对，脚本会要求提供年份，暂停输出配对结果。
+
+即使时间相邻，也只能说明事件在时间上相关。判断应用有无崩溃或异常退出，还要独立核对进程退出或重启证据。标准流的 `EPIPE` 与这里统计的 `0xE9` 管道错误应分开排查。
 
 - `matchingLines` counts recognized errors. `linesWithPid` counts lines with a process and thread prefix. `invalidTimes` are excluded from pairing. Other log formats may go unrecognized.
 - `distinctMilliseconds` counts unique local milliseconds. Two separate events in one millisecond count once for pairing. Each start in time order takes the first unused timestamp within 0–500 ms after it. The report includes unmatched counts and the minimum, median and maximum delay.

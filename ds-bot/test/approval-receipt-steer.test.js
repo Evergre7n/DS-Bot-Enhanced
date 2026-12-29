@@ -122,3 +122,27 @@ test('a missing delivery cursor cannot authorize a matching receipt', { timeout:
   assert.deepEqual(f.answers, [['first', 'once']])
   assert.ok(f.live().pending.has('second'))
 })
+
+test('a receipt before the inserted message is still consumed once', { timeout: 5000 }, async t => {
+  const f = await insertDuringSecondApproval(t)
+  f.messages.splice(-1, 0, result('r2', 'second'))
+  const final = await f.run()
+  assert.equal(final.at(-1).reason.kind, 'stop')
+  assert.deepEqual(f.answers, [['first', 'once'], ['second', 'once']])
+  assert.deepEqual(f.prompts.slice(1), ['Inserted request'])
+})
+
+test('an error receipt cannot grant the request', { timeout: 5000 }, async t => {
+  const f = await insertDuringSecondApproval(t)
+  f.messages.push({ ...result('r2', 'second'), isError: true })
+  await f.run()
+  assert.deepEqual(f.answers, [['first', 'once'], ['second', null]])
+})
+
+test('two separately admitted messages keep their order', { timeout: 5000 }, async t => {
+  const f = await insertDuringSecondApproval(t)
+  f.messages.push(user('u3', 'Third request'), result('r2', 'second'))
+  await f.run()
+  assert.deepEqual(f.answers, [['first', 'once'], ['second', 'once']])
+  assert.equal(f.prompts.slice(1).join('\n').replace(/\n+/g, ' '), 'Inserted request Third request')
+})

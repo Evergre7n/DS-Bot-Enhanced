@@ -1511,3 +1511,26 @@ test('a room ledger presentation does not admit unrelated events or turn-only te
     effects = []
   }
 })
+
+test('a continued ledger row accepts neutral snapshots only in its own group', () => {
+  const sessionId = 'part-two'
+  const roster = module.exports.indexRoster(team({ rooms: [{ ...room, sessionId, ownParts: [room.id] }] }))
+  const source = { kind: 'bot', role: 'post', form: 'relay', ledgerPost: true, roomId: 'room', senderSessionId: 'writer' }
+  const visible = (context, post = source) => {
+    const ui = props(call('group_relay', 'anchor', { content: { from: 2, anchor: 'one' } }), { sessionId, roster })
+    ui.useTurnTrigger = () => [{ seq: 1, source: post }]
+    ui.useTurnContext = () => [{ seq: 2, source: context }]
+    const row = find(ToolCell(ui), node => node.type?.name === 'GroupReplies')
+    effects = []
+    return Boolean(row)
+  }
+  for (const kind of ['runtime-context', 'ds-bot-group-memory', 'time-context']) {
+    const context = { kind, form: 'snapshot' }
+    assert.equal(visible(context), true)
+    assert.equal(visible(context, { ...source, roomId: 'wrong' }), false)
+    assert.equal(visible({ ...context, lane: 'private' }), false)
+    assert.equal(visible({ ...context, audience: 'private' }), false)
+    assert.equal(visible({ kind }), false)
+  }
+  assert.equal(visible({ kind: 'bot', role: 'reply' }), false)
+})
