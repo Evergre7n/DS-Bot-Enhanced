@@ -1,10 +1,10 @@
-# DS Bot Enhanced 18.45.78 for Windows x64
+# DS Bot Enhanced 18.45.79 for Windows x64
 
-[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.78/DS-Bot-Enhanced-18.45.78-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.78/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
+[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.79/DS-Bot-Enhanced-18.45.79-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.79/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
 
 ## Interactive browsing
 
-The Browser page under Settings → Tools reports the mode registered by the host. A connected desktop panel can offer user takeover. An interactive tool requires both an active plugin and a Bot with access to those tools. A site grant is separate from tool availability. Payment details stay with the user.
+The Browser page under Settings → Tools reports the mode registered by the host. A connected desktop panel can offer user takeover. An interactive tool requires both an active plugin and a Bot with access to those tools. A site grant is separate from tool availability. Payment details stay with the user. Image submit buttons and standalone submit controls with payment labels also require user takeover. For deletion, review the target and confirm it with a second click. Submitting while typing cannot confirm deletion.
 
 在设置 → 工具 → 浏览器查看宿主实际注册的模式。当前窗口能与 Bot 共用页面时，可接管和交还控制。启用交互插件不会为网站预先授权，也不会替只读席位开放写操作。付款信息由用户本人填写。
 
@@ -106,7 +106,7 @@ Check that both the desktop and host have exited before restarting the computer.
 
 This is an unsigned, per-user Windows x64 installer. Download both files from the release and use Windows PowerShell to check the file before opening it.
 
-    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.78-win-x64-Setup.exe
+    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.79-win-x64-Setup.exe
 
 Check the result against the installer entry in the SHA256SUMS.txt file from the same release. Stop if it differs. The installed files require about 1.24 GB plus space for user data. Launch **DS Bot Enhanced** from the Start menu and configure a model under Settings.
 
@@ -128,13 +128,13 @@ Some devices enforce the Defender attack surface reduction rule *Block executabl
 1. This path requires DS Bot Enhanced to be installed already. A first installation still needs the Setup.exe.
 2. Check the archive against `SHA256SUMS.txt` from the same release:
 
-       Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.78-win-x64-overlay.zip
+       Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.79-win-x64-overlay.zip
 
 3. Choose **Quit after current turns** in the tray and wait until the desktop and host processes have exited.
 4. Extract over the installation and remove the archive manifest so a later uninstall leaves an empty folder:
 
        $app = "$env:LOCALAPPDATA\Programs\DS Bot Enhanced"
-       Expand-Archive -LiteralPath .\DS-Bot-Enhanced-18.45.78-win-x64-overlay.zip -DestinationPath $app -Force
+       Expand-Archive -LiteralPath .\DS-Bot-Enhanced-18.45.79-win-x64-overlay.zip -DestinationPath $app -Force
        Remove-Item -LiteralPath "$app\Enhanced-overlay.json"
 
 5. Start **DS Bot Enhanced**. `Enhanced.json` in the installation folder shows the new version.

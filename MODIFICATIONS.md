@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.79 - Browser form confirmation
+
+- Check image submit labels and standalone scripted submit controls for payment, publishing and deletion.
+- Reject typed delete submissions and require the same reviewed second click as keyboard activation.
+- Exercise the controls with synthetic forms, including a positive check for the reviewed delete action.
+
 ## v18.45.78 · Interactive browsing, group conversations, approvals and Windows reliability
 
 - Report the active browser tool mode from the host. Separate read-only access from interactive tools and shared control. Keep labelled publish, delete and payment actions behind their checks even when the form omits its method or handles submission with a script.

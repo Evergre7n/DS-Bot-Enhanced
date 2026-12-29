@@ -22,6 +22,7 @@ function inspectWriteTarget(el, { url, mode, active = false }) {
   const labelOf = node => String(
     node?.getAttribute('aria-label')
       || node?.innerText
+      || (node?.type === 'image' ? node.getAttribute('alt') : '')
       || node?.value
       || node?.getAttribute('title')
       || '',
@@ -47,8 +48,8 @@ function inspectWriteTarget(el, { url, mode, active = false }) {
 
   const focusedButton = active && target?.matches?.('button, input[type="button"], input[type="submit"], input[type="image"], [role="button"], [role="menuitem"]')
   if (mode === 'click' || focusedButton) {
-    const form = formOf(target)
-    if (form && isSubmitter(target)) {
+    // 表单外的提交控件也可以用脚本处理点击。
+    if (isSubmitter(target)) {
       const label = labelOf(target)
       const kind = kindOf(label)
       // 脚本可接管任意表单。不能凭默认 GET 或 dialog 跳过明确的发布、删除和付款确认。
@@ -701,6 +702,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         if (submit) {
           const action = await focusedAction(target)
           const pressEnter = () => locator.press('Enter', { timeout: actionTimeout })
+          if (action?.kind === 'delete') throw new Error('Use browser_click to review and confirm a delete.')
           if (action?.kind === 'payment') throw paymentError(action)
           if (action) return performWrite(action, target, pressEnter)
           return finishAction(pressEnter, target)
