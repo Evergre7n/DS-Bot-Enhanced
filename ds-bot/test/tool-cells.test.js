@@ -1534,3 +1534,33 @@ test('a continued ledger row accepts neutral snapshots only in its own group', (
   }
   assert.equal(visible({ kind: 'bot', role: 'reply' }), false)
 })
+
+for (const folded of [false,true]) test('only final peer output can carry a reply label '+(folded?'in a fold':'on a step'),()=>{
+  const row=(step,blocks,status='settled')=>({turn:98,step,seq:99+step,status,time:1700000000000+step,
+    finalNode:{seq:99+step,messageId:'step-'+step},blocks})
+  const body=value=>({kind:'text',text:value})
+  const laterTool={kind:'tool-call',name:'read',id:'next'}
+  const render=(steps,kind='completed',status='closed')=>{
+    const roster=team({exchangeTurns:{[chief.id]:[98]},prefs:{thinking:true,expandSteps:true}})
+    const source={kind:'bot',role:'request',form:'relay',senderSessionId:'writer',exchangeId:'job'}
+    return text(expand(AssistantCell({
+      node:{key:'a98',location:{kind:'step',turn:{turn:98,status,endReason:{kind}}},data:steps[0]},
+      sessionId:chief.id,useRoster:select=>select(roster),useUi:()=>({reactions:{}}),
+      useTurnSteps:()=>steps,useTurnContext:()=>[],useTurnTrigger:()=>[{data:{seq:99,source}}],
+      useTurnUser:()=>[],useTurnSteering:()=>[],...(folded?{useTurnTools:()=>[]}:{}),actions:{noteLive(){}},
+    })))
+  }
+  const note=row(1,[body('Checking the report')])
+  const final=row(2,[body('Final result')])
+  assert.match(render([final]),/Replied to Writer/)
+  assert.doesNotMatch(render([note,final]),/Replied to Writer · Checking/)
+  for (const kind of ['error','cancelled','aborted','blocked']) assert.doesNotMatch(render([note],kind),/Replied to/)
+  assert.doesNotMatch(render([note],'','open'),/Replied to/)
+  assert.doesNotMatch(render([row(1,[body('Checking'),laterTool])]),/Replied to/)
+  assert.doesNotMatch(render([row(1,[body('[PASS]')])]),/Replied to/)
+  for (const next of [row(2,[laterTool]),row(2,[laterTool],'running'),row(2,[{kind:'reasoning',text:'▸ Run check'}])]) {
+    const output=render([note,next])
+    assert.match(output,/Checking the report/)
+    assert.doesNotMatch(output,/Replied to/)
+  }
+})

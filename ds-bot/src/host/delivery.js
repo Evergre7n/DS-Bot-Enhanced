@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { HISTORY_TIMEOUT_MS, LONG_HEAD, MESSAGE_INLINE_MAX, READ_LINE_MAX, SOURCE_KIND, TEXT_KEPT, TEXT_SHOW_MAX } from './constants.js'
 import { headOf, stripLegacyUserReportFooter, textOf } from './text.js'
-import { sameConversation } from './threads.js'
+import { sameConversation, threadCurrentOfPart } from './threads.js'
 
 const RECEIPT_RESTART = 'Resume handling this same private receipt below. Use the verified assignment and existing tool receipts to identify any unfinished action. Do not resend or redo the closed assignment, replay successful steps, or repeat a user reply already given.'
 const RECEIPT_CLOSED = 'This exchange is closed. End this receipt with exactly [PASS].'
@@ -113,6 +113,39 @@ export function install(rt) {
     return { written, shown, marks }
   }
   const pairMessages = (a, b) => [...pairRecords(a, b).shown.values()]
+
+  // 只补证原收件会话已接收的复核提示。不能用待投递副本替代会话写入确认。
+  function reviewRoute(from, to, sessionId, parent) {
+    const work = state.works?.[parent]
+    if (!work || work.from !== to || work.to !== from || work.fromRoom || work.room
+      || !rt.botOf(from) || !rt.botOf(to) || rt.selfOf(sessionId) !== to || rt.groupOwners.has(sessionId)
+      || state.abandonedWorks?.[parent] || state.canceledDirectReplies?.[parent]) return false
+    return sessionId === (work.fromPart ? threadCurrentOfPart(rt.botOf(to), work.fromPart) : rt.chatOf(to))
+  }
+
+  async function confirmWorkReview(id, from, to, sid, parent) {
+    const book = pairBook(from, to)
+    const { written, shown } = pairRecords(from, to)
+    const record = written.get(id)
+    if (!record) return undefined
+    if (record.from !== from || record.to !== to || record.role !== 'reply'
+      || record.parentExchangeId !== parent || record.replyTo || !reviewRoute(from, to, sid, parent)) return false
+    if (shown.has(id)) return true
+    const agent = await resolveAgent(sid)
+    const valid = () => agent.session.id === sid && reviewRoute(from, to, sid, parent)
+    if (!valid()) return false
+    const matches = src => src?.kind === SOURCE_KIND && src.workAlert === true && src.role === 'reply'
+      && src.exchangeId === id && src.parentExchangeId === parent && src.senderSessionId === from && !src.replyTo
+    const exists = () => [agent.inbox?.nextTurn, agent.inbox?.nextStep].some(list => list?.some(m => matches(m?.source)))
+      || agent.session.snapshotEvents().some(ev => ev.type === 'user/message' && matches(ev.data?.source))
+    if (!exists()) return undefined
+    if (await ctx.sessions.flush(agent.session) !== true || !valid() || !exists()) return false
+    if (!pairRecords(from, to).shown.has(id)) {
+      rt.ledger.append(book, { event:'delivered', id, sessionId:sid, time:Date.now() })
+      await rt.ledger.written(book)
+    }
+    return true
+  }
 
   const SYNTHETIC_PEER_FAILURE = /^[^\r\n]+ (?:could not answer your message:|was stopped before it completed your message\.|ended without answering your question\.)/u
   const isSyntheticPeerFailure = (record, mark) => mark?.failureRequestId !== undefined
@@ -336,10 +369,20 @@ export function install(rt) {
     // delivered with no record of it. A resend keeps the record it has; only a merged request
     // replaces it with its added text.
     const book = fromId !== undefined && from !== undefined && recordExchange && EXCHANGE_ROLES.has(role) && !deferred && !resumed && !retried ? pairBook(fromId, toId) : undefined
-    if (book !== undefined && (merged || !rt.ledger.records(book).some(record => record.event === undefined && record.id === exchangeId))) {
+    // 明确派单先完成看板校验，再写发件记录。其他私聊仍可从当前记录识别原任务和补充要求。
+    const review = workAlert && role === 'reply' && /^dsbot-review-[a-f0-9]{64}$/.test(exchangeId)
+    const formalOrder = (role === 'request' || role === 'reply') && fromId && !roomId && !fromRoomId
+      && !abandoned && !deferred && !resumed && !retried && !workAlert && !verifiedPeerReply
+      && (boardAssignment?.assignment === true || Boolean(boardAssignment?.parentId))
+    if (formalOrder && (!rt.board?.transmit || !from)) {
+      throw Object.assign(new Error('Task scope unavailable'), { code:'BOARD_DELIVERY_REFUSED' })
+    }
+    const recordBeforeSend = async () => {
+      if (book === undefined || (!merged && rt.ledger.records(book).some(record => record.event === undefined && record.id === exchangeId))) return
       rt.ledger.append(book, { id: exchangeId, from: fromId, to: toId, role, text, time: Date.now(), ...(notice ? { peerNotice: true } : {}), ...(parentExchangeId ? { parentExchangeId } : {}), ...(images.length ? { images, imageSessionId: targetSessionId } : {}), ...(length !== undefined ? { length, files } : {}), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}), ...(roomId ? { roomId } : {}) })
       await rt.ledger.written(book)
     }
+    if (!formalOrder) await recordBeforeSend()
     const openingHandoff = rt.waitOpeningHandoff?.(targetSessionId)
     if (openingHandoff) await openingHandoff
     await rt.ensureCapabilities(targetSessionId)
@@ -416,6 +459,9 @@ export function install(rt) {
       source,
     })
     if (verifiedPeerReply && !verifiedPeerReply(agent)) throw new Error('Private reply was canceled or its authority changed before admission')
+    if (review && (agent.session.id !== targetSessionId || !reviewRoute(fromId, toId, targetSessionId, parentExchangeId))) {
+      throw Object.assign(new Error('Review target changed'), { code:'WORK_REVIEW_STALE' })
+    }
     const humanUrgentFollowup = audience === 'user' && (resumed === true || role === 'continue')
     const enqueue = () => {
       if (steer) agent.steer(message)
@@ -439,16 +485,22 @@ export function install(rt) {
       if (role === 'request' || notice) boardAssignment?.onEnqueued?.()
     }
     if (rt.board && (role === 'request' || (role === 'reply' && boardAssignment)) && fromId && !roomId
-        && !fromRoomId && !abandoned && !deferred && !resumed && !retried && !resent && !replay && !workAlert && !verifiedPeerReply) {
+        && !fromRoomId && !abandoned && !deferred && !resumed && !retried && (!resent || formalOrder) && !replay && !workAlert && !verifiedPeerReply) {
       await rt.board.transmit({
         source: 'bot', role, botId: toId, issuerId: fromId, inputId: exchangeId, text: boardAssignment?.text ?? text,
         sessionId: targetSessionId, senderSessionId: boardAssignment?.senderSessionId ?? fromSessionId ?? fromPart,
-        messageId: message.id, assignment: boardAssignment?.assignment, parentId: boardAssignment?.parentId,
+        messageId: message.id, assignment: formalOrder || boardAssignment?.assignment, parentId: boardAssignment?.parentId,
         expiresAt: role === 'request' ? source.expiresAt : undefined,
-      }, enqueue)
+      }, formalOrder ? async () => {
+        await recordBeforeSend()
+        if (rt.botOf(toId) !== to || rt.botOf(fromId) !== from || rt.selfOf(targetSessionId) !== toId) {
+          throw new Error('Task scope unavailable')
+        }
+        enqueue()
+      } : enqueue)
     } else enqueue()
     const durable = await ctx.sessions.flush(agent.session)
-    if (verifiedPeerReply && durable !== true) throw new Error('Private reply recipient journal unacknowledged')
+    if ((review || verifiedPeerReply) && durable !== true) throw new Error('Private reply recipient journal unacknowledged')
     // The staged-reply owner verifies the exact journal envelope and writes its
     // delivered marker. The ordinary queue must not also replay this reply.
     if (verifiedPeerReply) return exchangeId
@@ -461,8 +513,9 @@ export function install(rt) {
         ...(typeof failureRequestId === 'string' && failureRequestId !== '' ? { failureRequestId } : {}),
         ...(typeof work === 'string' && work !== '' ? { work } : {}),
       })
-      // The message went out either way; a mark that is lost only hides it from the dialog.
-      await rt.ledger.written(book).catch(() => {})
+      // 复核提示保留单独的恢复标记，需要能在重启后验证这次投递。
+      if (review) await rt.ledger.written(book)
+      else await rt.ledger.written(book).catch(() => {})
     } else if (recordExchange && EXCHANGE_ROLES.has(role) && !deferred && !resumed && !retried) {
       // A message no Bot of the team sent keeps the record it had before the ledger.
       // Recorded once the message is in the Session: an earlier record would show
@@ -841,7 +894,7 @@ export function install(rt) {
     }
   }
   Object.assign(rt, {
-    resolveAgent, deliver, exchangeText, attachLong, fileText, exchangesOf, exchangeOf,
+    resolveAgent, deliver, confirmWorkReview, exchangeText, attachLong, fileText, exchangesOf, exchangeOf,
     deliveredReplyOf, wasReplyDelivered, deliveredFailuresOf, wasFailureRequestDelivered,
     finishStagedPrivateReply, recoverStagedPrivateReplies, retireStagedPrivateReply, hasDeliveredStagedPrivateReply, markStagedPrivateReceiptStop,
   })

@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.86 - Keep pending assignments linked through cleanup and recovery
+
+- Preserve pending requests while they are in a queue, awaiting a child result or recovering from an interrupted run. Load task references before retiring waits during startup.
+- Verify the parent and recipient of a formal assignment before recording the send. A rejected assignment cannot be replayed into a closed task on restart.
+- Recheck the recipient before sending an interrupted work alert. Restore a missing delivery mark from the original session without duplicating the alert.
+- Keep progress text visible when tools run after it. Chat and folded steps reserve the reply label for the final response.
+
 ## v18.45.85 - Keep retry replies with the original request
 
 - Match the exact retry, receiving session and sender before forwarding a recovered answer. Keep unrelated replies and decisions out of the original assignment. Retain the connection to the original task when the desktop restarts during a retry.

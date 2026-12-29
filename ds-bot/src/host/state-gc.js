@@ -3,7 +3,6 @@
 // Safely prunes terminal/orphan records without touching active turns, pending approvals,
 // open works, or recent segments.
 
-const TWO_HOURS_MS = 2 * 3_600_000
 const SIX_HOURS_MS = 6 * 3_600_000
 const ONE_DAY_MS = 24 * 3_600_000
 const SEVEN_DAYS_MS = 7 * ONE_DAY_MS
@@ -264,49 +263,27 @@ export function sweepStateGarbage(rt, now = Date.now()) {
     }
   }
 
-  // 6. Prune orphan/stale state.works pointing to deleted Bots, dangling child work IDs, or >2h-old abandoned leaf chains not actively running
+  // 完整宿主由交接模块统一核对在途、恢复、等待和超时。独立工具只清理已删除席位的残留引用。
   const works = state.works
-  if (works && typeof works === 'object') {
+  if (works && typeof works === 'object' && typeof rt.reconcileLostWorks !== 'function') {
     const botsMap = state.bots ?? {}
-    const activeLiveWorkIds = new Set()
-    if (rt.live && typeof rt.live.values === 'function') {
-      for (const liveEntry of rt.live.values()) {
-        if (!liveEntry || liveEntry.turn === undefined) continue
-        const wid = typeof rt.workOf === 'function' ? rt.workOf(liveEntry.info) : (liveEntry.info?.work ?? liveEntry.info?.exchangeId)
-        if (typeof wid === 'string' && wid !== '') activeLiveWorkIds.add(wid)
-        for (const joined of liveEntry.joined ?? []) {
-          const jwid = typeof rt.workOf === 'function' ? rt.workOf(joined?.info) : (joined?.info?.work ?? joined?.info?.exchangeId)
-          if (typeof jwid === 'string' && jwid !== '') activeLiveWorkIds.add(jwid)
-        }
-      }
+    for (const [id, work] of Object.entries(works)) {
+      if (!work || typeof work !== 'object') continue
+      const missingTo = work.to !== undefined && work.room === undefined && botsMap[work.to] === undefined
+      const missingFrom = work.from !== undefined && botsMap[work.from] === undefined
+      if (!missingTo && !missingFrom) continue
+      delete works[id]
+      stats.prunedOrphanWorks = (stats.prunedOrphanWorks ?? 0) + 1
+      changed = true
     }
-    let progressed = true
-    while (progressed) {
-      progressed = false
-      for (const [wid, w] of Object.entries(works)) {
-        if (!w || typeof w !== 'object') continue
-        const missingTo = w.to !== undefined && w.room === undefined && botsMap[w.to] === undefined
-        const missingFrom = w.from !== undefined && botsMap[w.from] === undefined
-        const openArr = Array.isArray(w.open) ? w.open : []
-        const workAt = Number(w.at ?? w.createdAt ?? 0)
-        const expiredLeaf = openArr.length === 0 && !activeLiveWorkIds.has(wid) && workAt > 0 && now - workAt > TWO_HOURS_MS
-        if (missingTo || missingFrom || expiredLeaf) {
-          delete works[wid]
-          stats.prunedOrphanWorks = (stats.prunedOrphanWorks ?? 0) + 1
-          changed = true
-          progressed = true
-        }
-      }
-      for (const w of Object.values(works)) {
-        if (w && Array.isArray(w.open) && w.open.length > 0) {
-          const filtered = w.open.filter(cid => works[cid] !== undefined)
-          if (filtered.length !== w.open.length) {
-            w.open = filtered
-            stats.prunedOrphanWorks = (stats.prunedOrphanWorks ?? 0) + 1
-            changed = true
-            progressed = true
-          }
-        }
+    for (const work of Object.values(works)) {
+      if (!Array.isArray(work?.open) || !work.open.length) continue
+      const settled = new Set((work.results ?? []).map(row => row?.id))
+      const remaining = work.open.filter(id => works[id] || settled.has(id))
+      if (remaining.length !== work.open.length) {
+        work.open = remaining
+        stats.prunedOrphanWorks = (stats.prunedOrphanWorks ?? 0) + 1
+        changed = true
       }
     }
   }

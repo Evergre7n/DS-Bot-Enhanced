@@ -1617,6 +1617,40 @@ export function install(rt) {
     })
   }
 
+  // 不以发起调用代替投递。失败或本地队列仍在写入时保留原记录，下次只复核原请求。
+  const reviewing = new WeakSet()
+  const reviewAfter = new WeakMap()
+  const dispatchReview = async (bot, retry) => {
+    if (reviewing.has(retry) || (reviewAfter.get(retry) ?? 0) > Date.now()) return
+    reviewing.add(retry)
+    try {
+      const notified = new Set()
+      for (const held of Array.isArray(retry.heldPeers) ? retry.heldPeers : []) {
+        if (bot.upstreamRetry !== retry || rt.readOnly?.() !== undefined) return
+        if (!heldBy(bot, retry, held) || notified.has(held.exchangeId)) continue
+        notified.add(held.exchangeId)
+        const text = 'The upstream retry no longer has a verified reply route. No answer was forwarded. Review the outstanding assignment before resuming it.'
+        if (rt.ownsWork?.(bot.id, held.exchangeId)) {
+          const sent = await rt.alertWork?.(held.exchangeId, text, { recoveryAt: retry.at })
+          if (sent !== true) {
+            reviewAfter.set(retry, Date.now() + upstreamBackoffMs(retry.attempts ?? 1))
+            return
+          }
+        } else if (retry.standalone && retry.sessionId === rt.chatOf(bot.id)) {
+          tellSender(retry.sessionId, held, text)
+        }
+      }
+      if (bot.upstreamRetry !== retry || rt.readOnly?.() !== undefined) return
+      delete bot.upstreamRetry
+      void rt.save().catch(() => {})
+    } catch (error) {
+      reviewAfter.set(retry, Date.now() + upstreamBackoffMs(retry.attempts ?? 1))
+      rt.warn?.('ds-bot: could not route pending work review: %s', error)
+    } finally {
+      reviewing.delete(retry)
+    }
+  }
+
   const dispatchUpstreamAutoContinue = (bot, { recoveredBySibling = false } = {}) => {
     const retryState = bot?.upstreamRetry
     if (!bot || !retryState) return
@@ -3117,17 +3151,7 @@ export function install(rt) {
         const retry = bot.upstreamRetry
         if (retry.needsReview) {
           if (isPhysicallyIsolatedBot(bot) || live.get(rt.chatOf(bot.id))?.turn !== undefined) continue
-          // 解除不再有独占输入的自动重试，原工作留在派单方。只移交失败原因，不夹带正文、附件或错误原文。
-          delete bot.upstreamRetry
-          void rt.save().catch(() => {})
-          const notified = new Set()
-          for (const held of retry.heldPeers ?? []) {
-            if (!heldBy(bot, retry, held) || notified.has(held.exchangeId)) continue
-            notified.add(held.exchangeId)
-            const text = 'The upstream retry was interrupted by another input. No answer was forwarded. Review the outstanding assignment before resuming it.'
-            if (rt.ownsWork?.(bot.id, held.exchangeId)) rt.alertWork?.(held.exchangeId, text)
-            else if (retry.standalone && retry.sessionId === rt.chatOf(bot.id)) tellSender(retry.sessionId, held, text)
-          }
+          void dispatchReview(bot, retry)
           continue
         }
         const pk = upstreamPoolKeyOf(bot, bot.upstreamRetry.provider) || bot.upstreamRetry.poolKey || bot.id

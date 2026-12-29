@@ -316,10 +316,10 @@ test('the real recovery sweep saves the correlation before enqueue and suppresse
   assert.equal(h.deliveries[1].text,'EXPECTED RECOVERED RESULT')
 })
 
-test('an ambiguous recovery moves back to its original work once without asking for another generation',t=>{
+test('an ambiguous recovery moves back to its original work once without asking for another generation',async t=>{
   const h=withSweep(t)
   const notes=[]
-  h.rt.alertWork=(key,note)=>notes.push({key,note})
+  h.rt.alertWork=async(key,note)=>{notes.push({key,note});return true}
   h.run(1,request,transient)
   h.run(2,{kind:'user'},completed,'DO NOT COPY THIS')
   const marker=h.state.bots.b.upstreamRetry
@@ -327,6 +327,7 @@ test('an ambiguous recovery moves back to its original work once without asking 
   marker.retryAfter=Date.now()-1
   h.sweep()
   h.sweep()
+  await new Promise(resolve=>setImmediate(resolve))
   assert.equal(h.state.bots.b.upstreamRetry,undefined)
   assert.ok(h.state.works.ex)
   assert.equal(h.deliveries.length,0)
@@ -384,4 +385,39 @@ test('an expired probe already in the inbox is not reinserted',t=>{
   h.sweep()
   assert.equal(marker.probeExchangeId,old)
   assert.equal(h.deliveries.length,1)
+})
+
+test('an in-flight or rejected review alert cannot discard the original handoff',async t=>{
+  const h=withSweep(t)
+  const deferred=Promise.withResolvers()
+  let count=0
+  h.rt.alertWork=()=>{count++;return deferred.promise}
+  h.run(1,request,transient)
+  h.run(2,{kind:'user'},completed,'PRIVATE ANSWER')
+  const original=h.state.bots.b.upstreamRetry
+  h.sweep()
+  h.sweep()
+  assert.equal(count,1)
+  assert.equal(h.state.bots.b.upstreamRetry,original)
+  deferred.resolve(false)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(h.state.bots.b.upstreamRetry,original)
+  assert.ok(h.state.works.ex)
+  assert.deepEqual(h.deliveries,[])
+  h.sweep()
+  assert.equal(count,1)
+})
+
+test('after an alert enters the sender inbox, only its own recovery marker can be released',async t=>{
+  const h=withSweep(t)
+  const gate=Promise.withResolvers()
+  h.rt.alertWork=()=>gate.promise
+  h.run(1,request,transient)
+  h.run(2,{kind:'user'},completed,'PRIVATE ANSWER')
+  h.sweep()
+  const newer=h.state.bots.b.upstreamRetry={attempts:1,code:'503',internalTurn:false}
+  gate.resolve(true)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(h.state.bots.b.upstreamRetry,newer)
+  assert.ok(h.state.works.ex)
 })

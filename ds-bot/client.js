@@ -35198,16 +35198,6 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
   const facts = indexSteps(safeSteps);
   const hasCliStepActivity = facts.hasActivity ??= safeSteps.some((step) => stepActivity(step).length > 0);
   const items = [];
-  let finalTextStepIdx = -1;
-  for (let i = safeSteps.length - 1; i >= 0; i -= 1) {
-    const st = safeSteps[i];
-    if (quietPeerPass(inputs, st, roster, sessionId)) continue;
-    const hasTxt = describeStep(st).text;
-    if (hasTxt) {
-      finalTextStepIdx = i;
-      break;
-    }
-  }
   safeSteps.forEach((step, idx) => {
     const key = stepNodeKey(step, idx);
     const seq = Number.isSafeInteger(step?.seq) ? step.seq : Number.isSafeInteger(step?.finalNode?.seq) ? step.finalNode.seq : Number.MAX_SAFE_INTEGER - 2e3 + idx;
@@ -35224,7 +35214,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
       allowImplicitReport: !turnHasUserReport && !stepRunning,
       inputs
     });
-    const isDeliveredFinalReply = turnClosed2 && !turnFailed && idx === finalTextStepIdx && !stepHasToolCall;
+    const isDeliveredFinalReply = turnClosed2 && !turnFailed && !facts.running && idx === facts.lastWork && !stepHasToolCall && !peerPass && describeStep(step).text;
     let peerSrc;
     if (isNonUserOwnTurn && (rawStepTexts.length > 0 || preToolBgTexts.length > 0)) {
       for (let i = inputs.length - 1; i >= 0; i -= 1) {
@@ -35241,7 +35231,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
       }
     }
     const hasNonPassStepText = rawStepTexts.some((s) => String(s ?? "").trim() !== "" && String(s ?? "").trim() !== "[PASS]");
-    const resolvedStepRecipient = isDeliveredFinalReply ? peerSrc?.role === "request" ? roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t("a Bot"), color: "gray" } : hasNonPassStepText ? extractPeerReplyRecipient(inputs, roster.byId) : void 0 : void 0;
+    const resolvedStepRecipient = isDeliveredFinalReply && peerSrc?.role === "request" ? roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t("a Bot"), color: "gray" } : isDeliveredFinalReply && hasNonPassStepText ? extractPeerReplyRecipient(inputs, roster.byId) : void 0;
     const replyBot = resolvedStepRecipient ? { ...resolvedStepRecipient, name: resolvedStepRecipient.name ?? t("a Bot") } : void 0;
     const { visibleTexts, bgTexts: promotedBgTexts } = promoteOwnTurnTexts({
       rawTexts: rawStepTexts,
@@ -35404,9 +35394,9 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
   const turnHasUserReport = hasUserReport(rawTurnTools);
   const allUnfilteredTexts = groupPart === "reasoning" || repeated || ownBotChat && peerPass ? [] : data.blocks.filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((text) => text.trim() !== "" && text.trim() !== HANDOFF_ACK_TEXT && !(isNonUserOwnTurn && text.trim() === "[PASS]"));
   const mySeq = data?.finalNode?.seq ?? data?.seq;
-  const isFinalTextCell = allUnfilteredTexts.length > 0 && !dataHasToolCall && (Number.isInteger(mySeq) ? facts.textSeq <= mySeq : !facts.lastText || facts.lastText === data);
   const memberIdx = facts.indices.get(data) ?? facts.byNumber.get(data.step) ?? -1;
   const hasLaterMemberWork = dataHasToolCall || memberIdx >= 0 && memberIdx < facts.lastWork;
+  const isFinalTextCell = allUnfilteredTexts.length > 0 && !facts.running && !hasLaterMemberWork && (Number.isInteger(mySeq) ? facts.textSeq <= mySeq : !facts.lastText || facts.lastText === data);
   const { preToolBgTexts, tailTexts: rawTexts } = groupPart === "reasoning" || repeated || ownBotChat && peerPass ? { preToolBgTexts: [], tailTexts: [] } : ownBotChat && isNonUserOwnTurn ? splitPreToolStepTexts(data.blocks, {
     stripTags: stripToolCallTags,
     suppressNonUserPass: true,

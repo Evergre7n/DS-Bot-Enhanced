@@ -1468,10 +1468,29 @@ export function createTaskBoard({
       rated:Boolean(row.rating && !row.rating.automatic),
     }))
   }
+  // 清理时只认当前写锁下已保存、已登记且实际进过执行回合的未结派单。
+  async function preparePeerWork() {
+    if (!stopping && writable() && owns()) await load()
+  }
+  function pendingPeerWork() {
+    if (stopping || !committed || loadedAt !== generation() || !writable() || !owns()) return undefined
+    return openPeerWork(committed.cards)
+  }
+  function *openPeerWork(cards) {
+    for (const card of cards) {
+      if (card.source !== 'bot' || !card.issuerId || card.roomId || card.isolatedOrder
+        || !(active(card) || card.status === 'paused') || card.delivery !== 'delivered'
+        || !Number.isSafeInteger(card.registeredAt)) continue
+      if (card.runs.some(r => r.inputId === card.inputId && Number.isSafeInteger(r.checkedAt)
+        && r.sessionId === card.sessionId && Number.isSafeInteger(r.turn))) {
+        yield { id:card.inputId, from:card.issuerId, to:card.botId }
+      }
+    }
+  }
   function controlState(id) {
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
   }
-  return { offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
+  return { preparePeerWork, pendingPeerWork, offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

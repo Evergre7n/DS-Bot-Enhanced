@@ -268,16 +268,41 @@ export function install(rt) {
     }
   }
 
-  function alertWork(workId, text) {
+  async function alertWork(workId, text, { recoveryAt } = {}) {
     const work = works()[workId]
-    if (!work?.from || work.fromRoom || work.room || !work.to || work.from === work.to) return
+    if (!work?.from || work.fromRoom || work.room || !work.to || work.from === work.to) return false
     const asker = rt.botOf(work.from)
-    if (!asker) return
+    if (!asker) return false
     const sessionId = work.fromPart && threadCurrentOfPart(asker, work.fromPart)
-    void rt.deliver({
+    let exchangeId
+    if (recoveryAt !== undefined) {
+      // 回执中断提示只认原发件会话。已落盘的投递与仍在队的投递均不能再发。
+      if (!Number.isSafeInteger(recoveryAt) || (work.fromPart && !sessionId) || state.canceledDirectReplies?.[workId]
+        || state.abandonedWorks?.[workId] || !rt.botOf(work.to)) return false
+      exchangeId = 'dsbot-review-' + createHash('sha256')
+        .update(JSON.stringify([workId, work.from, work.to, recoveryAt])).digest('hex')
+      const sent = rt.exchangeOf?.(exchangeId, work.to, work.from)
+      if (sent) return sent.role === 'reply' && sent.parentExchangeId === workId
+        && sent.from === work.to && sent.to === work.from && !sent.replyTo
+      const target = sessionId ?? rt.chatOf?.(work.from)
+      if (rt.confirmWorkReview) {
+        try {
+          const verified = await rt.confirmWorkReview(exchangeId, work.to, work.from, target, workId)
+          if (verified !== undefined) return verified
+        } catch (error) {
+          rt.warn('ds-bot: work review delivery could not be verified: %s', error)
+          return false
+        }
+      }
+      if (works()[workId] !== work || rt.unreadOf?.(target)?.some(m => m.exchangeId === exchangeId)) return false
+    }
+    return rt.deliver({
       fromId: work.to, toId: work.from, role: 'reply', parentExchangeId: workId,
-      ...(sessionId ? { sessionId } : {}), workAlert: true, text,
-    }).catch(error => rt.warn('ds-bot: work alert delivery failed: %s', error))
+      ...(sessionId ? { sessionId } : {}), ...(exchangeId ? { exchangeId } : {}), workAlert: true, text,
+    }).then(() => true, error => {
+      rt.warn('ds-bot: work alert delivery failed: %s', error)
+      return false
+    })
   }
 
   function recordProgress(workId, text) {
@@ -451,6 +476,10 @@ export function install(rt) {
 
   function reconcileLostWorks({ graceMs = STALE_WORK_GRACE_MS } = {}) {
     if (rt.readOnly?.() !== undefined) return 0
+    // 看板刚重启、换写锁或尚未读完时，缺一份引用清单不能当作没人等待。
+    const board = rt.board?.store
+    const assigned = board?.pendingPeerWork?.()
+    if (board?.pendingPeerWork && !assigned) return 0
     let dirty = false
     let pruned = 0
     const droppedResultFiles = []
@@ -488,18 +517,53 @@ export function install(rt) {
       const protectedIds = new Set(inflightIds)
       const liveSessionIds = new Set()
       const liveWorkIds = new Set()
+      const protectInput = source => {
+        if (!source) return
+        const work = workOf(source)
+        if (work) {
+          protectedIds.add(work)
+          liveWorkIds.add(work)
+        }
+        for (const field of ['exchangeId', 'work', 'replyTo']) {
+          const value = source[field]
+          if (typeof value === 'string' && value) protectedIds.add(value)
+        }
+      }
       for (const [sessionId, entry] of rt.live.entries()) {
+        // 收件先于回合、切步让出、延后答复均可能暂时没有当前主输入。
+        protectInput(entry?.pending)
+        protectInput(entry?.carry?.info)
+        for (const row of entry?.carry?.joined ?? []) protectInput(row?.info)
+        for (const row of entry?.carry?.later ?? []) protectInput(row?.info)
         if (entry?.turn === undefined) continue
         liveSessionIds.add(sessionId)
-        const activeWork = workOf(entry.info)
-        if (activeWork) {
-          protectedIds.add(activeWork)
-          liveWorkIds.add(activeWork)
+        protectInput(entry.info)
+        for (const row of entry.joined ?? []) protectInput(row?.info)
+        for (const row of entry.later ?? []) protectInput(row?.info)
+      }
+      // 上游重试有自己的输入编号，收件箱和运行中回合可能都不再引用原请求。
+      // 同时保留清理与结果释放两处保护，避免提前结束上级等待，或投递旧的半成品。
+      for (const bot of Object.values(state.bots ?? {})) {
+        const retry = bot?.upstreamRetry
+        if (retry?.internalTurn !== true || !Array.isArray(retry.heldPeers)) continue
+        for (const source of retry.heldPeers) {
+          const key = source?.exchangeId
+          if (typeof key !== 'string' || !key || source.kind !== 'bot' || source.role !== 'request'
+            || source.audience === 'user' || source.abandoned || state.canceledDirectReplies?.[key]
+            || state.abandonedWorks?.[key]) continue
+          const work = works()[key]
+          if (work?.to !== bot.id || !work?.from || work.from !== source.senderSessionId
+            || work.fromPart !== source.senderPart || work.fromRoom !== source.senderRoomId || work.room
+            || !rt.botOf(work.from)) continue
+          protectedIds.add(key)
+          liveWorkIds.add(key)
         }
-        for (const key of ['exchangeId', 'work', 'replyTo']) {
-          const val = entry.info?.[key]
-          if (typeof val === 'string' && val !== '') protectedIds.add(val)
-        }
+      }
+      // 已接单后暂时受阻的工作仍由原发件人等待。不能凭相同标题或席位接管另一条等待。
+      for (const { id, from, to } of assigned ?? []) {
+        const work = works()[id]
+        if (work && work.from === from && work.to === to && !work.fromRoom && !work.room && !work.child
+          && !state.canceledDirectReplies?.[id] && !state.abandonedWorks?.[id]) protectedIds.add(id)
       }
       const taskWaitingSenderBots = new Set()
       for (const bot of Object.values(state.bots ?? {})) {
@@ -570,7 +634,7 @@ export function install(rt) {
             || (typeof work.at === 'number' && now - work.at < graceMs)
           if (Array.isArray(work.open) && work.open.length > 0) {
             const settledIds = new Set((work.results ?? []).map(item => item?.id).filter(Boolean))
-            const filtered = work.open.filter(openId => works()[openId] !== undefined || (aliveSelf && settledIds.has(openId)))
+            const filtered = work.open.filter(openId => works()[openId] !== undefined || ((aliveSelf || protectedIds.has(openId)) && settledIds.has(openId)))
             if (filtered.length !== work.open.length) {
               work.open = filtered
               dirty = true
@@ -690,14 +754,21 @@ export function install(rt) {
   // waits a tick: the team file loads through every module's own setup, and this module
   // is installed before the ones that load it.
   ctx?.effect?.(() => {
+    let disposed = false
+    const sweep = async () => {
+      if (disposed || rt.readOnly?.() !== undefined) return
+      await rt.board?.store?.preparePeerWork?.()
+      if (!disposed) reconcileLostWorks()
+    }
     const timer = setTimeout(() => {
-      void rt.load().then(() => reconcileLostWorks()).catch(error => rt.warn('ds-bot: lost waits not settled: %s', error))
+      void rt.load().then(sweep).catch(error => rt.warn('ds-bot: lost waits not settled: %s', error))
     }, 0)
     const periodic = setInterval(() => {
-      try { reconcileLostWorks() } catch (error) { rt.warn('ds-bot: periodic work reconcile failed: %s', error) }
+      void sweep().catch(error => rt.warn('ds-bot: periodic work reconcile failed: %s', error))
     }, WORK_RECONCILE_INTERVAL_MS)
     periodic?.unref?.()
     return () => {
+      disposed = true
       clearTimeout(timer)
       clearInterval(periodic)
     }

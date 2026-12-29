@@ -108,3 +108,55 @@ test('resume priority: every worker must claim a real session after yielding',as
   assert.equal(order.length,8)
   assert.deepEqual(invalid,[])
 })
+
+for (const [label,code,keep] of [
+  ['explicit board rejection','BOARD_DELIVERY_REFUSED',false],
+  ['temporary delivery failure','TEMPORARY_DELIVERY_FAILURE',true],
+  ['temporary board storage failure','BOARD_DELIVERY_REFUSED',true],
+  ['retired review recipient','WORK_REVIEW_STALE',false],
+]) test('restart respects '+label+' on the affected entry without changing another queue item',async t=>{
+  const home=await mkdtemp(join(tmpdir(),'resume-board-rejection-'))
+  const file=join(home,'inflight.json')
+  const item=key=>({at:Date.now(),args:{fromId:'caller',toId:'worker',sessionId:'worker',exchangeId:key,
+    role:'request',text:'Verify a different report',boardAssignment:{assignment:true,parentId:'T-123456789abc'}}})
+  const retained=item('waiting'),failed=item('rejected')
+  if (code==='WORK_REVIEW_STALE') {
+    delete failed.args.boardAssignment
+    Object.assign(failed.args,{role:'reply',workAlert:true,parentExchangeId:'assigned'})
+  }
+  await writeFile(file,JSON.stringify({turns:{},queued:{worker:[failed,retained]},scheduleRecoveries:{},recoveryTurns:[]}))
+  const bots=Object.fromEntries(['caller','worker'].map(id=>[id,{id,sessionId:id,name:id}]))
+  const agents=new Map(Object.keys(bots).map(id=>[id,{id,status:'running',session:{id,snapshotEvents:()=>[]},
+    inbox:{nextTurn:[],nextStep:[],hasPending:false}}]))
+  agents.get('worker').inbox.nextTurn.push({id:'stay',source:{kind:'bot',exchangeId:'waiting'}})
+  const messages=[], errors=[], warnings=[], setup=[]
+  const ctx=fakeContext({services:{agents,sessions:{get:id=>agents.get(id)?.session},sessionQuery:{}}})
+  const done=Promise.withResolvers()
+  const rt={ctx,home,state:{bots,rooms:{}},groupOwners:new Map(),chatOwners:new Map(Object.keys(bots).map(id=>[id,id])),
+    taskOwners:new Map(),live:agents,load:async()=>{},save:async()=>{},readOnly:()=>undefined,
+    warn:(...args)=>warnings.push(args),noteFailure:info=>errors.push(info),isLegacyGroupContext:()=>false,
+    chatOf:id=>id,selfOf:id=>id,isMain:()=>false,isBotSession:id=>agents.has(id),botOf:id=>bots[id],
+    resolveAgent:async id=>agents.get(id),deliver:async args=>{
+      messages.push(args.exchangeId)
+      assert.equal(args.resent,true)
+      throw Object.assign(new Error(keep?'temporary':'Parent unavailable'),{code})
+    },reconcileTasksAfterRestart:async()=>{},settleRoomBatches:async()=>{},
+    reconcileCanceledDirectWorks:async()=>{},recoverStagedPrivateReplies:async()=>{},
+    board:{store:{preparePeerWork:async()=>{await Promise.resolve();setup.push('board')}}},
+    reconcileLostWorks:()=>{setup.push('work');done.resolve()}}
+  const timer=setTimeout(()=>done.reject(new Error('no restart result')),8000)
+  t.after(async()=>{clearTimeout(timer);await ctx.dispose();await rm(home,{recursive:true,force:true})})
+  install(rt)
+  await done.promise
+  await ctx.dispose()
+  assert.deepEqual(messages,['rejected'])
+  assert.deepEqual(setup,['board','work'])
+  assert.equal(agents.get('worker').inbox.nextTurn.length,1)
+  const snapshot=JSON.parse(await readFile(file,'utf8'))
+  assert.deepEqual(snapshot.queued.worker,keep?[failed,retained]:[retained])
+  if (!keep) {
+    assert.equal(errors.length,1)
+    assert.equal(errors[0].code,code)
+    assert.doesNotMatch(JSON.stringify(errors),/Verify a different report|T-123456789abc/)
+  } else assert.ok(warnings.length>0)
+})

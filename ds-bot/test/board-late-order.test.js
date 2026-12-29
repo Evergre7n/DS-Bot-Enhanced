@@ -559,3 +559,114 @@ for (const alternate of [false,true]) test('host delivery scopes a held result t
     assert.equal(rt.deliveredReplyOf('b','a','original'),undefined)
   } else assert.equal(bot.upstreamRetry,undefined)
 })
+
+for (const resent of [false,true]) test('a formal order with a foreign parent leaves no outgoing ledger or inbox entry on '+(resent?'recovery':'first send'),async t=>{
+  const {rt,agent,ledger}=await host(t)
+  const parent=await rt.board.store.offer({source:'user',botId:'b',inputId:'private',sessionId:'chat-b',title:'Owned by recipient'})
+  await assert.rejects(rt.deliver({role:'request',fromId:'a',toId:'b',exchangeId:'invalid',text:'Check report',resent,
+    fromSessionId:'chat-a',independentRequest:true,boardAssignment:{text:'Check report',assignment:true,parentId:parent.id}}),
+    {code:'BOARD_DELIVERY_REFUSED',message:'Parent unavailable'})
+  assert.equal(agent.inbox.nextTurn.length,0)
+  assert.deepEqual(ledger,[])
+  assert.equal((await rt.board.store.list({user:true})).length,1)
+})
+
+test('a rejected board reservation never creates an outgoing record',async t=>{
+  const {rt,ledger,agent}=await host(t)
+  t.mock.method(rt.board.store,'offer',async()=>{throw new Error('offline reservation')})
+  await assert.rejects(rt.deliver({role:'request',fromId:'a',toId:'b',exchangeId:'offline',text:'Verify data',
+    fromSessionId:'chat-a',independentRequest:true,boardAssignment:{assignment:true}}),{code:'BOARD_DELIVERY_REFUSED'})
+  assert.deepEqual(ledger,[])
+  assert.deepEqual(agent.inbox.nextTurn,[])
+})
+
+for(const resent of [false,true]) test('reserve the exact child and persist the request before exposing the message on '+(resent?'recovery':'first send'),async t=>{
+  const {rt,agent,ledger}=await host(t)
+  const parent=await rt.board.store.offer({source:'user',botId:'a',inputId:'order',sessionId:'chat-a',title:'Own task'})
+  const timeline=[]
+  const offer=rt.board.store.offer
+  rt.board.store.offer=async x=>{const value=await offer(x);timeline.push('reserved');return value}
+  rt.ledger.written=async()=>{timeline.push(ledger.at(-1).event??'stored')}
+  const send=agent.followup
+  agent.followup=msg=>{timeline.push('enqueued');send(msg)}
+  await rt.deliver({role:'request',fromId:'a',toId:'b',exchangeId:'child',text:'Review release',resent,independentRequest:true,
+    boardAssignment:{assignment:true,parentId:parent.id}})
+  assert.deepEqual(ledger.map(x=>[x.id,x.event]),[['child',undefined],['child','delivered']])
+  assert.deepEqual(timeline.slice(0,3),['reserved','stored','enqueued'])
+  assert.deepEqual(agent.inbox.nextTurn.map(m=>m.source.exchangeId),['child'])
+  const cards=await rt.board.store.list({user:true})
+  assert.equal(cards.length,2)
+  assert.equal(cards.find(c=>c.inputId==='child').parentId,parent.id)
+})
+
+test('a ledger failure after reservation cannot insert a formal message',async t=>{
+  const {rt,agent,ledger}=await host(t)
+  rt.ledger.written=async()=>{throw new Error('local journal unavailable')}
+  await assert.rejects(rt.deliver({role:'request',fromId:'a',toId:'b',exchangeId:'fail',text:'Verify report',
+    independentRequest:true,boardAssignment:{assignment:true}}),/local journal unavailable/)
+  assert.equal(agent.inbox.nextTurn.length,0)
+  assert.ok(!ledger.some(use=>use.event==='delivered'))
+  const [card]=await rt.board.store.list({user:true})
+  assert.equal(card?.status,'ended')
+  assert.equal(card.delivery,'failed')
+})
+
+for (const failure of ['session','record']) test('a work review requires both durable writes and repairs only the missing mark after '+failure+' failure',async t=>{
+  const {rt,agents,ctx,ledger}=await host(t)
+  rt.warn=()=>{}
+  rt.openWork('review',{from:'a',fromPart:'chat-a',to:'b'})
+  const inbox=agents.get('chat-a').inbox
+  const send=()=>rt.alertWork('review','Review pending work',{recoveryAt:19})
+  let ready=false
+  ctx.sessions.flush=async()=>ready||failure!=='session'
+  rt.ledger.written=async()=>{
+    if (!ready&&failure==='record'&&ledger.at(-1)?.event==='delivered') {
+      ledger.pop()
+      throw new Error('disk unavailable')
+    }
+  }
+  assert.equal(await send(),false)
+  assert.equal(inbox.nextTurn.length,1)
+  assert.equal(ledger.filter(row=>row.event==='delivered').length,0)
+  rt.unreadOf=()=>inbox.nextTurn.map(row=>row.source)
+  assert.equal(await send(),false)
+  assert.equal(inbox.nextTurn.length,1)
+  ready=true
+  assert.equal(await send(),true)
+  assert.equal(await send(),true)
+  assert.equal(inbox.nextTurn.length,1)
+  assert.equal(ledger.filter(row=>row.event==='delivered').length,1)
+  assert.ok(rt.state.works.review)
+})
+
+test('an already read review is never enqueued again after a missing flush acknowledgment',async t=>{
+  const {rt,agents,ctx,ledger,events}=await host(t)
+  rt.warn=()=>{}
+  rt.openWork('review',{from:'a',fromPart:'chat-a',to:'b'})
+  const inbox=agents.get('chat-a').inbox
+  const send=()=>rt.alertWork('review','Review pending work',{recoveryAt:21})
+  ctx.sessions.flush=async()=>false
+  assert.equal(await send(),false)
+  const first=inbox.nextTurn.shift()
+  events.push({type:'user/message',data:first})
+  ctx.sessions.flush=async()=>true
+  assert.equal(await send(),true)
+  assert.equal(inbox.nextTurn.length,0)
+  assert.equal(ledger.filter(row=>row.event==='delivered').length,1)
+})
+
+for(const change of ['sender','owner','abandon','close']) test('a review rechecks the original assignment immediately before admission: '+change,async t=>{
+  const {rt,agents,ledger}=await host(t)
+  rt.warn=()=>{}
+  rt.openWork('review',{from:'a',fromPart:'chat-a',to:'b'})
+  rt.ensureCapabilities=async()=>{
+    if(change==='sender')rt.state.works.review.from='b'
+    if(change==='owner')rt.chatOwners.set('chat-a','b')
+    if(change==='abandon')rt.state.abandonedWorks={review:{}}
+    if(change==='close')rt.dropWork('review')
+  }
+  const result=await rt.alertWork('review','Review pending work',{recoveryAt:20})
+  assert.equal(result,false)
+  assert.deepEqual(agents.get('chat-a').inbox.nextTurn,[])
+  assert.equal(ledger.filter(row=>row.event==='delivered').length,0)
+})

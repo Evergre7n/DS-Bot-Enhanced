@@ -719,7 +719,7 @@ export function install(rt) {
         // it again. One whose Bot is gone or whose private receipt payload is permanently
         // unrecoverable is dropped so it cannot loop across restarts.
         if (rt.botOf(noted.toId) === undefined || error?.code === 'PEER_RECEIPT_PAYLOAD_UNVERIFIED'
-            || error?.code === 'BOARD_DELIVERY_REFUSED' || noted.boardCommand === true) {
+            || error?.code === 'BOARD_DELIVERY_REFUSED' || error?.code === 'WORK_REVIEW_STALE' || noted.boardCommand === true) {
           forgetQueued(noted.exchangeId)
         }
         throw error
@@ -1879,7 +1879,18 @@ export function install(rt) {
       if (args.role === 'request' || args.role === 'stopped') rt.lateWork?.(args.exchangeId)
       const ok = await deliver({ ...args, sessionId: dest, steer: false, resent: true })
         .then(() => true, (error) => {
-          if (error?.code === 'PEER_RECEIPT_PAYLOAD_UNVERIFIED' || /^Unknown Bot /u.test(String(error?.message ?? ''))) {
+          if (error?.code === 'BOARD_DELIVERY_REFUSED' && !args.resumed && !args.retried && !args.deferred
+              && (args.boardAssignment?.assignment === true || args.boardAssignment?.parentId)
+              && ['Parent unavailable','Task already stopped or closed','Cannot link an assignment across isolated seats','Invalid issuer'].includes(error.message)) {
+            // 已确认的归属错误或终止状态不得重发。短暂的存储和通信错误仍留在恢复队列。
+            rt.noteFailure?.({ source:'turn', level:'warn', code:'BOARD_DELIVERY_REFUSED', sessionId,
+              text:'恢复派单时父卡、归属或开放状态未通过核对。未投递，请原派单方核对。' })
+            forgetQueued(args.exchangeId)
+          } else if (error?.code === 'WORK_REVIEW_STALE' && args.workAlert && args.role === 'reply') {
+            rt.noteFailure?.({ source:'turn', level:'warn', code:'WORK_REVIEW_STALE', sessionId,
+              text:'原派单或收件会话已变化，旧复核提示未转投，原任务保留现状。' })
+            forgetQueued(args.exchangeId)
+          } else if (error?.code === 'PEER_RECEIPT_PAYLOAD_UNVERIFIED' || /^Unknown Bot /u.test(String(error?.message ?? ''))) {
             rt.warn('ds-bot: retiring unrecoverable queued delivery for %s (%s): %s', sessionId, args.exchangeId, error?.message ?? error)
             if (args.exchangeId) forgetQueued(args.exchangeId)
           } else {
@@ -2777,6 +2788,8 @@ export function install(rt) {
       await rt.settleRoomBatches?.()
       void Promise.resolve(rt.reconcileCanceledDirectWorks?.(logOf)).catch(error => rt.warn('ds-bot: canceled request recovery failed: %s', error))
         .then(() => rt.recoverStagedPrivateReplies?.()).catch(error => rt.warn('ds-bot: staged image reply recovery failed: %s', error))
+        .then(() => stopped || rt.readOnly() !== undefined ? undefined : rt.board?.store?.preparePeerWork?.())
+        .catch(error => rt.warn('ds-bot: task references unavailable for cleanup: %s', error))
         .finally(() => {
           if (stopped || rt.readOnly() !== undefined) return
           startupResumeSettled = true
