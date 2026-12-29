@@ -209,7 +209,9 @@ export function install(rt) {
   // greeting waits until a model is chosen. So does a Bot made when no model it can
   // run on is served.
   let privacyTopology = Promise.resolve()
+  let copyBatch
   function withPrivacyTopology(work) {
+    copyBatch = undefined
     const pending = privacyTopology.then(work)
     privacyTopology = pending.catch(() => {})
     return pending
@@ -408,7 +410,15 @@ export function install(rt) {
   }
 
   function duplicateBot(id) {
-    return withPrivacyTopology(() => duplicateBotInTopology(id))
+    // 只有相邻且同源的复制可以同时准备会话。中间任一权限或目录写入都隔断本批。
+    if (!copyBatch || copyBatch.id !== id) copyBatch = { id, before: privacyTopology }
+    const batch = copyBatch
+    const pending = batch.before.then(() => duplicateBotInTopology(id))
+    const tail = Promise.all([privacyTopology, pending.catch(() => {})]).then(() => {
+      if (privacyTopology === tail) copyBatch = undefined
+    })
+    privacyTopology = tail
+    return pending
   }
 
   async function duplicateBotInTopology(id) {
@@ -439,7 +449,15 @@ export function install(rt) {
     const save = () => saveBotSettings(id, patch, actorId, fromSessionId)
     const changesTopology = patch.workDir !== undefined || patch.private !== undefined || patch.name !== undefined
     const current = (previous ?? Promise.resolve()).catch(() => {})
-      .then(() => (changesTopology ? withPrivacyTopology(save) : save()))
+      .then(() => {
+        // 创建期间已占用的名称可以立即拒绝。实际写入仍在锁内校验一次。
+        if (actorId === undefined && patch.name !== undefined) {
+          const next = String(patch.name).trim().slice(0, 40)
+          const bot = liveBot(id)
+          if (bot && isHeld('bot', next) && normalize(next) !== normalize(bot.name)) throw new Error(`Name ${next} is not available`)
+        }
+        return changesTopology ? withPrivacyTopology(save) : save()
+      })
     botSettingsWrites.set(id, current)
     try {
       return await current
@@ -839,7 +857,12 @@ export function install(rt) {
   }
 
   // `actorId` is the Bot asking, or undefined for the user. Returns what changed, in words.
-  function updateRoom(id, patch, actorId) {
+  async function updateRoom(id, patch, actorId) {
+    if (actorId === undefined && patch.name !== undefined && rt.roomOf(id)) {
+      // 同批创建先登记所占名称。预检只拒绝重名，不提交任何成员或目录变更。
+      await Promise.resolve()
+      cleanRoomName(patch.name, id)
+    }
     return withPrivacyTopology(() => updateRoomInTopology(id, patch, actorId))
   }
 

@@ -1018,7 +1018,7 @@ export class AntigravityEngine {
       if (!command && prompt.length > 0 && prompt[0]?.type === 'text' && typeof prompt[0].text === 'string') {
         prompt[0] = {
           ...prompt[0],
-          text: `[Runtime notice: This Antigravity session was reloaded after a worker refresh. Use ONLY the exact "${session.openMcp?.scopedServerName ? `mcp_${session.openMcp.scopedServerName}_*` : 'mcp_dsbot_*'}" DS Bot MCP tool names currently declared in your active tool list; NEVER call unsuffixed mcp_dsbot_* or tool prefixes belonging to other sessions.]\n\n${prompt[0].text}`,
+          text: `[Runtime notice: This Antigravity session was reloaded after a worker refresh. The mcp_dsbot_* prefix may have changed. ${session.openMcp?.scopedServerName ? `Use only the mcp_${session.openMcp.scopedServerName}_* tools declared in the active tool list.` : 'Use only the exact DS Bot MCP tool names in the active tool list.'} Never reuse tool prefixes from another session.]\n\n${prompt[0].text}`,
         }
       }
     }
@@ -1438,7 +1438,7 @@ export class AntigravityEngine {
         if (result?.stopReason === 'end_turn' && !visibleText && audit.hostCalls === 0 && !signal?.aborted) {
           if (await confirmCompaction?.() && !signal?.aborted) {
             session.push({ type: 'text', text: 'Context compacted.', turnId })
-          } else if (noAnyTools
+          } else if (noAnyTools && nativeStatusWitness?.emptyTurn() === true && !progressed
               && !session.sawPromptThought
               && !command
               && !session.dead
@@ -1452,7 +1452,9 @@ export class AntigravityEngine {
               ? this.antigravityEmptyTurnRetryDelayMs
               : 1_500
             await waitAntigravityRetry(emptyDelayMs, signal)
-            if (!signal?.aborted && !session.dead && this.peer === peer && (!this.child || this.child.exitCode === null)) {
+            if (!signal?.aborted && !session.dead && this.peer === peer && (!this.child || this.child.exitCode === null) &&
+                !progressed && !visibleText && !session.sawPromptThought && audit.hostCalls === 0 &&
+                audit.calls.size === 0 && audit.nativeCalls.size === 0 && nativeStatusWitness.emptyTurn()) {
               const recWitness = beginNativeStatusWitness({ ...nativeFiles, turnId, blocks: prompt, freshSession: false })
               const recOutput = createAntigravityPromptOutput({
                 witness: recWitness,

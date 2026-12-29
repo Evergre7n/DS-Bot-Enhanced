@@ -477,6 +477,24 @@ export function install(rt) {
     return roomId ? { ...who, roomId } : who
   }
   const internal = Symbol('agent intake')
+  // 短引用只由本次查卡签发，绑定会话、席位、范围、卡和这一版交付。底层继续逐字核对完整编号。
+  const reviews = new WeakMap()
+  const reviewKey = (who, id) => JSON.stringify([who.sessionId, who.botId, who.roomId, id])
+  function reviewDetail(agent, who, card, detail) {
+    if (!agent.session || !card.deliveryId || card.isolatedOrder || (!card.canComplete && card.issuerId !== who.botId) ||
+        detail.deliveryId !== card.deliveryId || detail.status !== 'review') return detail
+    let saved = reviews.get(agent.session)
+    if (!saved) reviews.set(agent.session, saved = new Map())
+    const key = reviewKey(who, card.id)
+    let slot = saved.get(key)
+    if (slot?.id !== card.deliveryId) {
+      slot = { id: card.deliveryId, ref: 'R-' + randomUUID().replaceAll('-', '').slice(0, 12) }
+    }
+    saved.delete(key)
+    saved.set(key, slot)
+    if (saved.size > 128) saved.delete(saved.keys().next().value)
+    return { ...detail, reviewRef: slot.ref }
+  }
   async function botDetail(card, who, agent) {
     if (card.isolatedOrder) {
       const { id, title, status, deliveryId, steps, progress, reportDue, control } = card
@@ -525,15 +543,17 @@ export function install(rt) {
   }
   const definition = defineTool({
     name: 'task_board',
-    description: 'Use your own task board for explicit assignments. list, get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome). Match each outcome to its own step. Check checklist.openIndexes and remainingRequired before submitting. Use progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL), issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
+    description: 'Use your own task board for explicit assignments. list (scope: reviews for your decisions, completions for your submitted user orders, history for closed tasks), get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome). Match each outcome to its own step. Check checklist.openIndexes and remainingRequired before submitting. Use progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL). For a verified user assignment only, explicitly pass complete:true on submit or use get(id) then complete(id, deliveryId) if canComplete. Never self-complete a peer assignment. Issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
     parameters: {
       action: { type: 'string', required: true },
-      after: { type:'string', description:'For list, copy next.after from the last item to continue.' },
+      scope: { type:'string', description:'For list only: open (default), reviews, completions or history. Use get(id) to check evidence before any decision.' },
+      after: { type:'string', description:'For list, copy the last row\'s next field to continue in the same scope.' },
       id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: { ...strings, description:'Plan steps in order as plain strings, one per item.' }, index: { type: 'number' },
       outcome: { type: 'string', description: 'One step or progress update, up to ' + OUTCOME_LIMIT + ' UTF-16 units.' },
       summary: { type: 'string', description: 'Summarize the verified outcome. Up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
       evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. Use message:next only for the task addressed by this reply. Never put unrelated results in the answer.' }, reason: { type: 'string' },
-      deliveryId: { type: 'string', description: 'Required for accept and rework. Copy the deliveryId reviewed with get(id).' },
+      complete: { type:'boolean', description:'Submit only, true to mark your verified user-assigned task complete once its evidence is recorded. Omit to request user review.' },
+      deliveryId: { type: 'string', description: 'Required for accept, rework and complete. After verifying get(id), copy its short reviewRef here if present, or copy the exact deliveryId. Never repair or guess an ID.' },
       controlId: { type: 'string', description: 'Checkpoint only. Keep the task id in id.' },
       record_kind: { type:'string' }, record_id: { type:'string' }, confirmed: { type:'boolean' },
       room_seq: { type:'number' }, message_id: { type:'string' },
@@ -576,10 +596,21 @@ export function install(rt) {
       }
       if (args.action === 'list' || args.action === 'get') {
         if (args.action === 'list') {
-          const rows = await store.list(who, { compact:true, actionable:true, filter:isOpen, after:args.after, limit:49 })
-          const page = rows.slice(0,48).map(({ id, title, status, progress, control, deliveryId, reportDue, expiresAt, stoppedRequired }) =>
-            ({ id, title, status, progress, control, deliveryId, reportDue, expiresAt, stoppedRequired }))
-          if (rows.length > page.length) page.at(-1).next = { action:'list', after:page.at(-1).id }
+          const scope = args.scope ?? 'open'
+          if (!['open','reviews','completions','history'].includes(scope)) throw new Error('Unknown task list scope')
+          // 显式查验收和历史只看当前范围。列表不签发验收引用，验收仍按这一版交付核对。
+          const filter = scope === 'open' ? isOpen : card => card.roomId === who.roomId && (scope === 'history'
+            ? !isOpen(card) : (scope === 'completions'
+              ? card.botId === who.botId && !card.issuerId && !card.isolatedOrder && !boardIsolated(rt,who.botId) &&
+                (card.roomId ? card.source === 'room' : card.source === 'user')
+              : card.issuerId === who.botId) && card.status === 'review' && !card.command &&
+              !card.control && Boolean(card.deliveries.at(-1)?.id))
+          const rows = await store.list(who, { compact:true, actionable:true, filter, after:args.after, limit:49 })
+          const page = rows.slice(0,48).map(({ id, title, status, progress, control, deliveryId, reportDue, expiresAt, stoppedRequired, reviewAt }) =>
+            scope === 'reviews' || scope === 'completions' ? { id, title, status, progress, reviewAt } :
+              { id, title, status, progress, control, deliveryId, reportDue, expiresAt, stoppedRequired })
+          if (rows.length > page.length) page.at(-1).next = { action:'list', after:page.at(-1).id,
+            ...(scope === 'open' ? {} : {scope}) }
           return JSON.stringify(page)
         }
         if (exec[internal]?.intake) {
@@ -589,7 +620,14 @@ export function install(rt) {
         }
         const card = await store.get(who, args.id)
         if (!card) throw new Error('Task unavailable')
-        return JSON.stringify(await botDetail(card, who, exec.agent))
+        const detail = await botDetail(card, who, exec.agent)
+        return JSON.stringify(reviewDetail(exec.agent, who, card, detail))
+      }
+      if (['accept','rework','complete'].includes(args.action) && typeof args.deliveryId === 'string'
+          && args.deliveryId.startsWith('R-')) {
+        const slot = reviews.get(exec.agent.session)?.get(reviewKey(who, args.id))
+        if (!slot || slot.ref !== args.deliveryId) throw new Error('Review reference changed. Use get(id) and verify the exact delivery again.')
+        args = { ...args, deliveryId:slot.id }
       }
       const action = args.action === 'submit' ? await submission(rt, store, who, exec.agent, args) : args
       const draft = action.action === 'submit' && action.evidence.includes('message:next')
@@ -619,6 +657,7 @@ export function install(rt) {
       }
       return JSON.stringify({ id: result.id, status: result.status, progress: result.progress, deliveryId: result.status === 'review' ? result.deliveries.at(-1)?.id : undefined,
         checklist: checklistReceipt(result, who, args),
+        ...(result.selfCompleted ? { selfCompleted:true } : result.canComplete ? { canComplete:true } : {}),
         ...(draft && result.proposal ? { awaitingConclusion: true, next: 'Repeat the exact summary in the final answer.' } : {}) })
     },
   })
@@ -1252,7 +1291,7 @@ export function install(rt) {
         'For a single reply, call task_board submit(id, summary, evidence) directly with id ' + first +
         ' and ["message:next"]. Put the short summary first in your answer. No extra get, plan or step needed. ' +
         'For multiple steps or changed scope use get(id), then plan and record progress. If blocked use block(id,reason). ' +
-        reportLimits + 'Only the issuer can accept.'
+        reportLimits + 'For verified user tasks include complete:true in submit. Only the issuer can accept.'
     }
     // 每张卡给出可直接调用的真实参数，避免执行席把控制编号当作卡号，或只在聊天里提交。
     const reads = [...run.cards].map(id => JSON.stringify({ action:'get', id }))
@@ -1263,7 +1302,7 @@ export function install(rt) {
       'Before reporting completion, call submit(id, summary, evidence) with an array of file:<path>, https URL or message:<id> references. ' +
       'Use paths inside your workspace, e.g. file:reports/result.md. Every entry must support this result. ' +
       reportLimits + 'For a text answer use ["message:next"] only for the task addressed by this reply and include its exact short summary. Keep other tasks and their results out of this reply. ' +
-      'Only the original issuer accepts. Do not repeat completed work.'
+      'On verified user orders include complete:true in submit. Only the original issuer accepts peer orders. Do not repeat completed work.'
   }
   // 回执本身不建卡。只根据本轮实际入场的私聊回执，在原派单方这次已有的请求里给出读卡入口。
   function privateReply(message) {
@@ -1305,18 +1344,24 @@ export function install(rt) {
     if (who.roomId || rt.chatOf(who.botId) !== agent.id ||
         ![...run.binding.values()].some(v => !v.roomId && v.messageId === last.id)) return ''
     run.reviewHint = true
-    // 每个派单席共用冷却时间。超过一天的积压留给主动查询，不随无关任务或宿主重启反复带出。
+    // 每个派单席共用冷却时间。超过一天的积压仅提示查询入口，不把旧卡内容或编号带进无关上下文。
     const at = Date.now(), prior = nextReview.get(who.botId)
     if (prior && prior.until > at && prior.session === agent.id) return ''
-    const page = store.reviewPage(who,at,prior?.after,(owner,session,card) =>
-      rt.chatOf(owner) === session && !run.cards.has(card.id) && !rt.state.canceledDirectReplies?.[card.inputId] &&
-      card.deliveries.at(-1).at > at - 24 * 3600000)
-    if (!page) return ''
+    let older = false
+    const page = store.reviewPage(who,at,prior?.after,(owner,session,card) => {
+      if (rt.chatOf(owner) !== session || run.cards.has(card.id) || rt.state.canceledDirectReplies?.[card.inputId]) return false
+      if (card.deliveries.at(-1).at > at - 24 * 3600000) return true
+      older = true
+      return false
+    })
+    if (!page && !older) return ''
     nextReview.delete(who.botId)
     if (nextReview.size >= 512) nextReview.delete(nextReview.keys().next().value)
-    nextReview.set(who.botId,{ after:page.after, session:agent.id, until:at + 6 * 3600000 })
-    return '[task_board issuer backlog] Separate older assignments you issued: ' + page.ids.join(', ') +
-      '. Prioritize the current task. Only if safe in this turn, use task_board get(id) to verify the specific assignment, criteria and latest evidence. ' +
+    nextReview.set(who.botId,{ after:page?.after ?? prior?.after, session:agent.id, until:at + 6 * 3600000 })
+    return '[task_board issuer backlog] Prioritize the current task. ' +
+      (page ? 'Separate assignments you issued: ' + page.ids.join(', ') + '. ' : '') +
+      'Pending decisions remain searchable with task_board list(scope:"reviews"). ' +
+      'Only if safe in this turn, use task_board get(id) to verify the specific assignment, criteria and latest evidence. ' +
       'Use accept(id,deliveryId) only after independent verification of that exact delivery. Never infer approval from a receipt, age or a similar task. ' +
       'If uncertain leave it open. Do not send messages, rerun work or mention these cards in unrelated replies.\n'
   }
@@ -1362,6 +1407,25 @@ export function install(rt) {
     return '[task_board prior handoff] Earlier user message ids: ' + [...ids].join(', ') +
       '. After handling the current task or review, check the original context privately. Only for a distinct, confirmed still-open task without a card, use task_board backfill (confirmed=true, record_kind=message, record_id=original message id). Skip finished, superseded, cancelled or uncertain work. Do not repeat work, share these details, send or wake anyone.\n'
   }
+  // 仅随本人的正常输入提示一次查询入口，不把旧任务写进新对话，不单独唤醒。
+  function completionHint(run,agent,last) {
+    const src = last?.source
+    if (run.completionHint || !run.fresh || run.fresh !== last?.id || last.role !== 'user' ||
+        src?.kind !== 'user' || !src.rpcId || src.resumed || src.retried || src.deferred || src.abandoned ||
+        src.senderRoomId || src.handoff || src.workAlert || !canEnforce(run.provider) ||
+        rt.taskOwners?.has(agent.id) || runs.get(agent.id) !== run || generations.get(agent.session) !== run.id) return ''
+    const who = principal(agent)
+    if (who.roomId !== src.roomId || (!who.roomId && rt.chatOf(who.botId) !== agent.id)) return ''
+    const key = JSON.stringify(['completions',who.botId,who.roomId])
+    const at = Date.now()
+    if ((nextReview.get(key)?.until ?? 0) > at || !store.hasCompletions(who)) return ''
+    run.completionHint = true
+    if (nextReview.size >= 512) nextReview.delete(nextReview.keys().next().value)
+    nextReview.set(key,{ until:at + 6 * 3600000 })
+    return '[task_board] After the current request, privately check list(scope:"completions") and get(id). ' +
+      'Only if verified, use complete(id,deliveryId) for your finished user orders. ' +
+      'Keep uncertain work open. Do not resend, rerun or quote unrelated results.\n'
+  }
   function allowed(run, provider, agent, last, first) {
     run.unsupported = run.cards.size > 0 && !canEnforce(provider)
     if (run.unsupported) hold('接入端尚未通过登记验证。')
@@ -1369,6 +1433,7 @@ export function install(rt) {
     if (reason) hold(reason)
     let backlog = ''
     try { backlog = reviewBacklog(run,agent,last) } catch (e) { warn('review:' + agent.id,rt.selfOf(agent.id),e) }
+    try { backlog += completionHint(run, agent, last) } catch (e) { warn('completions:' + agent.id,rt.selfOf(agent.id),e) }
     return reviewContext(run,agent,last) + context(run,agent,first) + backlog
   }
   async function beforeModel(agent, options) {

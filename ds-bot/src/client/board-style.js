@@ -71,6 +71,10 @@ export const BOARD_CSS = `
 .bt-board-col h3 i{width:8px;height:8px;border-radius:50%;background:var(--tw-phase)}
 .bt-board-col h3 span{margin-left:auto}
 .bt-board-stack,.bt-board-history{display:flex;flex-direction:column;gap:9px}
+.bt-board-earlier{display:flex;flex:none;align-items:center;gap:6px;min-height:26px;padding:3px 4px;text-align:left;font-size:12px;color:var(--tw-muted);border-radius:6px}
+.bt-board-earlier b{margin-left:auto;font-variant-numeric:tabular-nums}
+.bt-board-earlier:hover,.bt-board-earlier[aria-expanded=true]{background:color-mix(in srgb,var(--bt-ink) 6%,transparent)}
+.bt-board-earlier[aria-expanded=true]>svg{transform:rotate(90deg)}
 .bt-board-items{display:contents}
 .bt-board-lanes:not(.is-compact){flex:1 0 0;grid-template-rows:minmax(0,1fr)}
 .bt-board-lanes:not(.is-compact) .bt-board-col{display:flex;flex-direction:column;min-height:0}

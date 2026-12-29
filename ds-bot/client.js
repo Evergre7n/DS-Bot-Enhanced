@@ -14754,6 +14754,8 @@ var DSH_DE = {
 
 // src/client/locales/board.js
 var rows = [
+  ["Completed by the bot", "Bot 自行完成", "Bot が完了に設定", "Bot이 완료 처리", "Completada por el Bot", "Terminée par le Bot", "Vom Bot abgeschlossen"],
+  ["Bot reviews ≥ 24 hr", "待 Bot 验收 ≥ 24 小时", "Bot の検収待ち ≥ 24 時間", "Bot 검토 대기 ≥ 24시간", "Revisión de Bot ≥ 24 h", "Validation par un Bot ≥ 24 h", "Bot-Prüfung ≥ 24 Std."],
   ["Reminder for an accepted task", "已验收任务的催办记录", "検収済みタスクのリマインダー", "검수 완료된 작업의 알림", "Recordatorio de una tarea aceptada", "Rappel d’une tâche acceptée", "Erinnerung an eine abgenommene Aufgabe"],
   ["Same deliverable", "同一目标的历史记录", "同じ成果物の履歴", "같은 결과물의 기록", "Misma entrega", "Même livrable", "Gleiche Lieferung"],
   ["Verify notice", "通知待核", "通知の確認待ち", "공지 확인 필요", "Verificar aviso", "Vérifier la notification", "Hinweis prüfen"],
@@ -38751,6 +38753,7 @@ function phase(card) {
   if (lane === "confirm") return t(card.control || card.pendingControl ? phaseNames.confirm : card.recoveryPending ? "Recovery unverified" : card.noticeReview ? "Verify notice" : "Closeout unverified");
   if (lane === "report") return t(card.reportDue === "delivery" ? "Delivery needed" : "Progress needed");
   if (card.status === "pending") return t(deliveryNames[card.delivery] ?? phaseNames.pending);
+  if (card.status === "done" && card.selfCompleted) return t("Completed by the bot");
   return t(phaseNames[card.status] ?? card.status);
 }
 var progressText = (card) => card.progress?.total ? card.progress.done + "/" + card.progress.total : phase(card);
@@ -38802,6 +38805,7 @@ var events = {
   submit: "Submitted",
   rework: "Return for revision",
   accept: "Accepted",
+  complete: "Completed by the bot",
   block: "Blocked",
   resume: "Resumed",
   waive: "Optional",
@@ -38968,6 +38972,9 @@ function Execution({ card, busy, act, roster }) {
     );
   }
   const button = (action, cls) => cssButton(t(commands[action]), () => ask(action), cls, busy);
+  if (card.selfCompleted && card.status === "done") {
+    return (0, import_react37.createElement)("div", { className: "bt-board-controls" }, button("rework"));
+  }
   return (0, import_react37.createElement)(
     "div",
     { className: "bt-board-controls" },
@@ -39129,7 +39136,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       ))
     ) : null,
     card.deliveries.length ? section("Deliveries", pages("deliveries"), ...card.deliveries.slice().reverse().map((d) => (0, import_react37.createElement)(Evidence, { key: d.id, delivery: d, inspect, proof }))) : null,
-    live && canChange ? section("Task actions", previousDelivery ? cssButton(t("Latest delivery"), () => page("deliveries", void 0), "bt-board-link", busy) : (0, import_react37.createElement)(Execution, { card, busy, act, roster })) : null,
+    (live || card.selfCompleted) && canChange ? section("Task actions", previousDelivery ? cssButton(t("Latest delivery"), () => page("deliveries", void 0), "bt-board-link", busy) : (0, import_react37.createElement)(Execution, { card, busy, act, roster })) : null,
     live && canChange ? (0, import_react37.createElement)(EditMeta, { card, busy, act }) : (0, import_react37.createElement)(
       "dl",
       null,
@@ -39159,7 +39166,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
         entry.action.startsWith("child-") ? t("Dependency") + " · " : null,
         t(events[entry.action.replace(/^child-/u, "")] ?? entry.action)
       ),
-      entry.detail && !["submit", "accept", "append", "remind-sent", "rework-sent"].includes(entry.action) ? (0, import_react37.createElement)("p", null, entry.detail) : null
+      entry.detail && !["submit", "accept", "complete", "append", "remind-sent", "rework-sent"].includes(entry.action) ? (0, import_react37.createElement)("p", null, entry.detail) : null
     )))
   );
 }
@@ -39441,12 +39448,34 @@ function TaskPage({ cards, roster, choose, compact: compact2 }) {
     )
   );
 }
-function Column({ id, cards, roster, choose, compact: compact2, pageKey }) {
+function ReviewRows({ cards, roster, choose, compact: compact2, now, filter }) {
+  const [expanded, setExpanded] = (0, import_react38.useState)(false);
+  const older = [], current2 = [];
+  const canFold = !Object.values(filter ?? {}).some(Boolean);
+  for (const card of cards) {
+    if (canFold && card.issuerId && !card.parentId && !card.dueAt && !card.pendingDispatch && !card.failed && ["normal", "low"].includes(card.priority) && Number.isSafeInteger(card.reviewAt) && card.reviewAt > 0 && now - card.reviewAt >= staleAfter) older.push(card);
+    else current2.push(card);
+  }
+  const open = expanded && older.length > 0;
+  const shown = open ? older.concat(current2) : current2;
+  return (0, import_react38.createElement)(
+    "div",
+    { className: "bt-board-stack" },
+    older.length ? (0, import_react38.createElement)("button", {
+      type: "button",
+      className: "bt-board-earlier",
+      "aria-expanded": open,
+      onClick: () => setExpanded(!open)
+    }, icon("next", 14), t("Bot reviews ≥ 24 hr"), (0, import_react38.createElement)("b", null, older.length)) : null,
+    shown.length ? (0, import_react38.createElement)(TaskPage, { key: open ? "expanded" : "current", cards: shown, roster, choose, compact: compact2 }) : null
+  );
+}
+function Column({ id, cards, roster, choose, compact: compact2, pageKey, now, filter }) {
   return (0, import_react38.createElement)(
     "section",
     { className: "bt-board-col", "data-status": id },
     (0, import_react38.createElement)("h3", null, (0, import_react38.createElement)("i", null), t(phaseNames[id]), (0, import_react38.createElement)("span", null, cards.length)),
-    cards.length ? (0, import_react38.createElement)(TaskPage, { key: pageKey, cards, roster, choose, compact: compact2 }) : (0, import_react38.createElement)("div", { className: "bt-board-clear" }, t("No tasks"))
+    id === "review" && cards.length ? (0, import_react38.createElement)(ReviewRows, { key: pageKey, cards, roster, choose, compact: compact2, now, filter }) : cards.length ? (0, import_react38.createElement)(TaskPage, { key: pageKey, cards, roster, choose, compact: compact2 }) : (0, import_react38.createElement)("div", { className: "bt-board-clear" }, t("No tasks"))
   );
 }
 function BoardFilters({ roster, filter, setFilter, scope, showFilters, setShowFilters }) {
@@ -39516,16 +39545,16 @@ function groupRows(cards, filter, roster, now) {
   const lanes = new Map([...all, "archive"].map((id) => [id, []]));
   const matches3 = filtered(cards, filter, roster, now);
   for (const card of matches3) lanes.get(bucket(card))?.push(card);
-  for (const id of all) lanes.get(id).sort(compare);
+  for (const id of all) lanes.get(id).sort(id === "review" ? (a, b) => Number(Boolean(a.issuerId)) - Number(Boolean(b.issuerId)) || compare(a, b) : compare);
   const archived = lanes.get("archive").sort((a, b) => b.updatedAt - a.updatedAt);
   return { count: matches3.length, lanes, archived };
 }
-function TaskColumns({ lanes, roster, choose, compact: compact2, pageKey }) {
+function TaskColumns({ lanes, roster, choose, compact: compact2, pageKey, now, filter }) {
   const columns2 = all.filter((id) => lanes.get(id).length > 0 || !compact2 && standard.has(id));
   return (0, import_react38.createElement)(
     "div",
     { className: "bt-board-lanes" + (compact2 ? " is-compact" : "") },
-    ...columns2.map((id) => (0, import_react38.createElement)(Column, { id, key: id, cards: lanes.get(id), roster, choose, compact: compact2, pageKey }))
+    ...columns2.map((id) => (0, import_react38.createElement)(Column, { id, key: id, cards: lanes.get(id), roster, choose, compact: compact2, pageKey, now, filter }))
   );
 }
 function BoardWorkspace(props) {
@@ -39633,7 +39662,7 @@ function ScopedWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraf
           (0, import_react38.createElement)("span", null, t("An assigned Bot registers its task here."))
         ) : null,
         !waiting && value.cards.length && !count ? (0, import_react38.createElement)("div", { className: "bt-board-placeholder" }, t("No matching tasks")) : null,
-        count > archived.length ? (0, import_react38.createElement)(TaskColumns, { lanes, roster, choose, compact: compact2, pageKey }) : null,
+        count > archived.length ? (0, import_react38.createElement)(TaskColumns, { lanes, roster, choose, compact: compact2, pageKey, now, filter }) : null,
         archived.length ? (0, import_react38.createElement)(
           "div",
           { className: "bt-board-history" },
@@ -60638,6 +60667,10 @@ var BOARD_CSS = `
 .bt-board-col h3 i{width:8px;height:8px;border-radius:50%;background:var(--tw-phase)}
 .bt-board-col h3 span{margin-left:auto}
 .bt-board-stack,.bt-board-history{display:flex;flex-direction:column;gap:9px}
+.bt-board-earlier{display:flex;flex:none;align-items:center;gap:6px;min-height:26px;padding:3px 4px;text-align:left;font-size:12px;color:var(--tw-muted);border-radius:6px}
+.bt-board-earlier b{margin-left:auto;font-variant-numeric:tabular-nums}
+.bt-board-earlier:hover,.bt-board-earlier[aria-expanded=true]{background:color-mix(in srgb,var(--bt-ink) 6%,transparent)}
+.bt-board-earlier[aria-expanded=true]>svg{transform:rotate(90deg)}
 .bt-board-items{display:contents}
 .bt-board-lanes:not(.is-compact){flex:1 0 0;grid-template-rows:minmax(0,1fr)}
 .bt-board-lanes:not(.is-compact) .bt-board-col{display:flex;flex-direction:column;min-height:0}

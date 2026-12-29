@@ -2,6 +2,20 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.82] - 2026-12-29
+
+### Added
+
+- The Bot responsible for a user assignment can mark it complete after submitting evidence. The user can reopen it for revision. Tasks assigned by Bots still require the original issuer's acceptance.
+- The review column groups older pending Bot decisions. Closed tasks keep their full delivery history.
+
+### Fixed
+
+- A rename that conflicts with a reserved name can fail immediately while a Bot or group is being created. Copies of the same Bot can prepare their sessions together. Folder and privacy changes still wait for the preceding copies.
+- The Windows installer now includes the current theme sheets for page cards and the start window.
+- A separate status update in an assignment no longer hides supported instructions for delegated work, a guide or a compatibility fix.
+- Native agent recovery checks for an explicit refusal or a verified empty turn. Repeated usage totals cannot keep an idle request alive indefinitely.
+
 ## [18.45.55] - 2026-12-28
 
 ### Added

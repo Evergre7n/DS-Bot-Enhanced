@@ -63,7 +63,8 @@ export async function submission(rt, store, who, agent, args) {
   if (healthCheckOnly(card,evidence)) {
     throw new Error('A health endpoint alone is insufficient evidence for this task. Use file:<workspace-relative path> or message:next with the actual conclusion.')
   }
-  return { action: 'submit', id: card.id, summary: args.summary, evidence, files, sessionId }
+  return { action: 'submit', id: card.id, summary: args.summary, evidence, files, sessionId,
+    ...(args.complete === true ? { complete:true } : {}) }
 }
 
 // 原生「回复」保留至多 200 个字符。只有当前会话中恰好一个结论与引文一致，才返回其编号。

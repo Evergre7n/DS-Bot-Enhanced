@@ -26,6 +26,7 @@ export function phase(card) {
     card.recoveryPending ? 'Recovery unverified' : card.noticeReview ? 'Verify notice' : 'Closeout unverified')
   if (lane === 'report') return t(card.reportDue === 'delivery' ? 'Delivery needed' : 'Progress needed')
   if (card.status === 'pending') return t(deliveryNames[card.delivery] ?? phaseNames.pending)
+  if (card.status === 'done' && card.selfCompleted) return t('Completed by the bot')
   return t(phaseNames[card.status] ?? card.status)
 }
 export const progressText = card => card.progress?.total ? card.progress.done + '/' + card.progress.total : phase(card)

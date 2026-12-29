@@ -4,6 +4,14 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.82 - Explicit completion for user assignments
+
+- A rename that conflicts with a reserved name can fail immediately while a Bot or group is being created. Copies of the same Bot can prepare their sessions together. Folder and privacy changes still wait for the preceding copies.
+- The Windows installer now includes the current theme sheets for page cards and the start window.
+- An owner may explicitly complete a verified delivery on a task assigned by the user. The board records the owner, submission ID and time separately from issuer acceptance. Rework keeps the previous versions and returns the same card to the owner once dispatch is confirmed.
+- Ordinary peer reviews waiting at least a day can be expanded in the review column. Required dependencies, urgent work, deadlines and user decisions remain visible. Older decisions can be listed without waking a Bot.
+- Native adapters distinguish a busy refusal from uncertain transport, repeated usage counters from progress, and a verified empty native turn from a missing reply. The desktop start page and card retain the selected theme colors.
+
 ## v18.45.81 - Resume verified private assignments after a yielded turn
 
 - Follow the original assignment across a matched chain of session continuations when shutdown interrupts the later turn.

@@ -202,6 +202,15 @@ export function beginNativeStatusWitness({ nativeSessionId, turnId, blocks, fres
     return { current, input, active: rows.filter(row => row.step_index > input.step_index) }
   }
   return {
+    // 仅在原生记录明确对应唯一输入且没有正文、思考或工具步骤时，才允许空回合恢复。
+    emptyTurn() {
+      try {
+        const turn = turnRows()
+        const entered = Date.parse(turn?.input.created_at)
+        return Boolean(turn && Number.isFinite(entered) && entered >= startedAt && entered <= Date.now() + 1000 &&
+          turn.active.every(nativeMetadata))
+      } catch { return false }
+    },
     terminalFailure(warning, { afterPublicationWindow = false } = {}) {
       try {
         const turn = turnRows()

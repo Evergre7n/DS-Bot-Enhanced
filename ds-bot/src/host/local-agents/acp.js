@@ -84,7 +84,16 @@ export function isRetriableMiniMaxTransportError(error) {
   if (contentReviewCode(error)) return false
   const detail = extractAcpErrorDetail(error)
   if (!detail) return false
-  if (MINIMAX_NON_RETRIABLE_RE.test(detail)) return false
+  const nested = error.data?.error
+  const diagnostic = [detail, error.status, error.statusCode, error.data?.status, error.data?.statusCode,
+    nested?.status, nested?.statusCode, nested?.code, nested?.message].join(' ')
+  if (MINIMAX_NON_RETRIABLE_RE.test(diagnostic) || AUTH_ERROR.test(diagnostic.replaceAll('_',' ')) ||
+      /\b4\d{2}\b|permission\s+denied|rate\s+limit/i.test(diagnostic)) return false
+  // 本地解析器在调用模型前报告的同步延迟与普通认证失败分开。
+  if (/managed\s+OAuth\s+bearer\s+is\s+not\s+synced/i.test(detail)) {
+    return error.code === 'ACP_UPSTREAM_ERROR' &&
+      /LocalModelResolver:\s*managed OAuth bearer is not synced for provider ["']minimax["']\.?$/i.test(error.message ?? '')
+  }
   return MINIMAX_TRANSIENT_RE.test(detail)
 }
 
@@ -950,7 +959,7 @@ export class AcpEngine {
         const usageChange = typeof update.used === 'number' ? update.used : structuredUsage
         if (usageChange !== undefined && session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
         watch?.change('usage', usageChange === undefined ? undefined : JSON.stringify(usageChange))
-        if (session.running) watch?.keepAlive?.()
+        // 用量变化已由 change 计时。反复上报相同用量不能代替原生运行心跳。
         if (structuredUsage !== undefined && session.acpAttemptUsage) {
           session.acpAttemptUsage.latestUsage = structuredUsage
         }
@@ -1922,7 +1931,7 @@ export class AcpEngine {
         signal?.throwIfAborted()
       }
       if (session.acpPromptWatch) {
-        throw Object.assign(new Error('The previous native ACP request is still active.'), { code: 'ACP_SESSION_BUSY' })
+        throw Object.assign(new Error('The previous native ACP request is still active.'), { code: 'ACP_SESSION_BUSY', beforeNativeWrite: true })
       }
     }
     const controller = new AbortController()
@@ -2453,17 +2462,20 @@ export class AcpEngine {
           let retryDelays = null
           const miniMaxBusy = isMiniMax && isMiniMaxTransientBusyError(error)
           const zcodeBusy = isZcode && isZcodeTransientBusyError(error)
-          const busy = miniMaxBusy || zcodeBusy
+          const isExplicitBusyCode = error?.code === 'ACP_SESSION_BUSY'
+          // 通用端只接受可核对的明确拒收，不能凭传输层错误推断本次未写入。
+          const genericBusy = !isMiniMax && !isZcode && isExplicitBusyCode && isMiniMaxTransientBusyError(error)
+          const busy = miniMaxBusy || zcodeBusy || genericBusy
           const detail = extractAcpErrorDetail(error)
           if (!busy && (error?.code === 'ACP_SESSION_BUSY' || MINIMAX_BUSY_RE.test(detail) || (isZcode && ZCODE_BUSY_RE.test(detail)))) throw error
           // 上一轮刚被 steer/cancel 中断后的短暂窗口内，服务端明确同步拒绝新 prompt（或本地忙锁尚未退场），
           // 期间到达的 session/update 通知属于旧 Turn 残影，只要宿主侧未为本轮派发工具，就应允许退避重试。
-          const isExplicitBusyCode = error?.code === 'ACP_SESSION_BUSY'
-          const recentCancelRefusal = busy && (rejectedByNative || isExplicitBusyCode)
+          const refusedBeforeAdmission = rejectedByNative || (isExplicitBusyCode && error.beforeNativeWrite === true)
+          const recentCancelRefusal = busy && refusedBeforeAdmission && !genericBusy
             && (isExplicitBusyCode || EXPLICIT_ACTIVE_TURN_REFUSAL_RE.test(detail) || (zcodeBusy && ZCODE_BUSY_RE.test(detail)))
             && Number.isFinite(session.lastCancelAt) && performance.now() - session.lastCancelAt <= 60_000
             && acpProgress.hostToolCalls === 0 && !acpHostBusy?.()
-          const zeroProgressLocalBusy = busy && isExplicitBusyCode
+          const zeroProgressLocalBusy = busy && isExplicitBusyCode && refusedBeforeAdmission
             && !hadProgress && !acpProgress.acceptanceUncertain
             && acpProgress.hostToolCalls === 0 && !acpHostBusy?.()
           if (busy) {
@@ -2479,6 +2491,8 @@ export class AcpEngine {
                 : (Array.isArray(this.acpRetryDelaysMs) ? this.acpRetryDelaysMs : MINIMAX_BUSY_RETRY_DELAYS_MS)
             }
           } else if (isMiniMax) {
+            if (/managed\s+OAuth\s+bearer\s+is\s+not\s+synced/i.test(detail) &&
+                (!rejectedByNative || hadProgress || acpProgress.acceptanceUncertain || acpProgress.hostToolCalls || acpHostBusy?.())) throw error
             if (isRetriableMiniMaxTransportError(error)) {
               retryDelays = Array.isArray(this.acpRetryDelaysMs)
                 ? this.acpRetryDelaysMs

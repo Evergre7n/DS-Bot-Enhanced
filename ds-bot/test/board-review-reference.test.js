@@ -1,0 +1,212 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fakeContext } from './fake-ctx.js'
+import { install } from '../src/host/board-runtime.js'
+
+async function team(t, existingHome) {
+  const home = existingHome ?? await mkdtemp(join(tmpdir(), 'board-agent-'))
+  if (!existingHome) t.after(() => rm(home, { recursive: true, force: true }))
+  const agents = new Map()
+  const ctx = fakeContext({ services: { agents } })
+  const bots = { lead: { id: 'lead', name: 'A' }, peer: { id: 'peer', name: 'B' } }
+  const agent = { id: 's', session: { id: 's', snapshotEvents: () => [] }, ctx: { tools: { get: (name, scope) => scope === agent && ctx.registeredTools.get(name) } } }
+  const rt = {
+    home, ctx, teamTools: [], state: { bots, rooms: {} }, live: new Map(), readOnly: () => undefined,
+    botOf: id => bots[id], selfOf: id => id === agent.id ? 'lead' : undefined,
+    isBotSession: id => id === agent.id, chatOf: id => id === 'lead' ? 's' : 'p', roomOf: () => undefined,
+    load: async () => {}, groupOwners: new Map(), activeRoomOf: () => undefined, isPrivate: () => false,
+  }
+  agents.set('s', agent)
+  install(rt)
+  for (const tool of rt.teamTools) ctx.tools.register(tool)
+  const emit = (type, data, time = Date.now()) => { for (const listener of ctx.listeners.get('session/event') ?? []) listener(agent.session, { type, data, time }) }
+  const begin = (input, turn = 1) => {
+    emit('turn/start', { turn })
+    emit('user/message', input)
+  }
+  const admit = (provider, input) => rt.board.beforeModel(agent, { provider, sessionId: agent.id, messages: [input] })
+  return { rt, ctx, agent, home, begin, emit, admit }
+}
+
+async function issuedReview(t) {
+  const { rt, ctx, agent, begin, emit, admit } = await team(t)
+  const { store } = rt.board
+  const owner = { botId: 'peer' }, issuer = { botId: 'lead' }
+  const tool = ctx.registeredTools.get('task_board')
+  const exec = async args => JSON.parse(await tool.execute(args, { agent }))
+  const { id } = await store.offer({ source:'bot', inputId:'private-message', botId:owner.botId,
+    issuerId:issuer.botId, sessionId:'private-session', title:'Review one result' })
+  await store.act(owner, { action:'register', id })
+  await store.admit(owner, { id, inputId:'private-message', runId:'private-run', sessionId:'private-session' })
+  const submit = { action:'submit', id, sessionId:'private-session', summary:'Complete', evidence:['message:secret'] }
+  const card = await store.act(owner, submit)
+  return { rt, agent, begin, emit, admit, store, exec, id, owner, issuer, submit, deliveryId:card.deliveries[0].id }
+}
+
+test('a short review reference is issued on get only and binds one issuer, session, card and submission', async t => {
+  const { exec, id, agent, store, owner, issuer, deliveryId } = await issuedReview(t)
+  const detail = await exec({ action:'get', id })
+  assert.equal(detail.deliveryId, deliveryId)
+  assert.match(detail.reviewRef, /^R-[a-f0-9]{12}$/u)
+  assert.equal((await exec({ action:'get', id })).reviewRef, detail.reviewRef)
+  assert.ok((await exec({ action:'list' })).every(row => !row.reviewRef))
+  const badOriginal = deliveryId.slice(0, 7) + deliveryId.slice(8)
+  const accept = value => exec({ action:'accept', id, deliveryId:value })
+  await assert.rejects(accept(badOriginal), /changed.*get/i)
+  await assert.rejects(accept(detail.reviewRef.slice(0, -1)), /changed.*get/i)
+  const original = agent.session
+  agent.session = { ...original }
+  await assert.rejects(accept(detail.reviewRef), /changed.*get/i)
+  agent.session = original
+  const second = await store.offer({ source:'bot', inputId:'other', botId:owner.botId,
+    issuerId:issuer.botId, sessionId:'private-session', title:'Review another result' })
+  await assert.rejects(exec({ action:'accept', id:second.id, deliveryId:detail.reviewRef }))
+  assert.equal((await store.get(issuer,id)).status, 'review')
+  assert.equal((await accept(detail.reviewRef)).status, 'done')
+  await assert.rejects(accept(detail.reviewRef), /not awaiting review/i)
+})
+
+test('returning and replacing the delivery invalidates the review reference before and after another get', async t => {
+  const { store, exec, id, owner, issuer, submit, deliveryId } = await issuedReview(t)
+  const prior = (await exec({ action:'get', id })).reviewRef
+  const pending = await store.act(issuer, { id, action:'rework', deliveryId, reason:'Check the new files' })
+  await store.complete(id, pending.command.id, { inputId:'return' })
+  await store.act(owner, { action:'start', id })
+  const next = await store.act(owner, { ...submit, summary:'Checked', evidence:['message:new'] })
+  await assert.rejects(exec({ action:'accept', id, deliveryId:prior }), /changed.*get/i)
+  const fresh = await exec({ action:'get', id })
+  assert.notEqual(fresh.reviewRef, prior)
+  assert.equal(fresh.deliveryId, next.deliveries[1].id)
+  await assert.rejects(exec({ action:'accept', id, deliveryId:prior }), /changed.*get/i)
+  assert.equal((await exec({ action:'accept', id, deliveryId:fresh.reviewRef })).status, 'done')
+})
+
+test('issuer queues keep old reviews discoverable, separate history and never sign or expose evidence on list', async t => {
+  const { exec, id, issuer, store, owner, submit, deliveryId } = await issuedReview(t)
+  const other = await store.offer({ source:'user', inputId:'my-order', botId:issuer.botId, sessionId:'s', title:'My task' })
+  await store.act(issuer, { action:'register', id:other.id })
+  await store.admit(issuer, { id:other.id, inputId:'my-order', runId:'own-run', sessionId:'s' })
+  await store.act(issuer, { ...submit, sessionId:'s', id:other.id })
+  const before = await store.get(issuer, id)
+  const at = before.deliveries[0].at
+  t.mock.method(Date, 'now', () => at + 5 * 86400000)
+  assert.equal((await exec({ action:'list' })).length, 2)
+  const reviews = () => exec({ action:'list', scope:'reviews' })
+  const history = () => exec({ action:'list', scope:'history' })
+  const pending = await reviews()
+  assert.deepEqual(pending.map(c => c.id), [id])
+  assert.equal(pending[0].reviewAt, at)
+  assert.doesNotMatch(JSON.stringify(pending), /secret|private-session|deliveryId|reviewRef|Complete/)
+  assert.deepEqual(await history(), [])
+  assert.deepEqual(await store.get(issuer, id), before)
+  await assert.rejects(exec({ action:'list', scope:'everything' }), /scope/i)
+  await exec({ action:'accept', id, deliveryId })
+  assert.deepEqual(await reviews(), [])
+  assert.deepEqual((await history()).map(c => [c.id,c.status]), [[id,'done']])
+  assert.equal((await store.get(owner, id)).status, 'done')
+  assert.deepEqual((await exec({ action:'list' })).map(c => c.id), [other.id])
+})
+
+test('issuer queue cursors survive a decision on the page boundary and keep their scope', async t => {
+  const { store, issuer, owner, submit, exec, id } = await issuedReview(t)
+  const ids = [id]
+  for (let i=0; i<49; i++) {
+    const inputId = 'work-' + i
+    const { id } = await store.offer({ source:'bot', inputId, botId:owner.botId, issuerId:issuer.botId,
+      sessionId:'private-session', title:'New job ' + i })
+    await store.act(owner, { action:'register', id })
+    await store.admit(owner, { id, inputId, runId:inputId, sessionId:'private-session' })
+    await store.act(owner, { ...submit, id })
+    ids.push(id)
+  }
+  const page = await exec({ action:'list', scope:'reviews' })
+  assert.deepEqual(page.map(c => c.id), ids.slice(0,48))
+  const end = page.at(-1)
+  assert.deepEqual(end.next, { action:'list', scope:'reviews', after:end.id })
+  const detail = await exec({ action:'get', id:end.id })
+  await exec({ action:'accept', id:end.id, deliveryId:detail.reviewRef })
+  assert.deepEqual((await exec(end.next)).map(c => c.id), ids.slice(48))
+})
+
+test('a backlog older than a day offers a private lookup only on natural assignments with no card id or implicit decision', async t => {
+  const { rt, id, issuer, store, begin, admit, emit, deliveryId } = await issuedReview(t)
+  rt.chatOf = key => key === 'lead' ? 's' : 'private-session'
+  const before = await store.get(issuer, id)
+  let clock = before.deliveries[0].at + 86400000
+  t.mock.method(Date, 'now', () => clock)
+  const make = (text, rpcId) => ({ role:'user', id:'in-'+rpcId, content:[{type:'text', text}], source:{ kind:'user', rpcId } })
+  for (const turn of [1,2,3,4]) {
+    const input = make(turn === 1 ? '你好' : '请独立检查报告并给出结论', 't'+turn)
+    if (turn === 4) clock += 6 * 3600000
+    begin(input, turn)
+    const prompt = await admit('direct-api', input)
+    assert.equal(prompt.includes('scope:"reviews"'), turn === 2 || turn === 4)
+    assert.ok(!prompt.includes(id) && !prompt.includes(deliveryId))
+    assert.doesNotMatch(prompt, /private-message|message:secret|Review one result/)
+    emit('turn/end', {turn, reason:{kind:'completed'}})
+    await rt.board.settled()
+  }
+  assert.deepEqual(await store.get(issuer, id), before)
+})
+
+for (const route of ['direct-api','local-codex-cli','local-antigravity','local-acp-agent-zcode1','local-acp-agent-minimax1','local-cursor-cli','local-opencode','local-acp-agent-dsh1','local-minimax-code']) {
+  test(route + ' 根据本轮正式结论提交并自主完成，不能用空回复结案', async t => {
+    const { rt, ctx, agent, begin, emit, admit } = await team(t)
+    const tool = ctx.registeredTools.get('task_board')
+    const exec = async args => JSON.parse(await tool.execute(args, { agent }))
+    const input = { id:'in',role:'user',source:{ kind:'user',rpcId:'rpc' },content:[{type:'text',text:'请核对两份清单并给出结论'}] }
+    begin(input)
+    const prompt = await admit(route, input)
+    assert.match(prompt,/complete:true/u)
+    const [card] = await rt.board.store.list({user:true})
+    const summary = '已逐项核对，两份清单的十项记录全部一致。'
+    const pending = await exec({ action:'submit',id:card.id,summary,evidence:['message:next'],complete:true })
+    assert.equal(pending.awaitingConclusion,true)
+    assert.equal((await rt.board.store.get({user:true},card.id)).status,'doing')
+    emit('assistant/message',{turn:1,message:{id:'final-1',role:'assistant',content:[{type:'text',text:summary}]}})
+    emit('turn/end',{turn:1,reason:{kind:'completed'}})
+    await rt.board.settled()
+    const done = await rt.board.store.get({user:true},card.id)
+    assert.equal(done.status,'done')
+    assert.equal(done.selfCompleted,true)
+    assert.equal(done.events.at(-1).by,'lead')
+    assert.deepEqual(done.deliveries[0].evidence,['message:final-1'])
+    assert.equal(done.deliveries[0].acceptedAt,undefined)
+  })
+}
+
+test('旧卡仅在用户正常输入时提示入口，不自动验收，复查后可用短引用逐项完成', async t=>{
+  const {rt,ctx,agent,begin,admit,emit} = await team(t)
+  const { store } = rt.board
+  const exec = async args => JSON.parse(await ctx.registeredTools.get('task_board').execute(args,{agent}))
+  const owner={botId:'lead'}
+  const {id} = await store.offer({botId:'lead',sessionId:'s',source:'user',inputId:'earlier',title:'An older private request'})
+  await store.act(owner,{action:'register',id})
+  await store.act(owner,{action:'start',id})
+  const previous = await store.act(owner,{action:'submit',id,summary:'已核对两份报告，结果完全一致。',evidence:['message:private']})
+  const input = { id:'q',role:'user',source:{kind:'user',rpcId:'other'},content:[{type:'text',text:'你好'}] }
+  begin(input)
+  const prompt = await admit('direct-api',input)
+  assert.match(prompt,/scope:"completions"/)
+  assert.ok(!prompt.includes(id))
+  assert.doesNotMatch(prompt,/An older private request|message:private/)
+  assert.equal((await store.get(owner,id)).status,'review')
+  const list=await exec({action:'list',scope:'completions'})
+  assert.deepEqual(list.map(x=>x.id),[id])
+  assert.equal(list[0].deliveryId,undefined)
+  assert.deepEqual(await exec({action:'list',scope:'reviews'}),[])
+  const saved=await exec({action:'get',id})
+  assert.equal(saved.canComplete,true)
+  assert.equal(saved.deliveryId,previous.deliveries[0].id)
+  assert.match(saved.reviewRef,/^R-/u)
+  await assert.rejects(exec({action:'accept',id,deliveryId:saved.reviewRef}),/Only the issuer/)
+  const result=await exec({action:'complete',id,deliveryId:saved.reviewRef})
+  assert.equal(result.selfCompleted,true)
+  assert.deepEqual(await exec({action:'list',scope:'completions'}),[])
+  assert.equal((await exec({action:'list',scope:'history'}))[0].id,id)
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+})

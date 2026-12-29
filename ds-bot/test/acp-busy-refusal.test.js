@@ -173,3 +173,21 @@ test('a changed session during backoff disqualifies replay', async () => {
   assert.equal(out.type, 'error')
   assert.equal(f.prompts.length, 1)
 })
+
+test('只对模型解析前的同步延迟退避，混合拒绝、连接断开和本轮已有动作均不重发', async () => {
+  const before = { code:'ACP_UPSTREAM_ERROR',
+    message:'MiniMax Code Runtime failed: LocalModelResolver: managed OAuth bearer is not synced for provider "minimax".' }
+  const ok = fixture(({ prompts, reject, finish }) => prompts.length === 1 ? reject(before) : finish())
+  assert.equal((await ok.invoke()).type,'done')
+  assert.equal(ok.prompts.length,2)
+  for (const scenario of [
+    ({ close }) => close(Object.assign(new Error(before.message), { code:before.code })),
+    ({ reject }) => reject({ ...before, data:{ error:{ status:401 } } }),
+    ({ reject }) => reject({ ...before, data:{ error:{ code:'permission_error' } } }),
+    ({ thought, reject }) => { thought(); reject(before) },
+  ]) {
+    const refused = fixture(scenario)
+    assert.equal((await refused.invoke()).type,'error')
+    assert.equal(refused.prompts.length,1)
+  }
+})

@@ -19,7 +19,7 @@ SHELL = 'optional-electron-shell-patches/'
 SHELL_VARIANTS = ('host-process.mjs', 'host.mjs', 'main.mjs', 'preload.cjs',
                   'shell.mjs', 'start-window.mjs', 'tray.mjs')
 SHELL_COMMON = ('canonical-path.mjs', 'copy-tree.mjs', 'first-run.mjs', 'legacy.mjs', 'logs.mjs',
-                'move-data.mjs', 'place.mjs')
+                'move-data.mjs', 'place.mjs', 'page-card.css', 'start/start.css')
 SOURCE_PATHS = ('app/package.json', 'app/src', 'ds-bot', 'optional-dsh-runtime-patches',
                 SHELL.rstrip('/'), *NOTICES)
 SHELL_IMPORT = re.compile(

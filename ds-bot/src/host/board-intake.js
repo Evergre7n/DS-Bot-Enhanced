@@ -182,6 +182,30 @@ function timedOrder(pieces) {
     !/(?:[?？]|(?:吗|么|如何|好吗|行不行|能否|可否|行吗)$|已完成|已经|暂缓|取消|延期|如果|假如|建议|举例|例如|转述)/u.test(p))
 }
 
+// 先按整条消息排除转述、条件与否定，再从独立短句取交付目标。后面的进度问句不抵消前面的派单。
+function directDeliverable(signal, pieces) {
+  if (signal.length > 1200 || /^(?:【|\[|请问|想知道|你觉得|(?:仅|只是)?(?:建议|通知|举例|示例|转述|引用|供参考|作记录)|例如|比如|对方说|有人说|据说|听说|如果|假如|假设|等到|若|不要|请勿|不用|无需|暂不|先别|禁止|不必)/u.test(signal) ||
+      /(?:只是|仅作?|纯属)(?:举例|示例|转述|引用|说明|讨论|供参考|记录)|(?:无需|不用|不必|不要|禁止)(?:处理|执行|派单|开工|填写|出手册)/u.test(signal)) return
+  const safe = piece => !/[?？:：]|^(?:我|他们|她|他|上次|以前|建议|例如|根据|听说|有人|对方|转述|希望以后)|(?:已|未|没|不|勿|别|禁止|是否|能否|怎么|如何|为什么|可以|也许|或许|应该|正在|打算|暂缓|可能|如果|建议|计划|准备|刚刚|希望能|你觉得|预计)/u.test(piece)
+  for (const piece of pieces) {
+    // “已留档”等可以修饰待整理的对象。“已让某组处理”则是在报告过去的操作。
+    const delegated = /^(?:请你?|麻烦你?)?让\s*(?:[\p{Script=Han}]{1,12}(?:组|队|部|部门|同事|负责人)|[A-Za-z][A-Za-z0-9._-]{0,23})\s*(.{1,100})$/u.exec(piece)
+    if (delegated && safe(piece.replace(/已(?:经)?(?=留档|归档|交接|接档|确认|验收|登记|提交)/gu, '')) &&
+        !/(?:吗|呢|么|待定|应该|撤回|再说|完成后|完毕后|可否|合适|只是|反馈|了吗|了吧|要求已|的是|的意思|的原因|的事|没问题|(?:了|过)$)/u.test(delegated[1]) &&
+        /^(?:立即|先|尽快|直接|统一|负责|去)?(?:(?:把|将)[\p{L}\d._、 -]{1,56})?(?:清理|关闭|归档|整理|核对|复核|汇总|更新|导出|补齐|提交)[\p{L}\d._、 -]{1,64}$/u.test(delegated[1])) return piece
+    if (!safe(piece)) continue
+    if (/^(?:请你?|麻烦你?)?(?:给|为)?[\p{L}\d._ -]{1,60}出(?:一份|一个|一套)?(?:用户|操作|使用|安装|部署|接入|运维|维护|排障)?(?:手册|指南|指引|说明书)$/u.test(piece) ||
+        /^(?:请你?|麻烦你?)?[\p{L}\d._ -]{0,48}(?:也|再)?让[\p{L}\d._ -]{1,32}(?:自填|自行填(?:写|表|好)|填写(?:登记|反馈|申请|调查)?表|预填(?:表单|登记表))$/u.test(piece)) return piece
+  }
+  if (pieces.length < 2) return
+  // “重新适配”须与有问题的对象同在，浏览环境的选择须同时明确验证目标。
+  if (/^(?:请你?|麻烦你?)?重新适配(?:一下|下)?吧?$/u.test(pieces.at(-1)) &&
+      pieces.slice(0,-1).some(p => /^(?!我|他|你说|.*[?？:：]).{1,72}(?:有问题|出错了|失效了?|不适用了?|不兼容了?|有误)$/u.test(p))) return signal
+  if (/^(?:用|按|采用|使用)(?:方案|第).{1,12}$/u.test(pieces[0]) &&
+      pieces.some(p => /^(?:用|使用|选用).{0,16}(?:窗口|桌面|工作区)$/u.test(p)) &&
+      pieces.some(p => /^(?:且|并|请)?确保我(?:可以|能|能够)切换.{0,20}(?:看到|看见|操作|使用).{0,18}(?:窗口|页面|界面)(?:来登录)?$/u.test(p))) return signal
+}
+
 function hasHandoff(signal, pieces) {
   return !/^(?:如果|假如|等到|例如|比如|示例|仅供参考|(?:只是)?转述|以下是|有人说|听说|他说|她说|我说|建议|假设)/u.test(signal) &&
     (pieces.some(piece => handoffOrder(piece, pieces.length > 1)) || timedOrder(pieces))
@@ -190,7 +214,8 @@ function hasHandoff(signal, pieces) {
 // 只提示本次新增识别的交办句式，历史消息本身不能授权开工。
 export function priorHandoff(raw, source) {
   const signal = maskQuotes(clean(requestText(raw))).trim()
-  return hasHandoff(signal, signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)) &&
+  const pieces = signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)
+  return Boolean(hasHandoff(signal,pieces) || (source?.kind === 'user' && directDeliverable(signal,pieces))) &&
     decide(raw, source).kind === 'assign'
 }
 
@@ -324,6 +349,13 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     const pieces = signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)
     const request = requestPrefix
     const signoff = signoffOrder(text)
+    if (source.kind === 'user' && !named) {
+      const goal = directDeliverable(signal, pieces)
+      if (goal) return { kind:'assign', title:goal.slice(0,120), steps:[] }
+      if (/^(?:只是|仅作?)?(?:转述|引用)[。；，,\s]/u.test(signal) && !pieces.slice(1).some(p=>request.test(p))) return chat
+      if (pieces.length === 2 && /(?:有问题|不适用|不兼容)了?$/u.test(pieces[0]) &&
+          /^(?:是否|能否|需不需要|要不要|可以|如何|怎么)重新适配/u.test(pieces[1])) return chat
+    }
     if (!signoff && (informational(signal) || (source.kind === 'bot' && statusLines(masked)))) return chat
     if (/^(?:请)?(?:你来|由你|你负责)(?:牵头|跟进|盯着|指挥|统筹)[，,。 ]*(?:原来|此前|之前)要求[^。！？\n]{1,100}(?:暂缓|取消|不用再做)[。！!]*$/u.test(signal)) return chat
     const report = /^(?:结论|报告|验收结果|回执|巡检结果|例行巡检|进度汇报|status|report)[：:\s，,]/iu

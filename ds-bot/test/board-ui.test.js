@@ -163,3 +163,31 @@ test('queued recovery: the detail hint is localized and does not change either c
     assert.equal(render(true),render(false))
   }
 })
+
+test('older Bot reviews stay counted with one toggle and never conceal user decisions or required work', () => {
+  const now = 1900000000000
+  const review = { ...row, reportDue:undefined, status:'review', priority:'normal', dueAt:undefined,
+    issuerId:'reviewer', reviewAt:now - 86400000 }
+  const cards = [{ title:'Old submission' }, { title:'My decision', issuerId:undefined },
+    { title:'Active dependency', parentId:'parent' }, { title:'Known deadline', dueAt:now + 1 },
+    { title:'Urgent assignment', priority:'urgent' }, { title:'New delivery', reviewAt:now - 86399999 },
+    { title:'No timing evidence', reviewAt:undefined }, { title:'Accepted result', status:'done' },
+    { title:'Return pending', pendingDispatch:'rework' }].map((x,i) => ({ ...review, ...x, id:'r'+i }))
+  for (const compact of [false,true]) {
+    const render = (filter={}) => {
+      const { lanes, archived } = groupRows(cards,filter,roster,now)
+      if (!filter.query) {
+        assert.equal(lanes.get('review').length, 8)
+        assert.deepEqual(archived.map(c=>c.id),filter.alert === 'review' ? [] : ['r7'])
+      }
+      return renderToStaticMarkup(h(TaskColumns,{ lanes, compact, roster, now, filter }))
+    }
+    const html = render()
+    assert.match(html,/aria-expanded="false"/)
+    assert.match(html,/Bot reviews/)
+    assert.doesNotMatch(html,/Old submission|Accepted result/)
+    for (const x of cards.slice(1)) if (x.status === 'review') assert.ok(html.includes(x.title),x.title)
+    assert.match(render({query:'Old submission'}),/Old submission/)
+    assert.match(render({alert:'review'}),/Old submission/)
+  }
+})

@@ -1460,3 +1460,96 @@ test('a window learns that the other dsh closed and takes the team over without 
   assert.notEqual(live.liveKey, first.liveKey, 'a changed read-only notice moves the live key')
   assert.equal((await call('create-bot', { name: 'Took over' })).ok, true)
 })
+
+test('a settings write between batches of copies waits for every earlier session and separates later copies', async t => {
+  const { call, stop, ctx } = start()
+  t.after(stop)
+  const source = (await call('create-bot', { name:'Writer' })).value
+  const held = holdSessions(ctx)
+  const copies = [1,2,3].map(() => call('duplicate-bot', { id:source.id }))
+  const order = []
+  try {
+    await until(() => held.waiting() === 3)
+    const rename = call('update-bot', { id:source.id, name:'Editor' }).then(result => {
+      order.push('rename')
+      return result
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    const later = call('duplicate-bot', { id:source.id }).then(result => {
+      order.push('later')
+      return result
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(held.waiting(),3)
+    assert.deepEqual(order,[])
+    held.release()
+    assert.deepEqual((await Promise.all(copies)).map(x => x.ok),[true,true,true])
+    assert.equal((await rename).ok,true)
+    assert.equal((await later).value.name,'Editor copy')
+    assert.deepEqual(order,['rename','later'])
+  } finally {
+    held.release()
+    await Promise.allSettled(copies)
+  }
+})
+
+function failOneTeamSave(home) {
+  const rename = fsp.rename
+  const statePath = join(home, 'state.json')
+  let failures = 0
+  fsp.rename = async (from, to) => {
+    if (to === statePath && failures === 0) {
+      const prefix = statePath + '.' + process.pid + '.'
+      assert.ok(from.startsWith(prefix))
+      assert.match(from.slice(prefix.length), /^[a-f0-9-]{36}\.tmp$/)
+      failures++
+      throw Object.assign(new Error('disk write failed'), { code:'EIO' })
+    }
+    return rename(from, to)
+  }
+  syncBuiltinESMExports()
+  return {
+    count: () => failures,
+    restore: () => { fsp.rename = rename; syncBuiltinESMExports() },
+  }
+}
+
+test('a failed replacement of a unique team snapshot never publishes a new Bot', async t => {
+  const { call, home, stop, ctx, archived } = start()
+  let fault
+  t.after(async () => { fault?.restore(); await stop() })
+  await call('state', {})
+  const create = ctx.sessionController.create
+  const ids = []
+  ctx.sessionController.create = async (...args) => {
+    const session = await create(...args)
+    ids.push(session.sessionId)
+    fault = failOneTeamSave(home)
+    return session
+  }
+  const result = await call('create-bot', { name:'Phantom' })
+  assert.equal(fault.count(),1)
+  assert.equal(ids.length,1)
+  assert.equal(result.ok,false)
+  assert.equal(result.error.code,'bot/internal')
+  assert.deepEqual(archived.map(([id]) => id),ids)
+  assert.equal((await call('state', {})).value.bots.some(bot => bot.name==='Phantom'),false)
+  const saved = JSON.parse(readFileSync(join(home,'state.json'),'utf8'))
+  assert.equal(Object.values(saved.bots).some(bot => bot.name==='Phantom'),false)
+})
+
+test('a failed replacement on delete still stops the sessions and persists after retry', async t => {
+  const { call, home, stop, archived } = start(TEAM_WITH_PART, { models:['deepseek-v4-flash'] })
+  let fault
+  t.after(async () => { fault?.restore(); await stop() })
+  await call('state', {})
+  archived.length = 0
+  fault = failOneTeamSave(home)
+  const result = await call('delete-bot', { id:'w1' })
+  assert.equal(fault.count(),1)
+  assert.equal(result.ok,false)
+  assert.deepEqual(archived,[['w1',{ stopActivity:true }],['w2',{ stopActivity:true }]])
+  assert.equal((await call('set-prefs',{ theme:'dark' })).ok,true)
+  const saved = JSON.parse(readFileSync(join(home,'state.json'),'utf8'))
+  assert.equal(saved.bots.w1,undefined)
+})

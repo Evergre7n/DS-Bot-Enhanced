@@ -2,6 +2,14 @@
 
 The person who delegates work needs to see when a Bot accepted it, what remains, and which result is ready to review. A successful send establishes delivery. The receiving Bot registers the work under its own identity. Only the original issuer can approve a specific submission.
 
+## Completing a user assignment
+
+When a Bot finishes an assignment from the user, it may set `complete: true` in `task_board submit`. The board checks the same evidence, checklist and required child results as an ordinary submission. A pending `message:next` proposal stays open until the matching final message is recorded. Omitting the flag leaves the result available for user review.
+
+For existing submissions, use `list(scope: "completions")` in the original scope, then `get(id)`. Only when `canComplete` is true and the original requirements are met, call `complete(id, deliveryId)` with the exact delivery ID or the short `reviewRef` returned by that lookup. The reference is scoped to one session, Bot, task and delivery. A stale or mixed reference cannot close the card.
+
+A completion has its own timeline event. It does not record user acceptance or authorize another action. The user may request a revision from history with a reason. A successful dispatch reopens the same card. Earlier versions and their evidence remain available. Replies, reminders and the age of a card never complete work. The original issuer reviews peer assignments with `list(scope: "reviews")` and can look up closed work with `list(scope: "history")`.
+
 ## Independent assignments in a busy chat
 
 An independent private assignment uses its own turn. The recipient registers it once against the original exchange. A request to prioritize the message changes its position in the queue. User messages, equal-priority work and single-flight providers can still delay it. Check the card for receipt and the recorded outcome for any stop instruction. Follow-ups to the same assignment can still steer the current turn.

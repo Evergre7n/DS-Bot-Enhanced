@@ -4,7 +4,7 @@ import { call } from './api.js'
 import { observeBoard } from './board-poll.js'
 import { t } from './i18n.js'
 import { BotMark } from './mark.js'
-import { boardStats, boardWarning, bucket, dueNames, duration, filtered, phaseNames, priorityNames, progressText } from './board-view.js'
+import { boardStats, boardWarning, bucket, dueNames, duration, filtered, phaseNames, priorityNames, progressText, staleAfter } from './board-view.js'
 import { BoardSheet } from './board-sheet.js'
 
 const icons = {
@@ -106,10 +106,30 @@ export function TaskPage({ cards, roster, choose, compact }) {
     h('div', { className:'bt-board-items', key:start },
       ...cards.slice(start,end).map(card => h(TaskTile, { key:card.id, card, roster, choose, compact }))))
 }
-function Column({ id, cards, roster, choose, compact, pageKey }) {
+// 这里只收起普通、独立且有本次交付时间的 Bot 待验项。状态、总数、用户验收和依赖均保持可见。
+function ReviewRows({ cards, roster, choose, compact, now, filter }) {
+  const [expanded, setExpanded] = useState(false)
+  const older = [], current = []
+  const canFold = !Object.values(filter ?? {}).some(Boolean)
+  for (const card of cards) {
+    if (canFold && card.issuerId && !card.parentId && !card.dueAt && !card.pendingDispatch && !card.failed &&
+        ['normal','low'].includes(card.priority) && Number.isSafeInteger(card.reviewAt) && card.reviewAt > 0 &&
+        now - card.reviewAt >= staleAfter) older.push(card)
+    else current.push(card)
+  }
+  const open = expanded && older.length > 0
+  const shown = open ? older.concat(current) : current
+  return h('div', { className:'bt-board-stack' },
+    older.length ? h('button', { type:'button', className:'bt-board-earlier', 'aria-expanded':open,
+      onClick:() => setExpanded(!open) }, icon('next',14), t('Bot reviews ≥ 24 hr'), h('b',null,older.length)) : null,
+    shown.length ? h(TaskPage,{ key:open ? 'expanded' : 'current', cards:shown, roster, choose, compact }) : null)
+}
+
+function Column({ id, cards, roster, choose, compact, pageKey, now, filter }) {
   return h('section', { className: 'bt-board-col', 'data-status': id },
     h('h3', null, h('i', null), t(phaseNames[id]), h('span', null, cards.length)),
-    cards.length ? h(TaskPage, { key:pageKey, cards, roster, choose, compact })
+    id === 'review' && cards.length ? h(ReviewRows, { key:pageKey, cards, roster, choose, compact, now, filter }) :
+      cards.length ? h(TaskPage, { key:pageKey, cards, roster, choose, compact })
       : h('div', { className: 'bt-board-clear' }, t('No tasks')))
 }
 
@@ -153,14 +173,16 @@ export function groupRows(cards, filter, roster, now) {
   const lanes = new Map([...all, 'archive'].map(id => [id,[]]))
   const matches = filtered(cards, filter, roster, now)
   for (const card of matches) lanes.get(bucket(card))?.push(card)
-  for (const id of all) lanes.get(id).sort(compare)
+  for (const id of all) lanes.get(id).sort(id === 'review'
+    ? (a,b) => Number(Boolean(a.issuerId)) - Number(Boolean(b.issuerId)) || compare(a,b)
+    : compare)
   const archived = lanes.get('archive').sort((a,b) => b.updatedAt - a.updatedAt)
   return { count:matches.length, lanes, archived }
 }
-export function TaskColumns({ lanes, roster, choose, compact, pageKey }) {
+export function TaskColumns({ lanes, roster, choose, compact, pageKey, now, filter }) {
   const columns = all.filter(id => lanes.get(id).length > 0 || (!compact && standard.has(id)))
   return h('div', { className: 'bt-board-lanes' + (compact ? ' is-compact' : '') },
-    ...columns.map(id => h(Column,{ id, key:id, cards:lanes.get(id), roster, choose, compact, pageKey })))
+    ...columns.map(id => h(Column,{ id, key:id, cards:lanes.get(id), roster, choose, compact, pageKey, now, filter })))
 }
 export function BoardWorkspace(props) {
   const { botId, roomId } = props.scope ?? {}
@@ -230,7 +252,7 @@ function ScopedWorkspace({ roster, actions, paneLeft, scope = {}, draft, setDraf
         !waiting && !error && !value.cards.length ? h('div', { className: 'bt-board-placeholder' }, icon('board',30),
           h('b', null, t('No tasks yet')), h('span', null, t('An assigned Bot registers its task here.')) ) : null,
         !waiting && value.cards.length && !count ? h('div', { className: 'bt-board-placeholder' }, t('No matching tasks')) : null,
-        count > archived.length ? h(TaskColumns,{ lanes, roster, choose, compact, pageKey }) : null,
+        count > archived.length ? h(TaskColumns,{ lanes, roster, choose, compact, pageKey, now, filter }) : null,
         archived.length ? h('div', { className: 'bt-board-history' },
           h('button', { type: 'button', 'aria-expanded': Boolean(history || filter.query), onClick: () => setHistory(!history) },
             icon('next',14),t('Closed tasks'),h('span',null, archived.length)),

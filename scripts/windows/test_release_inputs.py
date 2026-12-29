@@ -59,6 +59,15 @@ class ShellOverlayTest(unittest.TestCase):
         self.assertNotIn('src/inherited.mjs', changes)
         self.assertNotIn('src/unused.mjs', changes)
 
+    def test_generated_theme_sheets_replace_the_inherited_versions(self):
+        self.source['app/src/new/helper.mjs'] = b'export {}'
+        for name in ('page-card.css', 'start/start.css'):
+            self.base['src/' + name] = b'body{color:red}'
+            self.source['app/src/' + name] = b'body{color:blue}\r\n'
+        changes = shell_overlays(self.source, self.base, self.base.__getitem__)
+        for name in ('page-card.css', 'start/start.css'):
+            self.assertEqual(changes['src/' + name], b'body{color:blue}\n')
+
     def test_missing_transitive_module_fails(self):
         with self.assertRaisesRegex(ValueError, 'src/inherited.mjs -> src/new/helper.mjs'):
             shell_overlays(self.source, self.base, self.base.__getitem__)

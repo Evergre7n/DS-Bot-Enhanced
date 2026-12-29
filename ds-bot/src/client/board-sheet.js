@@ -6,7 +6,7 @@ import { bucket, dateLabel, dateTimeLocal, deliveryNames, duration, phase, phase
 const events = {
   'report-progress': 'Progress needed', 'report-delivery': 'Delivery needed', progress:'Progress reported',
   offer: 'Assigned', register: 'Registered', start: 'Started', step: 'Checklist updated', submit: 'Submitted',
-  rework: 'Return for revision', accept: 'Accepted', block: 'Blocked', resume: 'Resumed', waive: 'Optional',
+  rework: 'Return for revision', accept: 'Accepted', complete: 'Completed by the bot', block: 'Blocked', resume: 'Resumed', waive: 'Optional',
   checkpoint: 'Checkpoint', plan: 'Checklist', decline: 'Declined', append: 'Added requirement',
   dependency: 'Dependency', edit: 'Details updated', pause: 'Pause task', unpause: 'Resume task', cancel: 'Cancel task',
   delivered: 'Delivered', sent: 'Sent', failed: 'Send failed', stopped: 'Stopped', unsupported: 'Unsupported',
@@ -107,6 +107,9 @@ function Execution({ card, busy, act, roster }) {
           busy || revision !== deliveryId || (action === 'rework' && !reason.trim()))))
   }
   const button = (action, cls) => cssButton(t(commands[action]), () => ask(action), cls, busy)
+  if (card.selfCompleted && card.status === 'done') {
+    return h('div', { className:'bt-board-controls' }, button('rework'))
+  }
   return h('div', { className: 'bt-board-controls' },
     card.status === 'review' && !card.issuerId && !card.control ? button('accept','bt-board-primary') : null,
     card.status === 'review' && !card.issuerId && !card.control ? button('rework') : null,
@@ -212,7 +215,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
         child.summary ? h('p', null, child.summary) : null, child.waiver ? h('small',null,child.waiver) : null)))) : null,
     card.deliveries.length ? section('Deliveries', pages('deliveries'), ...card.deliveries.slice().reverse().map(d =>
       h(Evidence,{ key: d.id, delivery: d, inspect, proof }))) : null,
-    live && canChange ? section('Task actions', previousDelivery
+    (live || card.selfCompleted) && canChange ? section('Task actions', previousDelivery
       ? cssButton(t('Latest delivery'), () => page('deliveries',undefined), 'bt-board-link', busy)
       : h(Execution, { card, busy, act, roster })) : null,
     live && canChange ? h(EditMeta, { card, busy, act }) : h('dl',null,
@@ -231,7 +234,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
         h('small', null, dateLabel(entry.at), ' · ',botName(roster,entry.by)),
         h('div',null, entry.action.startsWith('child-') ? t('Dependency') + ' · ' : null,
           t(events[entry.action.replace(/^child-/u,'')] ?? entry.action)),
-        entry.detail && !['submit','accept','append','remind-sent','rework-sent'].includes(entry.action) ? h('p',null,entry.detail) : null))))
+        entry.detail && !['submit','accept','complete','append','remind-sent','rework-sent'].includes(entry.action) ? h('p',null,entry.detail) : null))))
 }
 
 export function BoardSheet({ sheet, scope, revision, choose, roster, actions, canChange, draft, setDraft, close, changed, icon, now }) {

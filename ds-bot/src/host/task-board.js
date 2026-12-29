@@ -49,8 +49,19 @@ const key = () => 'T-' + randomUUID().replaceAll('-', '').slice(0, 12)
 const subject = who => who.user === true ? 'user' : required(who.botId, 200)
 const isIssuer = (card, who) => card.issuerId ? who.botId === card.issuerId : who.user === true
 const isOwner = (card, who) => !who.user && who.botId === card.botId
-// 只向派单席标明当前可验收的交付。验收仍须在写入时比对版本，禁止用最新交付替代缺失的编号。
-const reviewId = (card, who) => card.status === 'review' && !card.command && !card.control && isIssuer(card, who)
+// 用户交办允许执行席明确完成。没有派单席的旧 Bot 记录也不能冒充用户交办。
+const fromUser = card => !card.issuerId && !card.isolatedOrder &&
+  (card.source === 'user' && !card.roomId || card.source === 'room' && Boolean(card.roomId))
+const ownsUserOrder = (card, who) => fromUser(card) && isOwner(card, who) && card.roomId === who.roomId
+const selfCompleted = card => {
+  if (card.status !== 'done' || !fromUser(card)) return false
+  const last = card.deliveries.at(-1)
+  return Boolean(last?.id && !last.acceptedAt && !last.returnedAt &&
+    card.events.some(e => e.action === 'complete' && e.status === 'done' && e.by === card.botId && e.detail === last.id))
+}
+// 两种决定使用同一交付版本检查。完成不授予验收、打回、取消或豁免权限。
+const reviewId = (card, who) => card.status === 'review' && !card.command && !card.control &&
+  (isIssuer(card, who) || ownsUserOrder(card, who))
   ? card.deliveries.at(-1)?.id : undefined
 // 行号索引只在新增任务时重建。状态转换复制涉及的卡，失败时直接丢弃副本。
 // 只接受独立的中文交付期限标签、完整日期和明确时区。未给时区或出现冲突时留空。
@@ -554,6 +565,8 @@ export function createTaskBoard({
     const items = [...card.steps, ...dependencies.filter(row => row.required)]
     const result = { ...card, dueAt:deadline(card), deliveryId: reviewId(card, who), dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
     if (stopped) result.stoppedRequired = stopped
+    if (result.deliveryId && ownsUserOrder(card,who) && !isolated(card.botId)) result.canComplete = true
+    if (selfCompleted(card)) result.selfCompleted = true
     if (!who.user) delete result.notes
     else if (recoveryPending(card)) result.recoveryPending = true
     else if (needsCloseout(card,bootAt)) result.needsCloseout = true
@@ -780,6 +793,15 @@ export function createTaskBoard({
     if (visible(card,who) && isOwner(card,who) && card.roomId === who.roomId &&
         card.status === 'doing' && !card.control && !reminderOnly(committed,card,who)) return card.reportDue
   }
+  // 只提示当前范围内仍可完成的用户交办，不传递任务正文或跨席信息。
+  function hasCompletions(who) {
+    if (!committed || !who.botId || isolated(who.botId)) return false
+    return (index(committed).byOwner.get(who.botId) ?? []).some(i => {
+      const card = committed.cards[i]
+      return ownsUserOrder(card,who) && visible(card,who) && Boolean(reviewId(card,who))
+    })
+  }
+
   // 只按派单人索引轮换。旧答复、跨群记录、控制中的卡和已变更的会话不能作为审核入口。
   function reviewPage(who, at, after, current) {
     if (!committed || !who.botId || who.user || who.roomId || !Number.isSafeInteger(at)) return
@@ -1083,6 +1105,9 @@ export function createTaskBoard({
         }
         case 'submit': {
           check(owner && card.status === 'doing' && (!args.pendingId || args.pendingId === card.proposal?.id), 'Only the working bot can submit')
+          const finish = args.pendingId ? card.proposal?.complete === true : args.complete === true
+          if (finish) check(ownsUserOrder(card,who) && !isolated(card.botId) && !card.command && !card.control,
+            'Only the assigned bot can complete a user task')
           if (args.priorRun) {
             const last = card.runs.at(-1)
             check(!card.control && !card.command && !card.roomId && !who.roomId &&
@@ -1111,7 +1136,7 @@ export function createTaskBoard({
             // 只用宿主传入的本轮接单记录，在写入队列内复核。工具参数不能指定收件人。
             check(!guardReply || guardReply(card), 'message:next requires this task to match the current reply. Keep unrelated results out of this answer. Use verified file or URL evidence, or wait for the original request.')
             const sessionId = required(args.sessionId, 512)
-            card.proposal = { sessionId, summary, evidence, id: randomUUID(), at, ...proof }
+            card.proposal = { sessionId, summary, evidence, id: randomUUID(), at, ...proof, ...(finish ? { complete:true } : {}) }
             record(card, 'awaiting-conclusion', by, at)
             checkDelivery(db,card,at)
             return view(db, card, who)
@@ -1121,6 +1146,12 @@ export function createTaskBoard({
           card.deliveries.push(delivery)
           card.status = 'review'
           detail = delivery.id
+          if (finish) {
+            // 交付和执行人完成同一次持久化，保留两条事件，不生成用户验收记录。
+            record(card, 'submit', by, at, detail)
+            card.status = 'done'
+            args = { ...args, action:'complete' }
+          }
           break
         }
         case 'remind':
@@ -1128,12 +1159,16 @@ export function createTaskBoard({
           detail = args.reason ? required(args.reason, 500) : ''
           card.command = { id: randomUUID(), type: args.action, by, at, reason: detail }
           break
+        case 'complete':
         case 'rework':
         case 'accept': {
           const submission = card.deliveries.at(-1)
-          check(issuer, 'Only the issuer may review this submission')
+          const finishing = args.action === 'complete'
+          const reopen = args.action === 'rework' && who.user === true && selfCompleted(card)
+          if (finishing) check(ownsUserOrder(card,who) && !isolated(card.botId), 'Only the assigned bot can complete a user task')
+          else check(issuer, 'Only the issuer may review this submission')
           check(!card.command, 'A task command is already in progress. Check the task before reviewing.')
-          check(card.status === 'review' && submission?.id, 'Task is not awaiting review')
+          check((card.status === 'review' || reopen) && submission?.id, 'Task is not awaiting review')
           check(typeof args.deliveryId === 'string' && args.deliveryId.trim(), 'Missing deliveryId. Use get(id), review the evidence and pass that deliveryId with the task id.')
           check(submission.id === args.deliveryId, 'Submission changed. Use get(id) and review the new delivery before deciding.')
           if (args.action === 'rework') {
@@ -1141,7 +1176,14 @@ export function createTaskBoard({
             card.command = { id: randomUUID(), type: args.action, reason: detail, by, at, deliveryId: submission.id }
             break
           }
-          submission.acceptedAt = at
+          if (finishing) {
+            check(!submission.acceptedAt && !submission.returnedAt && !card.proposal &&
+              Boolean(submission.summary?.trim()) && submission.evidence?.length &&
+              !submission.evidence.includes('message:next') && !receiptSummary(card, submission.summary, submission.evidence),
+            'A verified delivery is required to complete a user task')
+            check(card.steps.every(step => step.done), 'Checklist incomplete')
+            check(deps(db,card).every(child => !child.required || child.status === 'done'), 'A required dependency is still open')
+          } else submission.acceptedAt = at
           card.status = 'done'
           detail = submission.id
           break
@@ -1185,7 +1227,8 @@ export function createTaskBoard({
         cmd.inputId = required(result.inputId, 512)
         if (cmd.type === 'rework') {
           const submission = card.deliveries.at(-1)
-          check(submission.id === cmd.deliveryId && card.status === 'review', 'Submission changed')
+          check(submission.id === cmd.deliveryId && (card.status === 'review' ||
+            (cmd.by === 'user' && selfCompleted(card))), 'Submission changed')
           Object.assign(submission, { reason: cmd.reason, returnedAt: at, inputId: cmd.inputId })
           card.status = 'ready'
         }
@@ -1209,6 +1252,8 @@ export function createTaskBoard({
       if (child.status === 'done') done++
     }
     return { id, botId, issuerId, status, title, priority, dueAt:deadline(card), delivery, deliveryId: reviewId(card, who), lastProgressAt, roomId, updatedAt,
+      ...(card.status === 'review' && Number.isSafeInteger(card.deliveries.at(-1)?.at) ? { reviewAt:card.deliveries.at(-1).at } : {}),
+      ...(selfCompleted(card) ? { selfCompleted:true } : {}),
       reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
       ...(card.status === 'pending' && card.expiresAt ? { expiresAt:card.expiresAt } : {}),
       createdAt, reason, messageId, inputId, source, progress: { done, total }, control: control && { ...control },
@@ -1230,11 +1275,13 @@ export function createTaskBoard({
     const cards = []
     for (const card of changed ?? db.cards) if (include(card)) {
       const { id, botId, issuerId, title, status, priority, dueAt, progress, delivery, control,
-        lastProgressAt, updatedAt, createdAt, roomId, reason, command, parentId, lastCommand } = summary(db, card, who)
+        lastProgressAt, updatedAt, createdAt, roomId, reason, command, parentId, lastCommand, reviewAt, selfCompleted:ownerFinished } = summary(db, card, who)
       cards.push({ id, botId, issuerId, title, status, priority, dueAt, progress, delivery, lastProgressAt, roomId,
         reportDue: card.status === 'doing' && !control ? card.reportDue : undefined,
         ...(recoveryPending(card) ? { recoveryPending:true } : needsCloseout(card,bootAt) ? { needsCloseout:true } :
           noticeReview(db,card) ? { noticeReview:true } : {}),
+        ...(reviewAt ? { reviewAt } : {}),
+        ...(ownerFinished ? { selfCompleted:true } : {}),
         ...related(db,card,who),
         updatedAt, createdAt, parentId, reason, pendingControl:control?.type, pendingDispatch:command?.type,
         failed:lastCommand?.error, archived:closed(card) })
@@ -1320,6 +1367,6 @@ export function createTaskBoard({
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
   }
-  return { offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, readReceipt,
+  return { offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

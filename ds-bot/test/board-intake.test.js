@@ -794,3 +794,60 @@ test('brief delivery: a peer reporting progress has no new assignment unless the
     assert.equal(decide(text,sender).kind,'assign',text)
   }
 })
+
+test('new direct deliverables survive a receipt or separate coverage question in the same message', () => {
+  for (const [text, goal] of [
+    ['批准使用演示区。导出工具出操作手册', '导出工具出操作手册'],
+    ['资料已收到。客户端出一份用户指南。', '客户端出一份用户指南'],
+    ['登记表也让项目组自行填写，我登录好了。之前的单都登记了吗？', '登记表也让项目组自行填写'],
+    ['示范页让设计部自填。现在任务都在看板上吗', '示范页让设计部自填'],
+    ['我测试过了。请让测试组填写反馈表，结果要留档。', '请让测试组填写反馈表'],
+    ['用方案三，用备用桌面。且确保我能切换过去看见操作窗口。', '用方案三，用备用桌面。且确保我能切换过去看见操作窗口。'],
+    ['部署指引不适用了，请重新适配一下', '部署指引不适用了，请重新适配一下'],
+    ['报表模板有问题，重新适配一下。', '报表模板有问题，重新适配一下。'],
+  ]) {
+    const found = decide(text)
+    assert.equal(found.kind, 'assign', text)
+    assert.equal(found.title, goal, text)
+    assert.equal(found.goals, undefined)
+  }
+})
+
+test('a quoted, reported, tentative or denied deliverable cannot authorize work', () => {
+  for (const text of [
+    '客户端出用户手册了吗？', '是否让项目组自行填写', '客户端要不要出手册？', '你觉得客户端出手册怎么样？',
+    '已让项目组自行填写', '我让运营组自填', '我准备让设计组填写反馈表', '建议。让运营组自行填写',
+    '对方说，客户端出手册', '只是转述。导出工具出用户手册', '收到，客户端已经出手册',
+    '不要让设计组自填', '不要执行。工具出手册', '如果发布，工具出使用手册',
+    '例如“工具出手册”', '> 工具出手册', '工具出手册，仅举例', '任务描述如下：工具出手册',
+    '登录好了。', '已提交留档。', '已提交，留档备查', '仅作记录，客户端出手册',
+    '部署指引有问题，是否重新适配一下？', '我已重新适配了一下', '重新适配一下',
+    '方案三可以看到窗口吗', '用默认方案，我可以切换到左侧窗口了。',
+  ]) assert.notEqual(decide(text).kind, 'assign', text)
+  for (const source of [{kind:'schedule'}, {kind:'bot',role:'reply'}, {kind:'bot',role:'request'}]) {
+    assert.equal(decide('资料出手册',source).kind, 'chat')
+  }
+})
+
+test('交给明确团队的收尾指令保留执行条件，不把前面的进度反馈写进标题', () => {
+  for (const [message, title] of [
+    ['那边办好了。让项目组把已经留档、交接的记录后清理对应标签页', '让项目组把已经留档、交接的记录后清理对应标签页'],
+    ['我看过了。让文档组清理已经归档的旧标签页。现在还缺什么？', '让文档组清理已经归档的旧标签页'],
+    ['让测试组核对本次交付清单', '让测试组核对本次交付清单'],
+    ['让 QA2 汇总这次结果', '让 QA2 汇总这次结果'],
+  ]) {
+    const result = decide(message)
+    assert.equal(result.kind, 'assign', message)
+    assert.equal(result.title, title)
+  }
+})
+
+test('委派的转述、否定、询问、未满足的假设都不触发接单', () => {
+  for (const message of [
+    '已让测试组核对清单', '之前我让文档组清理标签页', '让测试组核对清单了吗？',
+    '不要让项目组清理标签页', '让测试组不要清理缓存', '让项目组先别清理标签页',
+    '示例。让文档组清理标签页', '别人说让文档组清理标签页', '请问让项目组清理标签页合适吗',
+    '如果可以，让运营组清理历史记录', '让项目组清理标签页只是个建议', '有人问，是否让测试组汇总报告',
+    '让项目组清理标签页的建议已撤回', '让测试组汇总报告。只是举例', '让测试组清理完成后再说',
+  ]) assert.notEqual(decide(message).kind, 'assign', message)
+})

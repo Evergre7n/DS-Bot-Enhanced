@@ -1,5 +1,7 @@
 // 看板文案依次为英文键、简体中文、日、韩、西、法、德。繁体中文沿用客户端转换。
 const rows = [
+  ["Completed by the bot","Bot 自行完成","Bot が完了に設定","Bot이 완료 처리","Completada por el Bot","Terminée par le Bot","Vom Bot abgeschlossen"],
+  ["Bot reviews ≥ 24 hr","待 Bot 验收 ≥ 24 小时","Bot の検収待ち ≥ 24 時間","Bot 검토 대기 ≥ 24시간","Revisión de Bot ≥ 24 h","Validation par un Bot ≥ 24 h","Bot-Prüfung ≥ 24 Std."],
   ["Reminder for an accepted task","已验收任务的催办记录","検収済みタスクのリマインダー","검수 완료된 작업의 알림","Recordatorio de una tarea aceptada","Rappel d’une tâche acceptée","Erinnerung an eine abgenommene Aufgabe"],
   ["Same deliverable","同一目标的历史记录","同じ成果物の履歴","같은 결과물의 기록","Misma entrega","Même livrable","Gleiche Lieferung"],
   ["Verify notice","通知待核","通知の確認待ち","공지 확인 필요","Verificar aviso","Vérifier la notification","Hinweis prüfen"],
