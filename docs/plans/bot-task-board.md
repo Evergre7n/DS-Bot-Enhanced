@@ -14,6 +14,10 @@ The receiving Bot can read the eligible queue using `task_board list(scope="next
 
 Unregistered, paused, blocked, closed, isolated, unconfirmed, background and review tasks stay out of ordinary step selection. A task waiting only for required children cannot take the next step. A Bot must still use the original conversation for evidence and the original issuer for peer acceptance.
 
+The receiving Bot can send both rating values with its first plan, progress update, step, block or submission. This saves a separate tool call. The board verifies the same identity and scope as a score action. The work and rating are committed together. If either fails validation, both changes are discarded. A delayed duplicate step cannot roll back a newer rating.
+
+A step receipt for a different card cannot release the current step. With concurrent tools, the selection stays on the active card until all tracked calls in that turn have returned. The next safe selection checks eligibility again, including tasks that became available after the prompt. This also applies to local agents that only see tool results between prompts.
+
 ## Completing a user assignment
 
 When a Bot finishes an assignment from the user, it may set `complete: true` in `task_board submit`. The board checks the same evidence, checklist and required child results as an ordinary submission. A pending `message:next` proposal stays open until the matching final message is recorded. Omitting the flag leaves the result available for user review.

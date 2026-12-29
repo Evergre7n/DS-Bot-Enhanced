@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.83 - Keep priority changes at safe step boundaries
+
+- Record a Bot's importance and urgency with a plan, progress update, step, block or submission. Commit both changes together after validation.
+- Wait for the focused step and outstanding tool results. An unrelated card update or a repeated step cannot trigger an early switch.
+- Check newly eligible work at the next saved step and retain user overrides when a Bot revises its estimate.
+
 ## v18.45.82 - Explicit completion for user assignments
 
 - Added quantified task ordering to the board and the receiving Bot’s tools. Recalculation uses existing reads and saved step boundaries. Users may adjust either score or restore the Bot rating.

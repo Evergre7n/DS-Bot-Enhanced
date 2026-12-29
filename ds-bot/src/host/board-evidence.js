@@ -64,6 +64,7 @@ export async function submission(rt, store, who, agent, args) {
     throw new Error('A health endpoint alone is insufficient evidence for this task. Use file:<workspace-relative path> or message:next with the actual conclusion.')
   }
   return { action: 'submit', id: card.id, summary: args.summary, evidence, files, sessionId,
+    ...(args.importance !== undefined || args.urgency !== undefined ? { importance:args.importance, urgency:args.urgency } : {}),
     ...(args.complete === true ? { complete:true } : {}) }
 }
 

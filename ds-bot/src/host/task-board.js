@@ -992,19 +992,27 @@ export function createTaskBoard({
         throw new Error('Task blocked. Use get(id) to verify the reason and saved steps. Only when resolved, use resume(id) before reporting progress.')
       }
       let detail = ''
-      switch (args.action) {
-        case 'score': {
-          check(owner && card.roomId === who.roomId && !card.isolatedOrder && !isolated(card.botId) &&
-            (!who.sessionId || who.sessionId === card.sessionId) && card.registeredAt !== undefined &&
-            ['ready','doing'].includes(card.status) && !card.proposal && !card.command && !card.reportDue &&
-            !recoveryPending(card) && !needsCloseout(card,bootAt) && !noticeReview(db,card), 'Score only your own active task in its original chat')
-          check(validScore(args.importance) && validScore(args.urgency), 'Use whole numbers from 0 to 100 for importance and urgency')
-          if (card.rating && !card.rating.automatic && card.rating.importance === args.importance &&
-              card.rating.urgency === args.urgency) return view(db,card,who)
+      let saveRating
+      const ratingOnly = args.action === 'score'
+      const withRating = !args.pendingId && (args.importance !== undefined || args.urgency !== undefined) &&
+        ['plan','progress','step','block','submit'].includes(args.action)
+      if (ratingOnly || withRating) {
+        check(owner && card.roomId === who.roomId && !card.isolatedOrder && !isolated(card.botId) &&
+          (!who.sessionId || who.sessionId === card.sessionId) && card.registeredAt !== undefined &&
+          ['ready','doing'].includes(card.status) && !card.proposal && !card.command && !card.reportDue &&
+          !recoveryPending(card) && !needsCloseout(card,bootAt) && !noticeReview(db,card), 'Score only your own active task in its original chat')
+        check(validScore(args.importance) && validScore(args.urgency), 'Use whole numbers from 0 to 100 for importance and urgency')
+        const changed = !card.rating || card.rating.automatic || card.rating.importance !== args.importance ||
+          card.rating.urgency !== args.urgency
+        if (changed) saveRating = () => {
+          // 跟随当前步骤一次落盘。后续清单或证据校验失败时，整次写入一起撤销。
           card.rating = { importance:args.importance, urgency:args.urgency, by, at }
-          detail = args.importance + ' / ' + args.urgency
-          break
+          record(card, 'score', by, at, args.importance + ' / ' + args.urgency, false)
         }
+        if (args.action !== 'step') saveRating?.()
+        if (ratingOnly) return view(db,card,who)
+      }
+      switch (args.action) {
         case 'edit':
           check(who.user && !closed(card), 'Only the user can edit an open task')
           if (args.priority !== undefined) {
@@ -1137,7 +1145,9 @@ export function createTaskBoard({
             ? 'Invalid task step. Use get(id) and a zero-based index from 0 to ' + (card.steps.length - 1) + '.'
             : 'Invalid task step. No checklist exists. Use progress(id,outcome) or plan(id,steps) first.')
           const outcome = required(args.outcome)
-          if (item.done && item.outcome === outcome) return view(db, card, who)
+          // 迟到的重复回执既不撤销新评分，也不是当前步骤的安全切换点。
+          if (item.done && item.outcome === outcome) return { ...view(db, card, who), stepUnchanged:true }
+          saveRating?.()
           item.outcome = outcome
           item.done = true
           detail = String(args.index + 1) + ' · ' + outcome

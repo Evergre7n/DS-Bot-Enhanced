@@ -4,6 +4,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { pickNext } from '../shared/board-stats.js'
 import { createTaskBoard, SUMMARY_LIMIT, OUTCOME_LIMIT } from './task-board.js'
 import { resumeText } from './resume.js'
+import { canonicalTeamToolName } from './turns.js'
 import { createBoardApi, commandText } from './board-api.js'
 import { createTaskLinks, resolveLinks } from './board-links.js'
 import { boardFile } from './board-files.js'
@@ -543,7 +544,7 @@ export function install(rt) {
     if (!state || ['paused','ended','cancelled'].includes(state.status)) return id + ' 已暂停或结束。'
   }
   // 模型续步和原生工具回执走同一选择。不挪动收件箱、不扩大收件范围。
-  function nextWork(run, agent, boundary = false) {
+  function nextWork(run, agent) {
     if (!run?.cards.size || runs.get(agent.id) !== run || generations.get(agent.session) !== run.id ||
         !canEnforce(run.provider) || rt.taskOwners?.has(agent.id)) return
     const who = principal(agent)
@@ -551,7 +552,9 @@ export function install(rt) {
       (who.roomId === run.recipient?.roomId) && (who.roomId || agent.id === rt.chatOf(who.botId))
       ? run.recipient : undefined
     const rows = store.executionOrder(who, { sessionId:agent.id, ids:run.cards, recipient })
-    const next = pickNext(rows,run.focus,boundary || !run.stepStarted)
+    const pending = run.tools?.size || run.untrackedTool
+    if (pending && run.focus && !rows.some(item => item.id === run.focus)) return
+    const next = pickNext(rows,run.focus,!run.stepStarted && !pending)
     run.competing = rows.length > 1
     run.focus = next?.id
     if (!next) return
@@ -570,7 +573,8 @@ export function install(rt) {
     parameters: {
       action: { type: 'string', required: true },
       scope: { type:'string', description:'For list: next, open (default), reviews, completions or history.' },
-      importance: { type:'number' }, urgency: { type:'number' },
+      importance: { type:'number', description:'Impact, integer 0-100. Include with urgency in score or your first plan, step, progress, block or submit.' },
+      urgency: { type:'number', description:'Time pressure, integer 0-100. The deadline floor is applied separately.' },
       after: { type:'string', description:'For list, copy the last row\'s next field to continue in the same scope.' },
       id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: { ...strings, description:'Plan steps in order as plain strings, one per item.' }, index: { type: 'number' },
       outcome: { type: 'string', description: 'One step or progress update, up to ' + OUTCOME_LIMIT + ' UTF-16 units.' },
@@ -688,18 +692,23 @@ export function install(rt) {
             ? 'Rework sent on the same card. Do not repeat the order via message_bot.'
             : 'Rework sent. Receipt not saved. Verify the original card and recipient before taking further action. Do not resend.' })
       }
-      const boundary = !draft && ['step','block','submit','checkpoint'].includes(args.action)
+      const boundary = !draft && !result.stepUnchanged && ['step','block','submit','checkpoint'].includes(args.action)
       let nextTask
       const relevant = !exec[internal] && run && (run.cards.has(result.id) || run.focus === result.id)
-      if (relevant && (run.cards.size > 1 || run.competing || !run.cards.has(result.id)) && (boundary || args.action === 'score')) {
-        try { nextTask = nextWork(run,exec.agent,boundary || (args.action === 'score' && !run.stepStarted)) }
-        catch (e) { warn('order:' + exec.agent.id,who.botId,e) }
-      }
-      if (relevant) {
+      // 其他卡返回结果，不能据此判定这张卡的写入已经结束。
+      if (relevant && (!run.focus || run.focus === result.id)) {
         if (['plan','progress','start'].includes(args.action)) run.stepStarted = true
         else if (boundary) run.stepStarted = false
       }
-      return JSON.stringify({ ...(args.action === 'score' ? { ranking:result.ranking } : {}), ...(nextTask ? { nextTask } : {}),
+      if (relevant && (boundary || args.action === 'score')) {
+        try {
+          // 原生接入端可能没有下一次提示。步骤落盘后重查，以便接住中途解除暂停的高分卡。
+          const prior = run.competing
+          const next = nextWork(run,exec.agent)
+          if (next && (prior || next.waiting || next.id !== result.id)) nextTask = next
+        } catch (e) { warn('order:' + exec.agent.id,who.botId,e) }
+      }
+      return JSON.stringify({ ...(args.action === 'score' || args.importance !== undefined ? { ranking:result.ranking } : {}), ...(nextTask ? { nextTask } : {}),
         id: result.id, status: result.status, progress: result.progress, deliveryId: result.status === 'review' ? result.deliveries.at(-1)?.id : undefined,
         checklist: checklistReceipt(result, who, args),
         ...(result.selfCompleted ? { selfCompleted:true } : result.canComplete ? { canComplete:true } : {}),
@@ -928,9 +937,22 @@ export function install(rt) {
       return
     }
     if (event.type === 'turn/start') newRun(id, event.data?.turn, session)
-    if (event.type === 'tool/call' && event.data?.name && event.data.name !== 'task_board') {
+    if (event.type === 'tool/call' || event.type === 'tool/result') {
       const current = runs.get(id)
-      if (current?.focus && generations.get(session) === current.id) current.stepStarted = true
+      const data = event.data
+      if (!current?.focus || generations.get(session) !== current.id ||
+          (current.turn != null && data?.turn != null && current.turn !== data.turn)) return
+      // 步骤回执可能早于并行工具。只在本轮所有对应结果返回后放开顺序，不取消任何调用。
+      if (event.type === 'tool/call' && data?.name && canonicalTeamToolName(data.name) !== 'task_board') {
+        current.stepStarted = true
+        if (typeof data.callId === 'string' && data.callId) {
+          const active = current.tools ??= new Set()
+          if (active.size >= 256 || active.has(data.callId)) current.untrackedTool = true
+          else active.add(data.callId)
+        }
+      } else if (event.type === 'tool/result') {
+        current.tools?.delete(data?.callId ?? data?.message?.toolCallId ?? data?.message?.source?.callId)
+      }
     }
     if (event.type === 'user/message' && !boardContext(event.data?.source)) {
       const run = runs.get(id) ?? newRun(id,undefined,session)
@@ -1339,7 +1361,7 @@ export function install(rt) {
     if (first && !notice && run.cards.size === 1 && run.cards.has(first)) {
       return '[DS Bot task_board] Already read and registered ' + first + '. No checklist or extra criteria. ' +
         'For a single reply, call task_board submit(id, summary, evidence) directly with id ' + first +
-        ' and ["message:next"]. Put the short summary first in your answer. No extra get, plan or step needed. ' +
+        ' and ["message:next"]. Include importance and urgency (0-100) in that call. Put the short summary first in your answer. No extra get, plan or step needed. ' +
         'For multiple steps or changed scope use get(id), then plan and record progress. If blocked use block(id,reason). ' +
         reportLimits + 'For verified user tasks include complete:true in submit. Only the issuer can accept.'
     }
@@ -1347,7 +1369,7 @@ export function install(rt) {
     const selected = run.focus && run.cards.has(run.focus) ? [run.focus,...[...run.cards].filter(id => id !== run.focus)] : [...run.cards]
     const reads = selected.map(id => JSON.stringify({ action:'get', id }))
     return notice + '[DS Bot task_board] Your Bot registered these tasks. ' +
-      'If task_board is hidden, use tool_search to find it. Rate new work with score(id,importance,urgency) 0-100. Follow nextTask after each saved step. Read criteria and additions before working with ' + reads.join(' and ') + '. ' +
+      'If task_board is hidden, use tool_search to find it. Rate work with score(id,importance,urgency) 0-100 before choosing among tasks. For one task include both numbers in your first plan, step, progress, block or submit. Follow nextTask after each saved step. Read criteria and additions before working with ' + reads.join(' and ') + '. ' +
       'Keep that id in each call. For one result with no checklist, submit directly. For multi-step work use plan(id, steps) for missing steps and step(id, index, outcome) as each finishes (index starts at 0). ' +
       'If progress is outside the checklist use progress(id, outcome). If blocked, use block(id, reason), then resume(id) on recovery. ' +
       'Before reporting completion, call submit(id, summary, evidence) with an array of file:<path>, https URL or message:<id> references. ' +
