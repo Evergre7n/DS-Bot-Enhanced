@@ -2308,6 +2308,207 @@ test('follow-up: work assigned before submission stays required and a pending st
   assert.equal((await store.list(owner)).length, 2)
 })
 
+test('conclusion proof: a historical receipt draft remains due without interrupting the next wake', async t => {
+  const { rt, submit, emit, home, card } = await proofTask(t)
+  assert.equal((await submit('经过核对，测试已完成。')).awaitingConclusion,true)
+  emit('turn/end',{ turn:1, reason:{ kind:'completed' } })
+  await rt.board.settled()
+  const file = join(home,'task-board-v1.json')
+  const db = JSON.parse(await readFile(file,'utf8'))
+  assert.equal(db.cards[0].reportDue,'delivery')
+  db.cards[0].proposal.summary = '收到。'
+  await writeFile(file,JSON.stringify(db))
+  const fresh = await team(t,home)
+  const { due, drafts } = await fresh.rt.board.store.checksFor({botId:'lead'},'s',2)
+  assert.equal(drafts.length,0)
+  assert.ok(due.includes(card.id))
+  const next = msg('早上好','new-input')
+  fresh.begin(next,2)
+  assert.ok((await fresh.admit(routes[2],next)).includes(card.id))
+  const state = await fresh.rt.board.store.get({user:true},card.id)
+  assert.equal(state.status,'doing')
+  assert.equal(state.reportDue,'delivery')
+  assert.equal(state.deliveries.length,0)
+})
+
+test('conclusion proof: a receipt as the only message cannot carry a different summary into review', async t => {
+  const { answer, submit, read } = await proofTask(t)
+  answer('ok','核对了 3 个模块。')
+  await assert.rejects(submit('收到',['message:ok']),/receipt.*conclusion/iu)
+  assert.equal((await read()).status,'doing')
+  assert.equal((await submit('核对了 3 个模块。',['message:ok'])).status,'review')
+})
+
+test('conclusion proof: a final response to an explicit receipt test can deliver on the same card', async t => {
+  const input = msg('请核对消息通道，只回复“收到”。')
+  input.source.assignment = true
+  const { submit, emit, read, rt } = await proofTask(t,routes[1],input)
+  assert.equal((await submit('收到。')).awaitingConclusion,true)
+  emit('assistant/message',{ turn:1, message:{ role:'assistant', id:'receipt', content:[{ type:'text',text:'收到。' }] } })
+  emit('turn/end',{ turn:1, reason:{ kind:'completed' } })
+  await rt.board.settled()
+  const card = await read()
+  assert.equal(card.status,'review')
+  assert.equal(card.evidenceWarning,undefined)
+})
+
+async function proofTask(t, provider = routes[0], input = msg('调查并给出结论')) {
+  const { rt, ctx, agent, begin, admit, home, emit } = await team(t)
+  begin(input)
+  await admit(provider, input)
+  const [card] = await rt.board.store.list({ user:true })
+  const get = ctx.get
+  const events = []
+  ctx.get = key => key === 'sessionQuery' ? { observeSession:async () => ({ events }) } : get(key)
+  const answer = (id, text, interrupted = false, tools = false) => {
+    const content = [{ type:'text', text }]
+    if (tools) content.push({ type:'tool-call', id:'calc' })
+    events.push({ type:'assistant/message', data:{ turn:1, interrupted, message:{ role:'assistant', id, content } } })
+  }
+  const submit = async (summary, evidence = ['message:next']) => JSON.parse(
+    await ctx.registeredTools.get('task_board').execute({ action:'submit', id:card.id, summary, evidence }, { agent }))
+  const read = () => rt.board.store.get({ user:true },card.id)
+  return { rt, card, read, answer, submit, emit, home }
+}
+
+for (const provider of routes) {
+  test('conclusion proof: receipt cannot claim the next reply on ' + provider, async t => {
+    const { read, submit, emit, rt } = await proofTask(t,provider)
+    for (const text of ['[PASS]', '收到。', ' 已收悉！ ', 'Acknowledged.']) {
+      await assert.rejects(submit(text), /receipt.*conclusion/iu)
+    }
+    const card = await read()
+    assert.equal(card.status,'doing')
+    assert.equal(card.proposal,undefined)
+    assert.equal(card.deliveries.length,0)
+    const summary = '复查通过，已排除旧路径。'
+    assert.equal((await submit(summary)).awaitingConclusion,true)
+    emit('assistant/message',{ turn:1, message:{ role:'assistant', id:'result', content:[{type:'text',text:summary}] } })
+    emit('turn/end',{ turn:1, reason:{kind:'completed'} })
+    await rt.board.settled()
+    const after = await read()
+    assert.equal(after.status,'review')
+    assert.equal(after.deliveries.length,1)
+    assert.deepEqual(after.deliveries[0].evidence,['message:result'])
+  })
+}
+
+test('conclusion proof: a substantive summary cannot turn acknowledgments into findings', async t => {
+  const { answer, submit, read } = await proofTask(t)
+  answer('a','收到。')
+  answer('b','[PASS]')
+  for (const evidence of [['message:a'],['message:b'],['message:a','message:b']]) {
+    await assert.rejects(submit('报告包括三项差异。',evidence), /receipt.*conclusion/iu)
+  }
+  assert.equal((await read()).deliveries.length,0)
+  answer('c','实测两端均通过。')
+  assert.equal((await submit('两端通过。',['message:c'])).status,'review')
+})
+
+for (const mode of ['interrupted','tool-call']) {
+  test('conclusion proof: exclude an unfinished ' + mode + ' message from delivery', async t => {
+    const { answer, submit, read } = await proofTask(t)
+    answer('early','检查已结束。',mode === 'interrupted',mode === 'tool-call')
+    answer('last','检查已结束。')
+    await assert.rejects(submit('检查已结束。',['message:early']), /evidence unavailable/iu)
+    assert.equal((await read()).status,'doing')
+    assert.equal((await submit('检查已结束。',['message:last'])).status,'review')
+  })
+}
+
+test('conclusion proof: receipt plus a real conclusion and one-word verdicts remain valid', async t => {
+  for (const summary of ['收到。核对发现编号不符。','通过','PASS','OK','否','0','已读 3 页']) {
+    const { answer, submit, read } = await proofTask(t)
+    answer('result',summary)
+    assert.equal((await submit(summary,['message:result'])).status,'review')
+    assert.equal((await read()).evidenceWarning,undefined)
+  }
+})
+
+test('conclusion proof: group evidence must be more than its receipt', async t => {
+  const { rt, ctx, agent } = await team(t)
+  const { store } = rt.board
+  const who = { botId:'lead', roomId:'g' }
+  rt.state.rooms.g = { id:'g', members:['lead','peer'] }
+  rt.roomOf = id => rt.state.rooms[id]
+  rt.activeRoomOf = () => ({ roomId:'g' })
+  rt.groupLine = async (_room, seq) => ({ seq, botId:seq === 7 ? 'peer' : 'lead', text:seq === 8 ? '收到。' : '已完成报告。' })
+  const { id } = await store.offer({ source:'bot', inputId:'r', issuerId:'peer', ...who, sessionId:'s', title:'Prepare report' })
+  await store.act(who,{ id, action:'register' })
+  await store.act(who,{ id, action:'start' })
+  const submit = seq => ctx.registeredTools.get('task_board').execute({
+    id, action:'submit', summary:'已完成报告。', evidence:['message:' + seq],
+  },{agent})
+  await assert.rejects(submit(7),/evidence unavailable/iu)
+  await assert.rejects(submit(8),/receipt.*conclusion/iu)
+  assert.equal(JSON.parse(await submit(9)).status,'review')
+})
+
+test('conclusion proof: store rechecks pending and direct submissions before writing', async t => {
+  const { rt, card, read } = await proofTask(t)
+  const store = rt.board.store
+  for (const evidence of [['message:next'], ['message:a']]) {
+    await assert.rejects(store.act({botId:'lead'},{
+      id:card.id, action:'submit', sessionId:'s', summary:'[PASS]', evidence,
+    }), /receipt.*conclusion/iu)
+  }
+  assert.equal((await read()).proposal,undefined)
+  assert.equal((await read()).deliveries.length,0)
+})
+
+test('conclusion proof: exact requested reply remains valid without loosening other receipts', async t => {
+  for (const [title, criteria, summary] of [
+    ['核对消息通道，只回复“收到”。','','收到。'],
+    ['Check transport','Reply only with "Acknowledged".','Acknowledged.'],
+    ['检查接收端','请仅回复「已收悉」','已收悉'],
+  ]) {
+    const { rt } = await team(t)
+    const owner = {botId:'lead'}
+    const { store } = rt.board
+    const { id } = await store.offer({ source:'user', inputId:'r', ...owner, sessionId:'s', title, criteria })
+    await store.act(owner,{ id, action:'register' })
+    await store.act(owner,{ id, action:'start' })
+    const submit = text => store.act(owner,{ id, action:'submit', sessionId:'s', summary:text, evidence:['message:x'] })
+    await assert.rejects(submit('[PASS]'),/receipt.*conclusion/iu)
+    assert.equal((await submit(summary)).status,'review')
+    assert.equal((await store.get({user:true},id)).evidenceWarning,undefined)
+  }
+})
+
+test('conclusion proof: quoting a forbidden acknowledgment does not waive evidence', async t => {
+  const { submit } = await proofTask(t,routes[0],msg('调查并给出结论，不要只回复“收到”。'))
+  await assert.rejects(submit('收到。'),/receipt.*conclusion/iu)
+})
+
+for (const receipt of ['[PASS]','收到。']) {
+  test('conclusion proof: old ' + receipt + ' stays reviewable by its issuer with a visible warning', async t => {
+    const { rt, home } = await team(t)
+    const owner = {botId:'peer'}
+    const { store } = rt.board
+    const { id } = await store.offer({ source:'bot', inputId:'audit', botId:'peer', issuerId:'lead', sessionId:'p', title:'Verify publication' })
+    await store.act(owner,{ action:'register',id })
+    await store.act(owner,{ action:'start',id })
+    const done = await store.act(owner,{ action:'submit',id,sessionId:'p',summary:'Verified two files',evidence:['message:result'] })
+    const file = join(home,'task-board-v1.json')
+    const db = JSON.parse(await readFile(file,'utf8'))
+    db.cards[0].deliveries[0].summary = receipt
+    await writeFile(file,JSON.stringify(db))
+    const before = await readFile(file)
+    const fresh = await team(t,home)
+    const { card:human } = await fresh.rt.board.handle('board-detail',{ id })
+    assert.match(human.evidenceWarning,/receipt/iu)
+    const tool = fresh.ctx.registeredTools.get('task_board')
+    const review = JSON.parse(await tool.execute({ action:'get',id },{ agent:fresh.agent }))
+    assert.equal(review.evidenceWarning,human.evidenceWarning)
+    assert.equal(review.deliveryId,done.deliveries[0].id)
+    assert.equal(review.status,'review')
+    assert.deepEqual(await readFile(file),before)
+    const accepted = await fresh.rt.board.store.act({botId:'lead'},{action:'accept',id,deliveryId:review.deliveryId})
+    assert.equal(accepted.status,'done')
+    assert.equal(accepted.evidenceWarning,undefined)
+  })
+}
+
 async function fileSubmission(t, subject = '编写审计报告') {
   const { rt, agent, home, ctx, begin, admit, emit } = await team(t)
   rt.sessionFolder = session => session?.id === 's' ? home : undefined

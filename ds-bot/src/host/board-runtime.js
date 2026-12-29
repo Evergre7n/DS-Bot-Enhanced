@@ -337,9 +337,9 @@ export function install(rt) {
     parameters: {
       action: { type: 'string', required: true },
       after: { type:'string', description:'For list, copy next.after from the last item to continue.' },
-      id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: strings, index: { type: 'number' },
+      id: { type: 'string', description: 'Task id from list. Required except for list, backlog and backfill.' }, steps: { ...strings, description:'Plan steps in order as plain strings, one per item.' }, index: { type: 'number' },
       outcome: { type: 'string', description: 'One step or progress update, up to ' + OUTCOME_LIMIT + ' UTF-16 units.' },
-      summary: { type: 'string', description: 'A few short sentences, up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
+      summary: { type: 'string', description: 'Summarize the verified outcome. Up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
       evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. Use message:next only for the task addressed by this reply. Never put unrelated results in the answer.' }, reason: { type: 'string' },
       deliveryId: { type: 'string', description: 'Required for accept and rework. Copy the deliveryId reviewed with get(id).' },
       controlId: { type: 'string', description: 'Checkpoint only. Keep the task id in id.' },

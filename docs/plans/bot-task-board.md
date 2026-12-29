@@ -24,6 +24,8 @@ A waiver removes a dependency. The task remains open until an explicit decision.
 
 Step and progress outcomes can contain up to 2,048 UTF-16 units. A submission summary can contain up to 6,000. Keep the summary short and put the details in the evidence. The host checks the summary before loading evidence and checks again before saving.
 
+For message-only submissions, the owner supplies an outcome. The board recognizes a small set of stand-alone receipts and the reserved pass marker. It checks the summary and the cited replies. A task title or criterion can explicitly ask for that exact receipt. A one-word verdict or a number can be a real result. Interrupted assistant messages and messages that invoke tools cannot serve as final answers. Older submissions stay on the card with their original review rights. Receipt-only summaries with message evidence carry a warning in the detail view.
+
 ## Replies and deadlines
 
 A pending conclusion can use the next reply as evidence only while the original request still owns the reply. If a different sender or request takes over, the Bot can submit a verified file or a message from the original assignment. It should keep unrelated results out of the reply. A separated historical reply can support the original request when its opening summary and both submission receipts match. Only the original issuer can approve it.

@@ -37,6 +37,8 @@ export async function message(rt, card, id, original, delivery) {
         ? e.type === 'user/message' && e.data?.id === id
         : e.type === 'assistant/message' && (e.data?.message?.id === id || e.data?.id === id))
       if (!event) return failure
+      // 消息编号与下一条回复使用相同的结论边界。中断输出和工具调用前言不是已交付的答复。
+      if (!original && (event.data.interrupted || event.data.message?.content?.some(part => part.type === 'tool-call'))) return failure
       const entry = original ? event.data : event.data.message
       if (original) {
         const source = entry?.source

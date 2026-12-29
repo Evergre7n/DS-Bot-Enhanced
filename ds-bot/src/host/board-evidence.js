@@ -1,7 +1,7 @@
 // 证据引用只在当前聊天和工作区内核验。既不代用户访问网址，也不把文件内容带出工作区。
 import { fileURLToPath } from 'node:url'
 import { boardFile } from './board-files.js'
-import { checkWorkState, healthCheckOnly, checkSummary } from './task-board.js'
+import { checkWorkState, healthCheckOnly, checkSummary, bareReceipt, RECEIPT_ERROR } from './task-board.js'
 import { message } from './board-api.js'
 import { approval, boardContext, verdictText } from './board-intake.js'
 
@@ -36,6 +36,7 @@ export async function submission(rt, store, who, agent, args) {
   if (!Array.isArray(args.evidence) || !args.evidence.length || args.evidence.length > 32) invalid()
   if (card.roomId === who.roomId) checkSummary(args.summary)
   const evidence = [], files = []
+  let receipts = 0
   for (const raw of args.evidence) {
     const ref = canonicalEvidence(raw)
     if (!ref || ref.length > 2048) invalid()
@@ -46,6 +47,7 @@ export async function submission(rt, store, who, agent, args) {
       if (!id || !/^\S{1,512}$/u.test(id) || card.roomId !== who.roomId) invalid()
       const source = await message(rt, card, id, false, { sessionId })
       if (!source.available || !source.text) invalid()
+      if (bareReceipt(card,source.text)) receipts++
     } else if (ref.startsWith('file:')) {
       const file = card.roomId === who.roomId && await boardFile(rt, who, agent.session, ref.slice(5))
       if (!file) invalid()
@@ -57,6 +59,7 @@ export async function submission(rt, store, who, agent, args) {
     } else invalid()
     evidence.push(ref)
   }
+  if (receipts === evidence.length) throw new Error(RECEIPT_ERROR)
   if (healthCheckOnly(card,evidence)) {
     throw new Error('A health endpoint alone is insufficient evidence for this task. Use file:<workspace-relative path> or message:next with the actual conclusion.')
   }

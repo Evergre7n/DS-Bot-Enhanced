@@ -31,6 +31,20 @@ export function checkSummary(value) {
     ' exceeds ' + SUMMARY_LIMIT + ' UTF-16 units. Submit a short conclusion and keep details in the evidence.')
   return value.trim()
 }
+// 只识别整条回执。短判词、数值、带结论的回复，以及明确要求原样回复的任务仍可提交。
+const receiptText = /^(?:\[PASS\]|已?(?:收到|收悉|知悉)|已读|acknowledged|received)[。.！!]?$/iu
+export function bareReceipt(card, text) {
+  if (typeof text !== 'string' || !receiptText.test(text.trim())) return false
+  const token = text.trim().replace(/[。.！!]$/u,'').toLowerCase()
+  return ![card.title,card.criteria].some(field => field?.split(/[，,。；;！!\n]/u).some(part => {
+    const match = part.trim().match(/^(?:(?:请)?(?:只需|只|仅需|仅)(?:回复|答复|回)|(?:please )?reply only with)\s*[：:]?\s*["“「『']?([^"”」』'。.!！]{1,20})["”」』']?\.?$/iu)
+    return match?.[1].trim().toLowerCase() === token
+  }))
+}
+function receiptSummary(card, summary, evidence) {
+  return evidence?.length && evidence.every(ref => ref.startsWith('message:')) && bareReceipt(card,summary)
+}
+export const RECEIPT_ERROR = 'A receipt alone cannot establish a conclusion. Submit the actual outcome with verifiable evidence on this card, or use progress if work is ongoing.'
 const key = () => 'T-' + randomUUID().replaceAll('-', '').slice(0, 12)
 const subject = who => who.user === true ? 'user' : required(who.botId, 200)
 const isIssuer = (card, who) => card.issuerId ? who.botId === card.issuerId : who.user === true
@@ -537,7 +551,10 @@ export function createTaskBoard({
     else if (recoveryPending(card)) result.recoveryPending = true
     else if (needsCloseout(card,bootAt)) result.needsCloseout = true
     else if (noticeReview(db,card)) result.noticeReview = true
-    if (card.status === 'review' && healthCheckOnly(card,card.deliveries.at(-1)?.evidence)) {
+    const latest = card.status === 'review' && card.deliveries.at(-1)
+    if (latest && receiptSummary(card,latest.summary,latest.evidence)) {
+      result.evidenceWarning = 'Receipt only in the summary. Check the cited messages for a conclusion before accepting.'
+    } else if (latest && healthCheckOnly(card,latest.evidence)) {
       result.evidenceWarning = 'Health check only. Verify the actual result before accepting.'
     }
     if (hidden.size) {
@@ -815,7 +832,8 @@ export function createTaskBoard({
           run.messageId && Number.isSafeInteger(run.turn) && draft.at >= run.at && draft.at <= run.closeout.at &&
           card.events.at(-1)?.action === 'report-delivery' && card.events.at(-2)?.action === 'awaiting-conclusion' &&
           card.events.at(-2).by === who.botId && card.events.at(-2).at === draft.at && draft.evidence.includes('message:next') &&
-          run.turn < beforeTurn && !inspected.has(draft) && drafts.length < 16) {
+          run.turn < beforeTurn && !inspected.has(draft) && drafts.length < 16 &&
+          !receiptSummary(card,draft.summary,draft.evidence)) {
         inspected.add(draft)
         drafts.push({ id:card.id, turn:run.turn, runId:run.runId, messageId:run.messageId, events:card.events.length,
           source:card.source, issuerId:card.issuerId, inputId:last.inputId,
@@ -1063,6 +1081,7 @@ export function createTaskBoard({
           })
           // 超长与空值分开报告。只返回长度，不回显原文，也不静默截断交付证据。
           const summary = checkSummary(args.summary)
+          check(!receiptSummary(card,summary,evidence), RECEIPT_ERROR)
           const files = args.pendingId ? card.proposal.files : args.files
           const proof = files?.length ? { files:structuredClone(files) } : {}
           if (evidence.includes('message:next')) {

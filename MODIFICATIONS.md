@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.73 · Check conclusions in message evidence
+
+- The board checks message-only deliveries for stand-alone receipts. Explicit tests can request the exact reply. Short verdicts and numerical answers remain valid.
+- A direct message reference now follows the same final-answer checks as a pending reply. The board excludes interrupted responses and messages with tool calls.
+- The detail view flags older receipt-only summaries for the reviewer. No extra model requests or background messages are needed.
+- [Tests](ds-bot/test/board-runtime.test.js) cover direct and group replies, retained drafts, issuer review, and the shared intake routes.
+
 ## v18.45.72 · Keep supplemental evidence with the original assignment
 
 - A private follow-up can name the original task and explicitly ask to combine evidence. The board checks the two participants, chat, original request and task before recording the supplement. Existing dependencies and review authority stay in place.
