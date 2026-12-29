@@ -972,7 +972,8 @@ export function apply(ctx) {
       sessionId,
       effectiveThrough,
       undefined,
-      cache?.audienceMemo,
+      // The room tool row may use its verified part alias. Other cells keep their original source.
+      inputs?.some(item => item?.source?.ledgerPost === true) ? undefined : cache?.audienceMemo,
     )
   }
   actions.failedTurnHistory = (sessionId, turn, inputs) => {

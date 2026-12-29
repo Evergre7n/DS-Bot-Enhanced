@@ -3273,6 +3273,30 @@ function toolStepActivityLine(call) {
   return detail ? `Run ${tool}: ${detail}` : `Run ${tool}`
 }
 
+// Normalize only the audience lookup for a completed group ledger row.
+// Never rewrite stored events or change the audience of other cells in the turn.
+function roomLedgerInputs(roster, sessionId, inputs, calls) {
+  if (!roster?.ready || !sessionId || calls.length !== 1 || !Array.isArray(inputs) || inputs.some(item => !item?.source)) return inputs
+  const room = roster.roomsById?.[sessionId]
+  if (!room?.id || room.id === sessionId || room.sessionId !== sessionId ||
+      roster.roomsById[room.id] !== room || roster.byId?.[sessionId] || roster.agentOf?.[sessionId]) return inputs
+  const call = calls[0]
+  if (toolName(call) !== 'group_relay' || call.kind !== 'tool-result' || call.isError || call.error ||
+      call.content?.length !== 1 || call.content[0]?.type !== 'text') return inputs
+  let range
+  try { range = JSON.parse(call.content[0].text) } catch { return inputs }
+  if (!Number.isSafeInteger(range?.from) || range.from < 1 || typeof range.anchor !== 'string' ||
+      !range.anchor.trim() || Object.keys(range).some(key => !['from', 'anchor'].includes(key))) return inputs
+  const other = inputs.filter(({ source }) => !(source?.kind === 'time-context' && source.form === 'snapshot'))
+  if (other.length !== 1) return inputs
+  const post = other[0].source
+  if (post?.kind !== 'bot' || post.role !== 'post' || post.form !== 'relay' || post.ledgerPost !== true ||
+      post.roomId !== room.id || !post.senderSessionId || !Array.isArray(room.members) || !room.members.includes(post.senderSessionId) ||
+      post.lane != null || post.audience != null || post.logged != null || post.work != null ||
+      post.failed != null || post.resumed === true || post.stopped === true || post.done === true) return inputs
+  return inputs.map(item => item === other[0] ? { ...item, source: { ...post, roomId: sessionId } } : item)
+}
+
 export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, useTurnSteps, useTurnTools, useTurnTrigger, useTurnContext, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
   const root = node.data.root
   const turn = node.location?.turn?.turn ?? root.turn
@@ -3295,7 +3319,7 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
   )
   const hidden = ownBotChat
     ? false
-    : (patrol || (hasAudienceSources && privateSourceContent(roster, sessionId, inputs, turn, patrolSeq(root), actions)) || isHiddenTurn(roster, sessionId, turn))
+    : (patrol || (hasAudienceSources && privateSourceContent(roster, sessionId, roomLedgerInputs(roster, sessionId, inputs, allCalls), turn, patrolSeq(root), actions)) || isHiddenTurn(roster, sessionId, turn))
   const reports = userReports(allCalls)
   const findBot = nameOrId => roster.byId[nameOrId] ?? roster.bots.find(bot => bot.name.toLowerCase() === String(nameOrId ?? '').toLowerCase())
   const closed = roster.closedCards?.[sessionId]
