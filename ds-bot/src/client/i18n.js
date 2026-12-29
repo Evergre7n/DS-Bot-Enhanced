@@ -360,6 +360,7 @@ const ZH = {
   '{provider} is out of balance or quota ({status}).': '{provider} 的余额或额度不够了（{status}）。',
   'The DeepSeek account balance is too low.': 'DeepSeek 账号余额不足。',
   'The DeepSeek account sign-in has expired.': 'DeepSeek 账号的登录失效了。',
+  'The previous request was still stopping. The Bot did not receive this message. Check the conversation before sending it again.': '上一轮仍在停止，Bot 没有收到这条消息。请先核对后续对话，若仍需执行，请重新发送原消息。',
   'Could not reach the model service.': '连不上模型服务。',
   'Too many requests. Wait a moment, then try again.': '请求太频繁，稍等一会儿再试。',
   'The model service failed.': '模型服务出错了。',
@@ -731,7 +732,8 @@ const ZH = {
   'AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.': '桌面端更换登录账号或 CLI 未登录时，AGY CLI 会跟随已存入槽位的桌面账号。手动切换和 429 冷却仍有效。',
   'To add an account, run agy acp --login, then save it in an empty slot.': '添加账号时，先运行 agy acp --login，再将当前账号存入空槽位。',
   'Switch to slot {slot}': '切换到槽位 {slot}',
-  'Save current account to slot {slot}': '将当前账号存入槽位 {slot}',
+  'Save current account to slot {slot}': '将当前账号存入槽位 {slot}',
+
   'Sign in to slot {slot}': '登录槽位 {slot}',
   'Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.': '在槽位上点「登录」，在浏览器中授权该 Google 账号。DS Bot 只在你在这里手动切换、或额度用完自动转移时更换账号，与桌面端无关。',
   'Finish signing in in the browser…': '请在浏览器中完成登录…',

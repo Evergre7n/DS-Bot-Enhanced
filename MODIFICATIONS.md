@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.77 · Preserve an input refused during cancellation and reduce task board interruptions
+
+- Retry an explicit Antigravity cancellation refusal within the same active conversation only before progress. Show an unreceived message when the wait expires.
+- Separate one-way notifications from outstanding handoffs. Keep ordinary progress reports off the board and allow direct submission for a single written result.
+- Check an authorized isolated assignment separately and limit the review view. Keep the original messaging restrictions.
+- Verify formatted conclusions and suppress proven duplicate requests for accepted work. Limit reminders of earlier reviews per issuer.
+
 ## v18.45.76 · Distinguish archive counts from requests to archive files
 
 - Recognize numeric archive changes in Bot progress reports, including inline code and bold formatting.

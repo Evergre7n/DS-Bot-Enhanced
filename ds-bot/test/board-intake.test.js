@@ -768,3 +768,29 @@ test('status digest: user input and the original heading stay intact', () => {
   assert.equal(decide(digest).kind,'assign')
   assert.equal(decide(digest + '请检查记录。',{kind:'bot',role:'request'}).title,digest.split('\n')[0])
 })
+
+test('brief delivery: a peer reporting progress has no new assignment unless the message also asks for one',()=>{
+  const sender = {kind:'bot',role:'request'}
+  for (const text of [
+    "【进度通报】\n修复已完成\n验证通过\n部署进行中",
+    "【进度通报】\n验证结果：全通过\n输出文件已归档\n待复核",
+    "【进度】归档完成\n更新完成\n提交结果见附件。",
+    "【工作进度】\n同步已完成，提交结果已归档。",
+    "【状态同步】核查完成。\n提交结果见附件。",
+    "进度：已完成验证。\n打包中。\n部署待审批。",
+    "进展：已完成 2/3。\n提交时间：今晚。\n无需回复。",
+    "【进度通报】本轮 2/3。\n打包进度：80%。\n提交时间：今晚。",
+    "【进度通报】第一阶段已结束。\n检查结果：正常。\n下一轮继续。"
+  ]) {
+    assert.equal(decide(text,sender).kind,'chat',text)
+    assert.equal(decide(text,{...sender,assignment:true}).kind,'assign',text)
+  }
+  for (const text of [
+    "【进度通报】已交付。\n请核实附件，给出结论。",
+    "【进度通报】正在部署。\n回传回执并检查文件。",
+    "【进度通报】本轮 2/3。\n提交时间：今晚。\n请重新打包。",
+    "【进度通报】本轮 2/3。\n请打包进度报告。"
+  ]) {
+    assert.equal(decide(text,sender).kind,'assign',text)
+  }
+})

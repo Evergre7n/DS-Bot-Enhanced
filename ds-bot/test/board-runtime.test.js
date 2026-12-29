@@ -4893,3 +4893,66 @@ test('status digest: room targeting separates the report from the next assignmen
   const [id]=await receive(6,order,'lead')
   assert.deepEqual((await rt.board.store.list({user:true})).map(c=>[c.id,c.issuerId]),[[id,'peer']])
 })
+
+for (const provider of routes) test('brief delivery: one submission after automatic intake on '+provider, async t => {
+  const {rt,agent,begin,admit,ctx,emit} = await team(t)
+  const request = msg('可以，把具体问题和优化修复建议发我')
+  const tool = ctx.registeredTools.get('task_board')
+  const calls = []
+  const execute = tool.execute
+  tool.execute = async (args,exec) => { calls.push(args.action); return execute(args,exec) }
+  begin(request)
+  const prompt = await admit(provider,request)
+  const [row] = await rt.board.store.list({user:true})
+  assert.equal(row.status,'doing')
+  assert.match(prompt,/No extra get, plan or step needed/u)
+  assert.ok(prompt.includes(row.id))
+  const summary = 'A verified list of issues and recommendations.'
+  await tool.execute({action:'submit',id:row.id,summary,evidence:['message:next']},{agent})
+  emit('assistant/message',{turn:1,message:{role:'assistant',id:'final',content:[{type:'text',text:summary}]}})
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const card = await rt.board.store.get({user:true},row.id)
+  assert.equal(card.status,'review')
+  assert.deepEqual(calls.filter(k=>k!=='closeout'),['get','register','submit'])
+  assert.deepEqual(card.deliveries[0].evidence,['message:final'])
+})
+
+test('brief delivery: a prior decision, a status question and receipts do not request new work',async t=>{
+  const {rt,begin,admit,emit} = await team(t)
+  let n=0
+  for (const text of ['1A 2A 3A','新的任务看板功能怎么样？有什么问题吗','收到，已转交。']) {
+    const input=msg(text,'u'+ ++n)
+    begin(input,n)
+    assert.doesNotMatch(await admit(routes[0],input),/No extra get|registered these tasks/u)
+    emit('turn/end',{turn:n,reason:{kind:'completed'}})
+    await rt.board.settled()
+  }
+  assert.equal((await rt.board.store.list({user:true})).length,0)
+})
+
+test('brief delivery: older reviews stay searchable and eligible recent ones share an issuer cooldown',async t=>{
+  let clock=Date.now()
+  t.mock.method(Date,'now',()=>clock)
+  const {store,issuer,owner,id,exec,begin,admit,emit,rt,submit}=await receiptReview(t)
+  clock+=86400000
+  for(let i=0;i<4;i++){
+    const inputId='prior-'+i
+    const {id}=await store.offer({source:'bot',title:'Earlier order',inputId,sessionId:'private-session',botId:owner.botId,issuerId:issuer.botId})
+    await store.act(owner,{action:'register',id})
+    await store.admit(owner,{id,inputId,sessionId:'private-session',runId:'run'+i})
+    await store.act(owner,{...submit,id})
+  }
+  clock+=3600000
+  for(const turn of [1,2,3]) {
+    if(turn===3)clock+=6*3600000
+    const input=msg('请复核安装包并给出结论','work'+turn)
+    begin(input,turn)
+    const prompt=await admit(routes[0],input)
+    assert.ok(!prompt.includes(id))
+    assert.equal(prompt.includes('issuer backlog'),turn!==2)
+    emit('turn/end',{turn,reason:{kind:'completed'}})
+    await rt.board.settled()
+  }
+  assert.equal((await exec({action:'list'})).find(c=>c.id===id).status,'review')
+})

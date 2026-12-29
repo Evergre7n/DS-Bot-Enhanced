@@ -117,6 +117,20 @@ function peerNotice(signal, text) {
   return head + body
 }
 
+// 轻通报只排除完整的状态字段。正文中另有要求、疑问或无法辨认的行时继续按原规则判断。
+function statusLines(signal) {
+  if (signal.length > 420) return false
+  const label = signal.match(/^(?:【(?:[A-Za-z0-9_→ -]{1,64}[｜|])?(?:工作进度|进度通报|进度|进展|进度更新|状态通报|进展通报)】|(?:进度|进展|工作进度|进度通报)[：:])/u)
+  if (!label || /(?:请|派单|交办|任务指令|执行令|要求|需要你|务必|必须|接手|签发)/u.test(label[0])) return false
+  const fields = signal.slice(label[0].length).split(/[。\n，,；;！!]/u).map(s=>s.trim()).filter(Boolean)
+  if (!fields.length || fields.length > 10) return false
+  const count = /^(?:本轮|本次|已完成|进度)?\s*\d{1,8}\s*\/\s*\d{1,8}$/u
+  const state = /^(?:已|正在)?(?:检查|核实|打包|修复|归档|更新|部署|同步|回传|验证|复核|测试|发布)(?:工作)?(?:已?完成|已?结束|已?通过|成功|完毕|中|待审批|进行中|进度[：:]\s*\d{1,3}%|结果[：:]\s*(?:正常|通过|无异常))$/u
+  const report = /^(?:(?:提交|交付|回传)(?:结果(?:已归档|见附件)|时间[：:]\s*(?:今晚|明早|今日|明天|(?:[01]?\d|2[0-3]):[0-5]\d))|(?:无需|不用|不必)回复|仅供参考|仅知会)$/u
+  return fields.every(p=>count.test(p) || state.test(p) || report.test(p) ||
+    /^已完成(?:打包|修复|归档|更新|部署|同步|回传|验证|复核|测试|发布)$/u.test(p))
+}
+
 function informational(signal) {
   const heading = signal.slice(0,386).match(/^(?:【([^】\n]{1,380})】|\[([^\]\n]{1,380})\])/u)
   const subject = (heading?.[1] ?? heading?.[2] ?? '').trim()
@@ -310,7 +324,7 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     const pieces = signal.split(/[。！!；;\n，,]+/u).map(s => s.trim()).filter(Boolean)
     const request = requestPrefix
     const signoff = signoffOrder(text)
-    if (!signoff && informational(signal)) return chat
+    if (!signoff && (informational(signal) || (source.kind === 'bot' && statusLines(masked)))) return chat
     if (/^(?:请)?(?:你来|由你|你负责)(?:牵头|跟进|盯着|指挥|统筹)[，,。 ]*(?:原来|此前|之前)要求[^。！？\n]{1,100}(?:暂缓|取消|不用再做)[。！!]*$/u.test(signal)) return chat
     const report = /^(?:结论|报告|验收结果|回执|巡检结果|例行巡检|进度汇报|status|report)[：:\s，,]/iu
     const question = /^(?:(?:请|麻烦你?)?(?:不要|不用|无需|勿|不必|不需要|暂不|别|只想问|只是问|仅咨询|仅供参考|解释|说明一下)|请问|do not\b|don.t\b|for information\b)/iu

@@ -32,6 +32,14 @@ const MCP_SERVER = 'dsbot'
 const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|authentication/i
 const TIMEOUT_ERROR = /timed out|timeout/i
 const ANTIGRAVITY_NETWORK_RETRY_DELAYS_MS = [2_500, 6_000]
+const CANCEL_SETTLE_MS = [250, 500, 1000, 2000, 3000, 4000]
+
+// 只有当前会话的原生明确拒收能证明本次没有入队。其他 -32603 可能已执行。
+function cancelledBeforeAdmission(error, id) {
+  return error?.code === -32603 && typeof id === 'string' && id.length > 0 &&
+    error.message === "Can't add this prompt to session " + id +
+      ': the running prompt is being cancelled; wait for it to finish, then send this prompt again'
+}
 // Antigravity 流式无进展超时（8 分钟纯空闲）与原生工具活跃但零状态更新的绝对静默上限（20 分钟）；
 // 若无头子进程探针持续证实有真实业务子进程/进度推进，保护窗可顺延至 2 小时硬上限以防长上传/长编译被误杀。
 const AGY_STREAM_IDLE_STALL_MS = 480_000
@@ -1017,8 +1025,11 @@ export class AntigravityEngine {
     if (signal?.aborted) throw signal.reason ?? new Error('aborted')
     beforePrompt?.()
     session.activePrompt = turnId
-    if (onPromptProgress) session.nativePromptProgress = () => {
-      if (session.activePrompt === turnId) onPromptProgress()
+    let progressed = false
+    session.nativePromptProgress = () => {
+      if (session.activePrompt !== turnId) return
+      progressed = true
+      onPromptProgress?.()
     }
     const nativeFiles = { nativeSessionId: session.acpSessionId, args: this.engine.args ?? [], env: antigravityEnv(this.engine.env ?? {}) }
     const nativeStatusWitness = beginNativeStatusWitness({ ...nativeFiles, turnId, blocks: prompt, freshSession: session.nativeStatusFresh === true })
@@ -1037,15 +1048,49 @@ export class AntigravityEngine {
     session.promptPending = true
     const cancel = () => this.cancel(session)
     signal?.addEventListener('abort', cancel, { once: true })
+    let refused = 0
+    const requestPrompt = async (blocks, requestSignal) => {
+      const id = session.acpSessionId
+      const owned = () => !signal?.aborted && !requestSignal?.aborted && !audit.stopped &&
+        session.activePrompt === turnId && session.activeToolAudit === audit && session.promptPending &&
+        !session.dead && session.acpSessionId === id && this.sessions.get(session.dshSessionId) === session &&
+        this.peer === peer && (!this.child || this.child.exitCode === null)
+      const untouched = () => !progressed && !visibleText && !session.sawPromptThought && !audit.hostCalls &&
+        !audit.calls.size && !audit.nativeCalls.size && !session.agyPromptWatch?.approvals.size
+      for (;;) {
+        let rejectedId
+        try {
+          return await peer.request('session/prompt', { sessionId:id, prompt:blocks }, {
+            signal:requestSignal, timeout:0, onWritten:onPromptWritten,
+            onReply(n,ok) {
+              // 拒收没有产生交接。先等同一 RPC 的错误明细，不能把写管道当成原生接收。
+              if (!ok) rejectedId = n
+              else onPromptReply?.(n,true)
+            },
+          })
+        } catch (error) {
+          if (rejectedId === undefined || !cancelledBeforeAdmission(error,id)) {
+            if (rejectedId !== undefined) onPromptReply?.(rejectedId,false)
+            throw error
+          }
+          if (!owned() || !untouched()) throw error
+          if (refused >= CANCEL_SETTLE_MS.length) {
+            throw Object.assign(new Error('Antigravity did not accept this message while the previous prompt was cancelling. Check the original message before sending it again.'),
+              { code:'AGY_PROMPT_NOT_ACCEPTED', cause:error })
+          }
+          await waitAntigravityRetry(CANCEL_SETTLE_MS[refused++],signal)
+          if (!owned() || !untouched()) throw requestSignal?.reason ?? error
+          beforePrompt?.()
+        }
+      }
+    }
     const sendNativePrompt = async (customPrompt = prompt) => {
       const timeoutMs = Number.isFinite(this.agyStreamStallTimeoutMs) ? this.agyStreamStallTimeoutMs : AGY_STREAM_IDLE_STALL_MS
       const activeToolTimeoutMs = Number.isFinite(this.agyActiveToolStallTimeoutMs)
         ? this.agyActiveToolStallTimeoutMs
         : (timeoutMs > 0 ? Math.max(timeoutMs * 5, AGY_ACTIVE_TOOL_STALL_MS) : 0)
       if (timeoutMs <= 0) {
-        return peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: customPrompt }, {
-          timeout: 0, onWritten: onPromptWritten, onReply: onPromptReply,
-        })
+        return requestPrompt(customPrompt)
       }
       const controller = new AbortController()
       const attemptSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
@@ -1259,9 +1304,7 @@ export class AntigravityEngine {
       }, tickMs)
       timer.unref?.()
       try {
-        return await peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: customPrompt }, {
-          signal: attemptSignal, timeout: 0, onWritten: onPromptWritten, onReply: onPromptReply,
-        })
+        return await requestPrompt(customPrompt, attemptSignal)
       } finally {
         clearInterval(timer)
         if (bgStartedAt !== undefined) session.push({ type: 'status', waitingBg: false })
@@ -1540,6 +1583,7 @@ export class AntigravityEngine {
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) { worker.cancel(session); return }
     try { session?.nativeStatusOutput?.flush?.({ keepWitness: false }) } catch {}
+    if (session.activeToolAudit) session.activeToolAudit.stopped = true
     this.peer?.notify('session/cancel', { sessionId: session.acpSessionId })
   }
 

@@ -234,7 +234,7 @@ function record(card, action, by, at, detail = '', progress = true) {
 
 export function createTaskBoard({
   home, bot, now = Date.now, writable = () => true, changed = () => {}, previousRequest,
-  inRoom = () => false, isolated = () => false, generation = () => 0, owns = writable,
+  inRoom = () => false, isolated = () => false, isolatedOrder = () => false, generation = () => 0, owns = writable,
 }) {
   // 允许仅构造工具清单的客户端，没有工作目录时拒绝实际读写。
   const file = typeof home === 'string' && home.trim() ? join(home, 'task-board-v1.json') : undefined
@@ -520,6 +520,8 @@ export function createTaskBoard({
   function visible(card, who) {
     if (!card || (who.roomId && who.roomId !== card.roomId)) return false
     if (who.user === true) return true
+    if (card.isolatedOrder) return who.roomId === card.roomId && (isOwner(card,who) || isIssuer(card,who)) &&
+      isolatedOrder(card,who)
     return Boolean(who.botId && bot(who.botId) && (isOwner(card, who) || isIssuer(card, who))
       && (!card.roomId || inRoom(card.roomId, who.botId))
       && (!card.issuerId || (!isolated(card.issuerId) && !isolated(card.botId))))
@@ -532,7 +534,12 @@ export function createTaskBoard({
     return child.required && (child.status === 'ended' || child.status === 'cancelled') &&
       active(card) && !card.control && (who.user || isIssuer(child,who)) && dependencyVisible(card,child,who)
   }
+  // 隔离任务的结果仍由原消息通道交付。原派单席只能核对本次标题、状态和验收版本。
+  function isolatedReview(card, who) {
+    return { id:card.id, isolatedOrder:true, title:card.title, status:card.status, deliveryId:reviewId(card,who) }
+  }
   function view(db, card, who) {
+    if (card.isolatedOrder && isIssuer(card,who)) return isolatedReview(card,who)
     const hidden = new Set()
     let stopped = 0
     const dependencies = deps(db, card).map(child => {
@@ -576,8 +583,15 @@ export function createTaskBoard({
       const { botId, source, issuerId, sessionId, roomId, inferredParentId } = input
       const inputId = required(input.inputId, 512)
       const goalKey = required(input.goalKey ?? 'primary', 160)
+      if (input.isolatedOrder) check(issuerId && !input.parentId && !inferredParentId && !input.links?.length &&
+        isolatedOrder(input), 'Invalid issuer')
+      else if (source === 'bot' && !issuerId) check(!isolated(botId), 'Invalid issuer')
       for (const i of index(db).byOwner.get(botId) ?? []) {
         const item = db.cards[i]
+        if ((item.isolatedOrder || input.isolatedOrder) && item.inputId === inputId && item.roomId === roomId) {
+          check(item.isolatedOrder === input.isolatedOrder && item.issuerId === issuerId && item.source === source &&
+            isolatedOrder(item), 'Invalid issuer')
+        }
         if (item.roomId !== roomId || item.issuerId !== issuerId) continue
         if (item.source === source && item.inputId === inputId && item.goalKey === goalKey) return view(db,item,{user:true})
         if (source === 'bot' && !roomId && item.additions.length) {
@@ -585,14 +599,14 @@ export function createTaskBoard({
         }
       }
       for (const ref of input.links ?? []) uniqueLink(db, input, ref)
-      if (issuerId) check(bot(issuerId) && issuerId !== botId && !isolated(issuerId) && !isolated(botId), 'Invalid issuer')
+      if (issuerId && !input.isolatedOrder) check(bot(issuerId) && issuerId !== botId && !isolated(issuerId) && !isolated(botId), 'Invalid issuer')
       if (roomId) check(inRoom(roomId, botId) && (!issuerId || inRoom(roomId, issuerId)), 'Not a room participant')
       // 与提交串行判定。已交付的快照不可追加依赖，同一回合后续独立派单无需继承它。
       // 明确指定主卡、归属不符或已停止时保持原约束，不靠失败后重发来解除关联。
       let parentId = input.parentId ?? inferredParentId
       if (parentId) {
         const candidate = find(db, parentId)
-        check(candidate && candidate.botId === issuerId && !candidate.control, 'Parent unavailable')
+        check(candidate && !candidate.isolatedOrder && candidate.botId === issuerId && !candidate.control, 'Parent unavailable')
         if (input.parentId == null && ['review','done'].includes(candidate.status)) parentId = undefined
         else check(active(candidate) || candidate.status === 'pending', 'Parent unavailable')
       }
@@ -603,6 +617,7 @@ export function createTaskBoard({
         botId, source, issuerId, sessionId, roomId, inputId, goalKey, parentId, required: Boolean(parentId),
         messageId: input.messageId, reason: input.reason, links: structuredClone(input.links ?? []), additions: [], runs: [],
         ...(input.roomSeq ? { roomSeq: input.roomSeq } : {}),
+        ...(input.isolatedOrder ? { isolatedOrder:input.isolatedOrder } : {}),
         ...(source === 'bot' && Number.isSafeInteger(input.expiresAt) && input.expiresAt > 0 ? { expiresAt: input.expiresAt } : {}),
         status: 'pending', delivery: input.delivery ?? 'delivered', priority: 'normal', dueAt: declaredDeadline(input.title), notes: '',
         steps: checklist(input.steps ?? []), deliveries: [], events: [], createdAt: at, updatedAt: at, lastProgressAt: at,
@@ -775,7 +790,7 @@ export function createTaskBoard({
     for (let i=0; i<rows.length && ids.length<2; i++) {
       pos = (pos + 1) % rows.length
       const card = committed.cards[rows[pos]]
-      if (card.source !== 'bot' || card.roomId || !reviewId(card,who) || !visible(card,who)) continue
+      if (card.isolatedOrder || card.source !== 'bot' || card.roomId || !reviewId(card,who) || !visible(card,who)) continue
       const last = card.deliveries.at(-1)
       if (last.sessionId !== card.sessionId || !Number.isSafeInteger(last.at) || last.at > at - 30 * 60000 ||
           last.acceptedAt || last.returnedAt || !current(card.botId,card.sessionId,card)) continue
@@ -790,7 +805,7 @@ export function createTaskBoard({
     let match
     for (const i of index(db).byOwner.get(sender) ?? []) {
       const card = db.cards[i]
-      if (card.issuerId !== who.botId || card.source !== 'bot' || card.roomId) continue
+      if (card.isolatedOrder || card.issuerId !== who.botId || card.source !== 'bot' || card.roomId) continue
       if (card.inputId !== inputId && !card.additions.some(item => item.inputId === inputId &&
           item.sessionId === sessionId && item.messageId && item.messageId === card.runs.at(-1)?.messageId)) continue
       if (match) return
@@ -924,6 +939,7 @@ export function createTaskBoard({
       check(visible(card, who), 'Task unavailable')
       check(who.user || !reminderOnly(db,card,who), 'Reminder for an accepted task. Check the original card and do not repeat work.')
       const owner = isOwner(card, who), issuer = isIssuer(card, who)
+      if (card.isolatedOrder) check(args.action !== 'link' && (!issuer || args.action === 'accept'), 'Task unavailable')
       const at = now(), by = subject(who)
       check(!card.control || ['edit', 'unpause', 'checkpoint'].includes(args.action), 'Waiting for a task checkpoint')
       if (owner && who.roomId === card.roomId && ['plan','step','progress','block','resume','submit'].includes(args.action)) {
@@ -1176,6 +1192,7 @@ export function createTaskBoard({
     })
   }
   function summary(db, card, who) {
+    if (card.isolatedOrder && isIssuer(card,who)) return isolatedReview(card,who)
     const { id, botId, issuerId, status, title, priority, delivery, lastProgressAt, roomId,
       updatedAt, createdAt, reason, parentId, messageId, inputId, source, control } = card
     let done = 0, total = card.steps.length
@@ -1217,7 +1234,7 @@ export function createTaskBoard({
     }
     return changed ? { version, base:since, patch:cards } : { version, cards }
   }
-  async function list(who, { compact = false, filter, after, limit = Infinity, ownerId, actionable = false } = {}) {
+  async function list(who, { compact = false, filter, after, limit = Infinity, ownerId, actionable = false, intake } = {}) {
     await tail
     const db = await load()
     const table = index(db)
@@ -1230,7 +1247,16 @@ export function createTaskBoard({
       const n = owned ? owned[i] : i
       if (n <= position) continue
       const card = db.cards[n]
-      if ((!filter || filter(card)) && visible(card,who) && (!actionable || !reminderOnly(db,card,who))) rows.push(card)
+      if (filter && !filter(card)) continue
+      if (!visible(card,who)) {
+        // 恢复时只剩消息正文，显式任务可能看似普通对话。失去原群权限也不能免登记执行。
+        if (intake && (card.isolatedOrder || isolated(card.botId) || card.issuerId && isolated(card.issuerId)) &&
+            (card.inputId === intake.inputId || intake.refMap.has(card.id))) {
+          throw new Error('Task unavailable')
+        }
+        continue
+      }
+      if (!actionable || !reminderOnly(db,card,who)) rows.push(card)
       if (rows.length >= limit) break
     }
     if (!compact) return rows.map(card => structuredClone(view(db, card, who)))
@@ -1251,6 +1277,7 @@ export function createTaskBoard({
     const db = await load(), card = find(db, id)
     if (!visible(card, who)) return
     const visibleCard = view(db, card, who)
+    if (card.isolatedOrder && isIssuer(card,who)) return visibleCard
     Object.assign(visibleCard,related(db,card,who))
     // 先按可见范围过滤，再按已展示记录的位置向前取。追加事件不会挤走上次翻页的边界。
     // 详情只需最后一次执行。证据核对和写入仍然使用完整原卡和原始交付编号。

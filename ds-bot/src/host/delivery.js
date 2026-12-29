@@ -16,7 +16,8 @@ const RECEIPT_ROUTING = 'This is the private, one-time routing correction for th
 
 // 入站、启动恢复与常规清扫共用同一截止条件。已被回合接收的工作及其续跑不在此范围内。
 export const requestExpired = (source, now = Date.now()) =>
-  source?.role === 'request' && !source.deferred && !source.resumed && Number.isFinite(source.expiresAt) && now >= source.expiresAt
+  (source?.role === 'request' || (source?.role === 'reply' && source.peerNotice === true))
+    && !source.deferred && !source.resumed && Number.isFinite(source.expiresAt) && now >= source.expiresAt
 
 export function expireUnread(rt, botId, exchangeId) {
   if (typeof exchangeId !== 'string' || !exchangeId) return
@@ -228,7 +229,8 @@ export function install(rt) {
         }
       } catch { throw unavailable() }
     }
-    return { id: original.id, text: reply.text, attachments, length: reply.length }
+    if ((original.source.peerNotice === true) !== (reply.peerNotice === true)) throw unavailable()
+    return { id: original.id, text: reply.text, attachments, length: reply.length, peerNotice: reply.peerNotice === true }
   }
 
   // `sessionId` defaults to the recipient's own chat; group turns name its group Session.
@@ -245,7 +247,7 @@ export function install(rt) {
   // result that came back goes on with. `merged`: a request that takes in an earlier
   // one its recipient had not read, under that one's exchange. `fromPart`: the Session
   // of the sending Bot, which a reply comes back to when that is a background part.
-  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, workAlert = false, unifiedBrain, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, boardAssignment, boardRefs, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
+  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, peerNotice = false, workAlert = false, unifiedBrain, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, boardAssignment, boardRefs, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw new Error(`Unknown Bot ${toId}`)
@@ -253,10 +255,13 @@ export function install(rt) {
     const room = rt.roomOf(roomId)
     const asker = work === undefined ? undefined : rt.botOf(state.works?.[work]?.from)?.name
     const priorityCaller = fromId ?? (role === 'room' ? askedBy : undefined)
+    // 借用已有的私密单向投递通道，保留通知身份；真正回执不提权、不改过期规则。
+    const notice = peerNotice === true && role === 'reply' && replyTo === undefined && work === undefined
+      && !roomId && !fromRoomId && !parentExchangeId && !workAlert && audience !== 'user' && recordExchange
     const mainBotPriority = priority === true
       && mainBotPreemptEnabled(rt)
       && priorityCaller !== undefined && priorityCaller !== toId && rt.isMain?.(priorityCaller) === true
-      && !deferred && !resumed && !retried && !abandoned && role !== 'reply'
+      && !deferred && !resumed && !retried && !abandoned && (role !== 'reply' || notice)
     const targetSessionId = sessionId ?? rt.chatOf(toId)
     // v18.43：凡向单大脑主 Session 投递内部非隔离回合（含内部群、同事请求/回执/任务汇报，及 deferred/resumed/retried 重投），
     // 只要未显式指定 unifiedBrain=false 且通过对应隔离闸（严格排除 IsolatedBot6 / 含 IsolatedBot6 外群 / isPrivate Bot），
@@ -282,6 +287,7 @@ export function install(rt) {
       ...(mainBotPriority ? { mainBotPriority: true } : {}),
       ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt: Math.trunc(expiresAt) } : {}),
       ...(autoRoutedNote ? { autoRoutedNote: true } : {}),
+      ...(notice ? { peerNotice: true } : {}),
       ...(workAlert ? { workAlert: true } : {}),
       ...(effectiveUnifiedBrain ? { unifiedBrain: true } : {}),
       ...(independentRequest ? { independentRequest: true } : {}),
@@ -331,7 +337,7 @@ export function install(rt) {
     // replaces it with its added text.
     const book = fromId !== undefined && from !== undefined && recordExchange && EXCHANGE_ROLES.has(role) && !deferred && !resumed && !retried ? pairBook(fromId, toId) : undefined
     if (book !== undefined && (merged || !rt.ledger.records(book).some(record => record.event === undefined && record.id === exchangeId))) {
-      rt.ledger.append(book, { id: exchangeId, from: fromId, to: toId, role, text, time: Date.now(), ...(parentExchangeId ? { parentExchangeId } : {}), ...(images.length ? { images, imageSessionId: targetSessionId } : {}), ...(length !== undefined ? { length, files } : {}), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}), ...(roomId ? { roomId } : {}) })
+      rt.ledger.append(book, { id: exchangeId, from: fromId, to: toId, role, text, time: Date.now(), ...(notice ? { peerNotice: true } : {}), ...(parentExchangeId ? { parentExchangeId } : {}), ...(images.length ? { images, imageSessionId: targetSessionId } : {}), ...(length !== undefined ? { length, files } : {}), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}), ...(roomId ? { roomId } : {}) })
       await rt.ledger.written(book)
     }
     const openingHandoff = rt.waitOpeningHandoff?.(targetSessionId)
@@ -359,18 +365,20 @@ export function install(rt) {
       return exchangeId
     }
     if (replay) source.receiptOriginalInputId = replay.id
+    if (replay?.peerNotice) source.peerNotice = true
     const origin = internalReceipt && peerOrigin ? peerOriginContext(rt, peerOrigin, { fromId, toId, sessionId: targetSessionId, exchangeId, replyTo, agent }) : undefined
     if (origin) source.peerOrigin = origin.origin
     else if (internalReceipt && peerOrigin) rt.noteFailure?.({ source: 'turn', level: 'warn', code: 'PEER_ORIGIN_UNVERIFIED',
       text: 'The receipt retained its result but its exact originating human request could not be verified. No public history was substituted.', sessionId: targetSessionId })
-    const originHeading = workAlert ? heading
+    const originHeading = source.peerNotice ? `[One-way notice from ${fromName} · no reply requested. Return only [PASS] if no action is needed.]`
+      : workAlert ? heading
       : replay && routingCorrection ? '[Internal peer receipt · one-time routing correction]'
       : replay ? '[Internal peer receipt · recovery of the same delivered reply]'
       : origin ? `[Internal peer receipt from ${fromName} · this child exchange is closed; continue only unfinished steps of the verified original human request below. If all are complete, return only [PASS].]` : heading
-    const control = !replay || workAlert ? '' : routingCorrection ? RECEIPT_ROUTING : receiptOnly ? RECEIPT_CLOSED : RECEIPT_RESTART
+    const control = !replay || workAlert || source.peerNotice ? '' : routingCorrection ? RECEIPT_ROUTING : receiptOnly ? RECEIPT_CLOSED : RECEIPT_RESTART
     const result = replay?.text ?? text
     const resultPrefix = control ? `\n[Host instruction] ${control}\n` : '\n'
-    const originPrefix = origin ? `${origin.text}\n` : replay ? '[Original peer result follows.]\n' : ''
+    const originPrefix = origin ? `${origin.text}\n` : replay && !source.peerNotice ? '[Original peer result follows.]\n' : ''
     // v18.10：将 [Host note: ...] 改为首行内联附注（位于首个换行符之前，与 independentRequest 保持同一不变量），
     // 确保所有新投递信封均原生满足 delivered.endsWith('\n' + result) 与 body.slice(body.indexOf('\n') + 1) === result。
     const isOwnChatTarget = targetSessionId === rt.chatOf(toId) && !rt.groupOwners.has(targetSessionId)
@@ -428,7 +436,7 @@ export function install(rt) {
         }
       } else agent.followup(message)
       // 与入队处于同一同步调用栈，只对本次派发执行。回放和队列记录不携带回调。
-      if (role === 'request') boardAssignment?.onEnqueued?.()
+      if (role === 'request' || notice) boardAssignment?.onEnqueued?.()
     }
     if (rt.board && (role === 'request' || (role === 'reply' && boardAssignment)) && fromId && !roomId
         && !fromRoomId && !abandoned && !deferred && !resumed && !retried && !resent && !replay && !workAlert && !verifiedPeerReply) {
@@ -463,7 +471,7 @@ export function install(rt) {
       // existing record; only a merged request replaces it with its added text.
       const kept = headOf(text, TEXT_KEPT)
       const whole = length !== undefined ? { length, files } : kept.length < text.length ? { length: text.length, sessionId: targetSessionId } : {}
-      const entry = { id: exchangeId, from: fromId, to: toId, text: kept, ...whole, ...(parentExchangeId ? { parentExchangeId } : {}), ...(images.length ? { images, imageSessionId: targetSessionId } : {}), role, time: Date.now(), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}) }
+      const entry = { id: exchangeId, from: fromId, to: toId, text: kept, ...whole, ...(notice ? { peerNotice: true } : {}), ...(parentExchangeId ? { parentExchangeId } : {}), ...(images.length ? { images, imageSessionId: targetSessionId } : {}), role, time: Date.now(), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}) }
       const earlier = state.exchanges.findIndex(other => other.id === exchangeId)
       if (earlier === -1) state.exchanges.push(entry)
       else if (merged) state.exchanges[earlier] = entry

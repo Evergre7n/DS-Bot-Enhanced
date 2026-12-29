@@ -353,7 +353,7 @@ export function install(rt) {
     const removed = []
     for (const message of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
       const source = message?.source
-      if (source?.kind !== SOURCE_KIND || source.role !== 'request' || source.senderSessionId !== senderId) continue
+      if (source?.kind !== SOURCE_KIND || (source.role !== 'request' && source.peerNotice !== true) || source.senderSessionId !== senderId) continue
       if (!previous.has(message.id) || previous.get(message.id) !== source.exchangeId) continue
       if ((source.audience === 'user') !== toUser || source.deferred || source.resumed) continue
       if (!toUser && fromPart !== undefined && source.senderPart !== undefined && source.senderPart !== fromPart) continue
@@ -491,7 +491,7 @@ export function install(rt) {
       },
       requires_reply: {
         type: 'boolean',
-        description: 'When messaging the Bot waiting for your current work, set true to escalate a failure, a serious blocker or a decision immediately. Set false to save a text update for the final answer to the assigning Bot. Return the final answer to a named assignment as your normal final response; the host routes it to its sender. For a separate question or progress message to that sender, choose true or false explicitly. Other messages can receive an answer or a silent pass when omitted. This does not finish your current work. Other recipients keep their normal reply behavior.',
+        description: 'When messaging the Bot waiting for your current work, set true to escalate a failure, a serious blocker or a decision immediately. Set false to save a text update for the final answer to the assigning Bot. Return the final answer to a named assignment as your normal final response; the host routes it to its sender. For a separate question or progress message to that sender, choose true or false explicitly. Other messages can receive an answer or a silent pass when omitted. This does not finish your current work. For other Bots, false sends an informational private message as a one-way notice. Assignments and task follow-ups keep their normal reply behavior.',
       },
       priority: {
         type: 'boolean',
@@ -610,7 +610,7 @@ export function install(rt) {
       // 信息反馈保持单向；明确要求答复的问题借用原生 request 回路，但不建立工作等待回边。
       // 语义由结构化字段决定，不通过正文关键词或问号猜测。
       // 独立任务需要自己的回合。中途插入会先消耗登记收据，再因回合结束后的转交触发重复执行保护。
-      const needsTaskTurn = role => boardAssignment.assignment || Boolean(rt.board && decideTask(text, { kind:'bot', role }).kind === 'assign')
+      const taskIntent = role => boardAssignment.assignment ? 'assign' : rt.board ? decideTask(text, { kind:'bot', role }).kind : 'chat'
       const works = worksOf(exec)
       if (args.reply_to !== 'user' && rt.upstreamOf(works).has(target.id)) {
         const origin = rt.live.get(exec.agent?.id)?.info
@@ -638,7 +638,7 @@ export function install(rt) {
           }
           const long = await rt.attachLong(text, `Message from ${sender.name}.txt`)
           if (long === undefined) { if (request !== undefined) request.unsent = true; return tooLong(text) }
-          const separate = needsTaskTurn(requiresReply ? 'request' : 'reply')
+          const separate = taskIntent(requiresReply ? 'request' : 'reply') === 'assign'
           await rt.deliver({ fromId: sender.id, toId: target.id, ...(fromPart ? { fromPart } : {}), text: long.text, files: long.files, images,
             length: long.length, role: requiresReply ? 'request' : 'reply', parentExchangeId,
             ...(requiresReply && effectivePriority ? { priority: true } : {}),
@@ -656,7 +656,10 @@ export function install(rt) {
       }
       const send = async () => {
         const toUser = args.reply_to === 'user'
-        const work = toUser ? undefined : works[0]
+        // 单向知会不能并入未读请求，也不能作为当前工作的子项。派单、补充与待澄清任务保留原路径。
+        const intent = taskIntent('request')
+        const peerNotice = !toUser && args.requires_reply === false && intent === 'chat'
+        const work = toUser || peerNotice ? undefined : works[0]
         // The part of the sender's own chat this request comes from: its answer goes back
         // to that part's thread.
         const fromPart = callerPart(exec).fromPart
@@ -681,8 +684,8 @@ export function install(rt) {
         // sender's own chat are two conversations, though: one answer could come back to
         // only one of them, so their requests are sent and answered apart.
         // 即使派单方没有提供请求号，两个独立目标也须分别保留投递和验收身份。
-        const independentGoal = needsTaskTurn('request')
-        const earlier = !requestedSupersede && request === undefined && !independentGoal ? unreadRequest(agent, sender.id, toUser) : undefined
+        const independentGoal = intent === 'assign'
+        const earlier = !peerNotice && !requestedSupersede && request === undefined && !independentGoal ? unreadRequest(agent, sender.id, toUser) : undefined
         const joinable = earlier !== undefined
           && earlier.message.source.independentRequest !== true
           && (toUser || ((earlier.message.source.senderPart ?? undefined) === fromPart && rt.sameWork(earlier.message.source.exchangeId, work)))
@@ -720,7 +723,7 @@ export function install(rt) {
           )
         const steer = !independentGoal && !runningHumanPublicTurn && !runningQuietOrUnrelatedPeerTurn && ((args.when !== 'queue' && !toUser) || (joins && earlier.steered))
         const exchangeId = joins ? earlier.message.source.exchangeId : randomUUID()
-        const spawnInBackground = working && !toUser && !joins && args.when !== 'queue'
+        const spawnInBackground = working && !toUser && !peerNotice && !joins && args.when !== 'queue'
           && request === undefined && images.length === 0
           && rt.shouldMoveForeground?.(target, chat) === true
           && typeof rt.spawnBotHandoffTask === 'function'
@@ -744,21 +747,26 @@ export function install(rt) {
           return notes.join(' ')
         }
         if (joins) rt.forgetDelivery?.(exchangeId)
-        else if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, ...(fromPart ? { fromPart } : {}), peerOrigin: capturePeerOrigin(rt, exec, sender.id), summary: text })
+        else if (!toUser && !peerNotice) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work, ...(fromPart ? { fromPart } : {}), peerOrigin: capturePeerOrigin(rt, exec, sender.id), summary: text })
+        const route = peerNotice
+          ? { role: 'reply', peerNotice: true }
+          : { role: 'request', independentRequest: request !== undefined || independentGoal, ...(request !== undefined && !toUser ? { fromSessionId: exec.agent.id } : {}) }
         const mergedPriority = effectivePriority || Boolean(joins && earlier?.message?.source?.mainBotPriority === true && isSenderMain && switchOn)
         try {
-          await rt.deliver({ fromId: sender.id, toId: target.id, ...(fromPart ? { fromPart } : {}), text: long.text, images: [...new Map([...(joins ? before.images : []), ...images].map(image => [image.attachmentId, image])).values()], files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', steer, ...(mergedPriority && !toUser ? { priority: true } : {}), ...(effectiveExpiresAt !== undefined ? { expiresAt: effectiveExpiresAt } : {}), exchangeId, boardAssignment, independentRequest: request !== undefined || independentGoal, ...(request !== undefined && !toUser ? { fromSessionId: exec.agent.id } : {}), ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
+          await rt.deliver({ fromId: sender.id, toId: target.id, ...(fromPart ? { fromPart } : {}), text: long.text, images: [...new Map([...(joins ? before.images : []), ...images].map(image => [image.attachmentId, image])).values()], files: [...long.files, ...(joins ? before.files : [])], length: long.length, ...route, steer, ...(mergedPriority && !toUser ? { priority: true } : {}), ...(effectiveExpiresAt !== undefined ? { expiresAt: effectiveExpiresAt } : {}), exchangeId, boardAssignment, ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
         } catch (error) {
           // The delivery stays noted for the next start while its Bot exists
           // (resume.js), and the resent request still answers up the tree, so the
           // work it opened stays too. Only a target that is gone drops the work.
-          if (!joins && (rt.botOf(target.id) === undefined || error?.code === 'BOARD_DELIVERY_REFUSED')) rt.dropWork(exchangeId)
+          if (!peerNotice && !joins && (rt.botOf(target.id) === undefined || error?.code === 'BOARD_DELIVERY_REFUSED')) rt.dropWork(exchangeId)
           throw error
         }
         const mainPreemptActive = mergedPriority && !toUser
         // 优先标记只改变排队顺序。用户、同级优先回合或串行接入端可能仍在执行。
         const priorityReceipt = 'Read and interruption are unconfirmed. User or equal-priority work and non-interruptible sessions can delay processing. Any reply will arrive separately. Do not wait for it.'
-        const sent = toUser
+        const sent = peerNotice
+          ? `${working && !steer ? 'Queued for' : 'Delivered to'} ${target.name}${mainPreemptActive ? ' with Main Bot priority' : ''} as a one-way notice. No reply was requested.`
+          : toUser
           ? `Delivered to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
           : working && steer
             ? (mainPreemptActive

@@ -1167,7 +1167,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
       return h(EventLine, {
         key: relay.seq,
-        prefix: source.role === 'stopped' ? t('Stopped by') : source.role === 'reply' ? t('Reply from') : t('Message from'),
+        prefix: peerEventPrefix(source),
         bots: [sender],
         onOpen: () => { if (sender.id) actions.openExchange(selfId, sender.id) },
         whole: true,
@@ -1745,6 +1745,11 @@ export function StepActivityFold({ lines = [], notes = [], defaultOpen = false, 
       }))) : null)
 }
 
+function peerEventPrefix({ role, peerNotice }) {
+  if (role === 'stopped') return t('Stopped by')
+  return role === 'reply' && peerNotice !== true ? t('Reply from') : t('Message from')
+}
+
 function EventLine({ prefix, bots, joiner = t('and'), onOpen, whole = false }) {
   if (whole && bots.length === 1) {
     return h('div', { className: 'bt-event' },
@@ -2275,7 +2280,7 @@ export function ChatRows({ items, sessionId, roster, actions, useUi, clock = fal
         : (roster.byId?.[item.botId]?.name ?? item.name ?? t('a Bot'))
       const prefix = item.role === 'report'
         ? t('Replies from')
-        : ({ stopped: t('Stopped by'), reply: t('Reply from') }[item.role] ?? t('Message from'))
+        : peerEventPrefix(item)
       last.tools.push({ name: 'step', line: `${prefix} ${otherName}`.trim() })
       last.end = item.time
     } else if (item.kind === 'bot' && last?.kind === 'bot') {
@@ -2366,7 +2371,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDel
     case 'event': {
       if (row.role === 'report') return h(GroupEvent, { key, prefix: t('Replies from'), room: roster.roomsById[row.roomId], name: t('a group chat'), roster, actions })
       const other = roster.byId[row.botId] ?? { id: row.botId, name: row.name ?? t('a Bot'), color: 'gray' }
-      const prefix = { stopped: t('Stopped by'), reply: t('Reply from') }[row.role] ?? t('Message from')
+      const prefix = peerEventPrefix(row)
       return h(EventLine, { key, prefix, bots: [other], onOpen: () => { if (selfId && other.id) actions.openExchange(selfId, other.id) }, whole: true })
     }
     default: return null
@@ -2491,7 +2496,7 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
       if (ownBotChat) {
         return h(EventLine, {
-          prefix: source.role === 'stopped' ? t('Stopped by') : source.role === 'reply' ? t('Reply from') : t('Message from'),
+          prefix: peerEventPrefix(source),
           bots: [sender],
           onOpen: bot => actions.openExchange(selfId, bot.id),
           whole: true,

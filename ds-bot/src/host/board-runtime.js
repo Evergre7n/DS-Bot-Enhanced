@@ -2,9 +2,11 @@
 import { randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createTaskBoard, SUMMARY_LIMIT, OUTCOME_LIMIT } from './task-board.js'
+import { resumeText } from './resume.js'
 import { createBoardApi, commandText } from './board-api.js'
 import { createTaskLinks, resolveLinks } from './board-links.js'
 import { boardFile } from './board-files.js'
+import { isEnvIsolatedBot } from './privacy.js'
 import { matchesConclusion, pinReview, reviewIntent, submission, verifiedHeadings } from './board-evidence.js'
 import { boardContext, boardIsolated, canEnforce, continuationSource, decide, potentialContinuation, supplementTarget, priorHandoff, requestText, taskReference, roomAssignments } from './board-intake.js'
 
@@ -171,6 +173,55 @@ class RecentWarnings extends Map {
 
 export function install(rt) {
   const { ctx } = rt
+  // 这里只核对宿主原通道转来的任务，不发信、不改变消息权限。授权固定到原群，不能换群续权。
+  function isolatedOrder({ isolatedOrder:scope, botId, issuerId, roomId, source, inputId, roomSeq, sessionId }, who) {
+    const room = rt.roomOf(scope), owner = rt.botOf(botId)
+    if (!scope || room?.id !== scope || !issuerId || botId === issuerId || !rt.botOf(issuerId) ||
+        boardIsolated(rt,issuerId) || !isEnvIsolatedBot(owner) ||
+        !Array.isArray(room.members) || !room.members.includes(botId) || !room.members.includes(issuerId) ||
+        !(room.admin === issuerId || rt.isMain?.(issuerId) === true)) return false
+    if (who?.sessionId && (rt.taskOwners?.has(who.sessionId) || rt.pastOwners?.has(who.sessionId) ||
+        (roomId ? room.sessions?.[who.botId] && room.sessions[who.botId] !== who.sessionId
+          : rt.chatOf(who.botId) !== who.sessionId))) return false
+    if (source === 'room') return roomId === scope && Number.isSafeInteger(roomSeq) && roomSeq > 0 &&
+      inputId === 'room:' + scope + ':' + roomSeq
+    return source === 'bot' && !roomId && owner.private !== true && owner.isPrivate !== true &&
+      Boolean(sessionId && sessionId === rt.chatOf(botId))
+  }
+  function directScope(order) {
+    return Object.values(rt.state.rooms ?? {}).find(room => isolatedOrder({ ...order, isolatedOrder:room.id }))?.id
+  }
+  function isolatedRelay(src, issuerId, inputId) {
+    return issuerId && src?.kind === 'bot' && src.role === 'request' && src.form === 'relay' &&
+      src.senderSessionId === issuerId && src.exchangeId === inputId && !src.roomId && !src.senderRoomId &&
+      !src.unifiedBrain && !src.audience && !src.abandoned && !src.handoff && !src.workAlert &&
+      (!src.senderChatSessionId || src.senderChatSessionId === rt.chatOf(issuerId))
+  }
+  // 旧版本可能在建卡前退出。重启提示本身不构成派单，只认本会话唯一、确实中断的原始请求。
+  function interruptedOrder(agent, run, message, issuerId, inputId) {
+    const events = agent.session.snapshotEvents?.()
+    if (!Array.isArray(events) || !Number.isSafeInteger(run.turn)) return
+    let turn, original, verified
+    for (const { type, data } of events) {
+      if (type === 'turn/start') {
+        if (original && !verified) return
+        turn = data.turn
+      } else if (type === 'user/message' && data.id !== message.id && data.source?.exchangeId === inputId) {
+        if (original || !data.id || !Number.isSafeInteger(turn) || turn >= run.turn || data.source.resumed ||
+            !isolatedRelay(data.source,issuerId,inputId)) return
+        original = data
+      } else if (type === 'turn/end') {
+        if (original && !verified) {
+          const reason = data.reason
+          if (data.turn !== turn || !(reason?.kind === 'interrupted' ||
+              reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')) return
+          verified = true
+        }
+        turn = undefined
+      }
+    }
+    if (verified) return original
+  }
   const runs = new Map()
   const generations = new WeakMap()
   const warnings = new RecentWarnings()
@@ -178,6 +229,7 @@ export function install(rt) {
     home: rt.home, bot: id => rt.botOf(id),
     inRoom: (roomId, id) => rt.roomOf(roomId)?.members?.includes(id),
     isolated: id => boardIsolated(rt, id),
+    isolatedOrder,
     writable: () => rt.readOnly() === undefined,
     generation: rt.boardGeneration, owns: rt.ownsBoardStorage, previousRequest,
     changed: () => rt.changed?.(),
@@ -185,7 +237,7 @@ export function install(rt) {
   const api = createBoardApi(rt, store, warnings)
   const links = createTaskLinks(rt, store)
   const notified = new Set()
-  const nextReport = new Map(), nextReview = new Map(), hintUntil = new WeakMap()
+  const nextReport = new Map(), nextReview = new Map()
   const conclusions = new Map()
   const ongoing = new Set()
   let operations = 0, failures = 0, closing
@@ -284,7 +336,7 @@ export function install(rt) {
     const botId = rt.selfOf?.(id)
     if (!id || id !== agent.session?.id || !botId || !rt.botOf(botId)) throw new Error('Task scope unavailable')
     const roomId = rt.activeRoomOf?.(id)?.roomId ?? rt.groupOwners?.get(id)?.roomId ?? rt.taskOwners?.get(id)?.roomId
-    return { botId, ...(roomId ? { roomId } : {}) }
+    return { botId, sessionId:id, ...(roomId ? { roomId } : {}) }
   }
   const scoped = (agent, roomId) => {
     const who = principal(agent)
@@ -293,6 +345,13 @@ export function install(rt) {
   }
   const internal = Symbol('agent intake')
   async function botDetail(card, who, agent) {
+    if (card.isolatedOrder) {
+      const { id, title, status, deliveryId, steps, progress, reportDue, control } = card
+      if (card.botId !== who.botId) return { id, title, status, deliveryId,
+        next:'Verify the result in the original channel before accepting this delivery. Private evidence stays there.' }
+      // 接单工具不转发授权群、签发席、历史事件、会话或任何父卡元数据。
+      return { id, title, status, steps, progress, reportDue, control, additions:card.additions.map(({ text }) => ({ text })) }
+    }
     if (card.reminderOf) return { id:card.id, reminderOf:card.reminderOf, status:card.status,
       next:'Reminder for an accepted task. Inspect the original card. Do not repeat work or report on this reminder.' }
     if (card.botId === who.botId) {
@@ -688,7 +747,7 @@ export function install(rt) {
 
   // 原单被重启打断后，执行席可能已在另一个正常回合继续并交付。只对唯一且完整匹配的私聊续办
   // 给出状态回执。保留原派单方验收权，不展开结果，不写新登记，不在队列里删除其他输入。
-  async function settledRecovery(agent, run, message, who, card) {
+  async function settledRecovery(agent, run, message, who, card, diagnostic) {
     const src = message.source
     const eligible = () => !who.roomId && !src.senderRoomId && !src.audience && !src.work && !src.workAlert &&
       !src.handoff && !src.retried && !src.deferred && !src.abandoned && !src.peerRequest &&
@@ -698,7 +757,7 @@ export function install(rt) {
       generations.get(agent.session) === run.id && rt.chatOf(who.botId) === agent.id
     if (src.kind !== 'bot' || src.role !== 'request' || src.form !== 'relay' || src.resumed !== true ||
         !src.senderSessionId || !src.exchangeId || !['review','done'].includes(card.status) || !eligible()) return
-    await checkIn(agent,run,card.id)
+    const receipt = await checkIn(agent,run,card.id)
     const live = await store.get(scoped(agent),card.id)
     if (!live || !eligible() || live.source !== 'bot' || live.botId !== who.botId || live.roomId ||
         live.issuerId !== src.senderSessionId || live.sessionId !== agent.id || live.inputId !== src.exchangeId ||
@@ -739,8 +798,85 @@ export function install(rt) {
     }
     if (recoveryRun(agent,run,message,live,src.exchangeId,block < 0 ? proof : undefined) !== row.runId) return
     warnings.delete('recovery:' + live.id)
+    if (live.status === 'done') acceptedOrder(agent,run,message,who,live,receipt,diagnostic)
     throw new Clarify('【任务看板】原任务 ' + live.id + (live.status === 'done' ? ' 已验收。' : ' 已提交，请核对原卡。') +
       '本次恢复未重复执行。')
+  }
+
+  // 仅对发单席已验收的私聊原件静默收尾。重启件须先通过原有中断和交付核验。
+  function acceptedOrder(agent, run, message, who, card, receipt, diagnostic) {
+    const src = message.source, input = src.exchangeId, issuer = src.senderSessionId
+    const restart = src.resumed === true
+    if (!input || !message.id || !Number.isSafeInteger(run.turn) || diagnostic.signal?.aborted || !diagnostic.only() ||
+        runs.get(agent.id) !== run || generations.get(agent.session) !== run.id || run.pending.size !== 1 ||
+        run.cards.size || run.binding.size || run.consumed.size || run.fresh !== message.id ||
+        run.recipient?.messageId !== message.id || who.roomId || rt.taskOwners?.has(agent.id) ||
+        rt.groupOwners?.has(agent.id) || rt.pastOwners?.has(agent.id) || rt.chatOf(who.botId) !== agent.id ||
+        !rt.botOf(issuer) || boardIsolated(rt,issuer) || boardIsolated(rt,who.botId)) return
+    if (receipt.status !== 'done' || card?.id !== receipt.id || card.status !== 'done' || card.source !== 'bot' ||
+        card.botId !== who.botId || card.issuerId !== issuer || card.roomId || card.sessionId !== agent.id ||
+        card.delivery !== 'delivered' || card.control || card.command || card.proposal || card.reportDue ||
+        card.links.length || card.dependencies.some(item => item.required && !item.done)) return
+    const rows = card.runs.filter(row => row.inputId === input)
+    const [row] = rows, proof = card.deliveries.at(-1)
+    const added = card.additions.filter(item => item.inputId === input)
+    const original = card.inputId === input ? card : added[0]
+    if (rows.length !== 1 || !row.runId || !row.messageId || row.sessionId !== agent.id ||
+        original?.messageId !== row.messageId || original.sessionId !== agent.id || original.awaitingOriginal ||
+        added.length !== (original === card ? 0 : 1) || (!restart && src.deferred !== true && message.id !== row.messageId) ||
+        !proof?.id || proof.sessionId !== agent.id || proof.returnedAt || !Array.isArray(proof.evidence) || !proof.evidence.length ||
+        proof.evidence.includes('message:next') || ![row.turn,row.checkedAt,row.at,card.registeredAt,proof.at,proof.acceptedAt]
+          .every(Number.isSafeInteger) || row.turn >= run.turn || row.checkedAt > row.at ||
+        card.registeredAt > row.at || row.at > proof.at || proof.at > proof.acceptedAt) return
+    const registration = card.events.findIndex(e => e.action === 'register' && e.by === who.botId && e.at === card.registeredAt)
+    const submit = card.events.findLastIndex(e => e.action === 'submit')
+    const accept = card.events.findLastIndex(e => e.action === 'accept')
+    if (registration < 0 || !Number.isSafeInteger(row.eventIndex) || row.eventIndex <= registration ||
+        submit < row.eventIndex || accept <= submit || card.events[submit].by !== who.botId ||
+        card.events[submit].status !== 'review' || card.events[accept].status !== 'done' ||
+        card.events[submit].detail !== proof.id || card.events[submit].at !== proof.at ||
+        card.events[accept].by !== issuer || card.events[accept].detail !== proof.id ||
+        card.events[accept].at !== proof.acceptedAt) return
+    const sent = rt.exchangeOf?.(input,issuer,who.botId)
+    if (sent?.id !== input || sent.role !== 'request' || sent.from !== issuer || sent.to !== who.botId ||
+        sent.roomId || sent.audience || sent.parentExchangeId || sent.replyTo || sent.images?.length ||
+        sent.files?.length || sent.length !== undefined || !sent.text ||
+        (original !== card && original.text !== sent.text)) return
+    // 不以卡片标题或文本相似度推断同一投递。即便账本更新了同编号文字，原回合也必须逐字相同。
+    const matches = (m, recovery = false) => {
+      const s = m?.source, text = m?.content?.[0]?.text
+      if (s?.dsbotAdmission !== undefined && (s.dsbotAdmission?.version !== 1 || Object.keys(s.dsbotAdmission).some(k =>
+        !['version','cursor','burst','humanUsed','scheduleResume','scheduleRun'].includes(k)))) return false
+      if (recovery && (!s.senderPart || s.deferred || s.senderName !== rt.botOf(issuer).name ||
+          text !== '[Message from ' + s.senderName + ' · DeepSeek Harness restarted while you were working on it]\n' + resumeText({}))) return false
+      return s?.kind === 'bot' && s.form === 'relay' && s.role === 'request' && s.exchangeId === input &&
+        s.senderSessionId === issuer && (!s.senderChatSessionId || s.senderChatSessionId === rt.chatOf(issuer)) &&
+        s.senderPart === src.senderPart && (!s.senderPart || s.senderPart === rt.chatOf(issuer)) &&
+        Object.keys(s).every(k => ['kind','form','role','exchangeId','senderSessionId','senderChatSessionId',
+          'senderName','senderPart','unifiedBrain','mainBotPriority','independentRequest','expiresAt','deferred',
+          'resumed','dsbotAdmission'].includes(k)) && (recovery ? s.resumed === true : s.resumed === undefined) &&
+        m.content?.length === 1 && m.content[0].type === 'text' && typeof text === 'string' &&
+        (recovery || (text.indexOf('\n') > 0 && text.slice(text.indexOf('\n') + 1) === sent.text))
+    }
+    const events = agent.session.snapshotEvents?.()
+    const start = events?.findLastIndex(e => e.type === 'turn/start' && e.data.turn === row.turn)
+    if (!(start >= 0) || !matches(message,restart)) return
+    let found = false
+    for (let i = start + 1; i < events.length; i++) {
+      const {type,data} = events[i]
+      if (type === 'turn/start') return
+      if (type === 'user/message' && (data.id === row.messageId || data.source?.exchangeId === input)) {
+        if (found || data.id !== row.messageId || !matches(data)) return
+        found = true
+      }
+      if (type !== 'turn/end') continue
+      if (!found || data.turn !== row.turn) return
+      if (restart) {
+        if (!Number.isSafeInteger(events[i].time) || events[i].time < row.at || events[i].time >= proof.at) return
+      } else if (data.reason?.kind !== 'completed') return
+      if (rt.noteAcceptedOrder?.(agent.session,run.turn,src,row.at)) throw new Clarify('[PASS]')
+      return
+    }
   }
 
   async function receive(agent, run, message, provider, waiting, single, diagnostic) {
@@ -752,11 +888,11 @@ export function install(rt) {
     const issuerId = source.kind === 'bot' ? source.senderSessionId : undefined
     const raw = textOf(message)
     // 私聊转发首行是宿主的路由和回执提示，不能用来推断业务目标。
-    const text = source.kind === 'bot' && source.form === 'relay' && source.role === 'request'
+    let text = source.kind === 'bot' && source.form === 'relay' && source.role === 'request'
       ? raw.slice(raw.indexOf('\n') + 1).trim() : raw
     const origin = { botId, sessionId: agent.id, inputId, messageId: message.id, source: source.kind, roomId, issuerId }
     const bind = (card, key) => ({
-      ...origin, id:card.id, inputId:key, runId:run.id, turn:run.turn, recoveryOf:recoveryRun(agent, run, message, card, key),
+      ...origin, id:card.id, messageId:message.id, inputId:key, runId:run.id, turn:run.turn, recoveryOf:recoveryRun(agent, run, message, card, key),
     })
     if (source.kind === 'bot' && source.role === 'resume') {
       // 真人任务恢复指令的编号由宿主生成。不能把内部提示再当作独立交办。
@@ -781,12 +917,12 @@ export function install(rt) {
       if (!refMap.has(id)) refMap.set(id, [])
       refMap.get(id).push(entry)
     }
-    const plan = groupInput ? { kind: 'chat' } : decide(text, source)
+    let plan = groupInput ? { kind: 'chat' } : decide(text, source)
     const named = !groupInput && taskReference(text.split('\n',1)[0])
     // 补充落盘与首次放行之间可能重启。只认本席已保存的原文和来源，不再依赖旧私聊账本。
     const relay = issuerId && source.role === 'request' && !roomId && !source.senderRoomId && source.form === 'relay'
     const addition = c => relay && c.additions.find(item => item.inputId === inputId)
-    const mine = await store.list(who, { ownerId:botId, filter: c => c.roomId === roomId &&
+    const mine = await store.list(who, { ownerId:botId, intake:{ inputId, refMap }, filter: c => c.roomId === roomId &&
       (groupInput ? refMap.has(c.id) : c.inputId === inputId || c.command?.id === inputId
         || c.lastCommand?.inputId === inputId || named === c.id || addition(c)
         || (source.resumed && c.runs.some(r => r.inputId === inputId))) })
@@ -808,9 +944,35 @@ export function install(rt) {
       ? mine.filter(c => c.source === 'room' && refMap.has(c.id))
       : follow ? [follow] : mine.filter(c => c.issuerId === issuerId && (c.inputId === inputId ||
         (source.resumed && c.runs.some(r => r.inputId === inputId))))
+    if (groupInput && known.some(card => card.isolatedOrder) &&
+        (source.form !== 'relay' || source.unifiedBrain || issuerId || source.senderRoomId ||
+          principal(agent).roomId !== roomId)) hold('派单身份不符。')
+    if (source.kind === 'bot' && source.role === 'request' &&
+        (source.resumed || plan.kind === 'assign' || plan.kind === 'append' || known.length) &&
+        (boardIsolated(rt,botId) || issuerId && boardIsolated(rt,issuerId))) {
+      if (!isolatedRelay(source,issuerId,inputId)) hold('派单身份不符。')
+      origin.isolatedOrder = known[0]?.isolatedOrder ?? directScope(origin)
+      if (!origin.isolatedOrder || !isolatedOrder(origin)) hold('派单身份不符。')
+      if (source.resumed && !known.length && !mine.some(addition)) {
+        const original = interruptedOrder(agent,run,message,issuerId,inputId)
+        if (!original) hold('无法核对原始派单。')
+        const body = textOf(original)
+        text = body.slice(body.indexOf('\n') + 1).trim()
+        origin.messageId = original.id
+        plan = decide(text,original.source)
+      }
+    }
     if (groupInput && (!roomId || !known.length)) {
       if (refs.length) hold('未找到本群派发记录。')
       return []
+    }
+    if (single && relay && !follow && !source.resumed && !source.retried && canEnforce(provider) &&
+        mine.some(card => card.status === 'done')) {
+      const orders = mine.filter(card => card.inputId === inputId || addition(card))
+      if (orders.length === 1 && orders[0].status === 'done') {
+        const receipt = await checkIn(agent,run,orders[0].id)
+        acceptedOrder(agent,run,message,who,await store.get(scoped(agent),receipt.id),receipt,diagnostic)
+      }
     }
     function settled(id) {
       // 同一批中仍可能有独立交办，已交付的续接不占用它的执行资格。
@@ -878,7 +1040,7 @@ export function install(rt) {
     }
     if (single && known.length === 1 && source.resumed) {
       const [card] = known
-      await settledRecovery(agent,run,message,who,card)
+      await settledRecovery(agent,run,message,who,card,diagnostic)
       if (!roomId && !source.senderRoomId && source.role === 'request' && card.status === 'review' &&
           card.source === 'bot' && card.inputId === inputId && card.issuerId === issuerId) diagnostic.submitted = card.id
     }
@@ -912,7 +1074,16 @@ export function install(rt) {
     return batch
   }
 
-  function context(run,agent) {
+  // 本席已经在准入时读取并登记。只在首次、单一的私聊书面交付且无其他约束时缩短提示。
+  function simpleResponse(card, input) {
+    return card?.status === 'doing' && card.source === 'user' && !card.roomId && !card.issuerId &&
+      input?.source?.kind === 'user' && input.id === card.messageId && !input.source.resumed &&
+      !card.criteria && !card.additions.length && !card.steps.length && !card.dependencies.length &&
+      !card.links.length && !card.control && !card.command && !card.proposal &&
+      card.runs.length === 1 && !card.deliveries.length && !card.parentId && !card.runs[0].recovery &&
+      /^(?:可以|好的?|行|嗯)?[，, ]*(?:请)?(?:把|将)[^。；;，,！？?!\n]{0,70}(?:清单|建议|结论|报告|明细|结果|方案|摘要|进度|问题)(?:发给我|发我|列出来|告诉我|给我)[。！! ]*$/u.test(card.title)
+  }
+  function context(run,agent,first) {
     let notice = reportNotice(run,agent) + (run?.notice ?? '')
     if (run?.settledContinuations?.size) notice += '[task_board] Do not repeat the continuation for ' +
       [...run.settledContinuations].join(', ') + '. Already submitted or closed. Handle other assigned tasks only.\n'
@@ -925,11 +1096,18 @@ export function install(rt) {
     if (waiting.length) notice += '[task_board checkpoint] ' + waiting.slice(0,12).join('; ')
       + '. Save progress and confirm via task_board checkpoint(id,controlId,reason) only once the named work is safely stopped. Leave all other tasks and queues alone. Use list for more.\n'
     if (!run?.cards.size) return notice
+    if (first && !notice && run.cards.size === 1 && run.cards.has(first)) {
+      return '[DS Bot task_board] Already read and registered ' + first + '. No checklist or extra criteria. ' +
+        'For a single reply, call task_board submit(id, summary, evidence) directly with id ' + first +
+        ' and ["message:next"]. Put the short summary first in your answer. No extra get, plan or step needed. ' +
+        'For multiple steps or changed scope use get(id), then plan and record progress. If blocked use block(id,reason). ' +
+        reportLimits + 'Only the issuer can accept.'
+    }
     // 每张卡给出可直接调用的真实参数，避免执行席把控制编号当作卡号，或只在聊天里提交。
     const reads = [...run.cards].map(id => JSON.stringify({ action:'get', id }))
     return notice + '[DS Bot task_board] Your Bot registered these tasks. ' +
       'If task_board is hidden, use tool_search to find it. Read criteria and additions before working with ' + reads.join(' and ') + '. ' +
-      'Keep that id in each call. Use plan(id, steps) for missing steps and step(id, index, outcome) as each finishes (index starts at 0). ' +
+      'Keep that id in each call. For one result with no checklist, submit directly. For multi-step work use plan(id, steps) for missing steps and step(id, index, outcome) as each finishes (index starts at 0). ' +
       'If progress is outside the checklist use progress(id, outcome). If blocked, use block(id, reason), then resume(id) on recovery. ' +
       'Before reporting completion, call submit(id, summary, evidence) with an array of file:<path>, https URL or message:<id> references. ' +
       'Use paths inside your workspace, e.g. file:reports/result.md. Every entry must support this result. ' +
@@ -976,17 +1154,16 @@ export function install(rt) {
     if (who.roomId || rt.chatOf(who.botId) !== agent.id ||
         ![...run.binding.values()].some(v => !v.roomId && v.messageId === last.id)) return ''
     run.reviewHint = true
-    const at = Date.now(), offered = []
-    const page = store.reviewPage(who,at,nextReview.get(who.botId),(owner,session,card) => {
-      if (rt.chatOf(owner) !== session || run.cards.has(card.id) ||
-          rt.state.canceledDirectReplies?.[card.inputId] || (hintUntil.get(card) ?? 0) > at) return false
-      offered.push(card)
-      return true
-    })
+    // 每个派单席共用冷却时间。超过一天的积压留给主动查询，不随无关任务或宿主重启反复带出。
+    const at = Date.now(), prior = nextReview.get(who.botId)
+    if (prior && prior.until > at && prior.session === agent.id) return ''
+    const page = store.reviewPage(who,at,prior?.after,(owner,session,card) =>
+      rt.chatOf(owner) === session && !run.cards.has(card.id) && !rt.state.canceledDirectReplies?.[card.inputId] &&
+      card.deliveries.at(-1).at > at - 24 * 3600000)
     if (!page) return ''
+    nextReview.delete(who.botId)
     if (nextReview.size >= 512) nextReview.delete(nextReview.keys().next().value)
-    nextReview.set(who.botId,page.after)
-    for (const card of offered) hintUntil.set(card,at + 6 * 3600000)
+    nextReview.set(who.botId,{ after:page.after, session:agent.id, until:at + 6 * 3600000 })
     return '[task_board issuer backlog] Separate older assignments you issued: ' + page.ids.join(', ') +
       '. Prioritize the current task. Only if safe in this turn, use task_board get(id) to verify the specific assignment, criteria and latest evidence. ' +
       'Use accept(id,deliveryId) only after independent verification of that exact delivery. Never infer approval from a receipt, age or a similar task. ' +
@@ -1034,14 +1211,14 @@ export function install(rt) {
     return '[task_board prior handoff] Earlier user message ids: ' + [...ids].join(', ') +
       '. After handling the current task or review, check the original context privately. Only for a distinct, confirmed still-open task without a card, use task_board backfill (confirmed=true, record_kind=message, record_id=original message id). Skip finished, superseded, cancelled or uncertain work. Do not repeat work, share these details, send or wake anyone.\n'
   }
-  function allowed(run, provider, agent, last) {
+  function allowed(run, provider, agent, last, first) {
     run.unsupported = run.cards.size > 0 && !canEnforce(provider)
     if (run.unsupported) hold('接入端尚未通过登记验证。')
     const reason = barrier(run)
     if (reason) hold(reason)
     let backlog = ''
     try { backlog = reviewBacklog(run,agent,last) } catch (e) { warn('review:' + agent.id,rt.selfOf(agent.id),e) }
-    return reviewContext(run,agent,last) + context(run,agent) + backlog
+    return reviewContext(run,agent,last) + context(run,agent,first) + backlog
   }
   async function beforeModel(agent, options) {
     const id = options.sessionId
@@ -1097,7 +1274,9 @@ export function install(rt) {
     }
     if (run.preparing) return run.preparing
     run.preparing = (async () => {
-      const diagnostic = {}
+      const diagnostic = { signal:options.signal, only:() => !ids?.length ||
+        (ids.includes(last?.id) && ids.every(mid => mid === last.id ||
+          messages.some(m => m.id === mid && boardContext(m.source)))) }
       try {
         const batch = []
         const inputs = [...run.pending.values()]
@@ -1147,7 +1326,8 @@ export function install(rt) {
         warnings.delete(id)
         run.closed = run.pending.size > 0
         if (run.closed || runs.get(id) !== run) hold('接单轮次已变更。')
-        return allowed(run, options.provider, agent, last) + prior
+        const first = single && cards.length === 1 && simpleResponse(cards[0],last) ? cards[0].id : undefined
+        return allowed(run, options.provider, agent, last, first) + prior
       } catch (error) {
         if (error instanceof Clarify) return question(error.message)
         const reason = String(error?.message ?? error)
@@ -1258,7 +1438,8 @@ export function install(rt) {
     const { source, role, botId, issuerId, sessionId, inputId, criteria } = input
     const sending = api.active.get(inputId)
     if (sending && sending.botId === botId && sending.issuerId === issuerId) return send()
-    const intent = !input.assignment && reviewIntent(input.text)
+    const isolated = source === 'bot' && (boardIsolated(rt, botId) || issuerId && boardIsolated(rt, issuerId))
+    const intent = !isolated && !input.assignment && reviewIntent(input.text)
     if (intent) {
       const key = 'approval:' + sessionId
       const choice = await pinReview(rt, store, input, intent).catch(error => { warn(key, botId, error) })
@@ -1266,14 +1447,15 @@ export function install(rt) {
       if (choice && !rejected(value)) await choice().catch(error => warn(key, botId, error))
       return value
     }
-    const plan = decide(input.text, { kind: source, role, assignment: input.assignment })
-    if (!botId || !inputId || plan.kind !== 'assign' || (issuerId && (!rt.botOf(issuerId) || issuerId === botId))) return send()
-    if (issuerId && (boardIsolated(rt, issuerId) || boardIsolated(rt, botId))) {
-      if (input.assignment || input.parentId) throw refused('Cannot link an assignment across isolated seats')
-      return send()
+    const plan = decide(input.text, { kind: source, role, assignment: input.assignment || isolated && input.parentId })
+    if (plan.kind !== 'assign') return send()
+    const scope = isolated && role === 'request' && directScope(input)
+    if (isolated && (!inputId || !scope || input.senderSessionId && input.senderSessionId !== rt.chatOf(issuerId))) {
+      throw refused('Cannot link an assignment across isolated seats')
     }
+    if (!botId || !inputId || (issuerId && (!rt.botOf(issuerId) || issuerId === botId))) return send()
     // 先发后接。未成功投递的续接不改原卡，收件端再核实当前状态并记录原文。
-    if (role === 'request' && !plan.goals && !input.assignment && !input.parentId && potentialContinuation(input.text)) {
+    if (!isolated && role === 'request' && !plan.goals && !input.assignment && !input.parentId && potentialContinuation(input.text)) {
       try {
         if (await continuing(input,input.text,input.senderSessionId)) return await send()
       } catch (error) { throw refused(error) }
@@ -1285,9 +1467,10 @@ export function install(rt) {
       t.id === owner.taskId && t.exchangeId === inputId && t.sessionId === sessionId && !t.roomId)
     const reservation = 'reserve:' + sessionId
     const offers = (plan.goals ?? [plan]).map((goal, i) => ({
-      botId, issuerId, sessionId, inputId, source, parentId:input.parentId, inferredParentId, criteria,
-      ...(background && !i ? { links:[{ kind:'background', id:background.id }] } : {}),
-      title: !i && input.title || goal.title, steps:goal.steps, goalKey:goal.goalKey,
+      botId, issuerId, sessionId, inputId, source,
+      ...(scope ? { isolatedOrder:scope } : { parentId:input.parentId, inferredParentId, criteria }),
+      ...(!scope && background && !i ? { links:[{ kind:'background', id:background.id }] } : {}),
+      title: !scope && !i && input.title || goal.title, steps:goal.steps, goalKey:goal.goalKey,
       delivery:'sending', messageId:input.messageId, expiresAt:input.expiresAt,
     }))
     let cards
@@ -1307,8 +1490,10 @@ export function install(rt) {
       catch (failure) { warn('delivery:' + sessionId, botId, failure) }
     }
     let value
-    try { value = await send() }
-    catch (error) {
+    try {
+      if (scope && !isolatedOrder(offers[0])) throw new Error('Invalid issuer')
+      value = await send()
+    } catch (error) {
       await receipt('failed', { reason: String(error?.message ?? error).slice(0, 500) })
       throw refused(error)
     }
@@ -1384,11 +1569,15 @@ export function install(rt) {
           continue
         }
         if (item.kind !== 'assign') continue
+        // 跨隔离的群分工各自成单，按发言记录保留真正的派单方，不能由子项推导出跨区签发权。
+        const isolated = boardIsolated(rt,item.botId)
+        const parent = !isolated && item.parentBotId && !boardIsolated(rt,item.parentBotId) ? item.parentBotId : undefined
         const card = await store.offer({
-          botId: item.botId, issuerId: item.parentBotId ?? record.botId, source: 'room',
+          botId: item.botId, issuerId: parent ?? record.botId, source: 'room',
+          ...(isolated && record.botId ? { isolatedOrder:room.id } : {}),
           inputId: 'room:' + room.id + ':' + record.seq, roomId: room.id, roomSeq: record.seq,
           goalKey: item.goalKey, steps:item.steps,
-          title: item.title.slice(0, 120), parentId: item.parentBotId ? main : undefined, delivery: 'sent',
+          title: item.title.slice(0, 120), parentId: parent ? main : undefined, delivery: 'sent',
         })
         if (!item.parentBotId) main = card.id
         if (item.botId === recipient) refs.push(card.id)

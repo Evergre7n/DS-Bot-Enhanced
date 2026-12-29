@@ -8,6 +8,7 @@ import { installCanceledDirectWorks, isCanceledDirectReceipt } from './canceled-
 //
 // Turn tracking: which turns were triggered by another Bot, and what they said.
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import { HANDOFF_ACK, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPLY_KIND, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { pruneExpiredUnreadRequests } from './delivery.js'
@@ -685,6 +686,27 @@ export function install(rt) {
 
   /** @type {Map<string, {turn?:number, pending?:any, pendingText?:string, info?:any, texts:string[], opened?:boolean, joined?:{info:any, from:number}[]}>} */
   const live = new Map()
+  // 只有看板核对过的本次私聊补投能静默收尾。标记不进会话，不从回复文字或信封字段恢复。
+  const acceptedOrders = new WeakMap()
+  rt.noteAcceptedOrder = (session, turn, source, admittedAt) => {
+    const entry = live.get(session.id), info = entry?.info
+    if (!info || entry.turn !== turn || entry.carried || entry.joined?.length || entry.later?.length ||
+        entry.toolCount || entry.texts.length || entry.nativePeerReply || entry.scheduleInputs?.length ||
+        !isDeepStrictEqual(info, source)) return false
+    const { exchangeId, senderSessionId } = info
+    const owner = rt.selfOf(session.id)
+    const work = state.works?.[exchangeId]
+    // 保留其他工作等候的结果和所有尚未交付的内容。只有同一笔、无依赖的空工作可释放。
+    const clear = () => rt.chatOf(owner) === session.id && work === state.works?.[exchangeId] &&
+      !privateReplyCanceled(rt, exchangeId, senderSessionId, owner) && !state.stagedPrivateReplySettlements?.[exchangeId] &&
+      !Object.values(state.works ?? {}).some(other => other?.parent === exchangeId || other?.open?.includes(exchangeId)) &&
+      (!work || (work.from === senderSessionId && work.to === owner && Number.isSafeInteger(work.at) && work.at <= admittedAt &&
+        work.fromPart === info.senderPart && !work.fromRoom && !work.room && !work.parent && !work.child && !work.privateReplyAttachments &&
+        !work.held && !work.progress?.length && work.open?.length === 0 && work.results?.length === 0))
+    if (!clear()) return false
+    acceptedOrders.set(info, { session, turn, retire() { if (work && clear()) rt.dropWork(exchangeId) } })
+    return true
+  }
   /** @type {Map<string, {sessionId:string, resolve:(text:string|null)=>void, fail:(failure:any)=>void, touch:()=>void, approval:()=>void}>} member turn waiters keyed by exchange id */
   const roomWaiters = new Map()
   /** @type {Map<string, {roomId:string, replies:any[], members:string[], speaking:string|null}>} */
@@ -2498,6 +2520,10 @@ export function install(rt) {
         rt.noteCutOffTurn?.(id, { withoutText: wroteNothing, premature })
         if (cutOff) noteCutOffTurn(id, { session, wroteNothing, ...(premature ? { outputTokens } : {}) })
         const primaryBotChat = owner !== undefined && rt.chatOf(owner) === id && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)
+        const order = acceptedOrders.get(info)
+        const quietOrder = order && order.session === session && order.turn === turn && event.data.turn === turn &&
+          primaryBotChat && !nativePeerReply && !toolCount && reason?.kind === 'completed' && texts.length === 1 && texts[0] === '[PASS]'
+        if (order) acceptedOrders.delete(info)
         const peerAskerOf = (src) => {
           if (!src || src.nativeDeliveryHandled === true) return undefined
           const work = rt.workOf?.(src)
@@ -2577,6 +2603,9 @@ export function install(rt) {
               void rt.save().catch(() => {})
             }
           }
+        } else if (quietOrder) {
+          // 本轮没有调用模型，不能据此解除上游故障或向仍在等待的其他请求补发回执。
+          order.retire()
         } else if (reason?.kind === 'completed') {
           forgetFailure(id)
           const selfBotId = rt.selfOf(id)
@@ -2618,7 +2647,7 @@ export function install(rt) {
           && (expectsReply(info) || (rt.workOf?.(info) !== undefined && rt.ownsWork?.(rt.selfOf(id), rt.workOf?.(info))))
           && !answersUser(info)
         if (watched && !retry && !wroteCall && failure === undefined && reason?.kind === 'completed'
-          && !naturallyAnswersPeer && owner !== undefined && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)
+          && !naturallyAnswersPeer && info?.peerNotice !== true && owner !== undefined && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)
           && info?.role !== 'room'
           && (peerReceiptQuiet || patrolQuiet || info?.kind === SOURCE_KIND)
           && !peerReceiptEscalated && rawReceiptReply !== '') {
@@ -2795,7 +2824,7 @@ export function install(rt) {
           const inRound = failure !== undefined && info === undefined && rt.failRoomTurn?.(id, failure) === true
           if (failure !== undefined) { if (!inRound) void rt.lateRoomFailure?.(id, info ?? {}, failure) }
           else if (reason?.kind !== 'aborted') void rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount })
-        } else if (!disposed && !(retry && !peerReceiptQuiet) && info !== undefined) {
+        } else if (!disposed && !quietOrder && !(retry && !peerReceiptQuiet) && info !== undefined) {
           const final = watched && !wroteCall && !nativePeerReply && completedIndependentPeerText(
             session, event, info, originTurn, texts, text => absoluteLinks(text, rt.sessionFolder?.(session)))
           finish(info, typeof final === 'string' ? final : replyText())

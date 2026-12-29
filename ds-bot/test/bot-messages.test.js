@@ -1807,6 +1807,173 @@ test('delegated progress is kept with the work until one consolidated answer', a
   for (const text of ['final delivery', 'review evidence', 'edited copy', update]) assert.equal(answer.split(text).length - 1, 1)
 })
 
+test('one-way notice: even an unread notice lets the original answer reach the issuer exactly once', async t => {
+  const fixture = await start(threeBots())
+  t.after(fixture.stop)
+  const { rt, agents, emit, tool } = fixture
+  const { take, end } = turnTaker(agents, emit)
+  await tool('message_bot', { to: 'Writer', message: 'What is the result?', requires_reply: true }, 'a')
+  const parent = take('b').source.exchangeId
+  const note = { to: 'Tester', message: '仅作提醒，暂时避开测试窗口，无需回复。', assignment: false, requires_reply: false, request_id: 'note-1' }
+  const receipt = await tool('message_bot', note, 'b')
+  assert.deepEqual(Object.keys(await worksIn(fixture)), [parent])
+  assert.deepEqual(rt.state.works[parent].open, [])
+  assert.match(receipt, /one-way notice/i)
+  assert.doesNotMatch(receipt, /reply will arrive|each reply brings/)
+  assert.equal(await tool('message_bot', note, 'b'), receipt)
+  await assert.rejects(tool('message_bot', { ...note, requires_reply: true }, 'b'), /different request/)
+  assert.equal(callsOf(agents, 'c').length, 1)
+  assert.doesNotMatch(rt.statusOf('c'), /owed hand-off/)
+  end('b', 'The requested result is ready.')
+  await settled(() => callsOf(agents, 'a').length === 1)
+  assert.equal(callsOf(agents, 'a')[0][1].source.replyTo, parent)
+  assert.deepEqual(await worksIn(fixture), {})
+  const notice = take('c')
+  assert.equal(notice.source.peerNotice, true)
+  assert.equal(notice.source.replyTo, undefined)
+  assert.equal(notice.source.work, undefined)
+  assert.ok(textOf(notice.content).endsWith('\n' + note.message))
+  assert.equal(rt.exchangeOf(notice.source.exchangeId, 'b', 'c').peerNotice, true)
+  end('c', '[Tester → Writer]\nLocal notes on this notice should not become an automatic private reply to another Bot.')
+  await worksIn(fixture)
+  assert.equal(callsOf(agents, 'b').length, 1)
+  assert.equal(callsOf(agents, 'a').length, 1)
+})
+
+test('one-way notice: a busy recipient keeps its original queue, priority and expiry without background delegation', async t => {
+  const seed = team()
+  seed.prefs.mainBotPreempt = true
+  const fixture = await start(seed)
+  t.after(fixture.stop)
+  const { rt, agentOf, agents, emit, tool } = fixture
+  const writer = agentOf('b')
+  writer.followup = message => writer.inbox.nextTurn.push(message)
+  const { userTurn } = turnTaker(agents, emit)
+  userTurn('b', 'current user work')
+  const send = args => tool('message_bot', { to: 'Writer', ...args }, 'a')
+  await send({ message: 'What time?', when: 'queue' })
+  const original = writer.inbox.nextTurn[0]
+  assert.ok(rt.ownsWork('b', original.source.exchangeId))
+  rt.shouldMoveForeground = () => true
+  rt.spawnBotHandoffTask = () => assert.fail('a notice cannot spawn a background task')
+  await send({ message: '仅供参考。', requires_reply: false, priority: true, ttl_minutes: 1 })
+  assert.equal(writer.inbox.nextTurn.length, 2)
+  const note = writer.inbox.nextTurn.find(item => item !== original)
+  assert.equal(note.source.mainBotPriority, true)
+  assert.equal(note.source.peerNotice, true)
+  assert.ok(Number.isSafeInteger(note.source.expiresAt))
+  assert.deepEqual(Object.keys(await worksIn(fixture)), [original.source.exchangeId])
+  const { pruneExpiredUnreadRequests } = await import('../src/host/delivery.js')
+  await pruneExpiredUnreadRequests(rt, writer, note.source.expiresAt)
+  assert.deepEqual(writer.inbox.nextTurn, [original])
+  assert.ok(rt.ownsWork('b', original.source.exchangeId))
+})
+
+test('one-way notice: implicit and explicit assignments still require a card and the normal handoff', async t => {
+  const fixture = await start(team())
+  t.after(fixture.stop)
+  const { rt, agentOf, tool } = fixture
+  const writer = agentOf('b')
+  writer.followup = message => writer.inbox.nextTurn.push(message)
+  const send = args => tool('message_bot', { to: 'Writer', when: 'queue', requires_reply: false, ...args }, 'a')
+  await send({ message: 'No action needed.' })
+  await send({ message: '请复核第一版，提交审查结论' })
+  await send({ message: 'A separate review', assignment: true })
+  await send({ message: 'Can you confirm?', requires_reply: true })
+  const [notice, implicit, explicit, question] = writer.inbox.nextTurn
+  assert.equal(notice.source.peerNotice, true)
+  for (const item of [implicit, explicit, question]) {
+    assert.equal(item.source.role, 'request')
+    assert.equal(item.source.peerNotice, undefined)
+    assert.ok(rt.ownsWork('b', item.source.exchangeId))
+  }
+  const cards = await rt.board.store.list({ user: true })
+  assert.deepEqual(new Set(cards.map(c => c.inputId)), new Set([implicit.source.exchangeId, explicit.source.exchangeId]))
+  assert.equal(Object.keys(await worksIn(fixture)).length, 3)
+})
+
+test('one-way notice: a real child still blocks the answer while the card is in review', async t => {
+  const fixture = await start(reviewTeam())
+  t.after(fixture.stop)
+  const { rt, agents, emit, tool } = fixture
+  const { take, end } = turnTaker(agents, emit)
+  await tool('message_bot', { to: 'Writer', message: 'Review the change', assignment: true, requires_reply: true }, 'a')
+  const incoming = take('b')
+  const parent = incoming.source.exchangeId
+  const { store } = rt.board
+  const owner = { botId: 'b' }
+  const [{ id }] = await store.list(owner)
+  await store.delivery(id, 'delivered', { sessionId: 'b', inputId: parent, messageId: incoming.id })
+  await store.act(owner, { id, action: 'register' })
+  await store.admit(owner, { id, inputId: parent, runId: 'review-run', sessionId: 'b' })
+  await tool('message_bot', { to: 'Tester', message: '仅作提醒，无需回复。', assignment: false, requires_reply: false }, 'b')
+  await tool('message_bot', { to: 'Editor', message: 'Which version?', requires_reply: true }, 'b')
+  const child = callsOf(agents, 'd')[0][1].source.exchangeId
+  const submitted = await store.act(owner, { action: 'submit', id, sessionId: 'b', summary: 'Reviewed the change.', evidence: ['message:review-result'] })
+  assert.equal(submitted.status, 'review')
+  assert.deepEqual((await worksIn(fixture))[parent].open, [child])
+  end('b', 'Waiting for the version.')
+  assert.equal(callsOf(agents, 'a').length, 0)
+  assert.deepEqual((await worksIn(fixture))[parent].open, [child])
+  take('d')
+  end('d', 'Version 5.')
+  await settled(() => callsOf(agents, 'b').length === 2)
+  assert.equal(take('b').source.replyTo, child)
+  end('b', 'Version 5 checked.')
+  await settled(() => callsOf(agents, 'a').length === 1)
+  assert.equal(callsOf(agents, 'a')[0][1].source.replyTo, parent)
+  assert.deepEqual(await worksIn(fixture), {})
+  assert.equal((await store.get(owner, id)).status, 'review')
+})
+
+test('one-way notice: recovery verifies the original text and preserves the private notice', async t => {
+  const fixture = await start(team())
+  t.after(fixture.stop)
+  const { rt, agents, emit, tool } = fixture
+  const message = 'FYI only. No acknowledgment needed.'
+  await tool('message_bot', { to: 'Writer', message, requires_reply: false }, 'a')
+  const original = structuredClone(callsOf(agents, 'b')[0][1])
+  emit('b', 'turn/start', { turn: 1 })
+  emit('b', 'user/message', original)
+  const resume = () => rt.deliver({ fromId: 'a', toId: 'b', sessionId: 'b', role: 'reply', recordExchange: false,
+    exchangeId: original.source.exchangeId, resumed: true, text: 'substitute' })
+  await resume()
+  const replay = callsOf(agents, 'b')[1][1]
+  assert.equal(replay.source.receiptOriginalInputId, original.id)
+  assert.equal(replay.source.peerNotice, true)
+  assert.equal(replay.source.replyTo, undefined)
+  assert.match(textOf(replay.content), /^\[One-way notice from Chief/)
+  assert.ok(textOf(replay.content).endsWith('\n' + message))
+  assert.equal(rt.exchangesOf('a', 'b').length, 1)
+  assert.deepEqual(await worksIn(fixture), {})
+  original.source.peerNotice = false
+  await assert.rejects(resume(), { code: 'PEER_RECEIPT_PAYLOAD_UNVERIFIED' })
+  assert.equal(callsOf(agents, 'b').length, 2)
+})
+
+test('one-way notice: earlier chat pages distinguish notices from real replies', async () => {
+  const rt = earlierParts([])
+  const rows = rt.displayItems('b1', [true, false].map((notice, i) => ({
+    type: 'user/message', seq: i + 1, time: i + 1,
+    data: { content: textBlock('Message'), source: replySource('reply', notice ? { peerNotice: true } : { replyTo: 'original' }) },
+  })))
+  assert.deepEqual(rows.map(row => [row.role, row.peerNotice, row.botId]), [['reply', true, 'a'], ['reply', undefined, 'a']])
+})
+
+test('one-way notice: only explicit supersede can replace an unread request', async t => {
+  const { writer, send, old, original, rt } = await pendingReplacement(t)
+  const args = { message: 'For information only.', assignment: false, requires_reply: false }
+  await send(args)
+  assert.equal(writer.inbox.nextTurn[0], old)
+  assert.equal(writer.inbox.nextTurn.length, 2)
+  const receipt = await send({ ...args, supersede: true, message: 'No further action.' })
+  assert.match(receipt, /Superseded 2 unread/)
+  assert.equal(writer.inbox.nextTurn.length, 1)
+  assert.equal(writer.inbox.nextTurn[0].source.peerNotice, true)
+  assert.equal((await rt.board.store.get({ user: true }, original.id)).status, 'ended')
+  assert.equal(rt.ownsWork('b', old.source.exchangeId), false)
+})
+
 test('delegated progress with an explicit one-way message waits, but a decision reaches the asker now', async t => {
   const team = await start(threeBots())
   t.after(team.stop)

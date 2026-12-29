@@ -1,0 +1,497 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { fakeContext } from './fake-ctx.js'
+import { install as board } from '../src/host/board-runtime.js'
+import { install as delivery } from '../src/host/delivery.js'
+import { install as handoffs } from '../src/host/handoffs.js'
+import { install as turns } from '../src/host/turns.js'
+import { resumeText } from '../src/host/resume.js'
+import { installDSBotGate } from '../src/host/gate/dsbot-host.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
+
+async function host(t) {
+  const home = await mkdtemp(join(tmpdir(),'board-late-'))
+  const agents = new Map(), events = [], outgoing = [], ledger = [], pending = []
+  const ctx = fakeContext({ services:{agents} })
+  const bots = { a:{id:'a',name:'Issuer'}, b:{id:'b',name:'Owner'} }
+  const rt = {
+    home, teamTools:[], state:{bots,rooms:{},exchangeTurns:{},exchanges:[],works:{},questions:{}},
+    botOf:id=>bots[id], chatOf:id=>bots[id]?.sessionId, selfOf:id=>rt.chatOwners.get(id),
+    chatOwners:new Map(), groupOwners:new Map(), taskOwners:new Map(), pastOwners:new Map(),
+    roomOf:()=>undefined, activeRoomOf:()=>undefined, isBotSession:id=>rt.chatOwners.has(id),
+    save:async()=>{}, load:async()=>{}, ensureCapabilities:async()=>{}, hideBotUnusedTools:()=>{}, userWrote:()=>{},
+    isPrivate:()=>false, readOnly:()=>undefined, canUnifyPeerBrain:()=>true,
+    ledger:{ importer(){}, records:()=>ledger, append:(_,record)=>ledger.push(record), written:async()=>{} },
+  }
+  for (const bot of Object.values(bots)) {
+    const id = bot.sessionId = 'chat-' + bot.id
+    rt.chatOwners.set(id,bot.id)
+    const inbox = { nextTurn:[], nextStep:[] }
+    const agent = { id, session:{id,snapshotEvents:()=>events}, inbox,
+      ctx:{tools:{get:(name,who)=>who === agent && ctx.registeredTools.get(name)}},
+      followup:msg=>inbox.nextTurn.push(msg) }
+    agents.set(id,agent)
+  }
+  ctx.sessionController = { resolveAgent:async id=>({agent:agents.get(id)}) }
+  ctx.sessions = {flush:async()=>true}
+  handoffs(rt)
+  rt.ctx = ctx
+  delivery(rt)
+  turns(rt)
+  board(rt)
+  for (const tool of rt.teamTools) ctx.tools.register(tool)
+  t.after(async()=>{
+    await rt.board.settled()
+    await ctx.dispose()
+    await rm(home,{recursive:true,force:true})
+  })
+  const agent = agents.get('chat-b')
+  const send = rt.deliver
+  rt.deliver = args=>{
+    outgoing.push(args)
+    const result = send(args)
+    pending.push(result)
+    return result
+  }
+  return { rt, ctx, agent, agents, events, outgoing, ledger, pending }
+}
+
+// 让宿主构造首发信封，主单与补单在同一回合登记，收尾时由 joined 产生真实的 deferred 信封。
+async function pair(t, { accept = true, append = false, waive = false } = {}) {
+  const {rt,ctx,agent,events,outgoing,ledger,pending} = await host(t)
+  const emit = (type,data)=>{
+    const event = { type, data, seq:events.length+1, time:Date.now() }
+    events.push(event)
+    for (const fn of ctx.listeners.get('session/event')) fn(agent.session,event)
+  }
+  const start = (turn,...messages)=>{
+    emit('turn/start',{turn})
+    for (const m of messages) emit('user/message',m)
+  }
+  const end = async (turn,text)=>{
+    emit('assistant/message',{turn,message:{role:'assistant',id:'result-'+turn,content:[{type:'text',text}]}})
+    emit('turn/end',{turn,reason:{kind:'completed'}})
+    await Promise.all(pending)
+    await rt.board.settled()
+  }
+  const {store} = rt.board
+  let parentId
+  if (waive) {
+    const parent = await store.offer({botId:'a',sessionId:'chat-a',source:'user',inputId:'p',title:'Parent'})
+    parentId = parent.id
+    await store.act({botId:'a'},{id:parentId,action:'register'})
+  }
+  const request = async (exchangeId,text,assignment=true)=>{
+    rt.openWork(exchangeId,{from:'a',to:'b',fromPart:'chat-a'})
+    await rt.deliver({role:'request',exchangeId,fromId:'a',toId:'b',text,fromPart:'chat-a',
+      fromSessionId:'chat-a',independentRequest:assignment,boardAssignment:{assignment,text,parentId,senderSessionId:'chat-a'}})
+    return agent.inbox.nextTurn.shift()
+  }
+  const main = await request('main','请复核发布报告')
+  const extra = await request('extra',append ? '补充要求，补测离线运行' : '请检查离线环境并交付结论',!append)
+  start(1,main,extra)
+  const call = (messages,provider='direct-api',options={})=>{
+    const args = {sessionId:agent.id,messages,provider,...options}
+    return provider.startsWith('local-') ? rt.board.beforeLocal(args) : rt.board.beforeModel(agent,args)
+  }
+  const initial = await call([main,extra])
+  const read = ()=>store.list({user:true},{ownerId:'b'})
+  const cards = await read()
+  assert.equal(cards.length,append ? 1 : 2)
+  for (const card of cards) {
+    assert.ok(initial.includes(card.id))
+    assert.equal(card.status,'doing')
+    if (waive && card.inputId === 'extra') {
+      await store.act({botId:'a'},{id:card.id,action:'waive',reason:'Optional for this release'})
+      continue
+    }
+    const review = await store.act({botId:'b'},{id:card.id,action:'submit',sessionId:agent.id,
+      summary:'Both offline checks passed.',evidence:['https://example.test/combined']})
+    if (accept || (!append && card.inputId === 'main')) {
+      await store.act({botId:'a'},{id:card.id,action:'accept',deliveryId:review.deliveries.at(-1).id})
+    }
+  }
+  await end(1,'Both offline checks passed.')
+  const [late] = agent.inbox.nextTurn
+  assert.equal(late.source.deferred,true)
+  assert.equal(late.source.exchangeId,'extra')
+  assert.equal(late.source.senderPart,'chat-a')
+  assert.notEqual(late.id,extra.id)
+  assert.ok(rt.state.works.extra)
+  assert.equal(outgoing.filter(a=>a.replyTo === 'main').length,1)
+  outgoing.length = 0
+  return {rt,ctx,agent,events,ledger,outgoing,main,extra,late:agent.inbox.nextTurn.shift(),read,start,end,call,request,emit}
+}
+
+for (const provider of ['direct-api','local-codex-cli']) {
+  test('accepted private orders: joined late delivery ends silently on '+provider,async t=>{
+    const {rt,ctx,agent,late,outgoing,ledger,start,end,call,read} = await pair(t)
+    const before = await read(), receipts = structuredClone(ledger)
+    const tool = ctx.registeredTools.get('task_board')
+    const execute = tool.execute, actions = []
+    t.mock.method(tool,'execute',(args,exec)=>{
+      assert.equal(exec.agent,agent)
+      actions.push(args.action)
+      return execute(args,exec)
+    })
+    const held = rt.state.bots.b.upstreamRetry = {heldPeers:[{exchangeId:'another'}]}
+    const queued = {id:'unrelated'}
+    agent.inbox.nextTurn.push(queued)
+    start(2,late)
+    const options = provider === 'direct-api' ? {} : {nativeDelivery:{admittedIds:[late.id]}}
+    const answer = await call([late],provider,options)
+    assert.equal(answer.clarification[1].text,'[PASS]')
+    assert.deepEqual(actions,['get'])
+    assert.ok(rt.state.works.extra)
+    await end(2,answer.clarification[1].text)
+    assert.equal(rt.state.works.extra,undefined)
+    assert.equal(rt.state.bots.b.upstreamRetry,held)
+    assert.deepEqual(outgoing,[])
+    assert.deepEqual(ledger,receipts)
+    assert.deepEqual(agent.inbox.nextTurn,[queued])
+    assert.deepEqual(await read(),before)
+    assert.equal(rt.board.warnings.size,0)
+  })
+}
+
+test('accepted private orders: the exact appended input and a previously delivered reply stay closed',async t=>{
+  const {rt,late,read,start,call,end,outgoing} = await pair(t,{append:true})
+  await rt.deliver({role:'reply',exchangeId:'answered',fromId:'b',toId:'a',text:'Prior result',replyTo:'extra'})
+  assert.equal(rt.deliveredReplyOf('b','a','extra').text,'Prior result')
+  outgoing.length = 0
+  const before = await read()
+  assert.equal(before[0].additions[0].inputId,'extra')
+  start(2,late)
+  const answer = await call([late])
+  assert.equal(answer.clarification[1].text,'[PASS]')
+  await end(2,answer.clarification[1].text)
+  assert.deepEqual(outgoing,[])
+  assert.deepEqual(await read(),before)
+  assert.equal(rt.deliveredReplyOf('b','a','extra').id,'answered')
+})
+
+test('accepted private orders: a new assignment with identical text still registers and answers',async t=>{
+  const {rt,request,read,start,end,call,outgoing} = await pair(t)
+  const fresh = await request('new','请检查离线环境并交付结论')
+  start(2,fresh)
+  const result = await call([fresh])
+  const row = (await read()).find(card=>card.inputId === 'new')
+  assert.equal(row.status,'doing')
+  assert.ok(result.includes(row.id))
+  await end(2,'new result')
+  assert.equal(outgoing.filter(item=>item.replyTo === 'new' && item.text === 'new result').length,1)
+  assert.ok(rt.state.works.extra)
+})
+
+test('accepted private orders: a submission awaiting review cannot suppress a reply',async t=>{
+  const {rt,late,read,start,call} = await pair(t,{accept:false})
+  start(2,late)
+  await assert.rejects(call([late]),/registration receipt/)
+  assert.equal((await read()).find(c=>c.inputId === 'extra').status,'review')
+  assert.ok(rt.state.works.extra)
+})
+
+test('accepted private orders: waiving a parent requirement leaves the task open',async t=>{
+  const {late,read,start,call} = await pair(t,{waive:true})
+  const before = await read(), child = before.find(c=>c.inputId === 'extra')
+  assert.equal(child.required,false)
+  assert.equal(child.status,'doing')
+  assert.equal(child.deliveries.length,0)
+  start(2,late)
+  await assert.rejects(call([late]),/replay/)
+  assert.deepEqual(await read(),before)
+})
+
+test('accepted private orders: altered routes, evidence gaps and outstanding handoffs keep the original gate',async t=>{
+  const env = await pair(t)
+  const {rt,events,late,ledger,read,start,call} = env
+  const prior = await read()
+  const work = structuredClone(rt.state.works.extra)
+  const initial = structuredClone(events), history = structuredClone(ledger)
+  const variants = [
+    m=>{m.content[0].text+=' changed'},
+    m=>{m.content.push({type:'file',attachment:{name:'more'}})},
+    m=>{m.source.senderChatSessionId='another'},
+    m=>{m.source.senderPart='another'},
+    m=>{m.source.audience='user'},
+    m=>{m.source.peerRequest=true},
+    m=>{delete m.source.deferred},
+    ()=>{events.find(e=>e.type==='user/message' && e.data.source.exchangeId==='extra').data.content[0].text+=' changed'},
+    ()=>{ledger.find(e=>e.id==='extra' && e.role==='request').to='another'},
+    ()=>{ledger.splice(ledger.findIndex(e=>e.id==='extra' && e.event==='delivered'),1)},
+    ()=>{rt.state.works.extra.open=['child']},
+    ()=>{rt.state.works.extra.parent='parent'},
+    ()=>{rt.state.works.extra.held='answer still due'},
+    ()=>{rt.state.works.extra.results=[{id:'unfinished'}]},
+    ()=>{rt.state.works.extra.privateReplyAttachments={}},
+    ()=>{rt.state.works.extra.to='another'},
+    ()=>{rt.state.canceledDirectReplies={extra:true}},
+    ()=>{rt.state.stagedPrivateReplySettlements={extra:{}}},
+  ]
+  let turn = 2
+  for (const mutate of variants) {
+    events.splice(0,events.length,...structuredClone(initial))
+    ledger.splice(0,ledger.length,...structuredClone(history))
+    rt.state.works.extra=structuredClone(work)
+    delete rt.state.canceledDirectReplies
+    delete rt.state.stagedPrivateReplySettlements
+    const replay = structuredClone(late)
+    mutate(replay)
+    start(turn++,replay)
+    await assert.rejects(call([replay]),/任务已结束/,String(mutate))
+    assert.ok(rt.state.works.extra)
+  }
+  assert.deepEqual(await read(),prior)
+})
+
+test('the local DSH loop consumes only the late envelope without entering the adapter again', {timeout:10000}, async t=>{
+  const {rt,ctx,agents,outgoing,pending} = await host(t)
+  const root = new Context()
+  t.after(()=>root.fiber.dispose())
+  await mountAgentLoopTestDependencies(root)
+  let calls = 0
+  class Offline extends LlmAdapter {
+    async resolveModel(provider,id) {
+      return {provider,id,name:id,inputModalities:['text'],context:{contextWindow:100000}}
+    }
+    async *stream() {
+      calls++
+      const text = 'Report ready.'
+      yield {type:'block-start',index:0,blockType:'text'}
+      yield {type:'text-delta',index:0,text}
+      yield {type:'block-end',index:0,block:{type:'text',text}}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }
+  }
+  root.llm.registerAdapter(['late-test'],new Offline())
+  await mountAgentLoopTestHarness(root)
+  const agent = await root.agentLoop.create(SessionId('chat-b'),{provider:'late-test',model:'offline'})
+  agents.set('chat-b',agent)
+  for (const tool of rt.teamTools) root.tools.register(tool)
+  const configPath = join(rt.home,'fixture-policy.json')
+  await writeFile(configPath,JSON.stringify({version:1,limitBytes:10000,boundBotIds:[],
+    repositoryRoot:rt.home,contractPath:join(rt.home,'fixture-contract')}))
+  ctx.llm = root.llm
+  installDSBotGate(rt,{configPath,isAgentLoopRequest:()=>true,
+    createSystemMessage:text=>({role:'system',content:[{type:'text',text}]})})
+  let completed = Promise.withResolvers()
+  root.on('session/event',(session,event)=>{
+    for (const fn of ctx.listeners.get('session/event')) fn(session,event)
+    if (event.type === 'turn/end') completed.resolve(event.data.reason)
+  })
+  const order = {role:'request',exchangeId:'x',fromId:'a',toId:'b',fromPart:'chat-a',fromSessionId:'chat-a',text:'请复核发布报告'}
+  await rt.deliver({...order,independentRequest:true,boardAssignment:{assignment:true,text:order.text,senderSessionId:'chat-a'}})
+  assert.equal((await completed.promise).kind,'completed')
+  await Promise.all(pending)
+  await rt.board.settled()
+  const store = rt.board.store
+  const [card] = await store.list({user:true})
+  assert.equal(card.status,'doing')
+  const review = await store.act({botId:'b'},{id:card.id,action:'submit',sessionId:agent.id,
+    summary:'Report ready.',evidence:['https://example.test/report']})
+  await store.act({botId:'a'},{id:card.id,action:'accept',deliveryId:review.deliveries[0].id})
+  const saved = await store.list({user:true})
+  assert.equal(calls,1)
+  assert.ok(rt.deliveredReplyOf('b','a','x'))
+  completed = Promise.withResolvers()
+  outgoing.length = 0
+  await rt.deliver({...order,deferred:true})
+  const reason = await completed.promise
+  await Promise.all(pending)
+  await rt.board.settled()
+  const events = agent.session.snapshotEvents()
+  const late = events.find(e=>e.type==='user/message' && e.data.source?.deferred)
+  assert.ok(late)
+  assert.ok(events.some(e=>e.type==='agent/inbox/spliced' && e.seq<late.seq &&
+    e.data.inserted.some(m=>m.id===late.data.id)))
+  assert.deepEqual(reason,{kind:'completed'})
+  assert.equal(calls,1)
+  assert.equal(outgoing.length,1)
+  assert.equal(outgoing[0].deferred,true)
+  assert.deepEqual(await store.list({user:true}),saved)
+  assert.equal(rt.board.warnings.size,0)
+})
+
+test('accepted private orders: verify the current read and the same registered, submitted and accepted card',async t=>{
+  const {rt,ctx,late,start,call,read} = await pair(t)
+  const before = await read(), store = rt.board.store, get = store.get
+  let change
+  t.mock.method(store,'get',async (...args)=>{
+    const card = await get(...args)
+    if (card?.inputId === 'extra') change(card)
+    return card
+  })
+  let turn = 2
+  for (const mutate of [
+    c=>{c.id='different'},
+    c=>{c.runs[0].checkedAt=undefined},
+    c=>{c.runs[0].eventIndex=c.events.length},
+    c=>{c.runs[0].messageId='different'},
+    c=>{c.events.find(e=>e.action==='register').by='a'},
+    c=>{c.events.find(e=>e.action==='submit').detail='different'},
+    c=>{c.events.find(e=>e.action==='accept').by='b'},
+    c=>{c.deliveries[0].acceptedAt++},
+    c=>{c.deliveries[0].evidence=['message:next']},
+    c=>{c.deliveries[0].evidence='message:fake'},
+    c=>{c.reportDue='delivery'},
+  ]) {
+    change = mutate
+    start(turn++,late)
+    await assert.rejects(call([late]),/任务已结束/,String(change))
+  }
+  ctx.registeredTools.delete('task_board')
+  start(turn++,late)
+  await assert.rejects(call([late]),/工具不可用/)
+  assert.deepEqual(await read(),before)
+})
+
+test('accepted private orders: single-message proof cannot replace a different admitted input',async t=>{
+  const {late,start,call,read} = await pair(t)
+  const before = await read()
+  start(2,late)
+  await assert.rejects(call([late],'local-codex-cli',{nativeDelivery:{admittedIds:[late.id,'also-admitted']}}),/任务已结束/)
+  start(3,late,{id:'fresh',role:'user',source:{kind:'user'},content:[{type:'text',text:'another request'}]})
+  await assert.rejects(call([late]),/任务已结束/)
+  assert.deepEqual(await read(),before)
+})
+
+test('accepted private orders: do not release an outstanding result that appears after the final read',async t=>{
+  const {rt,late,start,end,call,outgoing} = await pair(t)
+  start(2,late)
+  const answer = await call([late])
+  assert.equal(answer.clarification[1].text,'[PASS]')
+  rt.state.works.extra.held = 'Still owed'
+  await end(2,answer.clarification[1].text)
+  assert.equal(rt.state.works.extra.held,'Still owed')
+  assert.deepEqual(outgoing,[])
+})
+
+// 重启件只有宿主固定指令，原文只在最初一轮和收发双方的投递账本。模拟任务在另一个正常回合先被提交、验收。
+async function interrupted(t,{block=true,required=false,steps=1,priority=false,expiry=false,open=false}={}) {
+  const {rt,agent,ctx,events,ledger,outgoing,pending} = await host(t)
+  const {store} = rt.board
+  const emit = (type,data)=>{
+    const event = { type, data, seq:events.length+1, time:Date.now() }
+    events.push(event)
+    for (const fn of ctx.listeners.get('session/event')) fn(agent.session,event)
+  }
+  const text = '请复核本次交付并给出报告', input = 'restart'
+  const route = {role:'request',exchangeId:input,fromId:'a',toId:'b',fromPart:'chat-a'}
+  let parentId
+  if (required) {
+    const parent = await store.offer({botId:'a',sessionId:'chat-a',source:'user',inputId:'parent',title:'Assignment'})
+    await store.act({botId:'a'},{id:parent.id,action:'register'})
+    parentId = parent.id
+  }
+  if (open) rt.openWork(input,{from:'a',to:'b',fromPart:'chat-a'})
+  await rt.deliver({...route,text,independentRequest:true,fromSessionId:'chat-a',
+    expiresAt:expiry ? Date.now()+60000 : undefined,
+    boardAssignment:{assignment:true,text,parentId,senderSessionId:'chat-a'}})
+  const take=()=>{
+    const message=structuredClone(agent.inbox.nextTurn.shift())
+    message.source.dsbotAdmission = {version:1,cursor:0,burst:1,humanUsed:false,scheduleResume:false,scheduleRun:0}
+    return message
+  }
+  const original = take()
+  if (priority) original.source.mainBotPriority = true
+  const clock = id=>({role:'user',id,source:{kind:'time-context',form:'snapshot',sections:[]},
+    content:[{type:'text',text:'Clock'}]})
+  const begin = (turn,message)=>{
+    const messages = [message,clock('clock-'+turn)]
+    emit('turn/start',{turn})
+    for (const item of messages) emit('user/message',item)
+    return messages
+  }
+  const invoke = messages=>rt.board.beforeModel(agent,{provider:'direct-api',sessionId:agent.id,messages})
+  await invoke(begin(5,original))
+  const [card] = await store.list({user:true},{ownerId:'b'})
+  assert.equal(card.status,'doing')
+  assert.equal(card.required,required)
+  const act = args=>store.act({botId:'b'},{id:card.id,...args})
+  if (steps) await act({action:'plan',steps:Array.from({length:steps},(_,i)=>'check '+i)})
+  const exit = {turn:5,reason:{kind:'aborted',reason:{kind:'disposed'}}}
+  if (block) {
+    emit('turn/end',exit)
+    await rt.board.settled()
+    assert.equal((await store.get({user:true},card.id)).status,'blocked')
+    await act({action:'resume'})
+  } else {
+    // 宿主在看板记下阻塞前退出。保留原生终止事件，故意没有补写看板事件。
+    events.push({type:'turn/end',seq:events.length+1,data:exit,time:card.runs[0].at})
+  }
+  for (let index=0;index<steps;index++) await act({action:'step',index,outcome:'checked'})
+  const review = await act({action:'submit',sessionId:agent.id,summary:'Result ready.',evidence:['https://example.test/verified']})
+  await store.act({botId:'a'},{id:card.id,action:'accept',deliveryId:review.deliveries[0].id})
+  await rt.deliver({...route,resumed:true,text:resumeText({})})
+  const late = take()
+  outgoing.length=0
+  return {rt,agent,original,late,events,ledger,begin,emit,invoke,outgoing,pending}
+}
+
+for (const [name,settings] of [
+  ['required child after owner resume',{required:true,steps:4,priority:true,expiry:true}],
+  ['later submit without a saved block',{block:false,steps:6,expiry:true}],
+  ['resumed empty checklist with a pending leaf work',{steps:0,priority:true,open:true}],
+]) test('accepted private recovery: '+name,async t=>{
+  const {rt,agent,late,begin,emit,invoke,outgoing,pending} = await interrupted(t,settings)
+  const read = ()=>rt.board.store.list({user:true})
+  const before = await read()
+  const messages = begin(9,late)
+  let chunks
+  if (settings.priority) chunks = (await invoke(messages)).clarification
+  else {
+    const adapter = new LocalAgentAdapter({rt,record:()=>undefined})
+    adapter.liveFor = async ()=>assert.fail('Reopened the engine for an accepted order')
+    chunks = []
+    for await (const part of adapter.stream({sessionId:agent.id,provider:'local-codex-cli',
+      messages:structuredClone(messages),nativeDelivery:{admittedIds:messages.map(m=>m.id)}})) chunks.push(part)
+  }
+  assert.equal(chunks[1].text,'[PASS]')
+  assert.equal(chunks.at(-1).reason.kind,'stop')
+  emit('assistant/message',{turn:9,message:{role:'assistant',id:'skipped',content:[{type:'text',text:chunks[1].text}]}})
+  emit('turn/end',{turn:9,reason:{kind:'completed'}})
+  await Promise.all(pending)
+  await rt.board.settled()
+  assert.deepEqual(outgoing,[])
+  assert.deepEqual(await read(),before)
+  assert.equal(rt.state.works.restart,undefined)
+  assert.equal(rt.board.warnings.size,0)
+})
+
+test('accepted private recovery: only a proven restart of that exact delivery can be silent',async t=>{
+  const {rt,late,original,events,ledger,begin,invoke} = await interrupted(t)
+  const record = ledger.find(e=>e.id==='restart' && e.role==='request')
+  const exit = events.find(e=>e.type==='turn/end')
+  const sent = record.text, body = original.content[0].text, at = exit.time
+  const before = await rt.board.store.list({user:true})
+  let turn = 10
+  for (const change of [
+    m=>{m.content[0].text+='\nAnother request'},
+    m=>{m.content[0].text=m.content[0].text.replace(resumeText({}),resumeText({approval:{tool:'check'}}))},
+    m=>{m.source.senderPart='stale-part'},
+    m=>{m.source.dsbotAdmission.version=2},
+    m=>{m.source.dsbotAdmission.senderSessionId='other'},
+    ()=>{record.text+=' changed'},
+    ()=>{original.content[0].text+=' changed'},
+    ()=>{exit.time=before[0].deliveries[0].at},
+    ()=>{rt.state.stagedPrivateReplySettlements={restart:{}}},
+    ()=>{rt.state.works.restart={from:'a',to:'b',fromPart:'chat-a',at:0,open:[],results:[],parent:'open'}},
+  ]) {
+    record.text=sent
+    original.content[0].text=body
+    exit.time=at
+    delete rt.state.stagedPrivateReplySettlements
+    const other = structuredClone(late)
+    change(other)
+    const result = await invoke(begin(turn++,other))
+    assert.match(result.clarification[1].text,/已验收.*未重复执行/u,String(change))
+  }
+  assert.deepEqual(await rt.board.store.list({user:true}),before)
+})

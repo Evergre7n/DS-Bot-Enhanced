@@ -15178,6 +15178,7 @@ var ZH = {
   "{provider} is out of balance or quota ({status}).": "{provider} 的余额或额度不够了（{status}）。",
   "The DeepSeek account balance is too low.": "DeepSeek 账号余额不足。",
   "The DeepSeek account sign-in has expired.": "DeepSeek 账号的登录失效了。",
+  "The previous request was still stopping. The Bot did not receive this message. Check the conversation before sending it again.": "上一轮仍在停止，Bot 没有收到这条消息。请先核对后续对话，若仍需执行，请重新发送原消息。",
   "Could not reach the model service.": "连不上模型服务。",
   "Too many requests. Wait a moment, then try again.": "请求太频繁，稍等一会儿再试。",
   "The model service failed.": "模型服务出错了。",
@@ -35351,7 +35352,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t("a Bot"), color: "gray" };
       return (0, import_react35.createElement)(EventLine, {
         key: relay.seq,
-        prefix: source.role === "stopped" ? t("Stopped by") : source.role === "reply" ? t("Reply from") : t("Message from"),
+        prefix: peerEventPrefix(source),
         bots: [sender],
         onOpen: () => {
           if (sender.id) actions.openExchange(selfId, sender.id);
@@ -35934,6 +35935,10 @@ function StepActivityFold({ lines = [], notes = [], defaultOpen = false, viewKey
     ) : null
   );
 }
+function peerEventPrefix({ role, peerNotice }) {
+  if (role === "stopped") return t("Stopped by");
+  return role === "reply" && peerNotice !== true ? t("Reply from") : t("Message from");
+}
 function EventLine({ prefix, bots, joiner = t("and"), onOpen, whole = false }) {
   if (whole && bots.length === 1) {
     return (0, import_react35.createElement)(
@@ -36509,7 +36514,7 @@ function ChatRows({ items, sessionId, roster, actions, useUi, clock: clock4 = fa
       last.end = item2.time;
     } else if (item2.kind === "event" && last?.kind === "steps" && selfId && !roster.roomsById?.[sessionId]) {
       const otherName = item2.role === "report" ? roster.roomsById?.[item2.roomId]?.name ?? t("a group chat") : roster.byId?.[item2.botId]?.name ?? item2.name ?? t("a Bot");
-      const prefix = item2.role === "report" ? t("Replies from") : { stopped: t("Stopped by"), reply: t("Reply from") }[item2.role] ?? t("Message from");
+      const prefix = item2.role === "report" ? t("Replies from") : peerEventPrefix(item2);
       last.tools.push({ name: "step", line: `${prefix} ${otherName}`.trim() });
       last.end = item2.time;
     } else if (item2.kind === "bot" && last?.kind === "bot") {
@@ -36607,7 +36612,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDel
     case "event": {
       if (row.role === "report") return (0, import_react35.createElement)(GroupEvent, { key, prefix: t("Replies from"), room: roster.roomsById[row.roomId], name: t("a group chat"), roster, actions });
       const other = roster.byId[row.botId] ?? { id: row.botId, name: row.name ?? t("a Bot"), color: "gray" };
-      const prefix = { stopped: t("Stopped by"), reply: t("Reply from") }[row.role] ?? t("Message from");
+      const prefix = peerEventPrefix(row);
       return (0, import_react35.createElement)(EventLine, { key, prefix, bots: [other], onOpen: () => {
         if (selfId && other.id) actions.openExchange(selfId, other.id);
       }, whole: true });
@@ -36716,7 +36721,7 @@ function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, us
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t("a Bot"), color: "gray" };
       if (ownBotChat) {
         return (0, import_react35.createElement)(EventLine, {
-          prefix: source.role === "stopped" ? t("Stopped by") : source.role === "reply" ? t("Reply from") : t("Message from"),
+          prefix: peerEventPrefix(source),
           bots: [sender],
           onOpen: (bot) => actions.openExchange(selfId, bot.id),
           whole: true
@@ -53598,6 +53603,8 @@ function failureText2(code, { name, provider, status }) {
     case "ACCOUNT_SIGNED_OUT":
     case "ACCOUNT_TOKEN_INVALID":
       return t("The DeepSeek account sign-in has expired.");
+    case "AGY_PROMPT_NOT_ACCEPTED":
+      return t("The previous request was still stopping. The Bot did not receive this message. Check the conversation before sending it again.");
     case "TRANSPORT":
       return t("Could not reach the model service.");
     case "LOCAL_AGENT_NETWORK_DISCONNECTED":
@@ -53644,7 +53651,7 @@ function fixesFor(code, { canSignIn, official, topUp, onAccount = false }) {
       return [];
   }
 }
-var retryShown = (code, blocked) => !contentBlocked(code) && !projectBlocked(code) && code !== "DIRECT_RECOVERY_REVIEW_REQUIRED" && (!CREDENTIAL_CODES.has(code) || blocked === void 0);
+var retryShown = (code, blocked) => !contentBlocked(code) && !projectBlocked(code) && code !== "AGY_PROMPT_NOT_ACCEPTED" && code !== "DIRECT_RECOVERY_REVIEW_REQUIRED" && (!CREDENTIAL_CODES.has(code) || blocked === void 0);
 var FIX_LABELS = {
   key: () => t("Enter API key"),
   "model-settings": () => t("Open model settings"),

@@ -47,6 +47,7 @@ export function failureText(code, { name, provider, status }) {
     case 'ACCOUNT_SIGN_IN_REQUIRED':
     case 'ACCOUNT_SIGNED_OUT':
     case 'ACCOUNT_TOKEN_INVALID': return t('The DeepSeek account sign-in has expired.')
+    case 'AGY_PROMPT_NOT_ACCEPTED': return t('The previous request was still stopping. The Bot did not receive this message. Check the conversation before sending it again.')
     case 'TRANSPORT': return t('Could not reach the model service.')
     case 'LOCAL_AGENT_NETWORK_DISCONNECTED': return t('The network connection was lost while running this task.')
     case 'TURN_ABORTED_BY_USER': return t('This task was stopped before it finished.')
@@ -80,7 +81,7 @@ export function fixesFor(code, { canSignIn, official, topUp, onAccount = false }
 }
 
 export const retryShown = (code, blocked) => !contentBlocked(code) && !projectBlocked(code)
-  && code !== 'DIRECT_RECOVERY_REVIEW_REQUIRED' && (!CREDENTIAL_CODES.has(code) || blocked === undefined)
+  && code !== 'AGY_PROMPT_NOT_ACCEPTED' && code !== 'DIRECT_RECOVERY_REVIEW_REQUIRED' && (!CREDENTIAL_CODES.has(code) || blocked === undefined)
 
 const FIX_LABELS = {
   key: () => t('Enter API key'),

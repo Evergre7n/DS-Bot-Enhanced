@@ -104,7 +104,7 @@ export async function pinReview(rt, store, input, intent) {
   const who = issuerId ? { botId: issuerId, roomId } : { user: true, roomId }
   const reply = intent.excerpt ? await exactReply(rt, input, intent.excerpt) : undefined
   if (intent.excerpt && !reply) return
-  const rows = await store.list(who, { filter: c => c.status === 'review' && c.issuerId === issuerId && c.roomId === roomId
+  const rows = await store.list(who, { filter: c => !c.isolatedOrder && c.status === 'review' && c.issuerId === issuerId && c.roomId === roomId
     && (!input.botId || c.botId === input.botId) && (!reply || (c.botId === reply.botId
       && (roomId || (c.deliveries.at(-1)?.sessionId ?? c.sessionId) === sessionId))) })
   const choice = approval(rows, intent.text, reply?.id)
@@ -119,25 +119,80 @@ export async function pinReview(rt, store, input, intent) {
   }
 }
 
-// Markdown 只允许给完整首行加一对加粗标记。正文逐字比较，追加的说明必须另起一行。
-// 不删除数字、否定词、运算符或正文标点，也不把一个数的前缀当作结论。
-function boldHeading(summary, text) {
-  if (typeof summary !== 'string' || typeof text !== 'string' || summary.length < 8) return false
-  const original = summary.trim().replace(/\r\n/gu, '\n')
+// 保留完整加粗首行的旧规则。仅此情形允许回放时把紧接正文的下一行视为补充说明。
+function boldHeading(original, actual) {
+  if (original.length < 8) return false
   const at = original.indexOf('\n')
   if (at < 1 || at > 512 || at + 1 >= original.length) return false
   const heading = original.slice(0, at)
   if (heading !== heading.trim() || heading.includes('*')) return false
   const expected = '**' + heading + '**' + original.slice(at)
-  const actual = text.trim().replace(/\r\n/gu, '\n')
   return actual === expected || actual.startsWith(expected + '\n')
 }
 
+// 只展开两端有边界的行内标记，不能把算式、路径中的星号或转义符当作装饰。
+const boundary = /[\s,;:!?()，。；：！？、（）“”「」]/u
+const han = /\p{Script=Han}/u
+// 左右两段都是连字符标识，右段还含点分版本和后缀。普通文件名、盘符与 UNC 不参与转义。
+const versionedKey = /^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)+\\[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)+\.[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)+$/u
+function inlineText(line, literal, firstLine) {
+  return line.replace(/`([^`\n]+)`|\*\*([^*\n]+)\*\*/gu, (span, code, bold, at) => {
+    const value = code ?? bold
+    const edge = ch => !ch || boundary.test(ch) || (code && han.test(ch))
+    const end = at + span.length
+    const period = line[end] === '.' && (!line[end+1] || /\s/u.test(line[end+1]))
+    if (value !== value.trim() || !edge(line[at-1]) || (!edge(line[end]) && !period) ||
+        (bold && (value.includes('`') || value.endsWith('\\')))) return span
+    if (bold && firstLine && !at && end < line.length && !/[：:]/u.test(bold.at(-1) + line[end])) return span
+    return code ? literal(code) : bold
+  })
+}
+
+function layout(value, peer, escapeId = false) {
+  // 在折叠空白前按顺序核对代码原文，避免合并路径、命令参数或标识中的空格。
+  let cursor = 0
+  const literal = code => {
+    const raw = escapeId && versionedKey.test(code) ? code.replace('\\','\\\\') : code
+    if (cursor >= 0) {
+      cursor = peer.indexOf(raw,cursor)
+      if (cursor >= 0) cursor += raw.length
+    }
+    return raw
+  }
+  const lines = value.split('\n').map((line,i,all) => inlineText(line.trim(),literal,!i && all.length > 1))
+  if (cursor < 0) return
+  const bullet = /^[-*][ \t]+(?=\p{L})/u
+  const list = lines.filter(line => bullet.test(line)).length > 1
+  const text = (list ? lines.map(line => line.replace(bullet,'')) : lines).join('\n')
+  const plainPath = /[\\/]/u.test(text) && !value.includes('`') && !peer.includes('`')
+  return text.replace(/[ \t\n]+/gu, (space, at) => {
+    const left = text[at-1], right = text[at+space.length]
+    if (plainPath && !space.includes('\n')) return space
+    if (/[，。；：！？、（）]/u.test(left + right) ||
+        (han.test(left) && /[a-zA-Z0-9]/u.test(right)) || (han.test(right) && /[a-zA-Z0-9]/u.test(left))) return ''
+    return ' '
+  })
+}
+
+function formattedConclusion(original, actual) {
+  const same = part => {
+    if (part.length > 65536) return false
+    const expected = layout(original,part)
+    return expected && !bareReceipt({}, expected) && (layout(part,original) === expected ||
+      (!original.includes('`') && original.includes('\\\\') && layout(part,original,true) === expected))
+  }
+  if (same(actual)) return true
+  // 只认完整首段，不能在引文、否定词之后或一个更长的编号中搜到摘要就算交付。
+  const end = actual.search(/\n[ \t]*\n/u)
+  return original.length >= 8 && end > 0 && same(actual.slice(0,end))
+}
+
 export function matchesConclusion(pending, text) {
-  const summary = flat(pending?.summary)
-  const answer = flat(text)
-  return Boolean(summary && (answer === summary || (summary.length >= 8 && answer.includes(summary)) ||
-    boldHeading(pending.summary, text)))
+  if (typeof pending?.summary !== 'string' || typeof text !== 'string') return false
+  const original = pending.summary.trim().replace(/\r\n/gu,'\n')
+  const actual = text.trim().replace(/\r\n/gu,'\n')
+  return Boolean(original && (actual === original || (original.length >= 8 && actual.startsWith(original + '\n')) ||
+    boldHeading(original,actual) || formattedConclusion(original,actual)))
 }
 
 // 旧卡只有一个已确认的原始提交时才能补上同一轮的结论引用。会话缺页或存在歧义仍留待补报。
@@ -148,43 +203,51 @@ function originalAnswer(events, start, end, row) {
     try { return JSON.parse(value) } catch { return undefined }
   }
   const textOf = m => (m?.content ?? []).filter(p => p.type === 'text').map(p => p.text).join('\n')
+  const rejected = new Set()
   let seen = false, call, receipt, answer
   for (let i = start + 1; i < end; i++) {
     const { type, data, time } = events[i]
     if (type === 'user/message' && !boardContext(data.source) && !['time-context','ds-bot-memory-recall','user-question-reply'].includes(data.source?.kind)) {
-      if (seen || data.id !== messageId) return
+      if (seen || data.id !== messageId || !(time >= events[start].time)) return
       if (row.source === 'bot' && (data.source?.kind !== 'bot' || data.source.role !== 'request' ||
           data.source.senderSessionId !== row.issuerId || data.source.exchangeId !== row.inputId ||
           data.source.roomId || data.source.senderRoomId)) return
-      seen = true
+      seen = { time }
     }
     if (type === 'tool/call' && data.name === 'task_board') {
       const args = parse(data.arguments ?? data.args)
       if (args?.action !== 'submit') continue
-      if (receipt || call || !seen || !data.callId || data.turn !== turn || !(time <= proposal.at)) return
+      if (receipt || call || !seen || !data.callId || rejected.has(data.callId) || data.turn !== turn ||
+          !(time >= seen.time && time <= proposal.at)) return
       call = { key:data.callId, args, time }
     } else if (type === 'tool/result' && call && (data.callId ?? data.message?.toolCallId) === call.key) {
-      if (receipt || data.turn !== turn || data.message?.role !== 'tool' || !(time >= call.time)) return
+      if (receipt || data.turn !== turn || data.message?.role !== 'tool' || !(time >= call.time) ||
+          (data.message.toolCallId != null && data.message.toolCallId !== call.key) ||
+          (data.message.source?.callId != null && data.message.source.callId !== call.key)) return
       // 明确失败的早期尝试没有生成提交意向。未收到结果或存在两次成功时不能推断来源。
       if (data.error || data.message.isError) {
         if (!(time < proposal.at)) return
+        rejected.add(call.key)
+        seen = { time }
         call = undefined
         continue
       }
       const { args } = call
       const result = parse(textOf(data.message))
       if (!(time >= proposal.at) || result?.id !== id || result.awaitingConclusion !== true ||
+          (result.status !== undefined && result.status !== 'doing') ||
           args.id !== id || typeof args.summary !== 'string' || args.summary.trim() !== proposal.summary ||
           !Array.isArray(args.evidence) || args.evidence.length !== proposal.evidence.length ||
           proposal.evidence.some((ref,i) => canonicalEvidence(args.evidence[i]) !== ref)) return
-      receipt = true
+      receipt = { time }
     } else if (type === 'assistant/message' && receipt) {
       const m = data.message
-      if (answer || data.turn !== turn || data.interrupted || m?.role !== 'assistant' ||
+      if (answer || !(time >= receipt.time && time <= events[end].time) || data.turn !== turn || data.interrupted || m?.role !== 'assistant' ||
           m.content?.some(p => p.type === 'tool-call')) return
-      // 回放时只认原样结论或完整加粗标题。引用、否定和另加结语均不能替原轮提交。
+      // 只有结论正文可比较排版；原提交参数、引用与成功回执仍须逐一核对。
       const actual = textOf(m).trim().replace(/\r\n/gu,'\n')
-      if (actual !== proposal.summary.trim().replace(/\r\n/gu,'\n') && !boldHeading(proposal.summary,actual)) return
+      const original = proposal.summary.trim().replace(/\r\n/gu,'\n')
+      if (actual !== original && !boldHeading(original,actual) && !formattedConclusion(original,actual)) return
       answer = m.id ?? data.id
       if (typeof answer !== 'string' || !/^\S{1,512}$/u.test(answer) || answer === 'next') return
     }
