@@ -1166,7 +1166,8 @@ export function install(rt) {
     // adapter that knows the call is a team call marks it; the name fallback covers a
     // CLI that reports the tool name without that marker, and stays out of the way when
     // the adapter says the call is the CLI's own.
-    if (event.team === true) return
+    // An exit receipt for an action already shown must not count as another tool run.
+    if (event.team === true || event.commandResult === true) return
     if (event.team !== false && localTeamCall(text)) return
     const doing = localActivityOf(text)
     if (doing === undefined) return

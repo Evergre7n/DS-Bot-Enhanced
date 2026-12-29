@@ -912,17 +912,21 @@ export class AcpEngine {
         const team = ownToolCall(call)
         const described = describeCall(call)
         const reported = id !== undefined && session.reportedToolCalls.has(id)
-        if (!reported) {
-          if (update.status === 'failed' && known?.status !== 'failed') {
-            if (id !== undefined) session.reportedToolCalls.add(id)
-            session.push({ type: 'activity', text: `▸ ${described} — failed`, failed: true, ...(team ? { team: true } : {}) })
-          } else if (id === undefined || !isAnonymousMcpPlaceholder(call)) {
-            if (id !== undefined) session.reportedToolCalls.add(id)
-            session.push({ type: 'activity', text: `▸ ${described}`, ...(team ? { team: true } : {}) })
-          }
+        const result = this.engine.custom && !team && call.kind === 'execute' ? commandResult(update) : undefined
+        if (result && !commandResult(known)) {
+          if (id !== undefined) session.reportedToolCalls.add(id)
+          session.push({
+            type: 'activity', text: `▸ ACP command — ${result}`,
+            ...(update.status === 'failed' ? { failed: true } : {}),
+            ...(reported ? { commandResult: true } : {}),
+          })
         } else if (update.status === 'failed' && known?.status !== 'failed') {
+          if (id !== undefined) session.reportedToolCalls.add(id)
           session.push({ type: 'activity', text: `▸ ${described} — failed`, failed: true, ...(team ? { team: true } : {}) })
-        } else if (update.status !== 'completed' && described !== describeCall(known)) {
+        } else if (!reported && (id === undefined || !isAnonymousMcpPlaceholder(call))) {
+          if (id !== undefined) session.reportedToolCalls.add(id)
+          session.push({ type: 'activity', text: `▸ ${described}`, ...(team ? { team: true } : {}) })
+        } else if (reported && update.status !== 'completed' && described !== describeCall(known)) {
           session.push({ type: 'status', text: described, ...(team ? { team: true } : {}) })
         }
         if (['completed', 'failed', 'cancelled'].includes(call.status)) {
@@ -3117,6 +3121,24 @@ const callOf = (session, toolCall) => mergeCall(toolCall?.toolCallId === undefin
 const CHANGE_KINDS = new Set(['edit', 'delete', 'move', 'execute'])
 const VERBS = { read: 'Read', edit: 'Edit', delete: 'Delete', move: 'Move', search: 'Search', execute: 'Run', think: 'Think', fetch: 'Fetch' }
 const inputOf = call => (call.rawInput !== null && typeof call.rawInput === 'object' ? call.rawInput : {})
+
+// An adapter can complete a tool call even when the command exited nonzero.
+// Read only the terminal receipt. Never copy the command or its output into the diagnostic.
+function commandResult(update) {
+  if (update?.status !== 'completed' && update?.status !== 'failed') return
+  const output = update.rawOutput
+  if (!output || typeof output !== 'object') return
+  const code = output.exitCode ?? output.exit_code
+  if (output.exitCode != null && output.exit_code != null && output.exitCode !== output.exit_code) return
+  const nonzero = Number.isSafeInteger(code) && code !== 0
+  const failed = update.status === 'failed'
+  if (!failed && !nonzero) return
+  const core = typeof output.stderr === 'string' && /\bregistered Core launch requires an installed app\b/i.test(output.stderr)
+  if (!core && !nonzero) return
+  const exit = nonzero ? `exit code ${code}` : ''
+  const result = failed ? (exit ? `failed (${exit})` : 'failed') : exit
+  return core ? `${result}. Windows Core launch reported that an installed app is required.` : result
+}
 
 export const describeCall = (call) => {
   const input = inputOf(call)
