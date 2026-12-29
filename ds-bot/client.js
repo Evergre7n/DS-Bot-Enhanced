@@ -37646,7 +37646,7 @@ function roomLedgerInputs(roster, sessionId, inputs, calls) {
     return inputs;
   }
   if (!Number.isSafeInteger(range?.from) || range.from < 1 || typeof range.anchor !== "string" || !range.anchor.trim() || Object.keys(range).some((key) => !["from", "anchor"].includes(key))) return inputs;
-  const other = inputs.filter(({ source }) => !(source?.kind === "time-context" && source.form === "snapshot"));
+  const other = inputs.filter(({ source }) => !(source.form === "snapshot" && ["time-context", "runtime-context", "ds-bot-group-memory"].includes(source.kind) && source.lane == null && source.audience == null));
   if (other.length !== 1) return inputs;
   const post = other[0].source;
   if (post?.kind !== "bot" || post.role !== "post" || post.form !== "relay" || post.ledgerPost !== true || post.roomId !== room2.id || !post.senderSessionId || !Array.isArray(room2.members) || !room2.members.includes(post.senderSessionId) || post.lane != null || post.audience != null || post.logged != null || post.work != null || post.failed != null || post.resumed === true || post.stopped === true || post.done === true) return inputs;

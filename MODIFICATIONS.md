@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.78 · Group conversations, approvals and Windows reliability
+
+- Integrate the twelve contributions from xinyao8282 (#11–#20, #22, #24). Preserve cross-part group history, resolve group work in unified sessions and report failed todo writes accurately. Restore the previous state on a failed save.
+- Show the reason and truncation state of approval requests. Retain the matching receipt across a new input, keep checks in place for shared skills and surface a missing description before activation.
+- Clarify browser selection and ACP command failures. Isolate failed Windows pipe writes, include the new log module in packaged builds and support explicit years in the offline Crashpad log correlator. Temporal proximity alone cannot diagnose a crash.
+- Verify the pinned connection bundle when building a published source snapshot without the connection sources.
+
 ## v18.45.77 · Preserve an input refused during cancellation and reduce task board interruptions
 
 - Retry an explicit Antigravity cancellation refusal within the same active conversation only before progress. Show an unreceived message when the wait expires.
