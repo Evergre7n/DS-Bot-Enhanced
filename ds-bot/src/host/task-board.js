@@ -890,8 +890,8 @@ export function createTaskBoard({
       if (owner && who.roomId === card.roomId && ['plan','step','progress','block','resume','submit'].includes(args.action)) {
         checkWorkState(card)
       }
-      if (owner && who.roomId === card.roomId && card.status === 'blocked' &&
-          ['plan','progress','step'].includes(args.action)) {
+      // 在私聊中仍可查看本人参与的群任务，但不能据此绕过阻塞状态去更新清单。
+      if (owner && card.status === 'blocked' && ['plan','progress','step'].includes(args.action)) {
         throw new Error('Task blocked. Use get(id) to verify the reason and saved steps. Only when resolved, use resume(id) before reporting progress.')
       }
       let detail = ''

@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.71 · Check unfinished steps before handing in work
+
+- A Bot that plans, completes a step or resumes work can check the saved step numbers in the same tool response. Required subtasks have a separate count. Each still needs its issuer's decision.
+- A private view of a group task respects the same block on checklist updates as the group view.
+- For an interrupted private assignment, task details can show that a matching recovery request was waiting in the Bot's inbox. The task stays blocked until work resumes.
+- Tests cover [checklist receipts](ds-bot/test/board-runtime.test.js), [inbox matching](ds-bot/test/board-api.test.js) and [the two card layouts](ds-bot/test/board-ui.test.js).
+
 ## v18.45.70 · Pick up interrupted work earlier after a restart
 
 - Keep human requests, main Bots and current chats in their existing priority order. Within each priority level, check interrupted work and queued messages before sessions with only older records.

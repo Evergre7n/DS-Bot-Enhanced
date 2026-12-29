@@ -14682,6 +14682,7 @@ var rows = [
   ["Health check only. Verify the actual result before accepting.", "仅附服务健康检查链接。请核对实际交付内容后再验收。", "正常性確認用リンクのみです。実際の成果を確認してから承認してください。", "상태 확인 링크만 있습니다. 승인 전에 실제 결과를 확인하세요.", "Solo se adjunta un enlace de estado. Compruebe el resultado antes de aceptarlo.", "Seul un lien de contrôle du service est fourni. Vérifiez le résultat avant de valider.", "Nur ein Link zum Dienststatus. Bitte vor der Abnahme das tatsächliche Ergebnis prüfen."],
   ["A registration receipt is required", "尚未确认登记，请核对原卡。", "登録を確認できません。元のカードを確認してください。", "등록을 확인할 수 없습니다. 원래 카드를 확인하세요.", "Registro sin confirmar. Revisa la tarjeta original.", "Enregistrement non confirmé. Vérifiez la fiche initiale.", "Registrierung nicht bestätigt. Bitte die ursprüngliche Karte prüfen."],
   ["Recovery could not be verified for a submitted task. Check the original delivery.", "任务已提交，恢复请求未能核实。请核对原卡交付。", "提出済みのタスクです。再開を確認できないため、元の提出を確認してください。", "이미 제출된 작업입니다. 재개 여부를 확인할 수 없으니 원래 제출 내용을 확인하세요.", "La tarea ya se entregó. No se pudo verificar la reanudación. Revisa la entrega original.", "Tâche déjà soumise. Reprise non vérifiée. Vérifiez la soumission initiale.", "Aufgabe bereits eingereicht. Fortsetzung nicht bestätigt. Bitte die ursprüngliche Abgabe prüfen."],
+  ["A request to resume this task was queued when these details loaded. Execution has not been confirmed.", "打开详情时，原任务的恢复请求仍在排队。尚未确认恢复执行。", "詳細の読み込み時点で再開要求が待機中でした。実行の再開は未確認です。", "상세 정보를 불러올 때 재개 요청이 대기 중이었습니다. 실행 재개는 아직 확인되지 않았습니다.", "Al cargar estos detalles, la solicitud de reanudación estaba en cola. La ejecución sigue sin confirmarse.", "Lors du chargement, la demande de reprise était en attente. La reprise du travail reste à confirmer.", "Beim Laden der Details wartete die Anfrage zur Fortsetzung in der Warteschlange. Die Ausführung ist noch nicht bestätigt."],
   ["Recovery unverified", "恢复待核", "再開の確認待ち", "재개 확인 필요", "Reanudación sin verificar", "Reprise à vérifier", "Fortsetzung ungeprüft"],
   ["The previous turn was saved at restart. Resumption has not been verified.", "重启时已保存上个回合，尚未确认恢复执行。", "再起動時に前のターンを保存しました。再開は未確認です。", "다시 시작할 때 이전 턴을 저장했습니다. 재개 여부는 아직 확인되지 않았습니다.", "Se guardó el turno anterior al reiniciar. Aún no se ha verificado la reanudación.", "Le tour précédent a été enregistré au redémarrage. La reprise reste à vérifier.", "Der vorherige Durchgang wurde beim Neustart gespeichert. Die Fortsetzung ist noch nicht bestätigt."],
   ["Closeout unverified", "收尾待核", "終了記録の確認待ち", "종료 기록 확인 필요", "Cierre sin verificar", "Clôture à vérifier", "Abschluss ungeprüft"],
@@ -38923,6 +38924,11 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       (0, import_react37.createElement)("b", null, t(report2 === "delivery" ? "Delivery needed" : "Progress needed")),
       " · ",
       t(report2 === "delivery" ? "The owner needs to submit a result with evidence for review." : "The owner needs to report progress or explain a blocker.")
+    ) : null,
+    card.recoveryQueued && card.status === "blocked" && !card.control && !card.command ? (0, import_react37.createElement)(
+      "p",
+      { className: "bt-board-sub" },
+      t("A request to resume this task was queued when these details loaded. Execution has not been confirmed.")
     ) : null,
     card.reason ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, card.reason === "Request expired" ? t("Request expired") : card.reason) : null,
     card.control ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t(commands[card.control.type]), " · ", t("Awaiting confirmation")) : null,

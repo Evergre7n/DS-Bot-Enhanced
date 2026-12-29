@@ -134,3 +134,62 @@ test('uptime: detail pages bound the response, keep the latest run and enforce s
   await assert.rejects(call('board-detail',{ id, history:{},roomId:'other' }))
   assert.equal((await store.get(user,id)).events.length, full.card.events.length+1)
 })
+
+async function queuedCard(t) {
+  const { rt, store, call } = await rig(t)
+  const { id } = await store.offer({ source:'bot', issuerId:'b', botId:'a', sessionId:'session-a',
+    inputId:'x1', messageId:'msg', title:'Verify records' })
+  await store.act(owner,{ id,action:'register' })
+  await store.admit(owner,{ id,inputId:'x1',sessionId:'session-a',turn:7,runId:'r',messageId:'msg' })
+  await store.interrupted('r',[id],'aborted')
+  const inbox = { nextTurn:[],nextStep:[] }
+  const get = rt.ctx.get
+  rt.ctx.get = name => name === 'agents' ? new Map([['session-a',{inbox}]]) : get(name)
+  const source = { kind:'bot',form:'relay',role:'request',senderSessionId:'b',exchangeId:'x1',resumed:true }
+  const detail = async (args={}) => (await call('board-detail',{ id,history:{},...args })).card
+  return { rt,store,call,id,inbox,source,detail }
+}
+
+test('queued recovery: show a live private resumption only on the interrupted card, with no side effects',async t=>{
+  const { store,call,id,inbox,source,detail } = await queuedCard(t)
+  const before = await store.get(user,id)
+  assert.equal(before.status,'blocked')
+  assert.equal((await detail()).recoveryQueued,undefined)
+  for (const items of [inbox.nextStep,inbox.nextTurn]) {
+    items.push({source,content:'do not echo'})
+    const pending = await detail()
+    assert.equal(pending.status,'blocked')
+    assert.equal(pending.recoveryQueued,true)
+    assert.doesNotMatch(JSON.stringify(pending),/do not echo/)
+    assert.doesNotMatch(JSON.stringify(await call('board-list')),/recoveryQueued/)
+    assert.deepEqual(await store.get(user,id),before)
+    assert.equal(items.length,1)
+    items.pop()
+    assert.equal((await detail()).recoveryQueued,undefined)
+  }
+  inbox.nextTurn.push({source})
+  await store.act(owner,{id,action:'resume'})
+  assert.equal((await detail()).recoveryQueued,undefined)
+  await store.act(owner,{id,action:'block',reason:before.reason})
+  assert.equal((await detail()).recoveryQueued,undefined)
+})
+
+test('queued recovery: ignored for other sources, stale histories, commands and owner changes',async t=>{
+  const { rt,store,id,inbox,source,detail } = await queuedCard(t)
+  for (const patch of [{kind:'user'},{form:'other'},{role:'reply'},{senderSessionId:'c'},{exchangeId:'x2'},
+    {resumed:false},{roomId:'room'},{senderRoomId:'room'},{retried:true},{audience:'user'},{work:true}]) {
+    inbox.nextStep = [{source:{...source,...patch}}]
+    assert.equal((await detail()).recoveryQueued,undefined,JSON.stringify(patch))
+  }
+  inbox.nextStep=[{source}]
+  assert.equal((await detail()).recoveryQueued,true)
+  await assert.rejects(detail({roomId:'room'}),/任务不可用/)
+  await assert.rejects(detail({botId:'unknown'}),/任务不可用/)
+  const prior=rt.chatOf
+  rt.chatOf = ()=>'new'
+  assert.equal((await detail()).recoveryQueued,undefined)
+  rt.chatOf=prior
+  assert.equal((await detail({history:{events:1}})).recoveryQueued,undefined)
+  await store.act(user,{id,action:'pause'})
+  assert.equal((await detail()).recoveryQueued,undefined)
+})

@@ -149,3 +149,17 @@ test('historical goal: fold a verified duplicate in both layouts and keep exact 
   assert.equal(boardStats(list,10).open,1)
   assert.equal(boardStats(list,10).review,1)
 })
+
+test('queued recovery: the detail hint is localized and does not change either card layout',async () => {
+  const { DICTIONARY } = await import('../src/client/i18n.js')
+  const key = 'A request to resume this task was queued when these details loaded. Execution has not been confirmed.'
+  for (const lang of ['zh','zh-TW','ja','ko','es','fr','de']) {
+    assert.ok(DICTIONARY[lang][key]?.length > 8,lang)
+    assert.notEqual(DICTIONARY[lang][key],key)
+  }
+  assert.match(DICTIONARY.zh[key],/排队.*尚未确认/u)
+  for (const compact of [false,true]) {
+    const render = flag => renderToStaticMarkup(h(TaskTile, {card:{...row,status:'blocked',recoveryQueued:flag},roster,compact})).replace(/<svg.*?<\/svg>/gs,'')
+    assert.equal(render(true),render(false))
+  }
+})

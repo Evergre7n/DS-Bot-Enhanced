@@ -190,6 +190,8 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       h('b',null,t(report === 'delivery' ? 'Delivery needed' : 'Progress needed')), ' · ',
       t(report === 'delivery' ? 'The owner needs to submit a result with evidence for review.'
         : 'The owner needs to report progress or explain a blocker.')) : null,
+    card.recoveryQueued && card.status === 'blocked' && !card.control && !card.command ? h('p',{ className:'bt-board-sub' },
+      t('A request to resume this task was queued when these details loaded. Execution has not been confirmed.')) : null,
     card.reason ? h('p', { className: 'bt-board-alert' }, card.reason === 'Request expired' ? t('Request expired') : card.reason) : null,
     card.control ? h('p', { className: 'bt-board-alert' }, t(commands[card.control.type]), ' · ', t('Awaiting confirmation')) : null,
     card.checkpoint ? h('p', { className: 'bt-board-sub' }, t('Checkpoint'), ' · ', card.checkpoint.detail) : null,

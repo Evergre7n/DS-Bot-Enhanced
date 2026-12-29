@@ -98,6 +98,10 @@ The tray's optional wait for idle yields to a user message or a question reply u
 
 ## Interaction and performance
 
+For a checklist in the same conversation scope, the owner's `plan`, `step` and `resume` responses include the saved zero-based `openIndexes`, a preview of the first open step and a count of unfinished required subtasks. A step response also identifies the checked step. Each preview is limited to 96 Unicode code points. These values come from the committed card, so the Bot needs no extra read to see what remains. Subtask acceptance still belongs to the original issuer. The block on checklist updates applies in every view of a blocked task.
+
+When a user opens a private assignment interrupted by the Host, the detail view checks that Bot's live inbox for a recovery request from the same issuer with the original exchange ID. A match adds a hint for that snapshot only. This leaves the board counts, queue, card and review decisions unchanged.
+
 Startup workers check whether a session is still available after yielding to the UI. For sessions at the same priority, work interrupted by the last exit and pending deliveries take precedence over the number of retained records. The Host can use one history read to identify a request and check its outcome. This ordering leaves the task status and the authority to accept results unchanged.
 
 The intake parser trims separators from the ends of a message. When it splits goals and steps, it checks for a delimiter at the line or word boundary. This avoids repeatedly searching the same whitespace when a long paste contains blank lines.

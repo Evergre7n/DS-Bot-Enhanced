@@ -12,6 +12,25 @@ import { boardIsolated, canEnforce, continuationSource, decide, potentialContinu
 const reportLimits = 'Use a few short sentences. Limits: outcome ' + OUTCOME_LIMIT +
   ', summary ' + SUMMARY_LIMIT + ' UTF-16 units. Keep full details in evidence. '
 const strings = { type: 'array', items: { type: 'string' } }
+// 只返回本次写入后的清单快照。子任务计入总进度，但不能用 step 代为勾选。
+function checklistReceipt(card, who, args) {
+  if (!['plan','step','resume'].includes(args.action) || card.botId !== who.botId ||
+      card.roomId !== who.roomId || !card.steps?.length) return
+  const describe = index => {
+    const text = card.steps[index]?.text
+    if (typeof text !== 'string') return
+    if (text.length <= 96) return { index, text }
+    const preview = Array.from(text).slice(0,96).join('')
+    return { index, text:preview, ...(preview.length < text.length ? { truncated:true } : {}) }
+  }
+  const openIndexes = card.steps.flatMap((item, index) => item.done ? [] : [index])
+  return {
+    checked: args.action === 'step' ? describe(args.index) : undefined,
+    openIndexes,
+    firstOpen: openIndexes.length ? describe(openIndexes[0]) : undefined,
+    remainingRequired: card.dependencies.filter(item => item.required && !item.done).length,
+  }
+}
 const user = { user: true }
 const textOf = message => (message?.content ?? []).filter(p => p.type === 'text').map(p => p.text).join('\n').trim()
 const inputOf = m => m.source?.rpcId || m.source?.exchangeId || m.id
@@ -314,7 +333,7 @@ export function install(rt) {
   }
   const definition = defineTool({
     name: 'task_board',
-    description: 'Use your own task board for explicit assignments. list, get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome), progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL), issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
+    description: 'Use your own task board for explicit assignments. list, get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome). Match each outcome to its own step. Check checklist.openIndexes and remainingRequired before submitting. Use progress(id, outcome), block(id, reason), resume(id), submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL), issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
     parameters: {
       action: { type: 'string', required: true },
       after: { type:'string', description:'For list, copy next.after from the last item to continue.' },
@@ -407,6 +426,7 @@ export function install(rt) {
             : 'Rework sent. Receipt not saved. Verify the original card and recipient before taking further action. Do not resend.' })
       }
       return JSON.stringify({ id: result.id, status: result.status, progress: result.progress, deliveryId: result.status === 'review' ? result.deliveries.at(-1)?.id : undefined,
+        checklist: checklistReceipt(result, who, args),
         ...(draft && result.proposal ? { awaitingConclusion: true, next: 'Repeat the exact summary in the final answer.' } : {}) })
     },
   })

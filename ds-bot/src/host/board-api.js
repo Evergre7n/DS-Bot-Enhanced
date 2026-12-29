@@ -49,6 +49,32 @@ export async function message(rt, card, id, original, delivery) {
   } catch { return failure }
 }
 
+// 只读当前会话收件箱。持久化副本可能滞后，排队也不代表已获准恢复。
+function recoveryQueued(rt, card) {
+  const { botId, issuerId, sessionId, inputId } = card
+  if (card.status !== 'blocked' || card.source !== 'bot' || card.roomId || card.command || card.control ||
+      !issuerId || !sessionId || !inputId || card.delivery !== 'delivered' || !rt.botOf(issuerId) || !rt.botOf(botId) ||
+      rt.chatOf(botId) !== sessionId || rt.selfOf(sessionId) !== botId ||
+      rt.taskOwners?.has(sessionId) || rt.groupOwners?.has(sessionId) || rt.pastOwners?.has(sessionId) ||
+      rt.state.canceledDirectReplies?.[inputId] || boardIsolated(rt,botId) || boardIsolated(rt,issuerId)) return false
+  const run = card.runs.at(-1), block = card.events.findLast(e => e.action === 'block')
+  if (run?.sessionId !== sessionId || run.inputId !== inputId || run.recovery || block?.by !== 'host' ||
+      block.detail !== card.reason || block.at < run.at ||
+      (card.history?.events && card.history.events.end !== card.history.events.total)) return false
+  const inbox = rt.ctx?.get?.('agents')?.get?.(sessionId)?.inbox
+  if (!inbox) return false
+  for (const items of [inbox.nextTurn,inbox.nextStep]) {
+    for (const item of items ?? []) {
+      const src = item?.source
+      if (src?.kind === 'bot' && src.form === 'relay' && src.role === 'request' && src.resumed === true &&
+          src.exchangeId === inputId && src.senderSessionId === issuerId && !src.roomId && !src.senderRoomId &&
+          !src.audience && !src.work && !src.workAlert && !src.handoff && !src.retried && !src.abandoned &&
+          !src.deferred && !src.peerRequest) return true
+    }
+  }
+  return false
+}
+
 export function commandText(card, cmd) {
   const prefix = cmd.type === 'rework' ? '请在原任务上返工' : '请更新这项任务的进展'
   // 群收件回合由独立的 exchangeId 表示。附上操作短号，防止同文催办串到后来的另一版。
@@ -163,7 +189,9 @@ export function createBoardApi(rt, store, warnings) {
       case 'board-detail': {
         const card = await cardOf(body, body.history)
         const origin = await message(rt, card, card.roomId ? card.roomSeq : card.messageId, true)
-        return { card: await resolveLinks(rt, card), origin }
+        const detail = await resolveLinks(rt, card)
+        if (recoveryQueued(rt, detail)) detail.recoveryQueued = true
+        return { card: detail, origin }
       }
       case 'board-evidence': {
         const card = await cardOf(body)
