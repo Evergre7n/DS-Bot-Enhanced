@@ -101,6 +101,11 @@ test('reply layout: a prior formatted answer requires the original request, argu
   previous[2].data.arguments.summary = mixed
   previous[4].data.message.content[0].text = supplement
   assert.deepEqual(verifiedHeadings(previous, [mixedRow]), [{ ...mixedRow, messageId:'answer' }])
+  for (const separator of ['---', ' --- ', '***', '___']) {
+    const multiple = history()
+    multiple[4].data.message.content[0].text += '\n\n' + separator + '\n\n另一项任务的回报。'
+    assert.deepEqual(prove(multiple), [])
+  }
   assert.deepEqual(verifiedHeadings(history(), [row, { ...row, id:'T-000000000000' }]), [])
   for (const change of [
     h => { h[1].data.source.senderSessionId = 'other' },

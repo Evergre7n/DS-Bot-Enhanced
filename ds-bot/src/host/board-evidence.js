@@ -247,7 +247,9 @@ function originalAnswer(events, start, end, row) {
       // 只有结论正文可比较排版；原提交参数、引用与成功回执仍须逐一核对。
       const actual = textOf(m).trim().replace(/\r\n/gu,'\n')
       const original = proposal.summary.trim().replace(/\r\n/gu,'\n')
-      if (actual !== original && !boldHeading(original,actual) && !formattedConclusion(original,actual)) return
+      // 含分隔线的历史多卡回复须由 separatedAnswer 核对两次成功提交，不能只凭首段补交。
+      if (actual !== original && (/^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/mu.test(actual) ||
+          (!boldHeading(original,actual) && !formattedConclusion(original,actual)))) return
       answer = m.id ?? data.id
       if (typeof answer !== 'string' || !/^\S{1,512}$/u.test(answer) || answer === 'next') return
     }
