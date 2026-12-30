@@ -1576,6 +1576,18 @@ export function install(rt) {
         catch (error) { rt.warn?.('ds-bot: unable to reconcile interrupted tasks: %s',error?.message) }
         if (stopped || rt.readOnly() !== undefined) return false
       }
+      if (end?.kind === 'aborted' && end.reason?.kind === 'disposed' && record.trigger?.peerRequest === true &&
+          record.trigger.replyOptional === true && rt.board?.completedRework && agent.session.id === sessionId) {
+        const board = rt.board
+        const key = record.trigger.exchangeId
+        const pending = () => queued[sessionId]?.some(m=>m.args?.exchangeId === key) ||
+          [...agent.inbox.nextTurn,...agent.inbox.nextStep].some(m=>m.source?.exchangeId === key)
+        if (!pending() && await board.completedRework(agent,record)) {
+          if (!await ctx.get('sessions').flush(agent.session) || stopped || rt.readOnly() !== undefined) return false
+          return rt.board === board && await board.completedRework(agent,record) && !pending() &&
+            !stopped && rt.readOnly() === undefined
+        }
+      }
       if (agent.status !== 'running' && !turns[sessionId] && !agent.inbox.hasPending && !queued[sessionId]?.length
           && !Object.keys(scheduleRecoveries[sessionId] ?? {}).length
           && !state.questions?.[sessionId] && !state.views?.[sessionId]

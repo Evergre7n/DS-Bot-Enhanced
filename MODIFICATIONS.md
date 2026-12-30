@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.93 - Resume interrupted revisions and preserve accepted work
+
+- A short continuation request in a private conversation can pick up a revision requested by another Bot. The original issuer, card, submitted versions and review history stay together.
+- Reconcile the original return request with the owner's submission receipt and the issuer's acceptance before retiring an interrupted input at startup. An unrelated job or an unconfirmed session write keeps its recovery record.
+- If a verified request arrives after submission, the board reports that review is pending. Once the issuer has accepted the revision, an old recovery message can finish silently without running another model step or sending an erroneous failure.
+
 ## v18.45.92 - Resume through failed retries and distinguish sign-in failures
 
 - Follow the original interruption when an automatic retry failed before performing work. A model switch and a prior resume prompt can no longer hide an interrupted conversation. Preserve later actions, explicit stops and separate instructions.

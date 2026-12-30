@@ -670,3 +670,377 @@ for(const change of ['sender','owner','abandon','close']) test('a review recheck
   assert.deepEqual(agents.get('chat-a').inbox.nextTurn,[])
   assert.equal(ledger.filter(row=>row.event==='delivered').length,0)
 })
+
+// 同事在同一回合交付返工、再处理其他工作时，宿主可能按最早的输入启动恢复。
+async function returnedOrder(t,{final='done',extra=false,reworks=1}={}) {
+  const h = await host(t)
+  const {rt,ctx,agent,agents,outgoing,events,pending} = h
+  const issuer = agents.get('chat-a')
+  const {store} = rt.board
+  const emit = (type,data)=>{
+    const event = {type,data,time:Date.now(),seq:events.length}
+    events.push(event)
+    for (const fn of ctx.listeners.get('session/event')) fn(agent.session,event)
+    return event
+  }
+  const take = ()=>{
+    const msg = structuredClone(agent.inbox.nextTurn.shift())
+    msg.source.dsbotAdmission = {version:1,cursor:0,burst:1,humanUsed:false,scheduleResume:false,scheduleRun:0}
+    return msg
+  }
+  const invoke = messages=>rt.board.beforeModel(agent,{provider:'direct-api',sessionId:agent.id,messages})
+  const begin = (turn,msg)=>{
+    const start = emit('turn/start',{turn})
+    emit('user/message',msg)
+    return start
+  }
+  const read = ()=>store.get({user:true},card.id)
+  const command = async args=>JSON.parse(await ctx.registeredTools.get('task_board').execute(
+    {id:card.id,...args},{agent:issuer}))
+  const make = async id=>{
+    const text='请复核附件并交付报告 '+id
+    await rt.deliver({role:'request',fromId:'a',toId:'b',exchangeId:id,text,fromPart:issuer.id,
+      fromSessionId:issuer.id,independentRequest:true,boardAssignment:{assignment:true,text,senderSessionId:issuer.id}})
+    return take()
+  }
+  const original = await make('original')
+  begin(1,original)
+  await invoke([original])
+  const [card] = await store.list({user:true},{ownerId:'b'})
+  assert.equal(card.status,'doing')
+  const submit = async (turn)=>{
+    const callId = 'submit-'+turn
+    const args = {id:card.id,action:'submit',summary:'checked '+turn,evidence:['https://example.test/receipt/'+turn]}
+    emit('tool/call',{turn,name:'task_board',arguments:JSON.stringify(args),callId})
+    const next = await store.act({botId:'b'},{...args,sessionId:agent.id})
+    const answer = JSON.stringify({id:next.id,status:next.status,deliveryId:next.deliveries.at(-1).id})
+    emit('tool/result',{turn,message:{role:'tool',source:{kind:'tool',callId},toolCallId:callId,
+      content:[{type:'text',text:answer}],isError:false}})
+    return next.deliveries.at(-1).id
+  }
+  let start,input,deliveryId = await submit(1)
+  for(let turn=2;turn<=reworks+1;turn++){
+    emit('turn/end',{turn:turn-1,reason:{kind:'completed'}})
+    await Promise.all(pending)
+    await rt.board.settled()
+    const reason = '补充检查 '+turn
+    const receipt = await command({action:'rework',deliveryId,reason})
+    assert.equal(receipt.receiptSaved,true)
+    input=take()
+    assert.equal(input.source.peerRequest,true)
+    assert.equal(input.source.replyOptional,true)
+    start=begin(turn,input)
+    await invoke([input])
+    if(turn<=reworks || final!=='open') deliveryId = await submit(turn)
+  }
+  if(final==='done') await command({action:'accept',deliveryId})
+  const turn=reworks+1
+  if(extra){
+    const callId='unrelated'
+    emit('tool/call',{turn,name:'task_board',arguments:JSON.stringify({action:'list'}),callId})
+    emit('tool/result',{turn,message:{role:'tool',source:{kind:'tool',callId},toolCallId:callId,isError:false,
+      content:[{type:'text',text:'[]'}]}})
+  }
+  emit('turn/end',{turn,reason:{kind:'aborted',reason:{kind:'disposed'}}})
+  await rt.board.settled()
+  const current=await read()
+  assert.equal(current.status,final==='open'?'blocked':final)
+  const trigger={role:'request',peerRequest:true,replyOptional:true,exchangeId:input.source.exchangeId,senderSessionId:'a'}
+  const record={turn,startSeq:start.seq,since:start.time,botId:'b',trigger}
+  const late=async()=>{
+    await rt.deliver({toId:'b',fromId:'a',...trigger,resumed:true,text:resumeText({})})
+    const msg=take()
+    outgoing.length=0
+    begin(turn+1,msg)
+    return msg
+  }
+  outgoing.length=0
+  return {...h,record,turn,current,input,start,late,read,invoke,emit,begin}
+}
+
+test('rework recovery: a verified accepted version does not produce a failure reply on late replay',async t=>{
+  const {late,invoke,emit,turn,pending,outgoing,current,read}=await returnedOrder(t,{extra:true})
+  const msg=await late()
+  const {clarification}=await invoke([msg])
+  assert.equal(clarification[1].text,'[PASS]')
+  emit('assistant/message',{turn:turn+1,message:{role:'assistant',id:'receipt',content:[{type:'text',text:'[PASS]'}]}})
+  emit('turn/end',{turn:turn+1,reason:{kind:'completed'}})
+  await Promise.all(pending)
+  assert.deepEqual(outgoing,[])
+  assert.deepEqual(await read(),current)
+})
+
+test('rework recovery: a human can resume the interrupted rework on the original card',async t=>{
+  const {begin,turn,invoke,current,read}=await returnedOrder(t,{final:'open'})
+  const msg={id:'continue',role:'user',source:{kind:'user',rpcId:'next'},content:[{type:'text',text:'请继续'}]}
+  begin(turn+1,msg)
+  const result=await invoke([msg])
+  assert.equal(typeof result,'string')
+  assert.ok(result.includes(current.id))
+  const same=await read()
+  assert.equal(same.issuerId,current.issuerId)
+  assert.deepEqual(same.deliveries,current.deliveries)
+})
+
+async function restartRework(h, flush=async()=>true) {
+  const { install } = await import('../src/host/resume.js')
+  const { readFile } = await import('node:fs/promises')
+  const { agent, agents, record, rt } = h
+  const file = join(rt.home,'inflight.json')
+  await writeFile(file,JSON.stringify({turns:{[agent.id]:record},queued:{},scheduleRecoveries:{}}))
+  const ctx = fakeContext({services:{agents,sessions:{get:id=>agents.get(id)?.session,flush},sessionQuery:{}}})
+  ctx.sessions={flush,get:id=>agents.get(id)?.session}
+  const done=Promise.withResolvers()
+  const delivered=[],failures=[]
+  const started = {...rt,ctx,load:async()=>{},save:async()=>{},resolveAgent:async id=>agents.get(id),
+    warn:(...args)=>failures.push(args.map(String)),noteFailure:evt=>failures.push(evt.code),
+    deliver:async args=>{delivered.push(args);return args.exchangeId},
+    isMain:()=>false,isLegacyGroupContext:()=>false,
+    reconcileTasksAfterRestart:async()=>{},settleRoomBatches:async()=>{},
+    reconcileCanceledDirectWorks:async()=>{},recoverStagedPrivateReplies:async()=>{},reconcileLostWorks:()=>done.resolve()}
+  agent.status='idle'
+  const timer=setTimeout(()=>done.reject(Error('missing startup signal')),6000)
+  try {
+    install(started)
+    await done.promise
+  } finally {
+    clearTimeout(timer)
+    await ctx.dispose()
+  }
+  assert.deepEqual(failures,[])
+  return {delivered,saved:JSON.parse(await readFile(file,'utf8'))}
+}
+
+for(const rounds of [1,2]) test('rework recovery: startup retires only the accepted version after '+rounds+' returns',async t=>{
+  const h=await returnedOrder(t,{reworks:rounds,extra:true})
+  const {delivered,saved}=await restartRework(h)
+  assert.equal(delivered.length,0)
+  assert.deepEqual(saved.recoveryTurns,[])
+  assert.deepEqual(await h.read(),h.current)
+})
+
+test('rework recovery: startup still restores work interrupted before the next submission',async t=>{
+  const h=await returnedOrder(t,{final:'open'})
+  const {delivered,saved}=await restartRework(h)
+  assert.equal(delivered.length,1)
+  assert.equal(delivered[0].resumed,true)
+  assert.equal(delivered[0].exchangeId,h.record.trigger.exchangeId)
+  assert.equal(saved.recoveryTurns.length,1)
+  assert.equal(saved.recoveryTurns[0].record.turn,h.turn)
+})
+
+test('rework recovery: an unconfirmed session flush cannot retire the saved input',async t=>{
+  const h=await returnedOrder(t)
+  let flushes=0
+  const {delivered,saved}=await restartRework(h,async()=>{flushes++;return false})
+  assert.ok(flushes>0)
+  assert.equal(delivered.length,0)
+  assert.equal(saved.recoveryTurns.length,1)
+  assert.equal(saved.recoveryTurns[0].record.trigger.exchangeId,h.input.source.exchangeId)
+})
+
+test('rework recovery: partial and unrelated records never prove completion',async t=>{
+  const h=await returnedOrder(t)
+  const {rt,agent,events,record,ledger,current}=h
+  const probe=()=>rt.board.completedRework(agent,record)
+  assert.equal(await probe(),true)
+  const snapshot=structuredClone({record,events,ledger})
+  const key=record.trigger.exchangeId
+  const sent=()=>ledger.find(v=>v.role==='request'&&v.id===key)
+  const receipt=()=>events.find(v=>v.type==='tool/result'&&v.data.turn===h.turn)
+  const input=()=>events.find(v=>v.type==='user/message'&&v.data.id===h.input.id)
+  const restore=()=>{
+    Object.assign(record,structuredClone(snapshot.record))
+    events.splice(0,events.length,...structuredClone(snapshot.events))
+    ledger.splice(0,ledger.length,...structuredClone(snapshot.ledger))
+    for(const k of ['roomId','resumed','scheduleOrigin','nativeHuman','approval'])delete record[k]
+    delete rt.state.works[key]
+    delete rt.state.canceledDirectReplies
+    delete rt.state.stagedPrivateReplySettlements
+  }
+  const checks={
+    'same name, wrong sender':()=>{record.trigger.senderSessionId='wrong'},
+    'required reply':()=>{record.trigger.replyOptional=false},
+    'different input':()=>{record.trigger.exchangeId='other'},
+    'open approval':()=>{record.approval={}},
+    'group owner':()=>{record.roomId='room'},
+    'human':()=>{record.nativeHuman={}},
+    'scheduled':()=>{record.scheduleOrigin={}},
+    'unknown command':()=>{record.trigger.work='child'},
+    'misaligned start':()=>{record.startSeq++},
+    'wrong turn':()=>{record.turn++},
+    'wrong session time':()=>{record.since++},
+    'mixed input':()=>{events.splice(-1,0,{type:'user/message',seq:events.at(-1).seq++,
+      time:events.at(-1).time,data:{id:'separate',source:{kind:'user'}}})},
+    'not received':()=>{ledger.splice(ledger.findIndex(v=>v.event==='delivered' && v.id===key),1)},
+    'wrong recipient':()=>{sent().to='another'},
+    'modified reason':()=>{sent().text+='.'},
+    'missing message':()=>{input().data.id='unbound'},
+    'wrong original':()=>{input().data.content[0].text+='.'},
+    'ordinary request':()=>{delete input().data.source.peerRequest},
+    'outside holder':()=>{input().data.source.senderRoomId='room'},
+    'ambiguous restart':()=>{input().data.source.resumed=true},
+    'cancelled by user':()=>{events.at(-1).data.reason.reason.kind='user'},
+    'missing call':()=>{events.find(v=>v.type==='tool/call'&&v.data.turn===h.turn).data.callId='mismatch'},
+    'tool failure':()=>{receipt().data.message.isError=true},
+    'wrong version':()=>{receipt().data.message.content[0].text='{}'},
+    'double result':()=>{events.splice(-1,0,structuredClone(receipt()))},
+    'pending child':()=>{rt.state.works[key]={open:['child']}},
+    'cancelled request':()=>{rt.state.canceledDirectReplies={[key]:true}},
+    'reply not yet committed':()=>{rt.state.stagedPrivateReplySettlements={[key]:{}}}
+  }
+  for (const [name,change] of Object.entries(checks)){
+    change()
+    assert.equal(await probe(),false,name)
+    restore()
+  }
+  assert.equal(await probe(),true)
+  assert.deepEqual(await h.read(),current)
+})
+
+test('rework recovery: receipt is checked again after flush',async t=>{
+  const h=await returnedOrder(t)
+  let changed=false
+  const {saved,delivered}=await restartRework(h,async()=>{
+    h.rt.state.canceledDirectReplies={[h.record.trigger.exchangeId]:true}
+    changed=true
+    return true
+  })
+  assert.ok(changed)
+  assert.equal(delivered.length,0)
+  assert.equal(saved.recoveryTurns.length,1)
+})
+
+test('rework recovery: an unreviewed result cannot be retired as accepted',async t=>{
+  const h=await returnedOrder(t,{final:'review'})
+  assert.equal(await h.rt.board.completedRework(h.agent,h.record),false)
+  assert.deepEqual(await h.read(),h.current)
+})
+
+for(const mode of ['other-party','other-ledger','stopped','missing-receipt','wrong-command','cancelled','pending-recovery']){
+  test('rework recovery: a short continuation respects '+mode,async t=>{
+    const h=await returnedOrder(t,{final:'open'})
+    const {events,record,ledger}=h
+    if(mode==='other-party')h.input.source.senderSessionId='someone'
+    if(mode==='other-ledger')ledger.find(m=>m.id===record.trigger.exchangeId).text+='!'
+    if(mode==='stopped')events.at(-1).data.reason.reason.kind='user'
+    if(mode==='missing-receipt')ledger.length=0
+    if(mode==='wrong-command')h.input.source.peerRequest=false
+    if(mode==='cancelled')h.rt.state.canceledDirectReplies={[record.trigger.exchangeId]:true}
+    if(mode==='pending-recovery')h.rt.boardRecoveryConflict=()=>true
+    const current=await h.read()
+    if(mode==='pending-recovery')assert.equal(current.followUp.state,'recovery')
+    const msg={role:'user',id:'continue',source:{kind:'user',rpcId:'fresh'},content:[{type:'text',text:'继续'}]}
+    h.begin(h.turn+1,msg)
+    const result=await h.invoke([msg])
+    assert.ok(result.clarification)
+    assert.ok(!result.clarification[1].text.includes('请提供任务编号'))
+    assert.deepEqual(await h.read(),current)
+  })
+}
+
+test('rework recovery: another job cannot be acknowledged through the same request',async t=>{
+  const h=await returnedOrder(t)
+  const target=h.record.trigger.exchangeId
+  for(const sibling of [{parent:target},{open:[target]}]) {
+    h.rt.state.works.sibling=sibling
+    assert.equal(await h.rt.board.completedRework(h.agent,h.record),false)
+  }
+  delete h.rt.state.works.sibling
+  assert.equal(await h.rt.board.completedRework(h.agent,h.record),true)
+})
+
+test('rework recovery: an earlier claim with the same exchange blocks retirement',async t=>{
+  const h=await returnedOrder(t)
+  const earlier=h.events.find(e=>e.type==='user/message')
+  earlier.data.source.exchangeId=h.record.trigger.exchangeId
+  assert.equal(await h.rt.board.completedRework(h.agent,h.record),false)
+})
+
+test('rework recovery: a repeated original turn boundary cannot prove completion',async t=>{
+  const h=await returnedOrder(t)
+  h.events.find(e=>e.type==='turn/start').data.turn=h.turn
+  assert.equal(await h.rt.board.completedRework(h.agent,h.record),false)
+})
+
+test('rework recovery: a changed command between the read and the final check remains unresolved',async t=>{
+  const h=await returnedOrder(t)
+  const probe=()=>h.rt.board.completedRework(h.agent,h.record)
+  assert.equal(await probe(),true)
+  const store=h.rt.board.store, list=store.list
+  const changes={
+    'owner':c=>{c.botId='another'},
+    'issuer':c=>{c.issuerId='another'},
+    'claim':c=>{c.runs.at(-1).inputId='another'},
+    'ended':c=>{c.status='cancelled'},
+    'return':c=>{c.deliveries.at(-2).reason+='.'},
+    'session':c=>{c.sessionId='different'},
+    'control':c=>{c.control={type:'pause'}},
+    'multiple':c=>{c.runs.push(structuredClone(c.runs.at(-1)))},
+    'parent':c=>{c.dependencies=[{required:true,done:false}]},
+    'actor':c=>{c.events.findLast(e=>e.action==='accept').by='someone'},
+    'submission id':c=>{c.deliveries.at(-1).id='another'},
+    'unverified artifact':c=>{c.deliveries.at(-1).evidence=['message:next']},
+    'proposal':c=>{c.proposal={}},
+    'receipt':c=>{c.events.findLast(e=>e.action==='submit').at++},
+    'interaction':c=>{c.events.find(e=>e.action==='rework-sent').by='someone'},
+    'cancellation':c=>{c.waiver={}},
+    'duplicate command':c=>{c.deliveries.at(-1).inputId=c.lastCommand.inputId}
+  }
+  for(const [name,mutate]of Object.entries(changes)){
+    store.list=async(...args)=>{
+      const rows=await list(...args)
+      mutate(rows[0])
+      return rows
+    }
+    assert.equal(await probe(),false,name)
+  }
+  store.list=list
+  assert.deepEqual(await h.read(),h.current)
+})
+
+test('rework recovery: continuation preserves the issuer on the same interrupted return after another order',async t=>{
+  const h=await returnedOrder(t,{final:'open',reworks:2})
+  const {store}=h.rt.board
+  const other=await store.offer({botId:'b',sessionId:h.agent.id,inputId:'unrelated',source:'user',title:'Other work'})
+  await store.act({botId:'b'},{id:other.id,action:'register'})
+  const prior=await store.get({user:true},other.id)
+  const msg={role:'user',id:'short',source:{kind:'user',rpcId:'human'},content:[{type:'text',text:'接着做'}]}
+  h.begin(h.turn+1,msg)
+  const reply=await h.invoke([msg])
+  assert.ok(typeof reply==='string' && reply.includes(h.current.id))
+  const tool=h.ctx.registeredTools.get('task_board')
+  const result=JSON.parse(await tool.execute({action:'resume',id:h.current.id},{agent:h.agent}))
+  assert.equal(result.status,'doing')
+  const fresh=await h.read()
+  assert.equal(fresh.issuerId,'a')
+  assert.equal(fresh.status,'doing')
+  assert.deepEqual(fresh.deliveries,h.current.deliveries)
+  assert.equal((await store.list({user:true})).length,2)
+  assert.deepEqual(await store.get({user:true},other.id),prior)
+})
+
+test('rework recovery: submitted work keeps the review with its issuer and reports status without another model call', async t=>{
+  const h=await returnedOrder(t,{final:'review'})
+  const msg=await h.late()
+  const {clarification}=await h.invoke([msg])
+  assert.ok(clarification)
+  assert.equal(clarification[1].text,'【任务看板】原任务 '+h.current.id+' 已提交，请核对原卡。本次恢复未重复执行。')
+  assert.deepEqual(await h.read(),h.current)
+  assert.equal(h.current.status,'review')
+  assert.equal((await h.rt.board.store.list({user:true})).length,1)
+})
+
+test('rework recovery: a new user message beside the delayed receipt cannot be hidden by the receipt',async t=>{
+  const h=await returnedOrder(t)
+  const msg=await h.late()
+  const user={role:'user',id:'new',source:{kind:'user',rpcId:'new'},content:[{type:'text',text:'请检查另一份报告并交付结论'}]}
+  h.emit('user/message',user)
+  let result,refused=false
+  try {result=await h.invoke([msg,user])} catch (e) {
+    assert.match(e.message,/Task board/)
+    refused=true
+  }
+  assert.ok(refused || !result?.clarification)
+  assert.deepEqual(await h.read(),h.current)
+})

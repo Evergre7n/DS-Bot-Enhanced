@@ -173,6 +173,68 @@ function privateOrder(src) {
     !src.handoff && !src.peerRequest && !src.deferred && !src.retried && !src.abandoned
 }
 
+// 返工沿用原卡，但有独立的请求编号。必须从被退回的版本和派单事件核对到本次接单。
+function reworkEnvelope(rt, card, message, resumed) {
+  const s = message?.source, cmd = card.lastCommand
+  if (!cmd?.inputId || !cmd.reason || message?.role !== 'user' || !message.id ||
+      s?.kind !== 'bot' || s.form !== 'relay' || s.role !== 'request' || s.peerRequest !== true ||
+      s.replyOptional !== true || s.resumed !== (resumed ? true : undefined) ||
+      s.senderSessionId !== card.issuerId || s.exchangeId !== cmd.inputId ||
+      s.senderName !== rt.botOf(card.issuerId)?.name || !s.senderName ||
+      Object.keys(s).some(k => !['kind','form','role','peerRequest','replyOptional','resumed','senderSessionId',
+        'exchangeId','senderName','unifiedBrain','mainBotPriority','dsbotAdmission'].includes(k)) ||
+      s.dsbotAdmission && s.dsbotAdmission.version !== 1 ||
+      message.content?.length !== 1 || message.content[0]?.type !== 'text') return false
+  const text = message.content[0].text
+  const body = resumed ? resumeText({}) : commandText(card,cmd)
+  return text === '[Message from ' + s.senderName + ' · answer the sender if needed; otherwise return exactly [PASS]; this does not finish the original work]\n' + body
+}
+
+function reworkInput(rt, card, row, log, complete) {
+  const cmd = card.lastCommand, key = cmd?.inputId
+  if (cmd?.type !== 'rework' || !key || cmd.id !== key || cmd.error || cmd.by !== card.issuerId ||
+      !cmd.reason || !card.issuerId || card.issuerId === card.botId || card.source !== 'bot' ||
+      card.roomId || card.isolatedOrder || card.inputId === key || !row?.runId || !row.messageId ||
+      row.sessionId !== card.sessionId || row.inputId !== key || card.delivery !== 'delivered' ||
+      card.command || card.control || card.additions.length || card.links.length ||
+      rt.chatOf(card.botId) !== card.sessionId || boardIsolated(rt,card.botId) || boardIsolated(rt,card.issuerId) ||
+      rt.state.canceledDirectReplies?.[key] || rt.state.canceledDirectReplies?.[card.inputId] ||
+      card.runs.filter(r => r.inputId === key).length !== 1 || !Array.isArray(log)) return
+  const prior = card.deliveries.at(complete ? -2 : -1)
+  if (!prior?.id || prior.id !== cmd.deliveryId || prior.reason !== cmd.reason || prior.acceptedAt ||
+      prior.inputId !== key || card.deliveries.filter(d=>d.inputId === key).length !== 1 ||
+      ![prior.at,cmd.at,prior.returnedAt,row.at,row.turn,row.checkedAt,row.eventIndex].every(Number.isSafeInteger) ||
+      prior.at > cmd.at || cmd.at > prior.returnedAt || prior.returnedAt > row.at || row.checkedAt > row.at) return
+  const sent = card.events.findIndex(e=>e.action === 'rework-sent' && e.by === card.issuerId &&
+    e.detail === key && e.at === prior.returnedAt && e.status === 'ready')
+  const start = card.events[row.eventIndex]
+  if (sent < 1 || sent >= row.eventIndex || !card.events.slice(0,sent).some(e=>e.action === 'rework' &&
+      e.by === card.issuerId && e.detail === cmd.reason && e.at === cmd.at) ||
+      start?.action !== 'start' || start.by !== card.botId || start.at !== row.at) return
+  const order = rt.exchangeOf?.(key,card.issuerId,card.botId)
+  if (order?.id !== key || order.role !== 'request' || order.to !== card.botId || order.from !== card.issuerId ||
+      order.roomId || order.audience || order.parentExchangeId || order.replyTo || order.images?.length ||
+      order.files?.length || order.text !== commandText(card,cmd)) return
+  const begin = log.findLastIndex(e=>e.type === 'turn/start' && e.data.turn === row.turn)
+  if (begin < 0 || !Number.isSafeInteger(log[begin].time) || log[begin].time > row.at) return
+  for (let i=0; i<begin; i++) {
+    const {type,data} = log[i]
+    if (type === 'turn/start' && data.turn >= row.turn ||
+        type === 'user/message' && (data.id === row.messageId || data.source?.exchangeId === key)) return
+  }
+  let input
+  for (let i=begin+1; i<log.length; i++) {
+    const { type, data } = log[i]
+    if (type === 'turn/start') return
+    if (type === 'turn/end') {
+      if (data.turn === row.turn && input !== undefined) return {begin,input,end:i}
+      return
+    }
+    if (type !== 'user/message' || boardContext(data.source) || modelNotice(data.source)) continue
+    if (input !== undefined || data.id !== row.messageId || !reworkEnvelope(rt,card,data,false)) return
+    input = i
+  }
+}
 // 只核对链上的编号。原轮之前已经消费的消息或签发过的令牌也不可信。
 function uniqueYieldInputs(events, boundary, chain, exit, originalId, restartId) {
   const inputs = new Set(), issued = new Set([originalId,exit.attemptMessageId])
@@ -1194,17 +1256,77 @@ export function install(rt) {
   })
   ctx.effect(() => () => { pump.stop(); dispose?.(); runs.clear(); conclusions.clear(); nextReport.clear(); nextReview.clear(); notified.clear(); warnings.clear() }, 'ds-bot: task intake')
 
+  // 已经提交返工后继续处理别的卡，退出时仍可能保存最初的返工信封。只结清已验收的那一件。
+  function submittedRework(agent, card, source, log, saved) {
+    const row = card.runs.at(-1), proof = card.deliveries.at(-1)
+    const review = card.status === 'review'
+    if (card.status !== 'done' && !review || card.control || card.command || card.proposal || card.reportDue ||
+        card.blockage || card.waiver || card.sessionId !== agent.id || agent.session.id !== agent.id ||
+        !row || row.recovery || !proof?.id || !proof.evidence?.length || proof.evidence.includes('message:next') ||
+        proof.sessionId !== agent.id || proof.returnedAt || proof.inputId || !Number.isSafeInteger(proof.at) ||
+        (review ? proof.acceptedAt !== undefined : !Number.isSafeInteger(proof.acceptedAt) || proof.acceptedAt < proof.at) ||
+        source?.role !== 'request' || source.peerRequest !== true || source.replyOptional !== true ||
+        source.senderSessionId !== card.issuerId || source.exchangeId !== row.inputId ||
+        rt.state.works?.[row.inputId] || rt.state.stagedPrivateReplySettlements?.[row.inputId] ||
+        Object.values(rt.state.works ?? {}).some(w=>w.parent === row.inputId || w.open?.includes(row.inputId)) ||
+        rt.taskOwners?.has(agent.id) || rt.groupOwners?.has(agent.id) || rt.pastOwners?.has(agent.id) ||
+        rt.selfOf(agent.id) !== card.botId || !canResumeSeat(rt.botOf(card.issuerId)) ||
+        !canResumeSeat(rt.botOf(card.botId)) || card.dependencies.some(item=>item.required && !item.done)) return false
+    const match = reworkInput(rt,card,row,log,true)
+    if (!match) return false
+    const { begin,input,end } = match
+    const exit = verifiedExit(log[begin],log.slice(begin+1,end+1))
+    if (!exit || exit.since > row.at || row.at > proof.at || proof.at > exit.at ||
+        !submittedBeforeExit(log,input,end,card,row,proof)) return false
+    if (saved && (saved.turn !== exit.turn || saved.botId !== card.botId || saved.startSeq !== log[begin].seq ||
+        saved.since !== exit.since || saved.approval !== undefined || saved.roomId || saved.resumed ||
+        saved.scheduleOrigin || saved.scheduleInputId || saved.nativeHuman ||
+        Object.keys(source).some(k=>!['role','peerRequest','replyOptional','exchangeId','senderSessionId'].includes(k)))) return false
+    const tail = card.events.slice(row.eventIndex)
+    const submit = tail.findLastIndex(e=>e.action === 'submit')
+    const accept = tail.findLastIndex(e=>e.action === 'accept')
+    if (submit <= 0 || tail[submit].status !== 'review' || tail[submit].detail !== proof.id ||
+        tail[submit].at !== proof.at || tail[submit].by !== card.botId) return false
+    if (review) return accept < 0
+    return accept > submit && tail[accept].status === 'done' &&
+      tail[accept].by === card.issuerId && tail[accept].at === proof.acceptedAt && tail[accept].detail === proof.id
+  }
+
+  async function completedRework(agent,saved) {
+    const src = saved?.trigger
+    if (src?.peerRequest !== true || src.replyOptional !== true || !src.exchangeId || !src.senderSessionId ||
+        src.role !== 'request' || !agent?.id || saved.roomId || closing) return false
+    const rows = await store.list(scoped(agent),{ownerId:saved.botId,limit:2,filter:c=>
+      c.inputId === src.exchangeId || c.runs.some(row => row.inputId === src.exchangeId) })
+    return rows.length === 1 && rows[0].status === 'done' &&
+      submittedRework(agent,rows[0],src,agent.session.snapshotEvents(),saved)
+  }
+
   // 原单被重启打断后，执行席可能已在另一个正常回合继续并交付。只对唯一且完整匹配的私聊续办
   // 给出状态回执。保留原派单方验收权，不展开结果，不写新登记，不在队列里删除其他输入。
   async function settledRecovery(agent, run, message, who, card, diagnostic) {
     const src = message.source
     const eligible = () => !who.roomId && !src.senderRoomId && !src.audience && !src.work && !src.workAlert &&
-      !src.handoff && !src.retried && !src.deferred && !src.abandoned && !src.peerRequest &&
+      !src.handoff && !src.retried && !src.deferred && !src.abandoned &&
       !rt.taskOwners?.has(agent.id) && !rt.groupOwners?.has(agent.id) && !rt.pastOwners?.has(agent.id) &&
       !rt.state.canceledDirectReplies?.[src.exchangeId] && !run.cards.size && !run.binding.size &&
       run.pending.size === 1 && run.fresh === message.id && runs.get(agent.id) === run &&
       generations.get(agent.session) === run.id && rt.chatOf(who.botId) === agent.id
-    if (src.kind !== 'bot' || src.role !== 'request' || src.form !== 'relay' || src.resumed !== true ||
+    if (src.peerRequest === true && src.replyOptional === true && ['done','review'].includes(card.status) &&
+        diagnostic.only() && !diagnostic.signal?.aborted && run.fresh === message.id &&
+        run.recipient?.messageId === message.id && !run.consumed.size &&
+        eligible() && reworkEnvelope(rt,card,message,true)) {
+      const heard = await checkIn(agent,run,card.id)
+      const current = await store.get(scoped(agent),card.id)
+      if (heard.id === card.id && current?.id === card.id && heard.status === current.status &&
+          eligible() && diagnostic.only() && !diagnostic.signal?.aborted && !run.consumed.size &&
+          current.runs.at(-1)?.turn < run.turn && reworkEnvelope(rt,current,message,true) &&
+          submittedRework(agent,current,src,agent.session.snapshotEvents())) {
+        if (current.status === 'review') throw new Clarify('【任务看板】原任务 ' + current.id + ' 已提交，请核对原卡。本次恢复未重复执行。')
+        if (rt.noteAcceptedOrder?.(agent.session,run.turn,src,current.runs.at(-1).at)) throw new Clarify('[PASS]')
+      }
+    }
+    if (src.peerRequest || src.kind !== 'bot' || src.role !== 'request' || src.form !== 'relay' || src.resumed !== true ||
         !src.senderSessionId || !src.exchangeId || !['review','done'].includes(card.status) || !eligible()) return
     const receipt = await checkIn(agent,run,card.id)
     const live = await store.get(scoped(agent),card.id)
@@ -1394,16 +1516,20 @@ export function install(rt) {
           order.notBefore !== decision.reviewAt || decision.reviewAt <= decision.at || decision.reviewAt > Date.now()) return false
       block = card.events.findLast(e => !['score','edit','intervene'].includes(e.action))
     }
+    const rework = card.lastCommand?.type === 'rework' && last?.inputId === card.lastCommand.inputId
+    if (rework && (row?.turn > exit.data.turn || rt.boardRecoveryConflict?.(card) || !reworkInput(rt,card,last,log,false))) return false
     if (card.source !== 'bot' || !card.issuerId || !canResumeSeat(rt.botOf(card.issuerId)) || card.roomId ||
         card.sessionId !== agent.id || last?.sessionId !== agent.id ||
         !saved && (card.status !== 'blocked' || block?.action !== 'block' || block.by !== 'host' || block.detail !== card.reason) ||
-        card.isolatedOrder || card.blockage || card.waiver || card.links.length || card.deliveries.length ||
-        card.additions.length || card.proposal || card.control || card.command || card.lastCommand ||
+        card.isolatedOrder || card.blockage || card.waiver || card.links.length ||
+        card.additions.length || card.proposal || card.control || card.command ||
+        !rework && (card.lastCommand || card.deliveries.length || last.inputId !== card.inputId) ||
         card.delivery !== 'delivered' || !Number.isSafeInteger(card.registeredAt) ||
         !Number.isSafeInteger(row.turn) || !Number.isSafeInteger(row.checkedAt) ||
-        !Number.isSafeInteger(run.turn) || row.turn >= run.turn || last.inputId !== card.inputId ||
+        !Number.isSafeInteger(run.turn) || row.turn >= run.turn ||
         rt.state.canceledDirectReplies?.[card.inputId]) return false
-    if (!saved && (!['error','interrupted','disposed'].includes(exit?.data.reason?.kind) ||
+    const disposed = rework && exit?.data.reason?.kind === 'aborted' && exit.data.reason.reason?.kind === 'disposed'
+    if (!saved && (!disposed && !['error','interrupted','disposed'].includes(exit?.data.reason?.kind) ||
         exit.data.turn < row.turn || !Number.isFinite(exit.time) || exit.time > block.at)) return false
     let original = false, resumed = false
     const receipts = new Set()
@@ -1415,7 +1541,8 @@ export function install(rt) {
         continue
       }
       if (type === 'user/message' && data.id === row.messageId) {
-        if (original || !privateOrder(data.source) || data.source.exchangeId !== card.inputId ||
+        if (original || (rework ? !reworkEnvelope(rt,card,data,Boolean(last.recovery)) :
+            !privateOrder(data.source) || data.source.exchangeId !== card.inputId) ||
             data.source.senderSessionId !== card.issuerId || data.source.senderChatSessionId &&
             data.source.senderChatSessionId !== rt.chatOf(card.issuerId)) return false
         original = true
@@ -2326,7 +2453,7 @@ export function install(rt) {
   const change = writing(api.handle)
   rt.board = { store, beforeModel, beforeLocal, warnings, canNotifyParent, transmit:writing(transmit), stopped:writing(stopped), withdrawn,
     roomInputs:writing(roomInputs), stopRoomOffers:writing(stopRoomOffers), roomLine, settled, shutdown, sequence, attach:writing(attach),
-    reconcileExit:writing(reconcileExit), startDrive:pump.start, pollDrive:pump.poll,
+    reconcileExit:writing(reconcileExit), completedRework, startDrive:pump.start, pollDrive:pump.poll,
     ownsRoomContinuation(id,info) {
       const dispatch=runs.get(id)?.dispatch
       const ticket=dispatch?.ticket

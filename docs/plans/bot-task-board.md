@@ -34,6 +34,12 @@ For peer work, the assignee verifies the saved steps and checks for side effects
 
 A retry that failed before it produced output or called a tool can be traced back to the interrupted turn. The host verifies who sent the retry and checks the intervening events. A stop, a separate message or an executed action prevents this shortcut. For an interrupted scheduled conversation, resume in the same session without creating another schedule or choosing an unrelated task.
 
+### Returning to an interrupted revision
+
+A return request has its own message ID on the same card. When a person asks to continue, match the last run with the return command, the rejected version and the original message in that private chat. Keep the checklist, issuer and review rights. A pause, cancellation, pending recovery or unresolved external condition still applies.
+
+On startup, a saved optional-reply request can finish without another turn if the board, the message ledger and the original turn all agree on the returned version, its replacement and the issuer's acceptance. A successful submission tool result and an acknowledged session write are required. Recheck the evidence after the write. Preserve unrelated inputs and work still awaiting a result. A delayed request for a submitted revision may report the pending review, but only the issuer can accept it.
+
 ### Confirming a peer reply
 
 Put the submitted summary first in the final answer. Some adapters lead with the task identifier and a submission receipt, then quote the exact summary in a separate, labelled paragraph. For a peer assignment the board can bind that form to a single task. The final write verifies the task, current conversation and withdrawal state again. If a reply cannot be confirmed, the draft stays available for verification. Only the original issuer accepts the result.
