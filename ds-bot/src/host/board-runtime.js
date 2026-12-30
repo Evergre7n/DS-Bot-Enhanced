@@ -1822,7 +1822,13 @@ export function install(rt) {
     if(r.kind==='finish') return intro+read+'只核对已交付的这一版。确实满足本人交办及交付条件才可 complete(id, deliveryId)。不得重做。'
     if(r.kind==='resolve' && r.reason==='missing-progress') return intro+read+'执行回合已经结束，原卡没有清单，也没有进度或交付凭据。核对原要求、已有回传和待做工作。只有确认仍有获准且可执行的剩余工作才能 retry。已交付或证据不足时不得重做。'+decide
     if(r.kind==='resolve' && r.reason==='failed-run') return intro+read+'原执行回合异常结束，收尾未确认。核对已做的步骤、回传与解除条件。只用 task_board intervene（不填 id）选择 defer（填 waitKind 和 reviewInMinutes）或 refer（填 waitKind）。不重派、不重试、不代签。'
-    if(r.kind==='resolve') return intro+read+'处理停滞或未通过的依赖，先核对阻塞范围。仅在原要求确实取消后可 waive 并说明依据。'+decide+'原派单方确实需用户决定时才可选 user，并填 reason、releaseWhen、reviewInMinutes。'
+    if(r.kind==='resolve') {
+      // 只有本轮返回的已终止子卡可以解除依赖。逾期复查不授予父卡或列表访问权。
+      const scope=r.children?.length
+        ? '仅对本次指定的子卡核对依赖，不查父卡或列表。原要求确已取消才可对相应子卡用 waive(id,reason)。'
+        : '仅查本卡，不查父卡、其他卡或列表。核对阻塞范围，不得更改依赖。'
+      return intro+read+scope+decide+'原派单方确实需用户决定时才可选 user，并填 reason、releaseWhen、reviewInMinutes。'
+    }
     return intro+read+'仅推进仍未交付且当前可做的步骤，先核对已完成结果。'+
       (r.reviewFirst?'先核实审核内容。仅通过后用 step(index:0,reviewPassed:true,outcome) 记录，还须核对外部条件。':'')+
       (r.indexes?.length?'可执行清单序号 '+r.indexes.join(',')+'。':'如有交付结果直接核验，禁止按标题重新执行。')+

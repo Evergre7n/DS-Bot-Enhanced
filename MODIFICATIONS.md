@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.106 - Task board follow-up instructions
+
+- Keep an overdue check focused on its assigned card. Mention the dependency waiver only when the current turn includes eligible child tasks. This changes the instructions in `board-runtime.js` and preserves the access checks in the tool and store.
+- Cover both cases in `board-continuation.test.js`.
+
 ## v18.45.105 - Task intake and progress on delayed recovery
 
 - Recognize a narrowly specified file handoff in a private request to another bot. An explicit file write for the recipient and a subsequent numbered verification and return instruction are required. Quoted examples, acknowledgments and negative instructions retain their existing handling.

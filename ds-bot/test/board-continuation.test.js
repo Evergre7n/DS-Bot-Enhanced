@@ -1095,3 +1095,64 @@ for (const mode of ['steered','shutdown','missing-queue','older-start','pending'
   'timeless','not-private','invalid-stamp','late-steer','false-request','second-marker','reused-call','older-cursor','retry','shutdown-read']) {
   test('review restore: prove a read-only receipt from the original private review - ' + mode,t => olderReview(t,mode))
 }
+
+for(const dependency of [false,true]) test('resolve notice matches the actual child grant: '+dependency,async t=>{
+  let id,child,other
+  const {rt,bot,store,add,idle,calls,tool}=await setup(t,async({agent})=>{
+    const invoke=async args=>JSON.parse(await tool.execute(args,{agent}))
+    assert.equal((await invoke({action:'get',id})).id,id)
+    await assert.rejects(invoke({action:'get',id:other}),/本轮只允许处理已核实的原卡/)
+    await assert.rejects(invoke({action:'waive',id:other,reason:'Outside scope'}),/本轮只允许处理已核实的原卡/)
+    if(dependency) {
+      assert.equal((await invoke({action:'get',id:child})).id,child)
+      await invoke({action:'waive',id:child,reason:'The original requirement was cancelled'})
+    } else {
+      const result=await invoke({action:'intervene',decision:'defer',waitKind:'external',reviewInMinutes:10})
+      assert.equal(result.decision,'defer')
+    }
+  })
+  const worker={id:'member',sessionId:'other',name:'Worker',model:bot.model}
+  rt.state.bots.member=worker
+  rt.botOf=key=>rt.state.bots[key]
+  rt.chatOf=key=>rt.botOf(key)?.sessionId
+  rt.selfOf=sid=>sid==='other'?worker.id:sid==='seat'?bot.id:undefined
+  const local={botId:worker.id,sessionId:worker.sessionId}
+  const parent=await add()
+  const offer=async inputId=>(await store.offer({...local,parentId:parent,inputId,source:'bot',
+    issuerId:bot.id,messageId:'msg-'+inputId,title:'Confidential '+inputId,steps:['Check']})).id
+  child=await offer(dependency?'stopped':'blocked')
+  await store.act(actor,{id:parent,action:'block',allSteps:true,waitKind:'dependency',afterTaskId:child,
+    reviewInMinutes:10,reason:'Awaiting a check',releaseWhen:'Dependency cleared'})
+  if(dependency) {
+    id=parent
+    other=await offer('pending')
+    await rt.board.stopped(worker.id,['stopped'],'Withdrawn')
+  } else {
+    id=child
+    other=parent
+    await store.act(local,{id,action:'register'})
+    const row={id,inputId:'blocked',messageId:'msg-blocked',runId:'worker',turn:2,sessionId:'other',checkedAt:Date.now()}
+    await store.admit(local,row)
+    await store.act(local,{id,action:'block',reason:'Confidential hold'})
+    await store.closeout(local,[row])
+  }
+  const [row]=await store.drive.scan()
+  assert.deepEqual([row.id,row.kind,row.reason],[id,'resolve',dependency?'dependency':'incomplete'])
+  assert.deepEqual(row.children??[],dependency?[child]:[])
+  await rt.board.pollDrive()
+  await idle()
+  assert.equal(calls.length,1)
+  if(dependency) assert.equal((await store.get(actor,child)).required,false)
+  const [prompt]=calls
+  assert.ok(prompt.includes(id))
+  assert.ok(!prompt.includes(other))
+  assert.doesNotMatch(prompt,/Confidential|A goal that must never/)
+  if(dependency) {
+    assert.match(prompt,/仅对本次指定的子卡/)
+    assert.match(prompt,/waive/)
+  } else {
+    assert.doesNotMatch(prompt,/waive/i)
+    assert.match(prompt,/不查父卡[、或]其他卡/)
+    assert.match(prompt,/task_board intervene/)
+  }
+})
