@@ -747,15 +747,15 @@ async function returnedOrder(t,{final='done',extra=false,reworks=1,reason:reason
   assert.equal(current.status,final==='open'?'blocked':final)
   const trigger={role:'request',peerRequest:true,replyOptional:true,exchangeId:input.source.exchangeId,senderSessionId:'a'}
   const record={turn,startSeq:start.seq,since:start.time,botId:'b',trigger}
-  const late=async()=>{
+  const late=async(nextTurn=turn+1)=>{
     await rt.deliver({toId:'b',fromId:'a',...trigger,resumed:true,text:resumeText({})})
     const msg=take()
     outgoing.length=0
-    begin(turn+1,msg)
+    begin(nextTurn,msg)
     return msg
   }
   outgoing.length=0
-  return {...h,record,turn,current,input,start,late,read,invoke,emit,begin}
+  return {...h,record,turn,current,input,start,late,read,invoke,emit,begin,submit,command}
 }
 
 test('rework recovery: a verified accepted version does not produce a failure reply on late replay',async t=>{
@@ -1524,4 +1524,63 @@ test('successive exits: a pending check cannot overwrite a newer user pause',asy
   const held=await h.read()
   assert.equal(held.control.type,'pause')
   assert.deepEqual(held.runs,h.prior.runs)
+})
+
+// 返工回合因退出中断，原席在后续正常回合自行恢复并交付。旧恢复信排在它之后。
+async function laterDelivery(t, accepted=false) {
+  const h=await returnedOrder(t,{final:'open',reworks:2})
+  const {begin,emit,turn,current,agent,rt}=h
+  const next=turn+1
+  begin(next,{id:'wake',role:'user',source:{kind:'schedule'},content:[{type:'text',text:'例行检查'}]})
+  const id=current.id
+  const call=(action,callId)=>emit('tool/call',{turn:next,name:'task_board',arguments:JSON.stringify({action,id}),callId})
+  const reply=(callId,text,isError)=>emit('tool/result',{turn:next,message:{role:'tool',source:{kind:'tool',callId},
+    toolCallId:callId,content:[{type:'text',text}],isError}})
+  call('submit','early')
+  reply('early','blocked',true)
+  await new Promise(resolve=>setTimeout(resolve,3))
+  const resume=call('resume','resuming')
+  const doing=await rt.board.store.act({botId:'b'},{action:'resume',id,sessionId:agent.id})
+  const resumed=reply('resuming',JSON.stringify({id:doing.id,status:doing.status}),false)
+  const deliveryId=await h.submit(next)
+  const submitted=h.events.at(-1)
+  const finish=emit('turn/end',{turn:next,reason:{kind:'completed'}})
+  await rt.board.settled()
+  if(accepted) await h.command({action:'accept',deliveryId})
+  begin(next+1,{id:'other',role:'user',source:{kind:'schedule'},content:[{type:'text',text:'其他工作'}]})
+  emit('turn/end',{turn:next+1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const before=await h.read()
+  assert.equal(before.status,accepted?'done':'review')
+  const msg=await h.late(next+2)
+  return {...h,before,msg,resume,resumed,submitted,finish}
+}
+
+for (const accepted of [false,true]) {
+  test('late rework: a later completed turn delivered before replay, accepted='+accepted,async t=>{
+    const h=await laterDelivery(t,accepted)
+    const {clarification}=await h.invoke([h.msg])
+    assert.equal(clarification[1].text,accepted?'[PASS]':'【任务看板】原任务 '+h.before.id+' 已提交，请核对原卡。本次恢复未重复执行。')
+    assert.deepEqual(await h.read(),h.before)
+    assert.equal((await h.rt.board.store.list({user:true})).length,1)
+  })
+}
+
+test('late rework: unproven late delivery cannot settle a recovery',async t=>{
+  const cases={
+    'different resume target':h=>{h.resume.data.arguments=JSON.stringify({action:'resume',id:'other'})},
+    'missing resume receipt':h=>{h.resumed.data.message.toolCallId='different'},
+    'unsuccessful resume':h=>{h.resumed.data.message.isError=true},
+    'wrong version':h=>{h.submitted.data.message.content[0].text=JSON.stringify({id:h.before.id,status:'review',deliveryId:'old'})},
+    'different turn':h=>{h.submitted.data.turn++},
+    'interrupted again':h=>{h.finish.data.reason={kind:'aborted',reason:{kind:'disposed'}}},
+    'reused request':h=>{h.events.find(e=>e.data?.id==='other').data.source=h.input.source},
+    'cancelled original':h=>{h.events.find(e=>e.type==='turn/end' && e.data.turn===h.turn).data.reason.reason.kind='user'}
+  }
+  for(const [name,change] of Object.entries(cases)) await t.test(name,async t=>{
+    const h=await laterDelivery(t)
+    change(h)
+    await assert.rejects(h.invoke([h.msg]),/registration receipt is required/)
+    assert.deepEqual(await h.read(),h.before)
+  })
 })

@@ -46,6 +46,12 @@ A return request has its own message ID on the same card. When a person asks to 
 
 On startup, a saved optional-reply request can finish without another turn if the board, the message ledger and the original turn all agree on the returned version, its replacement and the issuer's acceptance. A successful submission tool result and an acknowledged session write are required. Recheck the evidence after the write. Preserve unrelated inputs and work still awaiting a result. A delayed request for a submitted revision may report the pending review, but only the issuer can accept it.
 
+A late recovery request can refer to a revision the same Bot already resumed and submitted in a later completed turn. The host checks the recorded interruption, the owner's resume and submit receipts, and the exact delivery. A matching submission stays with its reviewer. Changed instructions and conflicting receipts still require inspection.
+
+### Correcting an incomplete wait
+
+Use `waitKind: dependency` for a required child and pass its exact `afterTaskId`. Use `external` for an outside condition. When an old whole-task hold lacks the child ID, the owner can inspect `waitRule` on the original card. To correct a misclassified hold with no outstanding required child, use `block` in the same session with `heldSince` from `blockage.at`, the same reason, release condition and scope, and a future review time. An external hold still needs a verified outcome on `resume`. User and approval holds need the user's decision.
+
 ### Confirming a peer reply
 
 Put the submitted summary first in the final answer. Some adapters lead with the task identifier and a submission receipt, then quote the exact summary in a separate, labelled paragraph. For a peer assignment the board can bind that form to a single task. The final write verifies the task, current conversation and withdrawal state again. If a reply cannot be confirmed, the draft stays available for verification. Only the original issuer accepts the result.

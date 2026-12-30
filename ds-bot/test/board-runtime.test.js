@@ -5796,3 +5796,99 @@ test('a partial event snapshot uses only the preceding user turn even with sever
   assert.ok(context.includes(original.id))
   assert.ok(!context.includes(another.id))
 })
+
+for (const scenario of ['capacity','expiry','ambiguous','ordinary']) {
+  test('receipt cleanup preserves cold board evidence and conflict scope: '+scenario,async t=>{
+    const {sweepStateGarbage}=await import('../src/host/state-gc.js')
+    const {install:requests}=await import('../src/host/requests.js')
+    const {home,rt,store,a,b,user,unchanged}=await historicalNudge(t,{explicit:scenario==='ordinary'})
+    const entries=rt.state.requests
+    const [[key,row]]=Object.entries(entries)
+    const when=row.at
+    const crowded=scenario!=='expiry'
+    const ambiguous=scenario==='ambiguous'
+    const linked=!ambiguous && scenario!=='ordinary'
+    if(ambiguous) entries[key+'-second']={...row,at:when+1}
+    Object.assign(row,{receipt:'local',run:'old'})
+    if(crowded) for(let i=1;i<=1000;i++)entries['x'+i]={at:when+100+i,outcome:'delivered',fingerprint:'unrelated'}
+    await store.preparePeerWork()
+    sweepStateGarbage(rt,when+(crowded?5000:8*86400000))
+    const {rt:cold}=await team(t,home)
+    requests(cold)
+    cold.exchangesOf=rt.exchangesOf
+    cold.own=(object,name)=>Object.hasOwn(object,name)?object[name]:undefined
+    cold.state.requests=structuredClone(entries)
+    assert.equal(Object.keys(entries).length,(crowded?1000:0)+(linked?1:ambiguous?2:0))
+    assert.equal((await cold.board.store.get(user,b.id)).reminderOf,linked?a.id:undefined)
+    if(linked || ambiguous){
+      assert.deepEqual(entries[key],{at:when,outcome:'delivered',fingerprint:row.fingerprint})
+      const token={key,print:row.fingerprint}
+      const seen=await cold.admitRequest(token,async()=>assert.fail('re-delivered'))
+      assert.equal(seen.status,'expired')
+      assert.equal((await cold.knownRequest({...token,print:'different'})).status,'conflict')
+    }
+    await unchanged()
+  })
+}
+
+const referredHold='已定位上次中断的任务。协调记录显示依赖仍待核实，原卡保留进度，未重复执行。'
+for (const attempt of ['first','notice','duplicate-clock','repeat','earlier','withdrawn','changed','conflict','wrong-peer','different-message','edited','pause','forged']) {
+  test('interrupt status: identify the exact failed peer request after a referral '+attempt,async t=>{
+    const original=await team(t)
+    const {rt,agent,home,begin,emit,admit}=original
+    const order=oldRequest(Date.now()+60000)
+    const history=[{type:'turn/start',data:{turn:8}},{type:'user/message',data:order}]
+    agent.session.snapshotEvents=()=>history
+    begin(order,8)
+    await admit('local-acp-agent-zcode1',order)
+    const failure={turn:8,reason:{kind:'error',error:{code:'body_read_timeout'}}}
+    const failedAt=Date.now()
+    history.push({type:'turn/end',data:failure,time:failedAt})
+    emit('turn/end',failure)
+    await rt.board.settled()
+    const path=join(home,'task-board-v1.json')
+    const db=JSON.parse(await readFile(path,'utf8'))
+    const [card]=db.cards
+    assert.equal(card.status,'blocked')
+    const block=card.events.at(-1)
+    assert.equal(block.action,'block')
+    const event={action:'intervene',by:'operator',at:block.at+3,detail:'refer/dependency',status:'blocked'}
+    card.events.push({action:'intervene',by:'peer',at:block.at+1,detail:'defer/external',status:'blocked'},event)
+    card.drive={actor:'operator',kind:'coordinate',state:'stalled',escalated:'coordinate',
+      sessionId:'op',started:block.at+2,ended:block.at+4,decision:{decision:'refer',at:event.at,kind:'dependency'}}
+    if(attempt==='changed')card.reason='not the interruption'
+    if(attempt==='conflict')db.cards.push({...card,id:'T-000000000bbb'})
+    if(attempt==='wrong-peer')order.source.senderSessionId='else'
+    if(attempt==='different-message')order.id='changed'
+    if(attempt==='edited')card.events.push({action:'resume',by:'lead',at:block.at+4,status:'doing'})
+    if(attempt==='pause')card.control={type:'pause'}
+    if(attempt==='forged')event.by='someone else'
+    if(attempt==='notice'||attempt==='duplicate-clock')history.splice(2,0,{type:'user/message',
+      data:{...msg('clock',attempt==='notice'?'clock':'rpc'),source:{kind:'time-context',form:'snapshot',sections:[]}}})
+    await writeFile(path,JSON.stringify(db))
+    const live=await team(t,home)
+    live.rt.state.bots.operator={id:'operator',name:'C'}
+    const chat=live.rt.chatOf
+    live.rt.chatOf=id=>id==='operator'?'op':chat(id)
+    if(attempt==='withdrawn')live.rt.state.canceledDirectReplies={original:true}
+    let turn=9
+    if(attempt==='earlier'||attempt==='repeat'){
+      history.push({type:'turn/start',data:{turn}},{type:'user/message',data:msg('继续','retry')},
+        {type:'assistant/message',data:{turn,message:{role:'assistant',content:[{type:'text',text:attempt==='repeat'?referredHold:formerFailure}]}}},
+        {type:'turn/end',data:{turn,reason:{kind:'completed'}}})
+      turn++
+    }
+    const request=msg('请继续','follow')
+    live.agent.session.snapshotEvents=()=>history
+    history.push({type:'turn/start',data:{turn}},{type:'user/message',data:request})
+    live.begin(request,turn)
+    const snapshot=await live.rt.board.store.list({user:true})
+    const result=await live.admit('local-acp-agent-zcode1',request)
+    assert.ok(result?.clarification)
+    const text=result.clarification[1].text
+    if(['first','notice','repeat','earlier'].includes(attempt))assert.equal(text,referredHold)
+    else assert.notEqual(text,referredHold)
+    assert.deepEqual(await live.rt.board.store.list({user:true}),snapshot)
+    assert.equal((await readFile(path,'utf8')),JSON.stringify(db))
+  })
+}

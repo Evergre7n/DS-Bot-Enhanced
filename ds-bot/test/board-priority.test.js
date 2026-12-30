@@ -230,3 +230,61 @@ test('incomplete approval stays protected until the original human releases it',
     releaseWhen:'approved',reviewInMinutes:1})
   await assert.rejects(store.act(owner,{id,action:'resume'}),/用户/)
 })
+
+const missingChild = {action:'block',waitKind:'dependency',reason:'Waiting for verified response',
+  releaseWhen:'Confirm the signed original result',allSteps:true,reviewInMinutes:3}
+const running = {...owner,sessionId:'s'}
+
+test('missing child: owner can correct a stale category without releasing the recorded hold',async t=>{
+  const {store,add,advance}=await fixture(t)
+  const id=await add({source:'bot',issuerId:'peer',steps:['Verify','Submit']})
+  const held=await store.act(running,{id,...missingChild})
+  assert.equal(held.status,'blocked')
+  assert.equal(held.blockage.incomplete,true)
+  const update={id,...missingChild,heldSince:held.blockage.at,waitKind:'external'}
+  advance(hour)
+  await assert.rejects(store.act(running,{id,action:'resume',outcome:'time elapsed'}),/afterTaskId/)
+  for(const change of [{heldSince:undefined},{heldSince:held.blockage.at+1},{waitKind:'capacity'},
+    {releaseWhen:'when idle'},{reason:'replacement'},{blockedIndexes:[0],allSteps:undefined},{reviewInMinutes:undefined}]){
+    await assert.rejects(store.act(running,{...update,...change}))
+  }
+  for(const actor of [user,{botId:'peer'},owner,{...owner,sessionId:'else'}]) await assert.rejects(store.act(actor,update))
+  assert.deepEqual((await store.get(user,id)).blockage,held.blockage)
+  const corrected=await store.act(running,update)
+  assert.equal(corrected.status,'blocked')
+  assert.equal(corrected.blockage.kind,'external')
+  assert.equal(corrected.blockage.incomplete,false)
+  assert.deepEqual(corrected.blockage.indexes,[0,1])
+  assert.equal(corrected.blockage.releaseWhen,held.blockage.releaseWhen)
+  assert.equal(corrected.events.filter(event=>event.action==='block').length,2)
+  await assert.rejects(store.act(running,{id,action:'step',index:0,outcome:'skip'}))
+  await assert.rejects(store.act(running,{id,action:'resume'}),/outcome/)
+  const resumed=await store.act(running,{id,action:'resume',outcome:'Signed response received and checked.'})
+  assert.equal(resumed.status,'doing')
+  assert.equal(resumed.progress.done,0)
+})
+
+test('missing child: pending child cannot become an external wait or be silently waived',async t=>{
+  const {store,add}=await fixture(t)
+  const id=await add()
+  const held=await store.act(running,{id,...missingChild})
+  const child=await store.offer({source:'bot',issuerId:owner.botId,parentId:id,botId:'child',sessionId:'s2',
+    title:'Check the signed response',inputId:'child'})
+  await assert.rejects(store.act(running,{id,...missingChild,waitKind:'external',heldSince:held.blockage.at}))
+  const named=await store.act(running,{id,...missingChild,afterTaskId:child.id})
+  assert.equal(named.blockage.afterTaskId,child.id)
+  assert.equal(named.blockage.incomplete,false)
+  await assert.rejects(store.act(running,{id,...missingChild,heldSince:named.blockage.at,waitKind:'external'}))
+  await assert.rejects(store.act(running,{action:'resume',id,outcome:'time elapsed'}),/必需子卡/)
+})
+
+test('missing child: correction can preserve a stricter user hold, never release it',async t=>{
+  const {store,add}=await fixture(t)
+  const id=await add()
+  const held=await store.act(running,{id,...missingChild})
+  const corrected=await store.act(running,{id,...missingChild,heldSince:held.blockage.at,waitKind:'approval'})
+  await assert.rejects(store.act(running,{id,...missingChild,heldSince:corrected.blockage.at,waitKind:'external'}))
+  await assert.rejects(store.act(running,{id,action:'resume',outcome:'self-approved'}),/用户/)
+  await assert.rejects(store.act(user,{id,action:'release',heldSince:held.blockage.at,reason:'stale'}))
+  assert.equal((await store.act(user,{id,action:'release',heldSince:corrected.blockage.at,reason:'Approved'})).status,'doing')
+})

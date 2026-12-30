@@ -185,10 +185,10 @@ export function sweepStateGarbage(rt, now = Date.now()) {
     }
   }
 
-  // 3. Trim delivered state.requests receipts (>24h) and cap total delivered entries
+  // 3. 普通回执沿用原有时效和上限。看板仍需的已投递身份只保留核验字段。
   const reqs = state.requests
   if (reqs && typeof reqs === 'object') {
-    const deliveredList = []
+    const deliveredList = [], retired = []
     for (const [k, r] of Object.entries(reqs)) {
       if (!r || r.outcome !== 'delivered') continue
       const at = Number(r.at ?? 0)
@@ -198,9 +198,7 @@ export function sweepStateGarbage(rt, now = Date.now()) {
         changed = true
       }
       if (at > 0 && now - at > SEVEN_DAYS_MS) {
-        delete reqs[k]
-        stats.trimmedRequests += 1
-        changed = true
+        retired.push(k)
       } else {
         deliveredList.push([k, at])
       }
@@ -208,7 +206,21 @@ export function sweepStateGarbage(rt, now = Date.now()) {
     if (deliveredList.length > MAX_DELIVERED_REQUESTS) {
       deliveredList.sort((a, b) => a[1] - b[1])
       for (const [k] of deliveredList.slice(0, deliveredList.length - MAX_DELIVERED_REQUESTS)) {
-        delete reqs[k]
+        retired.push(k)
+      }
+    }
+    if (retired.length) {
+      const board = rt.board?.store
+      let keep
+      try { keep = board?.retainedRequestKeys ? board.retainedRequestKeys() : new Set() }
+      catch { rt.warn?.('ds-bot: task board: 核验失败，本轮暂缓淘汰请求身份。') }
+      if (keep) for (const k of retired) {
+        const row = reqs[k]
+        if (keep.has(k)) {
+          if (row.receipt === undefined && row.run === undefined) continue
+          delete row.receipt
+          delete row.run
+        } else delete reqs[k]
         stats.trimmedRequests += 1
         changed = true
       }
@@ -303,6 +315,8 @@ export function install(rt) {
     const runSweep = () => {
       if (rt.readOnly?.() !== undefined) return
       void rt.load().then(async () => {
+        try { await rt.board?.store?.preparePeerWork?.() }
+        catch { rt.warn?.('ds-bot: task board: 看板暂不可用，本轮暂缓淘汰请求身份。') }
         const now = Date.now()
         const { changed } = sweepStateGarbage(rt, now)
         if (changed) await rt.save().catch(() => {})

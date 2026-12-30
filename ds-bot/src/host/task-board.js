@@ -62,6 +62,8 @@ function intakeRating(card) {
   const tag = match[1].toLowerCase()
   return initialRating(({ 紧急:'urgent', 高优先级:'high', 普通:'normal', 低优先级:'low' })[tag] ?? tag)
 }
+const missingChild = b => b?.incomplete === true && b.kind === 'dependency' && !b.afterTaskId
+const childRule = '等待必需子卡时，用 block 补上 afterTaskId。若没有未通过的必需子卡且误选了等待类型，核对原卡后用 block 补正。传 heldSince=blockage.at，保留 reason、releaseWhen 和原范围，填 reviewInMinutes。外部条件用 external，需本人决定用 user 或 approval。补正不解除等待。'
 const ownsUserOrder = (card, who) => fromUser(card) && isOwner(card, who) && card.roomId === who.roomId
 const selfCompleted = card => {
   if (card.status !== 'done' || !fromUser(card)) return false
@@ -356,6 +358,38 @@ export function createTaskBoard({
   // 旧版可能已把续接另存为第二张卡。只在用户视图叠放可证明同一交付的两份记录。
   // 仅缓存本次读取的历史行号，任何操作都保留两份独立的事件、交付、控制与验收权。
   let initialRows = 0, companions, reminders, supplements
+  function predecessor(db,i,next,request) {
+    const found = index(db).byOwner.get(next.botId).filter(j => {
+      const prior = db.cards[j]
+      return j < i && prior.inputId === request.id && prior.issuerId === next.issuerId &&
+        prior.sessionId === next.sessionId && !prior.roomId && prior.source === 'bot' && request.text.startsWith(prior.title)
+    })
+    if (found.length === 1) return found[0]
+  }
+  // 只在清理时重新核验当前已提交快照。保留证据不写入配对缓存，也不授予操作权。
+  function retainedRequestKeys() {
+    if (stopping || !committed || loadedAt !== generation() || !writable() || !owns()) return
+    const db = committed, keep = new Set(), linked = new Set(), candidates = []
+    for (let i = 0; i < db.cards.length; i++) {
+      const next = db.cards[i]
+      if (next.roomId || next.source !== 'bot' || !next.issuerId || !next.sessionId || next.isolatedOrder) continue
+      previousRequest?.(next,id => find(db,id),(request, key, other) => {
+        const j = predecessor(db,i,next,request)
+        if (j === undefined || (request.supplement && request.supplement !== db.cards[j].id)) return
+        if (key) candidates.push({i,j,key,other})
+        if (relationship(db,next,{user:true},db.cards[j],next,request.queuedReminder,request.supplement)) {
+          linked.add(i)
+          linked.add(j)
+        }
+      })
+    }
+    // 原单存在多条路径时保留冲突证据。否则淘汰其中一条会让另一条被误当成唯一配对。
+    for (const {i,j,key,other} of candidates) if (linked.has(i) || linked.has(j)) {
+      keep.add(key)
+      if (other) keep.add(other)
+    }
+    return keep
+  }
   function historicalPairs(db) {
     if (companions) return companions
     companions = new Map()
@@ -368,13 +402,8 @@ export function createTaskBoard({
       if (next.roomId || next.source !== 'bot' || !next.issuerId || !next.sessionId) continue
       const request = previousRequest(next,id => find(db,id))
       if (!request) continue
-      const found = index(db).byOwner.get(next.botId).filter(j => {
-        const prior = db.cards[j]
-        return j < i && prior.inputId === request.id && prior.issuerId === next.issuerId &&
-          prior.sessionId === next.sessionId && !prior.roomId && prior.source === 'bot' && request.text.startsWith(prior.title)
-      })
-      if (found.length !== 1) continue
-      const [j] = found
+      const j = predecessor(db,i,next,request)
+      if (j === undefined) continue
       if (links.has(j)) occupied.add(j)
       if (links.has(i)) occupied.add(i)
       if (request.supplement) {
@@ -420,15 +449,19 @@ export function createTaskBoard({
     if (j === undefined) return
     const other = db.cards[j]
     const [prior,next] = i < j ? [card,other] : [other,card]
+    const k = Math.max(i,j)
+    return relationship(db,card,who,prior,next,reminders.has(k),supplements.has(k))
+  }
+  function relationship(db, card, who, prior, next, reminder, supplement) {
+    const other = card === prior ? next : prior
     if (!bot(card.botId) || !bot(card.issuerId) || isolated(card.botId) || isolated(card.issuerId) ||
         !visible(other,who) || prior.createdAt > next.createdAt) return
-    if (reminders.has(Math.max(i,j))) {
+    if (reminder) {
       if (!reminderHistory(db,prior,next,who)) return
       if (card.id === next.id) return { sameGoal:prior.id, foldedInto:prior.id, reminderOf:prior.id, reportDue:undefined }
       return who.user ? { sameGoal:next.id } : undefined
     }
     if (!who.user) return
-    const supplement = supplements.has(Math.max(i,j))
     for (const row of [prior,next]) {
       if (row.control || row.command || row.lastCommand || row.proposal || row.reportDue || row.notes || deadline(row) ||
           row.goalKey !== 'primary' || row.priority !== 'normal' || row.criteria || (row.parentId && (!supplement || row === next)) || deps(db,row).length ||
@@ -655,6 +688,9 @@ export function createTaskBoard({
     delete result.drive
     delete result.flowVersion
     if (stopped) result.stoppedRequired = stopped
+    if (card.status === 'blocked' && missingChild(card.blockage) && !card.control && !card.command &&
+        !card.isolatedOrder && !isolated(card.botId) && isOwner(card,who) && who.roomId === card.roomId &&
+        who.sessionId === card.sessionId) result.waitRule = childRule
     // 原单类型来自持久化派单关系。读卡和最后一步共用这条提示，不提前发放完成权。
     if (card.status === 'doing' && isOwner(card,who) && card.roomId === who.roomId &&
         !card.isolatedOrder && !isolated(card.botId) && !card.control && !card.command && !card.reminderOf) {
@@ -1278,7 +1314,14 @@ export function createTaskBoard({
               JSON.stringify({ ...card.blockage, at }) === JSON.stringify(plan)) return view(db, card, who)
           const prior = card.blockage
           if (prior && prior.kind && prior.kind !== 'capacity') {
-            check(!plan.incomplete && plan.kind === prior.kind && (!prior.releaseWhen || plan.releaseWhen === prior.releaseWhen) &&
+            // 旧卡缺子卡编号时，只允许原席按当前版本补正误选的等待类型。补正不等于恢复。
+            const correcting = missingChild(prior) && card.status === 'blocked' && !card.isolatedOrder &&
+              !isolated(card.botId) && !card.command && !card.proposal && who.roomId === card.roomId &&
+              who.sessionId && who.sessionId === card.sessionId && Number.isSafeInteger(prior.at) &&
+              args.heldSince === prior.at && ['external','user','approval'].includes(plan.kind) &&
+              prior.reason === plan.reason && prior.all && plan.all && prior.indexes.length === plan.indexes.length &&
+              !deps(db,card).some(child => child.required && child.status !== 'done')
+            check(!plan.incomplete && (plan.kind === prior.kind || correcting) && (!prior.releaseWhen || plan.releaseWhen === prior.releaseWhen) &&
               (!prior.afterTaskId || plan.afterTaskId === prior.afterTaskId) && prior.indexes.every(index => plan.indexes.includes(index)),
               '需核实原有条件后再解除，不能用改报阻塞绕过。')
           }
@@ -1301,6 +1344,7 @@ export function createTaskBoard({
           if (card.blockage) {
             const { kind, afterTaskId } = card.blockage
             check(!['user','approval'].includes(kind), '等待用户确认，执行席不能自行解除。')
+            if (missingChild(card.blockage)) throw new Error('必需子卡尚未通过或正式豁免。' + childRule)
             if (kind === 'dependency') check(deps(db,card).some(child => child.id === afterTaskId &&
               (child.status === 'done' || !child.required && child.waiver)), '必需子卡尚未通过或正式豁免。')
             if (kind === 'external') {
@@ -1733,6 +1777,6 @@ export function createTaskBoard({
       noticeReview(db,card) && 'notice' || related(db,card,{user:true})?.foldedInto && 'linked' ||
       reminderOnly(db,card,{botId:card.botId,roomId:card.roomId}) && 'linked',
   })
-  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, offer, delivery, extend, admit, restartAssignment, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
+  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, retainedRequestKeys, offer, delivery, extend, admit, restartAssignment, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

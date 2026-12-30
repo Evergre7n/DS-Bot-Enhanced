@@ -32,6 +32,10 @@ export async function submission(rt, store, who, agent, args) {
   }
   if (card.roomId === who.roomId) checkWorkState(card)
   if (card.status !== 'doing') throw new Error('Task unavailable')
+  // 同事派单的完成权在原派单席。先提示如何改正参数，避免反复读取同一批证据。
+  if (args.complete === true && card.issuerId && card.submitRule && card.roomId === who.roomId) {
+    throw new Error('Only the assigned bot can complete a user task. ' + card.submitRule)
+  }
   const sessionId = agent.id
   const invalid = () => { throw new Error('Task evidence unavailable · 请引用本会话的结论消息、工作区文件或有效网址。') }
   if (!Array.isArray(args.evidence) || !args.evidence.length || args.evidence.length > 32) invalid()

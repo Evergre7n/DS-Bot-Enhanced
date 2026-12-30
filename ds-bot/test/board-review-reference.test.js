@@ -567,3 +567,61 @@ for (const source of ['user','bot']) test('the owner sees the correct submission
     assert.equal(done.submitRule,undefined)
   }
 })
+
+for(const source of ['bot','user']) test('resume returns current submit rule and guards peer self-completion: '+source,async t=>{
+  const {rt,ctx,agent}=await team(t)
+  const store=rt.board.store, owner={botId:'lead'}
+  const exec=async args=>JSON.parse(await ctx.registeredTools.get('task_board').execute(args,{agent}))
+  const {id}=await store.offer({source,inputId:'orig',botId:'lead',sessionId:'s',title:'Verify progress',
+    ...(source==='bot'?{issuerId:'peer'}:{})})
+  await store.act(owner,{action:'register',id})
+  await store.admit(owner,{id,inputId:'orig',runId:'work',sessionId:'s'})
+  await store.interrupted('work',[id],'aborted')
+  const args={action:'submit',id,summary:'Verified progress with the full index.',evidence:['https://example.test/result'],complete:true}
+  await assert.rejects(exec(args),/Task blocked/)
+  const resumed=await exec({action:'resume',id})
+  assert.equal(resumed.status,'doing')
+  assert.match(resumed.submitRule,source==='bot'?/omit complete.*assigning Bot/iu:/verified.*complete:true/iu)
+  const before=await store.get(owner,id)
+  if(source==='bot'){
+    for(const evidence of [args.evidence,['message:next'],['message:nonexistent']]){
+      await assert.rejects(exec({...args,evidence}),/Only the assigned bot can complete a user task.*Omit complete on submit.*assigning Bot/)
+      assert.deepEqual(await store.get(owner,id),before)
+    }
+    delete args.complete
+    await assert.rejects(exec({...args,evidence:['message:nonexistent']}),/Task evidence unavailable/)
+    const sent=await exec(args)
+    assert.equal(sent.status,'review')
+    assert.equal(sent.submitRule,undefined)
+    assert.equal((await store.get(owner,id)).deliveries.length,1)
+    const receipt={action:'accept',id,deliveryId:sent.deliveryId}
+    await assert.rejects(store.act(owner,receipt),/Only the issuer/)
+    assert.equal((await store.act({botId:'peer'},receipt)).status,'done')
+  }else{
+    assert.equal((await exec(args)).status,'done')
+  }
+})
+
+test('missing child: prompt and lookup preserve the same correction instructions and scope',async t=>{
+  const {rt,ctx,agent}=await team(t)
+  const store=rt.board.store, owner={botId:'lead'}
+  const tool=ctx.registeredTools.get('task_board')
+  const exec=async args=>JSON.parse(await tool.execute(args,{agent}))
+  const {id}=await store.offer({source:'bot',issuerId:'peer',inputId:'wait',botId:'lead',sessionId:'s',title:'Verify reply'})
+  await store.act(owner,{action:'register',id})
+  await store.admit(owner,{id,inputId:'wait',runId:'work',sessionId:'s'})
+  const args={id,action:'block',waitKind:'dependency',allSteps:true,reviewInMinutes:10,
+    reason:'Waiting for posted result',releaseWhen:'Verify the external report'}
+  const held=await exec(args)
+  assert.equal(held.status,'blocked')
+  assert.match(held.required,/afterTaskId.*heldSince.*external/)
+  assert.equal((await exec({id,action:'get'})).waitRule,held.required)
+  assert.equal((await store.get({botId:'peer'},id)).waitRule,undefined)
+  assert.equal((await store.get({user:true},id)).waitRule,undefined)
+  const corrected=await exec({...args,heldSince:held.blockage.at,waitKind:'external'})
+  assert.equal(corrected.status,'blocked')
+  assert.equal(corrected.required,undefined)
+  assert.equal((await exec({id,action:'get'})).waitRule,undefined)
+  await assert.rejects(exec({id,action:'resume'}),/outcome/)
+  assert.equal((await exec({id,action:'resume',outcome:'Published report checked.'})).status,'doing')
+})

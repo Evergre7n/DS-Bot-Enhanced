@@ -4,6 +4,14 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.98 - Keep task recovery tied to the verified delivery
+
+- In a private chat, a short request to continue can still identify an interrupted peer assignment after a coordinator referred a dependency. The reply explains the pending check and preserves the hold.
+- A delayed recovery message can arrive after the original Bot resumed a returned assignment in a later turn. The board now checks both tool receipts, the matching delivery and the original request before reporting its status. The assigning Bot keeps the review decision.
+- Resuming a task shows the submission rule. A peer assignment submitted with `complete:true` explains how to submit it for review and leaves the delivery unchanged.
+- The original owner can correct an incomplete dependency hold after checking its scope. The board keeps the original condition and requires a separate release check.
+- Routine cleanup preserves the minimal request identity needed to verify historical board links and distinguish conflicting receipts. This prevents cleanup alone from merging or splitting those records on restart. It cannot reconstruct previously deleted receipts.
+
 ## v18.45.97 - Separate conversation replay from new answers and keep review feedback
 
 - Antigravity accepts reply content only within the current native prompt request. Restoring a session, rebinding its tool catalogue and recovering an evicted session preserve configuration updates without queuing old answers, thoughts or tool calls. Late output after an explicit refusal still prevents an automatic retry.
