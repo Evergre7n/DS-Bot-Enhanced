@@ -2572,8 +2572,13 @@ window.__ModuleLoader__.load({
 				};
 				const flow = activeFlow();
 				let left = false;
-				const onSwitch = (event) => { if (event.detail?.sessionId !== this.sessionId) left = true; };
-				const stop = (event) => { if (event.type !== "wheel" || event.deltaY > 0) left = true; };
+				let cancelWait;
+				const stop = (event) => {
+					if (event.type === "wheel" && event.deltaY <= 0) return;
+					left = true;
+					cancelWait?.();
+				};
+				const onSwitch = (event) => { if (event.detail?.sessionId !== this.sessionId) stop(event); };
 				const ownsFlow = () => !left && current() && !this.jumpPromise && activeFlow() === flow;
 				// 以正文行的稳定键为锚点。页头、折叠计数、时间标记和流式尾部变高均不算历史正文。
 				const firstBody = () => {
@@ -2596,8 +2601,30 @@ window.__ModuleLoader__.load({
 					globalThis.document.addEventListener?.("visibilitychange", stop);
 					flow.addEventListener("wheel", stop, { passive: true });
 					flow.addEventListener("touchstart", stop, { passive: true });
+					const reachedBody = () => {
+						const head = firstBody();
+						return Boolean(head && head.key !== anchor?.key && (anchor || !edge?.isConnected ||
+							(head.node.compareDocumentPosition(edge) & 4) !== 0));
+					};
+					// 历史数据到达和前端提交可能跨帧。仅有候选正文时等待挂载，不因工具行长高提前停止或连续多读。
+					const waitForBody = () => new Promise((resolve) => {
+						const finish = (found) => {
+							observer.disconnect();
+							clearTimeout(deadline);
+							cancelWait = void 0;
+							resolve(found);
+						};
+						const observer = new MutationObserver(() => {
+							if (!ownsFlow()) finish(false);
+							else if (reachedBody()) finish(true);
+						});
+						const deadline = setTimeout(() => finish(ownsFlow() && reachedBody()), 240);
+						cancelWait = () => finish(false);
+						observer.observe(flow, { childList: true, subtree: true });
+					});
 					let deep = false;
 					while (this.hasMore && ownsFlow()) {
+						let candidate = false;
 						const start = this.baseSeq;
 						const pending = { beforeSeq: start, hasMore: this.hasMore, pages: [] };
 						this.pendingHistory = pending;
@@ -2607,14 +2634,15 @@ window.__ModuleLoader__.load({
 								const before = pending.beforeSeq;
 								await events.prepend({ beforeSeq: before, ...(deep ? JUMP_PAGE_OPTIONS : HISTORY_PAGE_OPTIONS) });
 								if (!current() || pending.beforeSeq >= before || this.baseSeq !== start) break;
-								if (pending.pages.at(-1)?.some(({ event }) => {
+								candidate = pending.pages.at(-1)?.some(({ event }) => {
 									if (event.type === "user/message") {
 										const src = event.data?.source;
 										return !src || src.kind === "user" || src.handoff || src.audience === "user" || src.role === "post";
 									}
 									return event.type === "assistant/message" && event.data?.message?.content?.some?.(
 										(part) => part.type === "text" && part.text?.trim() && part.text.trim() !== "[PASS]");
-								})) break;
+								});
+								if (candidate) break;
 							}
 						} finally {
 							if (this.pendingHistory === pending) {
@@ -2627,9 +2655,8 @@ window.__ModuleLoader__.load({
 						if (!ownsFlow()) break;
 						// 只有连续穿过大量步骤仍未见正文才改用原有跳转页；首屏和普通翻页仍取小页。
 						deep = start - this.baseSeq >= 720;
-						const head = firstBody();
-						if (head && head.key !== anchor?.key && (anchor || !edge?.isConnected ||
-							(head.node.compareDocumentPosition(edge) & 4) !== 0)) break;
+						if (reachedBody()) break;
+						if (candidate && typeof MutationObserver === "function" && await waitForBody()) break;
 					}
 				} catch (error) {
 					if (!(0, _deepseek_ai_dsh_api_gateway_client.isRemoteFailure)(error)) console.error("[session-controller] loadOlder failed:", error);

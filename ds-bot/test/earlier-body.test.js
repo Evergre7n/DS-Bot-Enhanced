@@ -191,3 +191,69 @@ test('dense folds graduate to the existing jump budget and release the busy stat
   assert.equal(rows, 3960)
   assert.equal(host.loadingOlder, false)
 })
+
+test('slow foreground mount stops paging without losing an earlier page or the reader cancellation', async () => {
+  const script = method('const HISTORY_PAGE_OPTIONS =', '* Owns a session').split('/**')[0] +
+    '\n(class Window { ' + method('async loadOlder() {', '/** Jump loader:') +
+    '\n' + method('prependWindow(entries, hasMore) {', '/** Append one stream-validated') + ' })'
+  for (const mode of ['mount', 'leave', 'no-body']) {
+    let loaded = false, watching = 0, reads = 0, waits = 0
+    const listeners = new Map(), timers = new Set()
+    const flow = {
+      querySelector: () => null,
+      querySelectorAll: () => loaded ? [{ closest: () => null, getClientRects: () => [{}] }] : [],
+      addEventListener: (k, f) => listeners.set(k, f),
+      removeEventListener: k => listeners.delete(k),
+    }
+    const slot = { getAttribute: () => 'a', querySelector: () => flow }
+    const Window = vm.runInNewContext(script, {
+      document: { querySelector: () => slot }, SessionLogOffset: Number,
+      __DS_BOT_RAM_DECK__: { getSnapshot: () => ({ botMode: true, activeMainId: 'a' }) },
+      setTimeout(fn, ms) {
+        const id = { fn }
+        timers.add(id)
+        if (ms < 60 || mode === 'no-body') setImmediate(() => { if (timers.delete(id)) fn() })
+        return id
+      },
+      clearTimeout: id => timers.delete(id),
+      MutationObserver: class {
+        constructor(notify) { this.notify = notify }
+        observe(target) {
+          assert.equal(target, flow)
+          waits++
+          watching++
+          if (mode === 'no-body') return
+          setImmediate(() => {
+            if (mode === 'leave') listeners.get('wheel')({ type: 'wheel', deltaY: 12 })
+            else { loaded = true; this.notify() }
+          })
+        }
+        disconnect() { watching-- }
+      },
+    })
+    const host = Object.assign(new Window(), {
+      sessionId: 'a', openGeneration: 3, openState: 'open', hasMore: true, baseSeq: 2,
+      loadingOlder: false, pendingHistory: null, notifier: { markDirty() {} },
+      events: { async prepend() {
+        reads++
+        host.prependWindow([{ event: { seq: 2 - reads, type: 'user/message', data: { source: { kind: 'user' } } } }], reads < 2)
+      } },
+      eventSource: { prepend() {} },
+    })
+    await host.loadOlder()
+    assert.equal(reads, mode === 'no-body' ? 2 : 1)
+    assert.equal(waits, 1)
+    assert.equal(watching + timers.size + listeners.size, 0)
+    assert.equal(host.loadingOlder, false)
+    assert.equal(host.baseSeq, 2 - reads)
+    assert.equal(host.pendingHistory, null)
+  }
+})
+
+test('expanded work lists allow vertical scroll chaining only at their edge', () => {
+  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  const rule = css.match(/\.bt-steps-fold>\.bt-agent-activity\{([^}]+)\}/)?.[1]
+  assert.match(rule, /overflow-y:auto\b/)
+  assert.match(rule, /overscroll-behavior-x:contain\b/)
+  assert.match(rule, /overscroll-behavior-y:auto\b/)
+})

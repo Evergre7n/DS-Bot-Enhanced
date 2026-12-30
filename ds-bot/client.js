@@ -22532,7 +22532,8 @@ div:has(> nav [class*="_marks"]){display:none!important}
 .bt-steps-note-badge{flex:none;display:inline-flex;align-items:center;padding:0 6px;height:18px;border-radius:999px;font-size:11px;line-height:16px;font-weight:500;color:var(--bt-accent);background:color-mix(in srgb,var(--bt-accent) 12%,transparent)}
 .bt-steps-note-badge[hidden]{display:none!important}
 .bt-steps-preview{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink-3);max-width:520px}
-.bt-steps-fold>.bt-agent-activity{margin:4px 0 2px 4px;padding-left:10px;border-left:2px solid var(--bt-line-2);max-height:240px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+/* 列表到顶或到底后，允许纵向滚动交回聊天区。 */
+.bt-steps-fold>.bt-agent-activity{margin:4px 0 2px 4px;padding-left:10px;border-left:2px solid var(--bt-line-2);max-height:240px;overflow-y:auto;overscroll-behavior-x:contain;overscroll-behavior-y:auto;scrollbar-width:thin}
 .bt-steps-fold>.bt-bg-notes{display:flex;flex-direction:column;gap:8px;margin:6px 0 4px 4px;padding-left:10px;border-left:2px solid color-mix(in srgb,var(--bt-accent) 42%,var(--bt-line-2));max-width:calc(var(--bt-msg-w) * 100%)}
 .bt-bg-note{box-sizing:border-box;width:100%;padding:8px 12px 10px;border:1px solid var(--bt-line);border-radius:12px;background:var(--bt-card);color:var(--bt-ink)}
 .bt-bg-note-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:11.5px;line-height:16px;color:var(--bt-ink-3)}

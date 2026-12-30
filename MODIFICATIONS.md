@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.103 - Scroll from expanded work steps into the conversation
+
+- Keep the work list independently scrollable. Pass vertical wheel movement to the conversation once the list has reached an edge.
+- When a page contains a possible earlier message, give the view a bounded opportunity to render it before requesting another page. Release the observer, timeout and input listeners on completion or departure.
+
 ## v18.45.102 - Find earlier messages across folded work
 
 - A single request to load earlier messages follows the visible conversation past runs of hidden tool events. Preserve event order, page anchors and the initial history budget. Stop the page chain on a session change, reader cancellation, error or stalled cursor.
