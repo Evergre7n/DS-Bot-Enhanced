@@ -19,6 +19,44 @@ if (startPage !== undefined) {
   }
 } else if (host !== undefined && location.origin === host) {
   let ready = false
+  // 隔离世界自行计数，忽略页面传来的任何载荷。首次立即上报，每类最多一个定时器。
+  const uiErrors = new Map()
+  for (const kind of ['CLIENT', 'WINDOW', 'RESOURCE', 'REJECTION']) {
+    let next = 0, pending = 0, timer
+    const send = () => {
+      clearTimeout(timer)
+      timer = undefined
+      const count = pending
+      pending = 0
+      next = performance.now() + 10_000
+      try {
+        if (count) ipcRenderer.send('ds-bot:ui-error', kind, count)
+        else ipcRenderer.send('ds-bot:ui-error', kind)
+      } catch { /* 窗口销毁时不重试 */ }
+    }
+    const record = () => {
+      const now = performance.now()
+      if (!pending && now >= next) return send()
+      pending = Math.min(9_999_999_999, pending + 1)
+      if (now >= next) send()
+      else timer ??= setTimeout(send, Math.ceil(next - now))
+    }
+    uiErrors.set(kind, { record, flush() { if (pending) send() } })
+    window.addEventListener(`ds-bot:ui-error-${kind}`, record)
+  }
+  // 客户端挂载后由主世界观察，同一事件只在一层计数。卸载后恢复预载监听。
+  let clientObserving = false
+  window.addEventListener('ds-bot:ui-error-ATTACHED', () => { clientObserving = true })
+  window.addEventListener('ds-bot:ui-error-DETACHED', () => { clientObserving = false })
+  window.addEventListener('error', (event) => {
+    if (!clientObserving) uiErrors.get(event.target === window ? 'WINDOW' : 'RESOURCE').record()
+  }, true)
+  window.addEventListener('unhandledrejection', () => {
+    if (!clientObserving) uiErrors.get('REJECTION').record()
+  }, true)
+  window.addEventListener('pagehide', (event) => {
+    if (event.isTrusted) for (const item of uiErrors.values()) item.flush()
+  }, true)
   contextBridge.exposeInMainWorld('dsBotApp', {
     // The team view has mounted: the start window hands over to this one. With it, where the
     // Main Bot's avatar is drawn, for the start window's whale to land on (start-window §8).

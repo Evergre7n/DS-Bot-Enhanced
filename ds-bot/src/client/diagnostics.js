@@ -13,11 +13,39 @@ export const markNoted = (error) => {
   return error
 }
 
+// 仅桌面主窗口发送无载荷事件，不读取异常、路径或拒绝原因。
+let signalingUiError = false
+function signalUiError(kind) {
+  if (signalingUiError) return
+  signalingUiError = true
+  try {
+    if (!globalThis.dsBotApp) return
+    window.dispatchEvent(new Event(`ds-bot:ui-error-${kind}`))
+  } catch { /* 诊断失败不影响原反馈或触发递归 */ }
+  finally { signalingUiError = false }
+}
+
+export function observeUiErrors() {
+  if (!globalThis.dsBotApp) return
+  const failed = event => signalUiError(event.target === window ? 'WINDOW' : 'RESOURCE')
+  const rejected = () => signalUiError('REJECTION')
+  const capture = { capture: true }
+  window.addEventListener('error', failed, capture)
+  window.addEventListener('unhandledrejection', rejected, capture)
+  signalUiError('ATTACHED')
+  return () => {
+    window.removeEventListener('error', failed, capture)
+    window.removeEventListener('unhandledrejection', rejected, capture)
+    signalUiError('DETACHED')
+  }
+}
+
 export function noteClientError(where, error) {
   if (error !== null && typeof error === 'object') {
     if (noted.has(error)) return
     noted.add(error)
   }
+  signalUiError('CLIENT')
   const message = String(error?.message ?? error ?? 'error').slice(0, 300)
   const code = typeof error?.code === 'string' ? error.code : undefined
   const text = `${where}: ${message}`

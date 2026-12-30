@@ -257,3 +257,10 @@ test('expanded work lists allow vertical scroll chaining only at their edge', ()
   assert.match(rule, /overscroll-behavior-x:contain\b/)
   assert.match(rule, /overscroll-behavior-y:auto\b/)
 })
+
+test('cached chat rows do not inherit composer size changes from the navigation area', () => {
+  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  const reset = css.split('\n').filter(line => line.includes('--dsh-composer-height:initial'))
+  assert.deepEqual(reset, ['[data-dsbot-deck-slot] [data-conversation-scroll] [data-chat-flow]:not([data-step-process-content]){--dsh-composer-height:initial;--dsh-conversation-viewport-height:initial}'])
+  assert.ok(css.includes('[data-conversation-scroll] [class*="_toBottomSlot"]{bottom:calc(var(--dsh-composer-height,152px) + 8px)!important}'))
+})

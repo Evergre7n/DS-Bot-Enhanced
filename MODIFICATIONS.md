@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.104 - Desktop error signals and cached conversation rendering
+
+- The desktop main window forwards fixed error categories from its client and preload to the existing local log. The main process validates the sending frame, category and count. No raw error, stack, file path or message is transmitted by this channel.
+- Keep the height variables used by conversation controls outside the cached chat column. This limits style recalculation after composer size changes.
+- Treat a bare task board next request as a read-only nextTask query within the original turn and access checks. No card is selected or changed by this alias.
+
 ## v18.45.103 - Scroll from expanded work steps into the conversation
 
 - Keep the work list independently scrollable. Pass vertical wheel movement to the conversation once the list has reached an edge.

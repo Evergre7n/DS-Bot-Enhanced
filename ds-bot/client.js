@@ -17572,11 +17572,38 @@ var markNoted = (error) => {
   if (error !== null && typeof error === "object") noted.add(error);
   return error;
 };
+var signalingUiError = false;
+function signalUiError(kind) {
+  if (signalingUiError) return;
+  signalingUiError = true;
+  try {
+    if (!globalThis.dsBotApp) return;
+    window.dispatchEvent(new Event(`ds-bot:ui-error-${kind}`));
+  } catch {
+  } finally {
+    signalingUiError = false;
+  }
+}
+function observeUiErrors() {
+  if (!globalThis.dsBotApp) return;
+  const failed = (event) => signalUiError(event.target === window ? "WINDOW" : "RESOURCE");
+  const rejected = () => signalUiError("REJECTION");
+  const capture = { capture: true };
+  window.addEventListener("error", failed, capture);
+  window.addEventListener("unhandledrejection", rejected, capture);
+  signalUiError("ATTACHED");
+  return () => {
+    window.removeEventListener("error", failed, capture);
+    window.removeEventListener("unhandledrejection", rejected, capture);
+    signalUiError("DETACHED");
+  };
+}
 function noteClientError(where, error) {
   if (error !== null && typeof error === "object") {
     if (noted.has(error)) return;
     noted.add(error);
   }
+  signalUiError("CLIENT");
   const message = String(error?.message ?? error ?? "error").slice(0, 300);
   const code = typeof error?.code === "string" ? error.code : void 0;
   const text = `${where}: ${message}`;
@@ -22463,6 +22490,8 @@ div:has(> nav [class*="_marks"]){display:none!important}
 }
 [class*="_toBottomSlot"]{justify-content:center!important;padding-right:0!important}
 [data-conversation-scroll] [class*="_toBottomSlot"]{bottom:calc(var(--dsh-composer-height,152px) + 8px)!important}
+/* 输入区和导航读外层尺寸，消息列不随其高度重新计算全部后代样式。 */
+[data-dsbot-deck-slot] [data-conversation-scroll] [data-chat-flow]:not([data-step-process-content]){--dsh-composer-height:initial;--dsh-conversation-viewport-height:initial}
 [class*="_toBottomSlot"]>button{width:36px!important;height:36px!important;margin-top:-36px!important;background:var(--bt-glass-bg)!important;-webkit-backdrop-filter:blur(16px) saturate(180%)!important;backdrop-filter:blur(16px) saturate(180%)!important;color:var(--bt-ink)!important;box-shadow:var(--bt-glass-shadow)!important;animation:bt-tobottom-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-veil-in .16s ease-out;transition:background-color .12s ease,${spring(SPRING_TAP, "scale")}}
 [class*="_toBottomSlot"]>button:active{scale:.9}
 [class*="_toBottomSlot"]>button:hover{background:color-mix(in srgb,var(--bt-ink) 4%,var(--bt-main))!important}
@@ -62443,6 +62472,7 @@ function StopPrivateApproval({ approval, disabled, start, Button: Button2, label
 var inject = ["sessions", "uiWorkspace", "uiConversation", "slots", "theme", "layout"];
 var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || /^Win/u.test(globalThis.navigator?.platform ?? "");
 function apply(ctx) {
+  ctx.effect(observeUiErrors, "ds-bot: desktop error markers");
   ctx.effect(() => installLocale(ctx.get("locale")), "ds-bot: interface copy");
   migrateStorage();
   ctx.uiConversation.events?.register?.(historyProjection);

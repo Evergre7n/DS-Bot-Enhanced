@@ -805,6 +805,8 @@ export function install(rt) {
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
     async execute(args, exec) {
       const who = exec[internal] ? scoped(exec.agent, exec[internal].roomId) : principal(exec.agent)
+      // 只兼容无参数的下一步查询。沿用本轮、原会话和验收限制，不推断任务或执行动作。
+      if (args.action === 'next' && Object.keys(args).length === 1) args = { action: 'nextTask' }
       const run = runs.get(exec.agent.id)
       if (run?.stopReceipt) hold('停止通知仅回执，不执行任务。')
       if (!exec[internal] && (run?.dispatch || args.action === 'intervene')) {

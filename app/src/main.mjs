@@ -31,6 +31,7 @@ import { CAPTION_HEIGHT, cssColor, frameOptions, framelessOn, keepVibrancy, mate
 const { rm } = disk.promises
 
 const IPC = {
+  uiError: 'ds-bot:ui-error',
   caption: 'ds-bot:caption-colors', nativeTheme: 'ds-bot:native-theme', fullscreen: 'ds-bot:fullscreen',
   dataLocation: 'ds-bot:data-location', moveData: 'ds-bot:move-data', teamWorkspace: 'ds-bot:team-workspace',
   ready: 'ds-bot:ready', handoffReady: 'ds-bot:handoff-ready', motion: 'ds-bot:motion',
@@ -759,6 +760,41 @@ function handleIpc() {
     void computerCursor.update(entry)
   })
   app.on('before-quit', () => { computerIndicator.dispose(); computerCursor.dispose() })
+  // 守卫与限流跨页面重载有效，限流期间收到的增量合并保留，不按累计值重复相加。
+  const uiErrors = new Map()
+  for (const kind of ['CLIENT', 'WINDOW', 'RESOURCE', 'REJECTION']) {
+    let next = 0, pending = 0, timer
+    const write = (count) => {
+      next = performance.now() + 10_000
+      const suffix = count ? ` COUNT=${String(count).padStart(10, '0')}` : ''
+      logs.write('renderer', `DS_BOT_UI_ERROR ${kind}${suffix}\n`)
+    }
+    const flush = () => {
+      clearTimeout(timer)
+      timer = undefined
+      const count = pending
+      pending = 0
+      if (count) write(count)
+    }
+    uiErrors.set(kind, {
+      flush,
+      record(count) {
+        const now = performance.now()
+        if (!pending && now >= next) return write(count)
+        pending = Math.min(9_999_999_999, pending + (count ?? 1))
+        if (now >= next) flush()
+        else timer ??= setTimeout(flush, Math.ceil(next - now))
+      },
+    })
+  }
+  ipcMain.on(IPC.uiError, (event, kind, count) => {
+    if (!fromWindow(event) || !uiErrors.has(kind)) return
+    if (count !== undefined && (!Number.isSafeInteger(count) || count <= 0 || count > 9_999_999_999)) return
+    uiErrors.get(kind).record(count)
+  })
+  app.once('will-quit', () => {
+    for (const item of uiErrors.values()) item.flush()
+  })
   ipcMain.on(IPC.ready, (event, report) => { if (fromWindow(event)) startWindow.ready(report) })
   // It has drawn the whale the start window hands over: the windows cross-fade.
   ipcMain.on(IPC.handoffReady, (event) => { if (fromWindow(event)) startWindow.teamReady() })

@@ -2,6 +2,14 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.104] - 2026-12-31
+
+### Changed
+
+- Write fixed, local error markers for the desktop chat window. Repeated signals of the same class are counted together. A crash before the buffered count is written can lose that count.
+- Reduce style recalculation when switching cached chats after resizing the composer.
+- A bare next query now uses the same read-only path as nextTask. Review and assignment boundaries still apply.
+
 ## [18.45.103] - 2026-12-31
 
 ### Fixed
