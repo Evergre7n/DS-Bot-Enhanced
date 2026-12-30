@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.102 - Find earlier messages across folded work
+
+- A single request to load earlier messages follows the visible conversation past runs of hidden tool events. Preserve event order, page anchors and the initial history budget. Stop the page chain on a session change, reader cancellation, error or stalled cursor.
+- Keep the last visible input height when a conversation goes off screen. Avoid temporarily repositioning the composer on return and respect scrolling between frames. Reuse the source of the same question response while grouping steps.
+- Preserve a failed ZCode request when the same input returns. Do not retry a structured terminal rejection or use partial text from a failed result as evidence of delivery.
+- Allow only the original issuer to check an interrupted rework request whose assignment and returned delivery history match. Keep previous submissions and require fresh evidence for acceptance.
+
 ## v18.45.101 - Lighter task board, cleaner background replies and compact work steps
 
 - Suppress malformed background acknowledgments in work notes. Check them before routing a response to a colleague, replaying a saved response or using a message as delivery evidence. A withheld acknowledgment cannot certify completion.

@@ -112,18 +112,46 @@ export function isMiniMaxTransientBusyError(error) {
   return error?.code === 'ACP_SESSION_BUSY' || MINIMAX_BUSY_RE.test(detail)
 }
 
+// 只认结构化的请求拒绝。上游会用 400 包装可恢复的网关故障，不能单凭状态码拒绝重试。
+export function zcodeRequestRejected(error) {
+  const fields = [error, error?.data, error?.data?.error]
+  const codes = fields.flatMap(field => [field?.code, field?.type])
+    .filter(value => typeof value === 'string').map(value => value.trim().toLowerCase())
+  if (codes.includes('invalid_model_request')) return true
+  if (!fields.some(field => field?.retryable === false)) return false
+  return codes.includes('invalid_request') || codes.includes('invalid_request_error')
+    || fields.some(field => [field?.status, field?.statusCode, field?.code].some(value => value === 400 || value === '400'))
+}
+
+// 若 RPC 的 result 内携带业务错误，保留失败终态，避免将已输出的片段结算为答案。
+function zcodeResultError(result) {
+  const error = result?.error
+  if (result?.stopReason !== 'error' && !recordOf(error) && error !== true && !(typeof error === 'string' && error.trim())) return
+  const message = [error, error?.message, error?.detail, result?.message].find(value => typeof value === 'string' && value.trim())
+  const source = recordOf(error) ? error : result
+  const failure = new Error(message ?? 'ZCode reported a failed model turn.')
+  failure.code = source.code ?? 'LOCAL_AGENT_ERROR'
+  failure.data = source.data ?? (recordOf(error) ? error : undefined)
+  for (const key of ['type', 'status', 'statusCode', 'retryable']) {
+    if (source[key] !== undefined) failure[key] = source[key]
+  }
+  return failure
+}
+
 // 判断 ZCode 原生 ACP 报错是否属于可安全重试的瞬态断连/流读器中断（严格排除 TLS 校验、额度与鉴权错误）
 export function isRetriableZcodeTransportError(error) {
-  if (contentReviewCode(error)) return false
+  if (contentReviewCode(error) || zcodeRequestRejected(error)) return false
   const detail = extractAcpErrorDetail(error)
   if (!detail) return false
   if (ZCODE_NON_RETRIABLE_RE.test(detail)) return false
+  // 同一网关的短格式省略中文前缀。只认完整的故障码，不在普通 400 正文中找关键词。
+  if (String(error?.code) === '400' && /^ZCode turn failed:\s*400\s+(?:degraded|timeout_isolated|timeoutcool)$/iu.test(error?.message)) return true
   return ZCODE_TRANSIENT_RE.test(detail)
 }
 
 // 判断 ZCode 原生 ACP 是否命中上一轮刚收尾或后台压缩期间的瞬态会话忙锁（仅允许零进展时退避重放原输入）
 export function isZcodeTransientBusyError(error) {
-  if (!error || contentReviewCode(error)) return false
+  if (!error || contentReviewCode(error) || zcodeRequestRejected(error)) return false
   if (error?.code === 'LOCAL_AGENT_PERMISSION' || error?.data?.code === 'LOCAL_AGENT_PERMISSION') return false
   const detail = extractAcpErrorDetail(error)
   if (!detail) return false
@@ -2644,7 +2672,7 @@ export class AcpEngine {
           miniMaxPrompt.failure = miniMaxQuestionFailure('MINIMAX_QUESTION_UNAVAILABLE',
             miniMaxPrompt.declinedUnsupportedReason + ' No answer was submitted. This request remains unfinished.')
         }
-        const failure = finishMiniMaxQuestion()
+        const failure = finishMiniMaxQuestion() ?? (isZcode && !cancelled && !signal?.aborted ? zcodeResultError(result) : undefined)
         review?.finish(failure ? 'protocol-error' : 'confirmed')
         // M-3：若终态 result.usage 缺失但本轮曾收到结构化 usage_update，则幂等补发一次兜底 usage，防止 MiniMax/ZCode 漏记账
         const resolvedUsage = usageOf(result?.usage) ?? (!acpUsage.emitted ? acpUsage.latestUsage : undefined)

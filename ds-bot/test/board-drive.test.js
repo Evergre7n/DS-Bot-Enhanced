@@ -952,3 +952,203 @@ for (const mode of ['stopped','interrupted','other-actor','other-session','other
     else assert.deepEqual(items,[])
   })
 }
+
+async function failedRework(t,rounds,withParent=false) {
+  const env=await setup(t)
+  const {store,drive,advance}=env
+  const issuer={botId:'issuer',sessionId:'issuer'}
+  let parentId, at=1800000000000
+  const tick=()=>{advance(10);at+=10}
+  if(withParent) {
+    const parent=await store.offer({source:'user',botId:'issuer',sessionId:'issuer',inputId:'parent',title:'Parent'})
+    parentId=parent.id
+    await store.act(issuer,{id:parentId,action:'register'})
+  }
+  const {id}=await store.offer({source:'bot',issuerId:'issuer',botId:'worker',sessionId:'worker',
+    inputId:'input',messageId:'original',title:'Compare two reports.',parentId})
+  tick()
+  await store.act(owner,{id,action:'register'})
+  let receipt={id,inputId:'input',messageId:'original',runId:'run',turn:1,sessionId:'worker',checkedAt:at-1}
+  await store.admit(owner,receipt)
+  if(withParent) {
+    await store.interrupted(receipt.runId,[id],'aborted')
+    tick()
+    receipt={...receipt,recoveryOf:'run',runId:'resumed',turn:2,messageId:'resume',checkedAt:at}
+    await store.admit(owner,receipt)
+  }
+  for(let i=1;i<=rounds;i++) {
+    tick()
+    const result=await store.act(owner,{id,action:'submit',sessionId:'worker',summary:'The totals match.',evidence:['message:report'+i]})
+    await store.closeout(owner,[receipt])
+    const review=await drive.reserve((await drive.scan())[0])
+    const deliveryId=result.deliveries.at(-1).id
+    assert.equal((await drive.begin(review,'issuer','issuer')).deliveryId,deliveryId)
+    tick()
+    const {command}=await store.act(issuer,{id,action:'rework',deliveryId,reason:'Check sample '+i},undefined,undefined,review)
+    tick()
+    await store.complete(id,command.id,{inputId:command.id})
+    assert.equal(await drive.finish(review,'ok'),'progress')
+    tick()
+    receipt={id,inputId:command.id,runId:'run'+i,messageId:'message'+i,turn:i+2,sessionId:'worker',checkedAt:at-1}
+    await store.admit(owner,receipt)
+  }
+  tick()
+  await store.interrupted(receipt.runId,[id],'error')
+  return {...env,id,parentId,issuer}
+}
+
+for(const rounds of [1,3]) {
+  test('failed rework is bound to the last returned version and only its issuer: '+rounds,async t=>{
+    const {store,open,id,issuer,advance,policy}=await failedRework(t,rounds,rounds===1)
+    if(rounds===1)policy.leader=()=> 'issuer'
+    await store.settled(true)
+    const copy=open(), {drive}=copy
+    const before=await copy.get(user,id)
+    assert.equal(before.status,'blocked')
+    assert.equal(before.runs.length,rounds+1)
+    assert.equal(before.deliveries.length,rounds)
+    assert.ok(before.deliveries.every(d=>d.returnedAt))
+    const rows=await drive.scan()
+    assert.deepEqual(rows.map(r=>[r.id,r.actor,r.kind,r.reason]),[[id,'issuer','resolve','failed-run']])
+    const ticket=await drive.reserve(rows[0])
+    assert.equal(await drive.reserve(rows[0]),undefined)
+    assert.equal(await drive.begin(ticket,'worker','worker'),undefined)
+    const job=await drive.begin(ticket,'issuer','issuer')
+    assert.equal(job.reason,'failed-run')
+    assert.equal(job.deliveryId,undefined)
+    assert.equal(job.indexes,undefined)
+    await assert.rejects(copy.act(issuer,{id,action:'accept',deliveryId:before.deliveries.at(-1).id},undefined,undefined,ticket))
+    await assert.rejects(drive.intervene(ticket,'issuer','issuer',{decision:'retry',waitKind:'capacity'}))
+    await drive.intervene(ticket,'issuer','issuer',{decision:'defer',waitKind:'external',reviewInMinutes:10})
+    assert.equal(await drive.finish(ticket,'ok'),'stalled')
+    advance(599999)
+    assert.deepEqual(await drive.scan(),[])
+    advance(1)
+    const due=await drive.scan()
+    assert.deepEqual(due.map(r=>[r.actor,r.kind,r.reason]),rounds===1?[['issuer','resolve','failed-run']]:[])
+    const after=await copy.get(user,id)
+    assert.equal(after.status,'blocked')
+    assert.deepEqual(after.runs,before.runs)
+    assert.deepEqual(after.deliveries,before.deliveries)
+    assert.deepEqual(after.steps,before.steps)
+  })
+}
+
+test('failed rework refuses broken provenance, stale receipts, waiting cards and unassigned issuers',async t=>{
+  const {store,home,open,id,parentId,roster,policy}=await failedRework(t,3,true)
+  await store.settled(true)
+  const path=join(home,'task-board-v1.json')
+  const baseline=JSON.parse(await readFile(path,'utf8'))
+  const scan=async()=> (await open().drive.scan()).filter(row=>row.id===id)
+  assert.equal((await scan())[0].reason,'failed-run')
+  const invalid={
+    legacy:c=>delete c.flowVersion,
+    own:c=>c.issuerId=c.botId,
+    source:c=>c.source='user',
+    room:c=>c.roomId='room',
+    isolated:c=>c.isolatedOrder=true,
+    linked:c=>c.links.push({kind:'file',id:'report'}),
+    added:c=>c.additions.push({inputId:'extra'}),
+    controlled:c=>c.control={type:'cancel'},
+    paused:c=>c.status='paused',
+    dispatch:c=>c.command={type:'remind'},
+    proposal:c=>c.proposal={id:'unbound'},
+    external:c=>c.blockage={kind:'external',indexes:[]},
+    approval:c=>c.blockage={kind:'approval',indexes:[]},
+    human:c=>c.blockage={kind:'user',indexes:[]},
+    waived:c=>{c.required=false;c.waiver='Not needed'},
+    parent:(_,p)=>p.control={type:'pause'},
+    cancelled:(_,p)=>p.status='cancelled',
+    parentOwner:(_,p)=>p.botId='peer',
+    child:(c,_,db)=>db.cards.push({...structuredClone(c),id:'child',parentId:c.id,required:true,status:'doing'}),
+    offered:c=>c.events[0].by='other',
+    recovery:c=>c.runs[0].recovery.messageId=c.messageId,
+    unbound:c=>c.deliveries[0].evidence=['message:next'],
+    original:c=>c.runs[0].messageId='different',
+    intake:c=>delete c.runs[0].checkedAt,
+    registered:c=>c.events.find(e=>e.action==='register').by='other',
+    resumed:c=>c.events[c.runs[0].recovery.eventIndex-1].by='other',
+    version:c=>c.lastCommand.deliveryId=c.deliveries[0].id,
+    sender:c=>c.lastCommand.by='peer',
+    command:c=>c.lastCommand.type='remind',
+    missing:c=>delete c.lastCommand,
+    failed:c=>c.lastCommand.error='unconfirmed',
+    id:c=>c.lastCommand.id='different',
+    reason:c=>c.lastCommand.reason='different',
+    requested:c=>c.lastCommand.at++,
+    returned:c=>delete c.deliveries[0].returnedAt,
+    duplicate:c=>c.deliveries[1].id=c.deliveries[0].id,
+    versionInput:c=>c.deliveries.at(-1).inputId=c.inputId,
+    accepted:c=>c.deliveries[0].acceptedAt=c.createdAt,
+    completed:c=>c.deliveries.at(-1).completedAt=c.createdAt,
+    oldRun:c=>c.runs.splice(1,1),
+    session:c=>c.runs[1].sessionId='foreign',
+    input:c=>c.runs.at(-1).inputId=c.inputId,
+    repeated:c=>c.runs.at(-1).runId=c.runs[0].recovery.runId,
+    message:c=>c.runs.at(-1).messageId=c.messageId,
+    turn:c=>c.runs.at(-1).turn=c.runs.at(-2).turn,
+    unchecked:c=>delete c.runs.at(-1).checkedAt,
+    early:c=>c.runs.at(-1).checkedAt=c.deliveries.at(-1).returnedAt-1,
+    late:c=>c.runs.at(-1).checkedAt=c.runs.at(-1).at+1,
+    index:c=>c.runs.at(-1).eventIndex--,
+    submitted:c=>c.events.at(-5).detail=c.deliveries[0].id,
+    requestedBy:c=>c.events.at(-4).by='user',
+    sent:c=>c.events.at(-3).detail='different',
+    started:c=>c.events.at(-2).at--,
+    blocked:c=>c.events.at(-1).by='worker',
+    aborted:c=>c.events.at(-1).detail=c.reason='Interrupted by operator',
+    subsequent:c=>c.events.push({...c.events.at(-1),action:'resume'}),
+  }
+  for(const [name,change] of Object.entries(invalid)) {
+    const data=structuredClone(baseline)
+    change(data.cards.find(c=>c.id===id),data.cards.find(c=>c.id===parentId),data)
+    await writeFile(path,JSON.stringify(data))
+    assert.deepEqual(await scan(),[],name)
+  }
+  await writeFile(path,JSON.stringify(baseline))
+  for(const actor of ['issuer','worker']) {
+    roster.get(actor).frozen=true
+    assert.deepEqual(await scan(),[],actor)
+    delete roster.get(actor).frozen
+  }
+  policy.recovering=()=>true
+  assert.deepEqual(await scan(),[])
+  delete policy.recovering
+  policy.session=id=>id==='worker'?'moved':id
+  assert.deepEqual(await scan(),[])
+})
+
+test('failed rework rechecks controls, current version and authority at claim and decision time',async t=>{
+  const {store,drive,id,parentId,roster,advance}=await failedRework(t,1,true)
+  const [row]=await drive.scan()
+  const first=await drive.reserve(row)
+  roster.get('issuer').disabled=true
+  assert.equal(await drive.begin(first,'issuer','issuer'),undefined)
+  await drive.finish(first,'withdrawn')
+  delete roster.get('issuer').disabled
+  await store.act(user,{id,action:'edit',notes:'Verify the new requirements.'})
+  assert.equal(await drive.reserve(row),undefined)
+  const next=await drive.reserve((await drive.scan())[0])
+  assert.equal((await drive.begin(next,'issuer','issuer')).reason,'failed-run')
+  const defer=()=>drive.intervene(next,'issuer','issuer',{decision:'defer',waitKind:'external',reviewInMinutes:10})
+  await store.act(user,{id:parentId,action:'pause'})
+  await assert.rejects(defer())
+  await drive.finish(next,'stopped')
+  advance(3600000)
+  assert.deepEqual(await drive.scan(),[])
+  assert.equal((await store.get(user,id)).status,'blocked')
+})
+
+for(const outcome of ['stopped','failed','ok']) {
+  test('failed rework never falls back to another seat after issuer review: '+outcome,async t=>{
+    const {store,drive,id,advance,open}=await failedRework(t,1)
+    const ticket=await drive.reserve((await drive.scan())[0])
+    assert.equal((await drive.begin(ticket,'issuer','issuer')).kind,'resolve')
+    await drive.finish(ticket,outcome)
+    await store.settled(true)
+    advance(3600000)
+    const reopened=open()
+    assert.deepEqual(await reopened.drive.scan(),[])
+    assert.equal((await reopened.get(user,id)).status,'blocked')
+  })
+}

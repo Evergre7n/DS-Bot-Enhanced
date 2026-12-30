@@ -21204,8 +21204,12 @@ window.__ModuleLoader__.load({
 				const scroller = seat?.parentElement ?? null;
 				if (seat === null || scroller === null) return;
 				seatObserver.current = new ResizeObserver(() => {
-					scroller.style.setProperty("--dsh-composer-height", `${seat.offsetHeight}px`);
-					scroller.style.setProperty("--dsh-conversation-viewport-height", `${scroller.clientHeight}px`);
+					// 隐藏的槽保留最后一次可见尺寸，避免每次切回都从零重新排版。
+					const viewport = scroller.clientHeight;
+					if (viewport <= 0) return;
+					const height = seat.offsetHeight;
+					if (scroller.style.getPropertyValue("--dsh-composer-height") !== `${height}px`) scroller.style.setProperty("--dsh-composer-height", `${height}px`);
+					if (scroller.style.getPropertyValue("--dsh-conversation-viewport-height") !== `${viewport}px`) scroller.style.setProperty("--dsh-conversation-viewport-height", `${viewport}px`);
 				});
 				seatObserver.current.observe(seat);
 				seatObserver.current.observe(scroller);
@@ -21479,28 +21483,23 @@ window.__ModuleLoader__.load({
 						const sel = el.ownerDocument?.getSelection?.();
 						if (sel && !sel.isCollapsed) sel.removeAllRanges();
 					} catch {}
+					let restoredTop;
 					const recalibrateLayoutAndScroll = () => {
 						const sc = el.querySelector("[data-conversation-scroll]");
+						if (!(sc instanceof HTMLElement)) return;
 						const seat = el.querySelector("[data-composer-seat]");
-						if (sc instanceof HTMLElement) {
-							if (seat instanceof HTMLElement) {
-								const nextComposerH = `${seat.offsetHeight}px`;
-								if (sc.style.getPropertyValue("--dsh-composer-height") !== nextComposerH) {
-									seat.style.position = "static";
-									void seat.offsetHeight;
-									seat.style.position = "";
-									sc.style.setProperty("--dsh-composer-height", `${seat.offsetHeight}px`);
-								}
-							}
-							const nextVpH = `${sc.clientHeight}px`;
-							if (sc.style.getPropertyValue("--dsh-conversation-viewport-height") !== nextVpH) {
-								sc.style.setProperty("--dsh-conversation-viewport-height", nextVpH);
-							}
-							if (sc.scrollHeight > 0) {
-								if (scrollMem.current.atBottom) sc.scrollTop = sc.scrollHeight;
-								else if (scrollMem.current.measured) sc.scrollTop = scrollMem.current.top;
-							}
-						}
+						// 集中读尺寸。恢复时不来回改输入栏定位，避免整条长会话同步布局多次。
+						const viewport = sc.clientHeight;
+						if (viewport <= 0) return;
+						const composer = seat instanceof HTMLElement ? seat.offsetHeight : null;
+						const moved = restoredTop !== void 0 && Math.abs(sc.scrollTop - restoredTop) > 1;
+						if (composer !== null && sc.style.getPropertyValue("--dsh-composer-height") !== `${composer}px`) sc.style.setProperty("--dsh-composer-height", `${composer}px`);
+						if (sc.style.getPropertyValue("--dsh-conversation-viewport-height") !== `${viewport}px`) sc.style.setProperty("--dsh-conversation-viewport-height", `${viewport}px`);
+						if (moved) return;
+						const saved = scrollMem.current;
+						if (saved.atBottom) sc.scrollTop = sc.scrollHeight;
+						else if (saved.measured && sc.scrollTop !== saved.top) sc.scrollTop = saved.top;
+						restoredTop = sc.scrollTop;
 					};
 					recalibrateLayoutAndScroll();
 					const rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(recalibrateLayoutAndScroll) : 0;

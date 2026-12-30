@@ -80,7 +80,7 @@ export function isUpstreamRecoverableFailure(failure) {
   if (!failure || typeof failure !== 'object') return false
   if (contentReviewCode(failure)) return false
   const code = typeof failure.code === 'string' ? failure.code.trim() : ''
-  if (QUOTA_CODES.has(code) || NON_RETRYABLE_UPSTREAM_CODES.has(code)) return false
+  if (QUOTA_CODES.has(code) || NON_RETRYABLE_UPSTREAM_CODES.has(code) || code.toLowerCase() === 'invalid_model_request') return false
   const message = typeof failure.message === 'string' ? failure.message : ''
   if (miniMaxSignIn(code, message) || NON_RETRYABLE_MESSAGE_RE.test(message)) return false
   if (typeof failure.status === 'number'

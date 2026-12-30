@@ -19825,15 +19825,18 @@ function patrolSeq(value) {
   const seq = value?.finalNode?.seq ?? value?.seq;
   return Number.isSafeInteger(seq) ? seq : Infinity;
 }
+var replySources = /* @__PURE__ */ new WeakMap();
 function normalizePatrolInputNode(raw, defaultKind = void 0) {
   const value = raw?.data ?? raw;
   if (!value || typeof value !== "object") return null;
   if (value.source) return value;
   if (defaultKind === "user-question-reply" || typeof value.callId === "string" && typeof value.outcome === "string") {
-    return {
-      ...value,
-      source: { kind: "user-question-reply", callId: value.callId, outcome: value.outcome }
-    };
+    let source = replySources.get(value);
+    if (!source || source.callId !== value.callId || source.outcome !== value.outcome) {
+      source = { kind: "user-question-reply", callId: value.callId, outcome: value.outcome };
+      replySources.set(value, source);
+    }
+    return { ...value, source };
   }
   return null;
 }

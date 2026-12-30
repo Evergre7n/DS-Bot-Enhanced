@@ -501,15 +501,19 @@ export function patrolSeq(value) {
 
 // DSH 将 user-question-reply（含 browser_handoff/computer_handoff/ask_user 卡片应答）
 // 独占投影到独立节点桶且节点 data 不保留 .source；此处显式补齐其真实来源，防止误判为后台非用户回合。
+// 同一个卡片应答同时供本轮所有单元使用。按原节点复用来源，避免每个单元重新合并整轮步骤。
+const replySources = new WeakMap()
 function normalizePatrolInputNode(raw, defaultKind = undefined) {
   const value = raw?.data ?? raw
   if (!value || typeof value !== 'object') return null
   if (value.source) return value
   if (defaultKind === 'user-question-reply' || (typeof value.callId === 'string' && typeof value.outcome === 'string')) {
-    return {
-      ...value,
-      source: { kind: 'user-question-reply', callId: value.callId, outcome: value.outcome },
+    let source = replySources.get(value)
+    if (!source || source.callId !== value.callId || source.outcome !== value.outcome) {
+      source = { kind: 'user-question-reply', callId: value.callId, outcome: value.outcome }
+      replySources.set(value, source)
     }
+    return { ...value, source }
   }
   return null
 }

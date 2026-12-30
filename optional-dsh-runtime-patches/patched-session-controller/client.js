@@ -2556,35 +2556,90 @@ window.__ModuleLoader__.load({
 				this.openPromise = promise;
 				return promise;
 			}
-			/** Prepend one Turn-aligned page: at least 50 messages and two Turn starts, capped at 500 messages. */
+			/** 普通会话仍取一页。Bot 会话穿过折叠步骤，直到正文真的进入当前窗口。 */
 			async loadOlder() {
-				if (this.openState !== "open" || !this.hasMore || this.loadingOlder) return;
+				if (this.openState !== "open" || !this.hasMore || this.loadingOlder || this.pendingHistory) return;
 				const events = this.events;
-				if (events === void 0) return;
-				this.loadingOlder = true;
-				this.notifier.markDirty();
+				if (!events) return;
 				const generation = this.openGeneration;
-				// 仅当当前会话确实没有增加可见内容时，才在浏览器绘制后继续取下一页。
+				const current = () => this.openState === "open" && this.events === events && this.openGeneration === generation;
 				const activeFlow = () => {
 					const deck = globalThis.__DS_BOT_RAM_DECK__?.getSnapshot?.();
 					if (!deck?.botMode || deck.activeMainId !== this.sessionId || globalThis.document?.hidden) return null;
-					return globalThis.document?.querySelector?.('[data-dsbot-deck-active="true"] [data-chat-flow]') ?? null;
+					const slot = globalThis.document?.querySelector?.('[data-dsbot-deck-active="true"]');
+					if (!slot || slot.getAttribute("data-dsbot-deck-slot") !== this.sessionId) return null;
+					return slot.querySelector("[data-chat-flow]");
 				};
+				const flow = activeFlow();
+				let left = false;
+				const onSwitch = (event) => { if (event.detail?.sessionId !== this.sessionId) left = true; };
+				const stop = (event) => { if (event.type !== "wheel" || event.deltaY > 0) left = true; };
+				const ownsFlow = () => !left && current() && !this.jumpPromise && activeFlow() === flow;
+				// 以正文行的稳定键为锚点。页头、折叠计数、时间标记和流式尾部变高均不算历史正文。
+				const firstBody = () => {
+					for (const node of flow.querySelectorAll(".bt-bubble, .bt-umsg, .bt-ububble, .bt-group-msg")) {
+						if (node.closest("[hidden], [data-turn-process-hidden], .bt-bg-notes, [data-steps-fold]") || !node.getClientRects().length) continue;
+						const row = node.closest("[data-chat-flow-key]");
+						return { key: row?.getAttribute("data-chat-flow-key") ?? node, node };
+					}
+				};
+				this.loadingOlder = true;
+				this.notifier.markDirty();
 				try {
-					for (let page = 0; page < 5 && this.hasMore && this.openGeneration === generation && this.events === events; page++) {
-						const flow = activeFlow();
-						if (page > 0 && (!flow || this.jumpPromise)) break;
-						const height = flow?.scrollHeight;
-						const before = this.baseSeq;
-						await events.prepend({ beforeSeq: before, ...HISTORY_PAGE_OPTIONS });
-						if (!flow || !this.hasMore || this.baseSeq >= before || page === 4) break;
-						await new Promise((resolve) => setTimeout(resolve, 48));
-						if (this.openGeneration !== generation || this.events !== events || this.jumpPromise) break;
-						if (activeFlow() !== flow || flow.scrollHeight !== height) break;
+					if (!flow) {
+						await events.prepend({ beforeSeq: this.baseSeq, ...HISTORY_PAGE_OPTIONS });
+						return;
+					}
+					const anchor = firstBody();
+					const edge = flow.querySelector("[data-chat-flow-key]");
+					globalThis.addEventListener?.("dsbot-deck-switch", onSwitch);
+					globalThis.document.addEventListener?.("visibilitychange", stop);
+					flow.addEventListener("wheel", stop, { passive: true });
+					flow.addEventListener("touchstart", stop, { passive: true });
+					let deep = false;
+					while (this.hasMore && ownsFlow()) {
+						const start = this.baseSeq;
+						const pending = { beforeSeq: start, hasMore: this.hasMore, pages: [] };
+						this.pendingHistory = pending;
+						// 复用定点跳转的连续窗口，合并纯工具页再通知界面。每批让出主线程，不丢弃任何步骤。
+						try {
+							while (pending.hasMore && pending.pages.length < (deep ? 1 : 4) && ownsFlow()) {
+								const before = pending.beforeSeq;
+								await events.prepend({ beforeSeq: before, ...(deep ? JUMP_PAGE_OPTIONS : HISTORY_PAGE_OPTIONS) });
+								if (!current() || pending.beforeSeq >= before || this.baseSeq !== start) break;
+								if (pending.pages.at(-1)?.some(({ event }) => {
+									if (event.type === "user/message") {
+										const src = event.data?.source;
+										return !src || src.kind === "user" || src.handoff || src.audience === "user" || src.role === "post";
+									}
+									return event.type === "assistant/message" && event.data?.message?.content?.some?.(
+										(part) => part.type === "text" && part.text?.trim() && part.text.trim() !== "[PASS]");
+								})) break;
+							}
+						} finally {
+							if (this.pendingHistory === pending) {
+								this.pendingHistory = null;
+								if (current() && this.baseSeq === start && pending.pages.length) this.prependWindow(pending.pages.reverse().flat(), pending.hasMore);
+							}
+						}
+						if (!ownsFlow() || !this.hasMore || this.baseSeq >= start) break;
+						await new Promise((resolve) => setTimeout(resolve, 36));
+						if (!ownsFlow()) break;
+						// 只有连续穿过大量步骤仍未见正文才改用原有跳转页；首屏和普通翻页仍取小页。
+						deep = start - this.baseSeq >= 720;
+						const head = firstBody();
+						if (head && head.key !== anchor?.key && (anchor || !edge?.isConnected ||
+							(head.node.compareDocumentPosition(edge) & 4) !== 0)) break;
 					}
 				} catch (error) {
 					if (!(0, _deepseek_ai_dsh_api_gateway_client.isRemoteFailure)(error)) console.error("[session-controller] loadOlder failed:", error);
 				} finally {
+					if (flow) {
+						globalThis.removeEventListener?.("dsbot-deck-switch", onSwitch);
+						globalThis.document.removeEventListener?.("visibilitychange", stop);
+						flow.removeEventListener("wheel", stop);
+						flow.removeEventListener("touchstart", stop);
+					}
 					this.loadingOlder = false;
 					this.notifier.markDirty();
 				}

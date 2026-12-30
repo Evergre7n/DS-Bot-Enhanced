@@ -17,7 +17,7 @@ import { textOf } from '../text.js'
 import { acpMode, engineOf, cliMode, signInFor } from './engines.js'
 import { clearDesktopContextWindowCache, externalHarnessConfigStamp, readDesktopContextWindow } from './desktop-context-window.js'
 import { LoopbackMcp } from './mcp.js'
-import { cursorSelection, nativeHarnessRoot } from './acp.js'
+import { cursorSelection, nativeHarnessRoot, zcodeRequestRejected } from './acp.js'
 import { rpcInputWasClosed } from './jsonrpc.js'
 import { planCodexRecovery, recoveryReadOnlyTool, recoveryArgumentHash } from './codex-native-recovery.js'
 import { compactDeliveryFragments } from './native-delivery-fragments.js'
@@ -709,6 +709,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (!live.preemptedContinuations || Object.keys(live.preemptedContinuations).length === 0) {
       delete out.preemptedContinuations
     }
+    // 每个原生会话至多保留最近一次拒绝的原件编号。换件、换路或换会话即失效。
+    if (!live.spec.nativeZcode || existing.cliSessionId !== live.cliSessionId || existing.route !== live.route ||
+        existing.hostSessionId !== live.sessionId || out.zcodeRejectedInput !== out.handedId) delete out.zcodeRejectedInput
     if (live.defaultEffort !== undefined) out.defaultEffort = live.defaultEffort
     else delete out.defaultEffort
     if (live.effort !== undefined) out.effort = live.effort
@@ -2361,6 +2364,14 @@ export class LocalAgentAdapter extends LlmAdapter {
       throw new LlmError('The patrol input cannot be safely admitted.', 'NATIVE_CONTINUATION_UNVERIFIED')
     }
     if (!hasBusinessInput && resolvedToolMessage === undefined && settled.length === 0 && !schedulerResume) {
+      // 已交接不代表服务端已接收。相同原件重入时保留失败，不能伪装成成功去重或重发原文。
+      if (live.spec.nativeZcode && live.handed && control?.id === live.handed && at >= 0) {
+        const record = this.deps.record(live.contextKey ?? sessionId)
+        if (record?.zcodeRejectedInput === live.handed && record.handedId === live.handed &&
+            record.hostSessionId === sessionId && record.route === live.route && record.cliSessionId === live.cliSessionId) {
+          throw new LlmError('Provider rejected the model request.', 'invalid_model_request')
+        }
+      }
       if (live.state === 'suspended' && live.pending.size === 0 && !this.isNativeEngineActive(live)) {
         live.state = 'idle'
       }
@@ -2770,6 +2781,15 @@ export class LocalAgentAdapter extends LlmAdapter {
       yield* this.drain(live, options)
     } catch (error) {
       this.rollbackUnread(live, sessionId)
+      if (live.spec.nativeZcode && error?.code === 'invalid_model_request' && !aside && !schedulerResume &&
+          last?.role === 'user' && last.id && last.id === live.handed && control?.id === last.id) {
+        const key = live.contextKey ?? sessionId
+        const record = this.deps.record(key)
+        if (record?.handedId === last.id && record.cliSessionId === live.cliSessionId &&
+            record.hostSessionId === sessionId && record.route === live.route) {
+          this.deps.saveRecord(key, { ...record, zcodeRejectedInput: last.id })
+        }
+      }
       const zeroProgressBeforeFailure = live.nativeProgress !== true && live.pending.size === 0
       if ((!patrol?.commit || zeroProgressBeforeFailure) && live.resumeLost === true && options[RESUME_RETRIED] !== true) {
         live.resumeLost = false
@@ -5365,7 +5385,9 @@ export function toLlmError(error, live) {
       ? 'LOCAL_AGENT_SIGNIN'
       : /model is not supported when using Codex with (?:a |your )?ChatGPT account/i.test(text)
         ? 'LOCAL_AGENT_ACCOUNT_PERMISSION' : undefined
+  const rejected = live?.spec?.nativeZcode === true && zcodeRequestRejected(error)
   const code = contentReviewCode(error) ?? accountFailure ?? (error?.code === 'NO_ADAPTER' ? 'LOCAL_AGENT_MISSING'
+    : rejected ? 'invalid_model_request'
     : repairedUpstream !== undefined ? repairedUpstream
       : (genericShellUpstream && inferredFromText !== undefined) ? inferredFromText
         : upstreamCode !== undefined ? upstreamCode
@@ -5373,8 +5395,12 @@ export function toLlmError(error, live) {
   const signIn = signInFor(live?.spec, live?.engine?.bin) ?? live?.spec?.signIn
   const hint = code === 'LOCAL_AGENT_SIGNIN' && signIn ? ` Sign in with: ${signIn}.` : ''
   const rpcCode = Number.isInteger(error?.code) && !text.includes(`(JSON-RPC ${error.code})`) ? ` (JSON-RPC ${error.code})` : ''
-  const status = [...upstream, error].map(value => value?.status).find(value => Number.isInteger(value) && value >= 100 && value <= 599)
-  return new LlmError(`${text}${rpcCode}${hint}`, code, status === undefined ? {} : { status })
+  const status = [...upstream, error].flatMap(value => rejected ? [value?.status, value?.statusCode] : [value?.status])
+    .find(value => Number.isInteger(value) && value >= 100 && value <= 599)
+  const mapped = new LlmError(`${text}${rpcCode}${hint}`, code, status === undefined ? {} : { status })
+  // DSH 将状态码保存在冻结的 failure 中，turnFailure 也会直接读取原生拒绝错误的 status。
+  if (rejected && code === 'invalid_model_request' && status !== undefined) mapped.status = status
+  return mapped
 }
 
 function repairCode(code) {

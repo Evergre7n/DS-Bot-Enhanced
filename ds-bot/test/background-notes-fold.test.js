@@ -748,3 +748,22 @@ test('malformed background receipts stay out of summaries while real text and to
   assert.deepEqual(projectReceipt({ rawTexts:[artifact], isNonUserOwnTurn:false, ownBotChat:true }), { visibleTexts:[artifact], bgTexts:[] })
   assert.deepEqual(splitReceipt([{ kind:'text', text:artifact }]).tailTexts, [artifact])
 })
+
+test('one question reply shares its step grouping key only while the same answer is current', async () => {
+  const { patrolInputs } = await import('../src/client/text.js')
+  const answer = { seq: 8, callId: 'ask1', outcome: 'answered' }
+  const key = data => patrolInputs(3, undefined, [], undefined, undefined, () => [{ data }])[0].source
+  const initial = key(answer)
+  assert.equal(initial.kind, 'user-question-reply')
+  assert.equal(new Set(Array.from({ length: 2930 }, () => key(answer))).size, 1)
+  assert.equal(key(answer), initial)
+  assert.notEqual(key({ ...answer }), initial)
+  answer.outcome = 'cancelled'
+  assert.notEqual(key(answer), initial)
+  assert.equal(initial.outcome, 'answered')
+  const changed = key(answer)
+  answer.callId = 'ask2'
+  assert.notEqual(key(answer), changed)
+  answer.source = { kind: 'user' }
+  assert.equal(key(answer), answer.source)
+})

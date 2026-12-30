@@ -44,15 +44,65 @@ function boundAssignment(card,last,run) {
     card.events.some((e,i)=>i<last.eventIndex && e.action==='register' && e.by===card.botId && e.at===card.registeredAt)
 }
 
+// 返工另有投递编号。按顺序核对原始收据和每一版退回、送达及开工记录，旧交付不作新成果。
+function boundRework(card,last,block) {
+  const {lastCommand:cmd,deliveries,runs,events,botId,issuerId,sessionId}=card
+  const first=runs[0], proof=deliveries.at(-1), offer=events[0]
+  if(card.flowVersion!==1 || card.links.length || card.reportDue || !proof || runs.length!==deliveries.length+1 ||
+     offer?.action!=='offer' || offer.by!==issuerId || offer.at!==card.createdAt ||
+     cmd?.type!=='rework' || cmd.by!==issuerId || cmd.error || cmd.id!==cmd.inputId || cmd.inputId!==last.inputId ||
+     cmd.deliveryId!==proof.id || cmd.reason!==proof.reason || cmd.at!==events[last.eventIndex-2]?.at ||
+     first.recovery?.messageId===first.messageId ||
+     !boundAssignment(card,first,first.recovery??first) || !Number.isSafeInteger(card.createdAt) ||
+     card.createdAt>card.registeredAt || !events.some((e,i)=>i<first.eventIndex && e.action==='register' &&
+       e.by===botId && e.status==='ready' && e.at===card.registeredAt) ||
+     !Number.isSafeInteger(block.at) || block.status!=='blocked' || block!==events[last.eventIndex+1]) return false
+  const ids=new Set(), messages=new Set(), inputs=new Set(), versions=new Set()
+  let previous
+  for(const [i,row] of runs.entries()) {
+    const start=events[row.eventIndex]
+    if(row.sessionId!==sessionId || row.previousRecoveries?.length ||
+       ![row.runId,row.messageId,row.inputId].every(v=>typeof v==='string' && v.trim()) ||
+       ids.has(row.runId) || messages.has(row.messageId) || inputs.has(row.inputId) ||
+       ![row.turn,row.checkedAt,row.at,row.eventIndex].every(Number.isSafeInteger) || row.turn<0 ||
+       row.checkedAt<card.createdAt || row.checkedAt>row.at || row.at<card.registeredAt ||
+       start?.action!=='start' || start.status!=='doing' || start.by!==botId || start.at!==row.at) return false
+    ids.add(row.runId)
+    messages.add(row.messageId)
+    inputs.add(row.inputId)
+    if(i===0) {
+      previous=row.recovery??row
+      ids.add(previous.runId)
+      messages.add(previous.messageId)
+      continue
+    }
+    const d=deliveries[i-1]
+    const [submit,request,sent]=events.slice(row.eventIndex-3,row.eventIndex)
+    if(row.recovery || row.turn<=previous.turn || row.eventIndex-3<previous.eventIndex ||
+       !d?.id || versions.has(d.id) || d.sessionId!==sessionId || d.inputId!==row.inputId ||
+       d.acceptedAt!=null || d.completedAt!=null || !d.reason || !d.summary ||
+       !Array.isArray(d.evidence) || !d.evidence.length || d.evidence.includes('message:next') ||
+       ![d.at,request?.at,d.returnedAt].every(Number.isSafeInteger) ||
+       d.at<previous.at || request.at<d.at || d.returnedAt<request.at || row.checkedAt<d.returnedAt ||
+       submit?.action!=='submit' || submit.by!==botId || submit.status!=='review' || submit.at!==d.at || submit.detail!==d.id ||
+       request.action!=='rework' || request.by!==issuerId || request.status!=='review' || request.detail!==d.reason ||
+       sent?.action!=='rework-sent' || sent.by!==issuerId || sent.status!=='ready' ||
+       sent.at!==d.returnedAt || sent.detail!==row.inputId) return false
+    versions.add(d.id)
+    previous=row
+  }
+  return true
+}
+
 // 仅核对宿主写下的异常结束。主动停止、暂停和外部等待都不能由这条路径解除。
 function unclosedFailure(card,last,run) {
   if(card.status!=='blocked' || card.blockage || card.source!=='bot' || !card.issuerId ||
      card.botId===card.issuerId || card.roomId || card.reason!==FAILED_RUN_REASON ||
-     !boundAssignment(card,last,run) ||
      !Number.isSafeInteger(run.at) || run.at<card.registeredAt || run.closeout ||
-     card.deliveries.length || card.additions.length) return false
+     card.additions.length) return false
   const status=card.events.findLast(e=>!['score','edit','intervene'].includes(e.action))
-  return status?.by==='host' && status.action==='block' && status.detail===FAILED_RUN_REASON && status.at>=run.at
+  return status?.by==='host' && status.action==='block' && status.detail===FAILED_RUN_REASON && status.at>=run.at &&
+    (card.deliveries.length ? boundRework(card,last,status) : boundAssignment(card,last,run))
 }
 
 // 允许原派单席核对已交付的这一版。不切回旧会话，不给执行席恢复业务的权限。
@@ -157,6 +207,7 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
     const prior=claim ? d?.previous : d
     const oldRead=!Number.isSafeInteger(run.checkedAt)
     const failedRun=unclosedFailure(card,last,run)
+    const reworkFailure=failedRun && card.deliveries.length>0
     if(last.sessionId!==card.sessionId || !run.messageId || !Number.isSafeInteger(run.turn) ||
        oldRead && card.flowVersion===1 && !(failedRun && prior?.decision) ||
        !run.closeout && card.status!=='review' && !failedRun) return {state:'closeout'}
@@ -168,9 +219,11 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
         card.lastCommand?.type==='rework' && !card.runs.some(r=>r.inputId===card.lastCommand.inputId)) return {state:'intake'}
     if(card.parentId) {
       const parent=find(db,card.parentId)
-      if(!parent || parent.control || parent.command || !open(parent) || !card.required && card.waiver) return {state:'parent'}
+      if(!parent || parent.control || parent.command || !open(parent) || !card.required && card.waiver ||
+         reworkFailure && (parent.botId!==card.issuerId || parent.isolatedOrder)) return {state:'parent'}
     }
     const children=deps(db,card)
+    if(reworkFailure && children.some(c=>c.required && c.status!=='done')) return {state:'held'}
     const {key,version}=versionsOf(card,children)
     const order=prior?.key===key ? prior : undefined
     if(!claim && held(d) && d.boot===boot) return {state:d.state}
@@ -212,6 +265,11 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       return {...info,state:b?'waiting':'held',at:b?.reviewAt}
     }
     if(order?.notBefore>at) return {...info,state:'scheduled',at:order.notBefore}
+    // 已退回的版本仅交原派单席核实。无权限或已处理时，不转派主管或重新启动执行席。
+    if(reworkFailure) {
+      if(order) return {...info,state:'held'}
+      return {...info,...route(card,card.issuerId,'resolve','failed-run')}
+    }
     if(order && (held(order) || ['stalled','failed'].includes(order.state))) {
       return {...info,...escalate(card,order,held(order)?'interrupted':order.state)}
     }

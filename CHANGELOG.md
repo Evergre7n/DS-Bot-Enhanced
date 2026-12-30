@@ -2,6 +2,16 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.102] - 2026-12-31
+
+### Fixed
+
+- Continue loading earlier conversation text past folded work steps in a single action.
+- Reduce layout work when switching Bots and keep the reader’s scroll position.
+- Preserve rejected ZCode input status and reopen issuer review for verifiable interrupted rework.
+
+See [the modification ledger](MODIFICATIONS.md) for prior Enhanced releases.
+
 ## [18.45.82] - 2026-12-29
 
 ### Added
