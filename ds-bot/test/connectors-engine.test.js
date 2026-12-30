@@ -1329,3 +1329,236 @@ test('a new manual login does not inherit the previous refresh grant', async t =
   assert.ok(stored.secretValue('CONNECTOR_NOTION_TOKEN') === next)
   assert.ok(stored.secretValue('CONNECTOR_NOTION_REFRESH') === undefined)
 })
+
+const { install } = await import('../src/host/connectors/index.js')
+const minute = 60_000
+const flush = () => new Promise(resolve => setImmediate(resolve))
+const offline = () => new Error('initial connection or tool synchronization failed', {
+  cause: Object.assign(new Error('gateway unavailable'), { status: 502 }),
+})
+
+async function startup(t, error = offline(), url = 'https://fixture.invalid/mcp') {
+  const clock = t.mock.timers
+  clock.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 })
+  const tick = async ms => { clock.tick(ms); await flush() }
+  const ctx = fakeContext({ services: { loader: { import: async () => ({}) } } })
+  const calls = []
+  const work = { error }
+  const id = 'fixture'
+  const row = { custom: { name: id, ...(typeof url === 'string' ? { url } : url) } }
+  const rt = {
+    ctx, config: { github: false }, teamTools: [],
+    state: { bots: { m1: { id: 'm1' } }, connectors: {
+      [id]: row, peer: { custom: { name: 'peer', command: 'fixture-no-exec' } },
+    } },
+    botOf: name => rt.state.bots[name], secretValue: () => undefined,
+    readOnly: () => undefined, redactSecrets: text => text, warn() {},
+    load: async () => {}, loadSecrets: async () => {}, save: async () => {},
+    commitConnectorSecrets: async () => true,
+  }
+  ctx.plugin = (_, config) => {
+    const call = { name: config.serverName, disposed: false }
+    calls.push(call)
+    return {
+      async await() {
+        if (call.name !== id) return
+        await work.wait
+        if (work.error) throw work.error
+      },
+      dispose() { call.disposed = true },
+    }
+  }
+  install(rt)
+  // 不创建监听端口，保留引擎自己的启动同步、指纹和失败状态。
+  rt.connectorsInternals.gateways.gw = {
+    listen: async () => {}, headers: () => ({}), urlFor: () => 'http://127.0.0.1:1/c/fixture', close() {}, forget() {},
+  }
+  t.after(() => ctx.dispose())
+  const action = (name, args) => rt.connectorEndpoint('connector-' + name, { id, ...args })
+  const state = () => rt.connectorsView().connectors.find(item => item.id === id)?.state
+  const attempts = () => calls.filter(item => item.name === id).length
+  await flush()
+  await tick(2500)
+  assert.equal(attempts(), 1)
+  assert.equal(state(), 'error')
+  return { rt, ctx, tick, work, calls, id, row, state, attempts, action }
+}
+
+test('mount backoff retries only the failed client after 15 minutes without another sync', async t => {
+  const f = await startup(t)
+  f.work.error = null
+  await f.tick(15 * minute - 1)
+  assert.equal(f.attempts(), 1)
+  await f.tick(1)
+  assert.equal(f.attempts(), 2)
+  assert.equal(f.state(), 'ready')
+  await f.tick(180 * minute)
+  assert.equal(f.attempts(), 2)
+  assert.deepEqual(f.calls.filter(c => c.name === 'peer'), [{ name: 'peer', disposed: false }])
+})
+
+test('mount backoff caps retry intervals at one hour and still allows manual recovery', async t => {
+  const f = await startup(t, Object.assign(new Error('reset'), { code: 'ECONNRESET' }))
+  for (const [count, delay] of [[1, 15], [2, 30], [3, 60], [4, 60], [5, 60]]) {
+    await f.tick(delay * minute - 1)
+    assert.equal(f.attempts(), count)
+    await f.tick(1)
+    assert.equal(f.attempts(), count + 1)
+  }
+  f.work.error = null
+  await f.action('retry')
+  assert.equal(f.attempts(), 7)
+  assert.equal(f.state(), 'ready')
+})
+
+for (const reason of ['remove', 'disconnect', 'disabled', 'expired', 'sign-in', 'dispose', 'credential gone']) {
+  test('mount backoff cancels on ' + reason, async t => {
+    const f = await startup(t)
+    if (reason === 'dispose') await f.ctx.dispose()
+    else if (reason === 'disabled') await f.action('set', { offFor: ['m1'] })
+    else if (reason === 'expired') f.row.tokenExpiresAt = Date.now() + minute
+    else if (reason === 'sign-in') await f.rt.connectorsInternals.refreshConnector(f.id)
+    else if (reason === 'credential gone') f.row.custom.oauth = true
+    else await f.action(reason)
+    f.work.error = null
+    await f.tick(15 * minute)
+    assert.equal(f.attempts(), 1)
+    if (reason === 'sign-in') assert.equal(f.state(), 'needs-sign-in')
+    if (reason === 'dispose') assert.equal(f.rt.connectorsInternals.mounts.size, 0)
+  })
+}
+
+for (const bad of [{ status: 401 }, { status: 403 }, { status: 404 }, { code: 'ENOENT' }, {}]) {
+  test('mount backoff ignores permanent or unknown failures ' + JSON.stringify(bad), async t => {
+    const f = await startup(t, Object.assign(new Error('HTTP 502 ECONNRESET'), bad))
+    await f.tick(15 * minute)
+    assert.equal(f.attempts(), 1)
+  })
+}
+
+test('mount backoff leaves an earlier successful manual retry mounted', async t => {
+  const f = await startup(t)
+  f.work.error = null
+  await f.action('retry')
+  await f.tick(15 * minute)
+  assert.equal(f.attempts(), 2)
+  assert.equal(f.state(), 'ready')
+})
+
+test('mount backoff shares an in-flight failed retry with a simultaneous manual request', async t => {
+  const f = await startup(t)
+  const gate = Promise.withResolvers()
+  f.work.wait = gate.promise
+  await f.tick(15 * minute)
+  try {
+    assert.equal(f.state(), 'connecting')
+    const retry = f.action('retry')
+    await flush()
+    gate.resolve()
+    await retry
+    assert.equal(f.attempts(), 2)
+  } finally { gate.resolve() }
+})
+
+test('mount backoff retries after the engine startup deadline and disposes the stale client', async t => {
+  const f = await startup(t)
+  const gate = Promise.withResolvers()
+  f.work.wait = gate.promise
+  f.work.error = null
+  const request = f.action('retry')
+  await flush()
+  assert.equal(f.state(), 'connecting')
+  await f.tick(45_000)
+  await request
+  gate.resolve()
+  assert.equal(f.state(), 'error')
+  assert.equal(f.calls.at(-1).disposed, true)
+  await f.tick(30 * minute - 1)
+  assert.equal(f.attempts(), 2)
+  await f.tick(1)
+  assert.equal(f.attempts(), 3)
+  assert.equal(f.state(), 'ready')
+})
+
+test('mount backoff never overwrites a sign-in requirement received during startup', async t => {
+  const f = await startup(t)
+  const gate = Promise.withResolvers()
+  f.work.wait = gate.promise
+  const request = f.action('retry')
+  await flush()
+  assert.equal(f.state(), 'connecting')
+  await f.rt.connectorsInternals.refreshConnector(f.id)
+  gate.resolve()
+  await request
+  await f.tick(30 * minute)
+  assert.equal(f.state(), 'needs-sign-in')
+  assert.equal(f.attempts(), 2)
+})
+
+test('mount backoff ignores a removed and re-added connector with the same name', async t => {
+  const f = await startup(t)
+  await f.tick(minute)
+  await f.action('remove')
+  await f.action('add', { name: f.id, url: f.row.custom.url })
+  assert.equal(f.attempts(), 2)
+  f.work.error = null
+  await f.tick(14 * minute)
+  assert.equal(f.attempts(), 2)
+  await f.tick(minute)
+  assert.equal(f.attempts(), 3)
+  assert.equal(f.state(), 'ready')
+})
+
+test('mount backoff leaves access masks in place when a second bot can still use a connector', async t => {
+  const f = await startup(t)
+  f.rt.state.bots.m2 = { id: 'm2' }
+  await f.action('set', { offFor: ['m1'] })
+  f.work.error = null
+  await f.tick(15 * minute)
+  assert.equal(f.state(), 'ready')
+  assert.deepEqual(f.rt.connectorOffFor('m1'), ['mcp__fixture__'])
+  assert.deepEqual(f.rt.connectorOffFor('m2'), [])
+})
+
+for (const url of ['https://', 'http://example.invalid/mcp']) {
+  test('mount backoff ignores gateway failures for an invalid upstream ' + url, async t => {
+    const f = await startup(t, offline(), url)
+    await f.tick(15 * minute)
+    assert.equal(f.attempts(), 1)
+  })
+}
+
+test('mount backoff does not replay an old failure queued behind another client', async t => {
+  const f = await startup(t)
+  const gate = Promise.withResolvers()
+  const plugin = f.ctx.plugin
+  f.ctx.plugin = (given, config) => config.serverName === f.id ? plugin(given, config)
+    : { await: () => gate.promise, dispose() {} }
+  await f.tick(15 * minute - 1)
+  const other = f.action('retry', { id: 'peer' })
+  await flush()
+  await f.tick(1)
+  assert.equal(f.rt.connectorsInternals.statuses.get('peer').state, 'connecting')
+  await f.action('set', { offFor: ['m1'] })
+  gate.resolve()
+  await other
+  await flush()
+  assert.equal(f.attempts(), 1)
+})
+
+for (const [name, config] of [
+  ['a local command', { command: 'fixture-no-exec' }],
+  ['a non-TLS endpoint', { url: 'http://localhost.invalid/mcp' }],
+  ['a loopback command service', { url: 'http://127.0.0.1/mcp' }],
+  ['a URL with a user name', { url: 'https://fixture@example.invalid/mcp' }],
+]) {
+  test('mount backoff requires explicit retry for ' + name, async t => {
+    const f = await startup(t, offline(), config)
+    await f.tick(15 * minute)
+    assert.equal(f.attempts(), 1)
+    f.work.error = null
+    await f.action('retry')
+    assert.equal(f.attempts(), 2)
+    assert.equal(f.state(), 'ready')
+  })
+}

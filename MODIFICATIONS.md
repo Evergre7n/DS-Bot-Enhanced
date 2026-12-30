@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.110 - Progress reports and connector recovery
+
+- Accept a score alongside a valid progress report or completed step on a card awaiting that report. Keep standalone scoring and delivery checks in place.
+- Retry eligible remote connections after a temporary startup failure using the existing backoff. Skip local commands, revoked access and invalid configurations. Clear pending retries on shutdown.
+- Cover missed progress reports, disconnects and simultaneous manual and scheduled retries with offline tests.
+
 ## v18.45.109 - Connector sign-in and storage consistency
 
 - Correlate asynchronous login, refresh and disconnect operations with the current connection before applying their results. Ignore stale completions during shutdown.

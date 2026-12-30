@@ -6087,3 +6087,201 @@ test('a resumed assignment can submit with a score in the same turn while an ind
   assert.deepEqual(done.runs, blocked.runs)
   assert.deepEqual(await store.get(user, other.id), other)
 })
+
+async function lateScore(t) {
+  const { rt, ctx, agent, begin, admit, emit, home } = await team(t)
+  const { store } = rt.board
+  const request = oldRequest(Date.now() + 60000)
+  begin(request, 8)
+  await admit('direct-api', request)
+  const user = { user:true }
+  const [before] = await store.list(user)
+  const { id } = before
+  const get = () => store.get(user, id)
+  const call = args => ctx.registeredTools.get('task_board').execute({ id, ...args }, { agent }).then(JSON.parse)
+  const child = await store.offer({ source:'bot', parentId:id, botId:'peer', issuerId:'lead',
+    sessionId:'p', inputId:'required-child', title:'Verify the final report' })
+  const pending = await get()
+  assert.equal(pending.dependencies[0].required, true)
+  const score = { importance:82, urgency:61 }
+  const submit = { action:'submit', summary:'Verified package.', evidence:['https://example.invalid/result'], ...score }
+  await assert.rejects(call(submit), /A required dependency is still open/)
+  assert.deepEqual(await get(), pending)
+  emit('turn/end', { turn:8, reason:{ kind:'completed' } })
+  await rt.board.settled()
+  const due = await get()
+  assert.equal(due.reportDue, 'progress')
+  assert.equal(due.runs.at(-1).turn, 8)
+  assert.equal(due.runs.at(-1).closeout.result, 'progress')
+  const followup = msg('你好', 'followup')
+  begin(followup, 9)
+  assert.ok((await admit('direct-api', followup)).includes(id))
+  const progress = { action:'progress', outcome:'Checked inputs, awaiting the required result.' }
+  return { get, call, score, submit, progress, due, id, store, child, home }
+}
+
+for (const rated of [false,true]) test('late rating: report pending dependency in original chat, rated=' + rated, async t => {
+  const { get, call, score, submit, progress, due, home } = await lateScore(t)
+  const receipt = await call(rated ? { ...progress, ...score } : progress)
+  const saved = await get()
+  assert.equal(saved.reportDue, undefined)
+  assert.equal(saved.status, 'doing')
+  assert.deepEqual(saved.runs, due.runs)
+  assert.deepEqual(saved.dependencies, due.dependencies)
+  assert.deepEqual(saved.events.slice(due.events.length).map(e => e.action), rated ? ['score','progress'] : ['progress'])
+  if (rated) {
+    assert.equal(receipt.ranking.score, 73.6)
+    assert.equal(saved.rating.importance, score.importance)
+    assert.equal(saved.rating.urgency, score.urgency)
+    assert.equal(saved.rating.by, 'lead')
+  } else assert.deepEqual(saved.rating, due.rating)
+  await assert.rejects(call(submit), /A required dependency is still open/)
+  assert.deepEqual(await get(), saved)
+  const db = JSON.parse(await readFile(join(home, 'task-board-v1.json'), 'utf8'))
+  assert.deepEqual(db.cards.find(row => row.id === saved.id).rating, saved.rating)
+})
+
+test('late rating: an invalid receipt, separate score or unrelated write cannot save a rating', async t => {
+  const { get, call, score, submit, progress, due, id, store } = await lateScore(t)
+  const rated = { ...progress, ...score }
+  for (const args of [
+    { action:'score', ...score }, { action:'plan', steps:['No change'], ...score },
+    { action:'block', reason:'No access', ...score }, submit,
+  ]) await assert.rejects(call(args), /Score only/)
+  for (const args of [
+    { ...rated, outcome:' ' }, { ...rated, importance:101 }, { ...rated, urgency:undefined },
+    { ...rated, action:'step', index:42 },
+  ]) await assert.rejects(call(args))
+  for (const who of [
+    { botId:'lead' }, { botId:'lead', sessionId:'other' }, { botId:'lead', sessionId:'s', roomId:'elsewhere' },
+    { botId:'peer', sessionId:'s' }, { user:true },
+  ]) await assert.rejects(store.act(who, { id, ...rated }))
+  assert.deepEqual(await get(), due)
+  await call(progress)
+  const saved = await get()
+  await assert.rejects(call(rated), /Progress is unchanged/)
+  assert.deepEqual(await get(), saved)
+})
+
+test('late rating: control, pause, command and cancellation still guard pending progress', async t => {
+  const { get, call, score, progress, id, store } = await lateScore(t)
+  const user = { user:true }
+  const unchanged = async () => {
+    const prior = await get()
+    await assert.rejects(call({ ...progress, ...score }))
+    assert.deepEqual(await get(), prior)
+  }
+  const pause = await store.act(user, { id, action:'pause' })
+  await unchanged()
+  await call({ action:'checkpoint', controlId:pause.control.id, reason:'Saved' })
+  await unchanged()
+  await store.act(user, { id, action:'unpause' })
+  const reminder = await store.act(user, { id, action:'remind' })
+  await unchanged()
+  await store.complete(id, reminder.command.id, { inputId:'reminder' })
+  const cancel = await store.act(user, { id, action:'cancel' })
+  await call({ action:'checkpoint', controlId:cancel.control.id, reason:'Stopped' })
+  assert.equal((await get()).status, 'cancelled')
+  await unchanged()
+})
+
+test('late rating: a newer admission cannot reuse a previous closeout', async t => {
+  const { get, call, score, progress, id, store } = await lateScore(t)
+  const who = { botId:'lead', sessionId:'s' }
+  const next = { id, sessionId:'s', inputId:'amended', messageId:'m-amended' }
+  await store.extend(who, { ...next, text:'Verify the other report' })
+  await store.admit(who, { ...next, runId:'new', turn:10 })
+  const current = await get()
+  assert.equal(current.reportDue, 'progress')
+  assert.equal(current.runs.at(-1).closeout, undefined)
+  await assert.rejects(call({ ...progress, ...score }), /Score only/)
+  assert.deepEqual(await get(), current)
+})
+
+for (const rated of [false,true]) test('late rating: last step still requires delivery, rated=' + rated, async t => {
+  const { get, call, score, progress, id, store, child } = await lateScore(t)
+  await call({ action:'plan', steps:['Check receipt'] })
+  await call({ action:'waive', id:child.id, reason:'No independent verification required.' })
+  await store.act({ user:true }, { action:'edit', id, importance:10 })
+  assert.equal((await get()).reportDue, 'progress')
+  const step = { action:'step', index:0, outcome:'Receipt verified' }
+  const receipt = await call(rated ? { ...step, ...score } : step)
+  const delivery = await get()
+  assert.equal(delivery.reportDue, 'delivery')
+  assert.equal(delivery.steps[0].done, true)
+  if (rated) {
+    assert.equal(receipt.ranking.score, 30.4)
+    assert.deepEqual(delivery.events.slice(-3).map(e => e.action), ['score','step','report-delivery'])
+  }
+  for (const args of [progress, { ...step, outcome:'Changed' }, { action:'score' }]) {
+    await assert.rejects(call({ ...args, importance:1, urgency:2 }), /Score only/)
+  }
+  assert.deepEqual(await get(), delivery)
+})
+
+test('late rating: a duplicate step cannot replace the rating or clear a fresh progress request', async t => {
+  const { get, call, score, id, store } = await lateScore(t)
+  await call({ action:'plan', steps:['Check inputs'] })
+  const step = { id, action:'step', index:0, outcome:'Inputs checked' }
+  await call(step)
+  const who = { botId:'lead', sessionId:'s' }
+  const next = { id, sessionId:'s', inputId:'amended', messageId:'m-amended', runId:'next', turn:10 }
+  await store.extend(who, { ...next, text:'Check the new inputs' })
+  await store.admit(who, next)
+  await store.closeout(who, [next])
+  const due = await get()
+  assert.equal(due.reportDue, 'progress')
+  const result = await store.act(who, { ...step, ...score })
+  assert.equal(result.stepUnchanged, true)
+  assert.deepEqual(await get(), due)
+})
+
+test('late rating: recovery uses its own completed turn after the original was interrupted', async t => {
+  const { rt, ctx, agent, begin, admit, emit } = await team(t)
+  const { store } = rt.board
+  const original = oldRequest(Date.now() + 60000)
+  begin(original, 8)
+  await admit('direct-api', original)
+  emit('turn/end', { turn:8, reason:{ kind:'aborted', reason:{ kind:'disposed' } } })
+  await rt.board.settled()
+  const [blocked] = await store.list({ user:true })
+  assert.equal(blocked.status, 'blocked')
+  const { id, sessionId, inputId } = blocked
+  const who = { botId:'lead', sessionId }
+  const row = { id, sessionId, inputId, recoveryOf:blocked.runs[0].runId, runId:'retry',
+    messageId:'retry-input', turn:9, checkedAt:Date.now() }
+  await store.admit(who, row)
+  await store.closeout(who, [row])
+  const due = await store.get(who, id)
+  assert.equal(due.reportDue, 'progress')
+  assert.notEqual(due.runs[0].closeout?.result, 'progress')
+  assert.equal(due.runs[0].recovery.closeout.result, 'progress')
+  const followup = msg('你好', 'after-retry')
+  begin(followup, 10)
+  await admit('direct-api', followup)
+  await ctx.registeredTools.get('task_board').execute({
+    id, action:'progress', outcome:'Checked the restored input', importance:55, urgency:70,
+  }, { agent })
+  const saved = await store.get(who, id)
+  assert.equal(saved.reportDue, undefined)
+  assert.equal(saved.rating.importance, 55)
+  assert.deepEqual(saved.runs, due.runs)
+})
+
+for (const key of ['runId','messageId','turn','sessionId','closeout']) {
+  test('late rating: incomplete receipt cannot authorize scoring without ' + key, async t => {
+    const { home, id, score, progress } = await lateScore(t)
+    const file = join(home, 'task-board-v1.json')
+    const data = JSON.parse(await readFile(file, 'utf8'))
+    delete data.cards.find(card => card.id === id).runs.at(-1)[key]
+    await writeFile(file, JSON.stringify(data))
+    const { rt } = await team(t, home)
+    const { store } = rt.board
+    const who = { botId:'lead', sessionId:'s' }
+    const due = await store.get(who, id)
+    assert.equal(due.reportDue, 'progress')
+    await assert.rejects(store.act(who, { id, ...progress, ...score }), /Score only/)
+    assert.deepEqual(await store.get(who, id), due)
+    assert.equal((await store.act(who, { id, ...progress })).reportDue, undefined)
+  })
+}

@@ -1197,9 +1197,15 @@ export function createTaskBoard({
         // mutable 的副本没有原卡的弱引用。只认本轮本席已恢复且期间未被其他写入替换的版本。
         const resumed = continuation?.runId && continuation.sessionId === who.sessionId &&
           continuation.ids.has(card.id) && resumedBy.get(priorVersion) === continuation.runId && continuation.current?.()
+        // 只允许在原会话补报最近已收尾回合的进度时附带评分。重复步骤仍在保存评分前返回。
+        const last = card.runs.at(-1), run = last?.recovery ?? last
+        const reporting = card.reportDue === 'progress' && card.status === 'doing' &&
+          who.sessionId && last?.sessionId === who.sessionId && run.runId && run.messageId &&
+          Number.isSafeInteger(run.turn) && run.closeout?.result === 'progress' &&
+          ['progress','step'].includes(args.action)
         check(owner && card.roomId === who.roomId && !card.isolatedOrder && !isolated(card.botId) &&
           (!who.sessionId || who.sessionId === card.sessionId) && card.registeredAt !== undefined &&
-          ['ready','doing'].includes(card.status) && !card.proposal && !card.command && !card.reportDue &&
+          ['ready','doing'].includes(card.status) && !card.proposal && !card.command && (!card.reportDue || reporting) &&
           !recoveryPending(resumed ? priorVersion : card) && !needsCloseout(card,bootAt) && !noticeReview(db,card), 'Score only your own active task in its original chat')
         check(validScore(args.importance) && validScore(args.urgency), 'Use whole numbers from 0 to 100 for importance and urgency')
         const changed = !card.rating || card.rating.automatic || card.rating.importance !== args.importance ||

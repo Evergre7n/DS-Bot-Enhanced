@@ -220,6 +220,7 @@ export function install(rt) {
     const status = statuses.get(id)
     if (status && (status === starting.get(id) || status === mountFailureBackoff.get(id)?.status)) statuses.delete(id)
     starting.delete(id)
+    clearTimeout(mountFailureBackoff.get(id)?.timer)
     mountFailureBackoff.delete(id)
   }
   // 配置成功不代表工具已经就绪。启动失败时只保留指纹用于退避。
@@ -229,19 +230,47 @@ export function install(rt) {
   const BACKOFF_BASE_MS = 15 * 60_000
   const BACKOFF_MAX_MS = 60 * 60_000
 
-  async function mountOne(id, { force = false } = {}) {
+  // 只重试启动阶段可识别的暂时性故障，不能凭错误文案重启配置有误的命令。
+  const transient = error => {
+    for (let depth = 0; error && depth < 4; depth++, error = error.cause) {
+      if (error.status !== undefined) return [502, 503, 504].includes(error.status)
+      if (['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(error.code)) return true
+    }
+    return false
+  }
+  const canRetry = (id, failure) => {
+    if (stopped || mountFailureBackoff.get(id) !== failure || statuses.get(id) !== failure.status ||
+        removals.has(id) || disconnecting.has(id) || pendings.has(id) || refreshes.has(id) ||
+        refreshCooldownUntil.has(id) || !hasCredential(id)) return false
+    const saved = state.connectors?.[id]
+    if (Number.isFinite(saved?.tokenExpiresAt) && saved.tokenExpiresAt <= Date.now()) return false
+    const url = saved?.custom?.url ?? entryFor(id)?.remote?.url
+    // 失败后仅重连已配置的远程工具。显式重试本地命令仍由用户决定。
+    if (saved?.custom?.command !== undefined || !url || insecure(url) || !URL.canParse(url)) return false
+    const endpoint = new URL(url)
+    if (!endpoint.hostname || endpoint.username || endpoint.password) return false
+    const bots = Object.keys(state.bots ?? {})
+    return !bots.length || bots.some(bot => !isDisabledFor(id, bot))
+  }
+
+  async function mountOne(id, { force = false, failure } = {}) {
+    if (failure && !canRetry(id, failure)) return
     const fp = await fingerprint(id)
+    if (failure && (!canRetry(id, failure) || failure.fp !== fp)) return
     if (stopped || !hasCredential(id) || (!force && mounts.get(id)?.fp === fp && ready(id))) return
     if (!force) {
       const priorFail = mountFailureBackoff.get(id)
       if (priorFail && priorFail.fp === fp && Date.now() < priorFail.nextRetryAt) return
     }
+    clearTimeout(mountFailureBackoff.get(id)?.timer)
     await unmount(id)
-    if (stopped || !hasCredential(id)) return
+    if (stopped || !hasCredential(id) || (failure && !canRetry(id, failure))) return
     const attempt = { state: 'connecting' }
     starting.set(id, attempt)
     statuses.set(id, attempt)
-    const stale = () => stopped || starting.get(id) !== attempt || !hasCredential(id)
+    const stale = () => stopped || starting.get(id) !== attempt || !hasCredential(id) ||
+      (statuses.has(id) && statuses.get(id) !== attempt)
+    let timedOut = false
     try {
       const plugin = await loadMcpPlugin()
       if (stale()) return
@@ -255,7 +284,10 @@ export function install(rt) {
         await Promise.race([
           fiber.await(),
           new Promise((_, reject) => {
-            mountTimer = setTimeout(() => reject(new Error('Connector startup timed out after 45s')), 45_000)
+            mountTimer = setTimeout(() => {
+              timedOut = true
+              reject(new Error('Connector startup timed out after 45s'))
+            }, 45_000)
             mountTimer.unref?.()
           }),
         ])
@@ -278,7 +310,14 @@ export function install(rt) {
       const prev = mountFailureBackoff.get(id)
       const count = (prev && prev.fp === fp ? prev.count : 0) + 1
       const delay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * (2 ** Math.min(count - 1, 4)))
-      mountFailureBackoff.set(id, { fp, count, nextRetryAt: Date.now() + delay, lastError: errText, status })
+      const next = { fp, count, nextRetryAt: Date.now() + delay, lastError: errText, status }
+      mountFailureBackoff.set(id, next)
+      if (!pluginP.failed && (timedOut || transient(error)) && canRetry(id, next)) {
+        next.timer = setTimeout(() => {
+          if (canRetry(id, next)) void retry(id, next)
+        }, delay)
+        next.timer.unref?.()
+      }
       if (!prev || prev.lastError !== errText || force) {
         rt.warn('ds-bot: connector %s failed (backoff %dm): %s', id, Math.round(delay / 60_000), errText)
       }
@@ -306,7 +345,7 @@ export function install(rt) {
       }
     }))
   }
-  const sync = (target, skipReady = false) => {
+  const sync = (target, skipReady = false, failure) => {
     // 先记录凭据消失，再排队，避免等待旧启动时错过删除后立即重加。
     if (target === undefined) {
       for (const id of new Set([...starting.keys(), ...mountFailureBackoff.keys()])) {
@@ -318,22 +357,22 @@ export function install(rt) {
       if (target === undefined) return reconcile()
       // 重试、重新登录、导入仅调整指定项，避免打断其他席位正在使用的连接。
       for (const id of Array.isArray(target) ? target : [target]) {
-        if (!stopped && hasCredential(id) && !(skipReady && ready(id))) await mountOne(id, { force: true })
+        if (!stopped && hasCredential(id) && !(skipReady && ready(id))) await mountOne(id, { force: !failure, failure })
       }
     }).catch(error => rt.warn('ds-bot: connectors: %s', reason(error)))
     return queue
   }
 
-  function retry(id) {
+  function retry(id, failure) {
     if (retrying.has(id)) return retrying.get(id)
     // 仅在明确重试时清除失败的导入，不让首次异常永久阻断恢复。
-    if (pluginP.failed) {
+    if (!failure && pluginP.failed) {
       pluginP.p = null
       pluginP.failed = false
     }
-    refreshCooldownUntil.delete(id)
+    if (!failure) refreshCooldownUntil.delete(id)
     // 已有的全量同步若先行恢复了本项，不拆掉新挂载再重连。
-    const job = sync(id, !ready(id)).finally(() => retrying.delete(id))
+    const job = sync(id, !ready(id), failure).finally(() => retrying.delete(id))
     retrying.set(id, job)
     return job
   }
@@ -1123,6 +1162,7 @@ export function install(rt) {
       stopped = true
       refreshes.clear()
       signIns.clear()
+      for (const id of mountFailureBackoff.keys()) forgetAttempt(id)
       if (bootSyncTimer !== undefined) clearTimeout(bootSyncTimer)
       const released = [...pendings.values()].map(pending => {
         if (pending.timer !== undefined) clearTimeout(pending.timer)

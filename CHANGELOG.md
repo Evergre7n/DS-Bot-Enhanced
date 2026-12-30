@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.110] - 2026-12-31
+
+### Fixed
+
+- Allow the assigned Bot to include priority scores when reporting missing progress in the original chat. Required dependencies still gate delivery.
+- Reconnect remote tools after a temporary connection failure. Retrying one tool leaves the other connections in place.
+
 ## [18.45.109] - 2026-12-31
 
 ### Fixed
