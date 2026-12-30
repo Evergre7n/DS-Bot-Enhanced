@@ -3209,6 +3209,44 @@ for (const route of routes) test('reply scope: unrelated recipient cannot take a
   assert.equal((await get(prior.id)).deliveries.length,0)
 })
 
+for (const route of routes) test('reply scope: labelled peer summary remains a review for the original issuer on '+route,async t=>{
+  const {current,prior,get,submit,finish}=await twoDeliveries(t,route)
+  const summary='交叉检查发现两处偏差，未通过验收。'
+  await submit(current.id,summary)
+  await finish('**FAIL** 复核完成，板 `'+current.id+'` 已 submit（2/2 步勾毕，awaitingConclusion）。\n\n以下为提交给任务板的 summary 原文：\n\n> '+summary+'\n\n详情附后。')
+  const delivered=await get(current.id)
+  assert.equal(delivered.status,'review')
+  assert.equal(delivered.issuerId,'other')
+  assert.equal(delivered.deliveries.length,1)
+  assert.equal(delivered.deliveries[0].summary,summary)
+  assert.deepEqual(delivered.deliveries[0].evidence,['message:final'])
+  assert.equal(delivered.deliveries[0].acceptedAt,undefined)
+  assert.equal(delivered.reportDue,undefined)
+  assert.equal((await get(prior.id)).deliveries.length,0)
+})
+
+for (const change of ['cancel','move']) test('reply scope: recheck '+change+' inside the final write, after the output was matched',async t=>{
+  const {rt,current,get,submit,finish}=await twoDeliveries(t,routes[0])
+  const summary='独立核对文件，共三项，数据一致。'
+  await submit(current.id,summary)
+  const store=rt.board.store, write=store.act
+  let hit=0
+  store.act=(who,args,...rest)=>{
+    if(args.pendingId){
+      hit++
+      if(change==='cancel') (rt.state.canceledDirectReplies??={})[current.inputId]=true
+      else rt.chatOf=()=> 'another-session'
+    }
+    return write(who,args,...rest)
+  }
+  await finish(summary)
+  assert.equal(hit,1)
+  const after=await get(current.id)
+  assert.equal(after.status,'doing')
+  assert.equal(after.deliveries.length,0)
+  assert.equal(after.proposal.summary,summary)
+})
+
 test('reply scope: same sender with another assignment cannot borrow the new reply',async t=>{
   const {prior,current,get,act,submit,finish}=await twoDeliveries(t,routes[1],assignedMessage('again'))
   assert.equal(prior.issuerId,current.issuerId)
@@ -5472,6 +5510,26 @@ test('a direct stop cannot fall through to the one remaining open task',async t=
   const {value,read,before}=await interruptedWithHistory(t,{guard:'retired',kind:'user',other:1,end:'aborted'})
   assert.ok(value.clarification)
   assert.deepEqual(await read(),before)
+})
+
+for (const short of ['继续刚才的任务','继续处理上一轮的工作。','请接着做','麻烦继续上次的任务','继续！！','请 继续','请继续…','继续刚刚被打断的工作']) {
+  test('short resume: follow the interruption without appending to another card '+short,async t=>{
+    const {before,value,id,read}=await interruptedWithHistory(t,{short,notice:true,other:3})
+    assert.equal(typeof value,'string')
+    assert.ok(value.includes(id) && value.includes('resume'))
+    assert.deepEqual(await read(),before)
+  })
+}
+
+test('short resume: a supplement with no matching task does not ask which job to resume',async t=>{
+  const {rt,begin,admit}=await team(t)
+  const input=msg('补充要求，沿用上一份格式','add-1')
+  begin(input)
+  const result=await admit(routes[0],input)
+  assert.ok(result.clarification)
+  assert.match(JSON.stringify(result),/补充/u)
+  assert.doesNotMatch(JSON.stringify(result),/继续哪项|任务编号|交付目标/u)
+  assert.deepEqual(await rt.board.store.list({user:true}),[])
 })
 
 for (const [provider,short] of routes.map((p,i)=>[p,['继续','请继续','接着做','继续处理'][i%4]])) {

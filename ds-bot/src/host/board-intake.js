@@ -351,6 +351,8 @@ function reviewedOrder(text) {
   return { kind:'assign', title:text.slice(0,120), steps:[parts[1],parts[2]], reviewFirst:true }
 }
 
+const resumeInstruction = /^(?:(?:(?:请|麻烦)[ \t]*)?(?:继续(?:做|处理)?|接着做)(?:(?:上次|刚才|刚刚|上一轮)(?:被?(?:打断|中断))?的(?:任务|工作))?|(?:please\s+)?continue)[。.!！…]{0,4}$/iu
+
 export function decide(raw, source = { kind: 'user' }, single = false) {
   const chat = { kind: 'chat' }
   if (source.kind !== 'user' && !(source.kind === 'bot' && ['request', 'room'].includes(source.role))) return chat
@@ -365,7 +367,8 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
     if (goals) return { kind:'assign', title:goals[0].title, steps:goals[0].steps, goals }
   }
   if (!source.assignment) {
-    if (source.kind === 'user' && /^(?:(?:请|麻烦)?继续(?:做|处理)?|接着做|(?:please\s+)?continue)[。.!！]?$/iu.test(raw.trim())) {
+    // 只认完整的短指令。不能去掉引用、任务编号或后续要求再把它当成无条件续接。
+    if (source.kind === 'user' && raw.length <= 96 && resumeInstruction.test(raw.trim())) {
       return { kind:'append', continuation:true, title }
     }
     const named = taskReference(withoutQuotes)
@@ -423,6 +426,19 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
   const parts = text.split(/(?:[、，；;。\n]|,\s+|(?:然后|接着|再把|之后再|最后)|(?<=\s)(?:and then|then)\s+)/iu).map(s => strip(s.trim())).filter(Boolean)
   const steps = parts.length >= 2 && parts.length <= 20 && parts.every(s => s.length <= 120 && ACTION.test(s)) ? parts : []
   return { kind: 'assign', title, steps }
+}
+
+// 只处理明确标注的单向通报。裁定、指令和一般“无需回执”仍按派单处理。
+export function parentNotice(text) {
+  if (typeof text !== 'string' || text.length > 6000 || !text.startsWith('【') ||
+      /另派|另做|另行|另建|单独交付|独立交付|单独提交|派单令|执行令|请签|请批|请审|请核|请执行|请提交|请交付|请回传|请处理|返工|改派|撤回|示例|转述/u.test(text) ||
+      decide(text,{ kind:'bot',role:'request' }).kind !== 'chat') return
+  const head = /^【[^｜】\r\n]{1,96}｜([^】\r\n]{1,320})】/u.exec(text)?.[1]
+  if (!head) return
+  if (/^[\p{Script=Han}]{0,10}(?:战报|喜报|进展通报|进度通报|告警同步)[：:｜]/u.test(head) &&
+      /无需回复[。！!]?\s*$/u.test(text)) return { report:true }
+  const update = /^同步\s*\x60([A-Z][A-Z0-9]{1,15}-[A-Z0-9-]{1,40})\x60\s*(?:原地更新|最终封板|最终加固|更新)?锚/u.exec(head)
+  if (update && /无需单独回复此通知[，,]\s*随原(?:审|工|派)单回报[。！!]?\s*$/u.test(text)) return { label:update[1] }
 }
 
 // “续接”只引用原目标。只能在同一对私聊已投递的请求中核对，不能从正文引用或相似标题猜测。

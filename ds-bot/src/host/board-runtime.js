@@ -528,10 +528,16 @@ export function install(rt) {
       if (!rows.size) conclusions.delete(key)
     }
   }
+  function currentReply(card, who, sessionId, inputId) {
+    if (card.sessionId !== sessionId || card.roomId !== who.roomId || rt.selfOf(sessionId) !== who.botId) return false
+    if (who.roomId) return true
+    return rt.chatOf(who.botId) === sessionId && !rt.taskOwners?.has(sessionId) &&
+      !(inputId && rt.state.canceledDirectReplies?.[inputId])
+  }
   async function conclude(key, text, messageId) {
     const rows = conclusions.get(key)
     if (!rows || !messageId || !text) return
-    const matching = [...rows.values()].filter(row => matchesConclusion(row.proposal, text))
+    const matching = [...rows.values()].filter(row => matchesConclusion(row.proposal, text, row.recipient?.issuerId && row.id))
     if (matching.length !== 1) return
     const { who, id, proposal, recipient } = matching[0]
     if (!recipient || recipient.changed || (recipient.inputId && rt.state.canceledDirectReplies?.[recipient.inputId])) return
@@ -539,7 +545,8 @@ export function install(rt) {
     if (!rows.size) conclusions.delete(key)
     const evidence = proposal.evidence.map(ref => ref === 'message:next' ? 'message:' + messageId : ref)
     await store.act(who, { action: 'submit', id, evidence, pendingId: proposal.id,
-      summary: proposal.summary, sessionId: proposal.sessionId })
+      summary: proposal.summary, sessionId: proposal.sessionId },
+      card => !recipient.changed && currentReply(card,who,proposal.sessionId,recipient.inputId))
   }
   const principal = agent => {
     const id = agent?.id
@@ -997,12 +1004,14 @@ export function install(rt) {
     const { drafts } = state
     if (drafts.length) {
       const confirmed = verifiedHeadings(log,drafts)
-      for (const { id, proposal, messageId, runId, events } of confirmed) {
+      for (const { id, proposal, messageId, runId, events, inputId, issuerId } of confirmed) {
+        if (issuerId && rt.state.canceledDirectReplies?.[inputId]) continue
         const live = principal(agent)
         if (runs.get(agent.id) !== run || live.roomId || live.botId !== who.botId || rt.chatOf(who.botId) !== agent.id) return
         const evidence = proposal.evidence.map(ref => ref === 'message:next' ? 'message:' + messageId : ref)
         await store.act(who, { action:'submit', id, pendingId:proposal.id, summary:proposal.summary,
-          evidence, sessionId:agent.id, priorRun:runId, priorEvents:events })
+          evidence, sessionId:agent.id, priorRun:runId, priorEvents:events },
+          card => runs.get(agent.id) === run && currentReply(card,who,agent.id,issuerId && inputId))
       }
     }
   }
@@ -1642,10 +1651,11 @@ export function install(rt) {
     }
     if (!known.length && plan.kind === 'append') {
       const ref = plan.reference ?? taskReference(requestText(text))?.toLowerCase()
-      const card = await store.extend(who, { ...origin, reference: ref, text, continuationOnly:plan.continuation })
+      const card = await store.extend(who, { ...origin, reference: ref, text })
       if (card?.id) known.push(card)
       else if (ref) hold('请明确补充要求对应的任务编号。')
-      else if (card?.ambiguous || !plan.deliverable) throw new Clarify('你希望继续哪项任务？请提供任务编号或明确的交付目标。')
+      else if (card?.ambiguous) throw new Clarify('这条补充可能对应多项任务。请在补充里注明要修改的那张卡，其他任务保持原样。')
+      else if (!plan.deliverable) throw new Clarify('当前会话没有能对应这条补充的任务。请把原要求和补充内容一起发来。')
     }
     if (!known.length) known.push(...await store.offer((plan.goals ?? [plan]).map(goal => ({
       ...origin, title:goal.title, steps:goal.steps, goalKey:goal.goalKey, reviewFirst:goal.reviewFirst,
@@ -2008,6 +2018,25 @@ export function install(rt) {
     })()
     return run.preparing
   }
+  // 仅将父卡当作本次通知的归属提示。补核须由相同派单双方在同一父卡下唯一定位，
+  // 并回查投递原文。无法确认时走原登记路径，不把相似标题当成放行依据。
+  async function canNotifyParent(input, notice) {
+    const { issuerId, botId, parentId, senderSessionId } = input
+    if (!notice || !parentId || !senderSessionId || rt.chatOf(issuerId) !== senderSessionId ||
+        boardIsolated(rt,issuerId) || boardIsolated(rt,botId)) return false
+    const sid = rt.chatOf(botId)
+    if (!sid || !notice.report && !notice.label) return false
+    const card = await store.noticeTarget({ ...input, sessionId:sid },notice.label)
+    if (!card || rt.chatOf(issuerId) !== senderSessionId || rt.chatOf(botId) !== sid ||
+        boardIsolated(rt,issuerId) || boardIsolated(rt,botId)) return false
+    if (notice.report) return card === true
+    const original = originalRequest({ botId, issuerId, sessionId:sid }, '', card.inputId)
+    if (!original?.text.startsWith(card.title)) return false
+    const head = /^【([^】\r\n]{1,380})】/u.exec(original.text)?.[1]?.split('｜req=')[0]
+    const codes = head?.match(/\b[A-Z][A-Z0-9]{1,15}-[A-Z0-9-]{1,40}\b/gu)
+    return codes?.length === 1 && codes[0] === notice.label
+  }
+
   // 只核对两名实际参与者的投递记录。旧标题曾在第 120 个字符处截断，不能靠它匹配编号。
   function originalRequest({ botId, issuerId, sessionId, inputId }, text, namedInput) {
     if (!issuerId || issuerId === botId || !sessionId || rt.chatOf(botId) !== sessionId ||
@@ -2275,7 +2304,7 @@ export function install(rt) {
     return beforeModel(agents?.get?.(options.sessionId), options)
   }
   const change = writing(api.handle)
-  rt.board = { store, beforeModel, beforeLocal, warnings, transmit:writing(transmit), stopped:writing(stopped), withdrawn,
+  rt.board = { store, beforeModel, beforeLocal, warnings, canNotifyParent, transmit:writing(transmit), stopped:writing(stopped), withdrawn,
     roomInputs:writing(roomInputs), stopRoomOffers:writing(stopRoomOffers), roomLine, settled, shutdown, sequence, attach:writing(attach),
     reconcileExit:writing(reconcileExit), startDrive:pump.start, pollDrive:pump.poll,
     ownsRoomContinuation(id,info) {

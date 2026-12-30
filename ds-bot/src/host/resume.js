@@ -22,7 +22,7 @@ import { join } from 'node:path'
 import { HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { expireUnread, isSyntheticPeerFailure, pruneExpiredUnreadRequests, requestExpired } from './delivery.js'
 import { answerSender, cutOffText, failureLine, standalonePeerReceiptSource, turnFailure } from './turns.js'
-import { textOf } from './text.js'
+import { relayToolText, textOf } from './text.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 
@@ -81,7 +81,7 @@ export function turnsOf(events) {
     }
     if (event.type === 'assistant/message') {
       const text = textOf(event.data?.message?.content)
-      if (text !== '') current.texts.push(text)
+      if (text !== '') current.texts.push(relayToolText(text))
       continue
     }
     if (event.type === 'turn/end') {

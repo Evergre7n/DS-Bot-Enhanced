@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.91 - Keep replies, work and evidence together
+
+- Recognize short requests to resume the previous interruption even with a polite prefix or extra punctuation. A separate request to add requirements explains what is missing if the host cannot identify the task.
+- Preserve the task, the original issuer and the exact reply when a peer presents its submitted summary in a clearly labeled block. Recheck the conversation and cancellation state at the final write.
+- Keep verified one-way updates from adding unnecessary dependencies. A decision or a new deliverable still goes through intake.
+- Recognize native tool requests accidentally emitted as reply text. Keep the original event in the conversation and withhold unexecuted parameters from peer replies and evidence during both live delivery and recovery. A retry asks the Bot to check its earlier work first.
+
 ## v18.45.90 - Resume interrupted work and keep reviews moving
 
 - A short request to continue now uses the current conversation and its previous turn. Unrelated open tasks and model notices no longer hide the interrupted task. A verified retry can pass through earlier attempts that stopped before any action.

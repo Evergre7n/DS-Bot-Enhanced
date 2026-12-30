@@ -1310,6 +1310,8 @@ export function createTaskBoard({
         case 'submit': {
           check(!card.blockage, '仍有受阻步骤，请核对解除条件。')
           check(owner && card.status === 'doing' && (!args.pendingId || args.pendingId === card.proposal?.id), 'Only the working bot can submit')
+          // 排队等待写盘时，原请求可能已撤回或会话已换段。保留尚未绑定回复的提交记录。
+          if (args.pendingId && guardReply) check(guardReply(card), 'Task submission changed')
           const finish = args.pendingId ? card.proposal?.complete === true : args.complete === true
           if (finish) check(ownsUserOrder(card,who) && !isolated(card.botId) && !card.command && !card.control,
             'Only the assigned bot can complete a user task')
@@ -1647,6 +1649,26 @@ export function createTaskBoard({
       }
     }
   }
+  // 通知只核对归属。不展开主卡全部子项、证据及历史，也不把上级卡交给收件席。
+  async function noticeTarget({ issuerId, botId, parentId, senderSessionId, sessionId }, label) {
+    await tail
+    const db = await load(), parent = find(db,parentId), who = { botId:issuerId }
+    if (!visible(parent,who) || parent.isolatedOrder || parent.botId !== issuerId ||
+        parent.sessionId !== senderSessionId || parent.roomId || parent.control || parent.command ||
+        !(active(parent) || parent.status === 'pending')) return
+    if (!label) return true
+    let target
+    for (const i of index(db).children.get(parentId) ?? []) {
+      const c = db.cards[i]
+      if (c.botId !== botId || c.issuerId !== issuerId || c.source !== 'bot' || c.roomId ||
+          c.sessionId !== sessionId || !c.title.includes(label) || closed(c)) continue
+      if (target || !visible(c,who) || c.isolatedOrder || c.control || c.command || c.waiver || !c.required ||
+          !['pending','doing','ready'].includes(c.status) || !['sent','delivered'].includes(c.delivery)) return
+      target = { inputId:c.inputId, title:c.title }
+    }
+    return target
+  }
+
   function controlState(id) {
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
@@ -1658,6 +1680,6 @@ export function createTaskBoard({
       noticeReview(db,card) && 'notice' || related(db,card,{user:true})?.foldedInto && 'linked' ||
       reminderOnly(db,card,{botId:card.botId,roomId:card.roomId}) && 'linked',
   })
-  return { drive, preparePeerWork, pendingPeerWork, offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
+  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

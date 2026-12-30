@@ -65,3 +65,48 @@ export function reminderPrompts(text) {
 // 兼容剥离 v18.5–v18.9 历史信封末尾追加的旧版 [Host note: ...] 脚注；仅匹配已知固定前缀，绝不误伤同事正文或篡改内容。
 const LEGACY_USER_REPORT_FOOTER = /\n\[Host note: (?:Plain text in this turn stays in background notes;|To send a user-facing update or ask for a decision in the main chat, prefer report_to_user)[^\r\n]*\]$/
 export const stripLegacyUserReportFooter = (value) => (typeof value === 'string' ? value.replace(LEGACY_USER_REPORT_FOOTER, '') : value)
+
+// 接入端偶尔会把未执行的调用连同参数写成最后一段正文。只识别完整的调用起始结构，
+// 不解析或执行参数。正文中的示例与引文仍按原文保留。
+const nativeOpen = /\]<\]minimax\[>\[<invoke name="[\w.-]{1,128}">\]<\]minimax\[>\[<[a-zA-Z_][\w.-]{0,127}>/u
+export function writtenInvocation(text) {
+  if (typeof text !== 'string' || !text.includes(']<]minimax[>[<invoke name=')) return -1
+  let offset = 0, fence
+  for (const line of text.split('\n')) {
+    const mark = /^\s*(`{3,}|~{3,})/u.exec(line)?.[1]
+    if (fence) {
+      if (mark?.startsWith(fence) && line.trim() === mark) fence = undefined
+    } else if (mark) fence = mark
+    else if (!/^\s*>/u.test(line)) {
+      const at = line.search(nativeOpen)
+      if (at >= 0 && line[at-1] !== '`') return offset + at
+    }
+    offset += line.length + 1
+  }
+  return -1
+}
+
+// A tool call some models write into their text instead of making it (the XML-like
+// form of their own chat template). A reply cut off in the middle of such a call can
+// keep only its closing tags, so those count as one too, or only the first tags of a
+// parameter. Some models write the CJK brackets, so both forms match.
+const TAG_OPEN = '[<＜]'
+const TAG_CLOSE = '[>＞]'
+const TOOL_CALL_TAG = `${TAG_OPEN}tool_call${TAG_CLOSE}`
+const FUNCTION_TAG = `${TAG_OPEN}function=[\\w.-]+${TAG_CLOSE}`
+const PARAMETER_TAG = `${TAG_OPEN}parameter=[\\w.-]+${TAG_CLOSE}`
+const CLOSING_TAG = `${TAG_OPEN}/(?:parameter|function|tool_call)${TAG_CLOSE}`
+const WRITTEN_CALL = new RegExp(`${TOOL_CALL_TAG}\\s*${TAG_OPEN}function=|${FUNCTION_TAG}\\s*${TAG_OPEN}parameter=|${CLOSING_TAG}`)
+export const writesToolCall = text => typeof text === 'string' && (WRITTEN_CALL.test(text) || writtenInvocation(text) >= 0)
+// 原会话保留原始事件。对同事的转发和重启重建只报告未完成，不携带未执行的参数。
+export const INCOMPLETE_CALL = '[Incomplete: the last tool request appeared as text. Verify prior results before continuing.]'
+export const relayToolText = text => writtenInvocation(text) >= 0 ? INCOMPLETE_CALL : text
+
+export const stripWrittenCalls = text => {
+  const at = writtenInvocation(text)
+  return (at < 0 ? text : text.slice(0,at))
+    .replace(new RegExp(`${TOOL_CALL_TAG}[\\s\\S]*?(?:${TAG_OPEN}/tool_call${TAG_CLOSE}|$)`, 'g'), '')
+    .replace(new RegExp(`${FUNCTION_TAG}[\\s\\S]*?(?:${TAG_OPEN}/function${TAG_CLOSE}|$)`, 'g'), '')
+    .replace(new RegExp(`(?:${CLOSING_TAG}|${PARAMETER_TAG})\\s*`, 'g'), '')
+    .trim()
+}

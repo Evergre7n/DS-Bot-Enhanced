@@ -1,4 +1,5 @@
 // 看板沿用已认证的用户通道。所有写操作都从当前身份派生，载荷不能冒充其他 Bot。
+import { writesToolCall } from './text.js'
 import { boardIsolated, canEnforce } from './board-intake.js'
 import { resolveLinks } from './board-links.js'
 import { checkEvidenceFile } from './board-files.js'
@@ -24,7 +25,7 @@ export async function message(rt, card, id, original, delivery) {
       if (!room?.members.includes(botId) || !Number.isSafeInteger(Number(id))) return failure
       const line = await rt.groupLine(roomId, Number(id))
       if (!line || line.seq !== Number(id) || !rt.roomOf(roomId)?.members.includes(botId)) return failure
-      if (!original && line.botId !== botId) return failure
+      if (!original && (line.botId !== botId || writesToolCall(line.text))) return failure
       return { available: true, text: String(line.text || '').slice(0, 16000), seq: line.seq, roomId }
     }
     if (!id || !sessionId || rt.selfOf(sessionId) !== botId || rt.groupOwners?.has(sessionId) || rt.pastOwners?.get(sessionId)?.roomId) return failure
@@ -46,6 +47,7 @@ export async function message(rt, card, id, original, delivery) {
         if (card.issuerId && source?.senderSessionId !== card.issuerId) return failure
       }
       const text = textOf(entry)
+      if (!original && writesToolCall(text)) return failure
       return text ? { available: true, text: text.slice(0, 16000), sessionId, messageId: id } : failure
     } finally { snapshot[Symbol.dispose]?.() }
   } catch { return failure }

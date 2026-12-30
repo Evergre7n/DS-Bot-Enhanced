@@ -32,6 +32,12 @@ Send **继续**, **请继续**, **接着做**, **继续处理** or **continue** 
 
 For peer work, the assignee verifies the saved steps and checks for side effects before using resume. The original Bot retains review authority. A pause, a cancellation, a waived dependency or a pending decision still applies. The host will not skip a retry that ran a tool or returned a business result.
 
+### Confirming a peer reply
+
+Put the submitted summary first in the final answer. Some adapters lead with the task identifier and a submission receipt, then quote the exact summary in a separate, labelled paragraph. For a peer assignment the board can bind that form to a single task. The final write verifies the task, current conversation and withdrawal state again. If a reply cannot be confirmed, the draft stays available for verification. Only the original issuer accepts the result.
+
+A one-way progress report can reference its active parent without creating an additional dependency when the sender explicitly sets both assignment and requires_reply to false. Updates for an existing review also need a single matching child and the original private delivery record. A new action, an approval request or an ambiguous update keeps its normal intake checks.
+
 ### Reading progress
 
 Expand the required subtask count in the parent details to see when the owner and the subtasks last made progress, when a result was submitted and accepted, and when an issue was reported. The count includes dependencies outside the visible page. Adding a child, returning a submission and updating an optional dependency do not refresh the parent inactivity clock. Historical delegated reviews have a separate attribution. They grant no authority over future submissions.

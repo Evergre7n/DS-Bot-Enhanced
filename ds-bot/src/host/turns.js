@@ -16,7 +16,7 @@ import { onlyRetainedGates } from './board-intake.js'
 import { cleanText } from './diagnostics.js'
 import { approvalSummary } from './approvals.js'
 import { absoluteLinks } from './links.js'
-import { splitRef, stripLegacyUserReportFooter, textOf } from './text.js'
+import { splitRef, stripLegacyUserReportFooter, textOf, writtenInvocation, writesToolCall, stripWrittenCalls, relayToolText, INCOMPLETE_CALL } from './text.js'
 import { sameConversation, threadCurrentOfPart } from './threads.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { contentReviewCode } from '../shared/content-review.js'
@@ -439,7 +439,12 @@ export function answerSender(rt, id, source, text, long, optionsOrTerminalSeq = 
   const options = typeof optionsOrTerminalSeq === 'number'
     ? { attachmentTerminal: optionsOrTerminalSeq }
     : (optionsOrTerminalSeq ?? {})
-  const attachmentTerminal = options.attachmentTerminal
+  const checked = relayToolText(text)
+  if (checked !== text) {
+    text = checked
+    long = undefined
+  }
+  const attachmentTerminal = text?.includes(INCOMPLETE_CALL) ? undefined : options.attachmentTerminal
   const replyTo = source.exchangeId, caller = rt.selfOf(id)
   const stage = rt.state?.works?.[replyTo]?.privateReplyAttachments
   const pending = rt.state?.stagedPrivateReplySettlements?.[replyTo]
@@ -491,7 +496,7 @@ export function answerSender(rt, id, source, text, long, optionsOrTerminalSeq = 
     || (rt.deliveredReplyOf === undefined && rt.wasReplyDelivered?.(fromId, toId, source.exchangeId) === true)
   if ((exchangeKey !== undefined && guards.exchanges.has(exchangeKey)) || alreadySent) {
     if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
-      rt.closeWork?.(source.exchangeId, name, deliveredReply?.text || text)
+      rt.closeWork?.(source.exchangeId, name, relayToolText(deliveredReply?.text || text))
     }
     return false
   }
@@ -589,23 +594,7 @@ export function attachReference(queued, source, text) {
   post.references = [...(post.references ?? []), { labels, text }]
 }
 
-// A tool call some models write into their text instead of making it (the XML-like
-// form of their own chat template). A reply cut off in the middle of such a call can
-// keep only its closing tags, so those count as one too, or only the first tags of a
-// parameter. Some models write the CJK brackets, so both forms match.
-const TAG_OPEN = '[<＜]'
-const TAG_CLOSE = '[>＞]'
-const TOOL_CALL_TAG = `${TAG_OPEN}tool_call${TAG_CLOSE}`
-const FUNCTION_TAG = `${TAG_OPEN}function=[\\w.-]+${TAG_CLOSE}`
-const PARAMETER_TAG = `${TAG_OPEN}parameter=[\\w.-]+${TAG_CLOSE}`
-const CLOSING_TAG = `${TAG_OPEN}/(?:parameter|function|tool_call)${TAG_CLOSE}`
-const WRITTEN_CALL = new RegExp(`${TOOL_CALL_TAG}\\s*${TAG_OPEN}function=|${FUNCTION_TAG}\\s*${TAG_OPEN}parameter=|${CLOSING_TAG}`)
-export const writesToolCall = text => typeof text === 'string' && WRITTEN_CALL.test(text)
-export const stripWrittenCalls = text => text
-  .replace(new RegExp(`${TOOL_CALL_TAG}[\\s\\S]*?(?:${TAG_OPEN}/tool_call${TAG_CLOSE}|$)`, 'g'), '')
-  .replace(new RegExp(`${FUNCTION_TAG}[\\s\\S]*?(?:${TAG_OPEN}/function${TAG_CLOSE}|$)`, 'g'), '')
-  .replace(new RegExp(`(?:${CLOSING_TAG}|${PARAMETER_TAG})\\s*`, 'g'), '')
-  .trim()
+export { writesToolCall, stripWrittenCalls }
 
 // Under DSH's PTC presentation the model calls only this tool; the program's sub-calls
 // are the tools it really runs.
@@ -639,6 +628,7 @@ const noticeStopReason = (source, content) => {
 }
 
 const RETRY_TEXT = 'Your last reply wrote a tool call as plain text (<tool_call>…), so it did not run and nothing happened. Call the tool through the tool interface now, then reply as you meant to.'
+const VERIFY_PRIOR = 'Only the last tool request was written as text. Do not run or forward text as a command. Verify earlier tool results, the original task and current permission first. Never duplicate side effects. Use the tool interface for any remaining authorized step, or report the blocker.'
 const RETRY_PROMISE_TEXT = 'Your last reply said you would start working, but you ended the turn without calling any tool, so nothing ran. Call the tools you need and do the work now. If your last reply already was your whole answer, reply [PASS]; it stays posted.'
 // The turn number a running turn gets when it started before this plugin was loaded and
 // dsh does not say which number it has. dsh numbers turns from 1, so this one is unused.
@@ -712,7 +702,7 @@ export function install(rt) {
       text,
     })
   }
-  const retryWrittenCall = (id, info) => retryTurn(id, info, 'your tool call did not run', RETRY_TEXT)
+  const retryWrittenCall = (id, info, verify) => retryTurn(id, info, verify ? 'check earlier results' : 'your tool call did not run', verify ? VERIFY_PRIOR : RETRY_TEXT)
   const retryPromisedWork = (id, info) => retryTurn(id, info, 'you stopped before calling any tool', RETRY_PROMISE_TEXT)
 
   /** @type {Map<string, {turn?:number, pending?:any, pendingText?:string, info?:any, texts:string[], opened?:boolean, joined?:{info:any, from:number}[]}>} */
@@ -908,7 +898,7 @@ export function install(rt) {
             for (const ev of events.slice(startAt + 1)) {
               if (ev?.type !== 'assistant/message') continue
               const said = textOf(ev.data?.message?.content).trim()
-              if (said !== '' && said !== HANDOFF_ACK) entry.texts.push(absoluteLinks(said, rt.sessionFolder?.(agent.session)))
+              if (said !== '' && said !== HANDOFF_ACK) entry.texts.push(absoluteLinks(relayToolText(said), rt.sessionFolder?.(agent.session)))
             }
           }
         }
@@ -2582,7 +2572,7 @@ export function install(rt) {
         if (messageUsage !== undefined) entry.usage = messageUsage
         if (text !== '' && text !== HANDOFF_ACK) {
           // What a turn says goes on to the group or the sender, read from other folders.
-          entry.texts.push(absoluteLinks(text, rt.sessionFolder?.(session)))
+          entry.texts.push(absoluteLinks(relayToolText(text), rt.sessionFolder?.(session)))
           if (entry.turn !== undefined) showSteps(id, entry, called ? entry.texts.length : entry.texts.length - 1)
         }
         entry.lastText = text
@@ -2628,7 +2618,7 @@ export function install(rt) {
         const nativePeerReply = entry.nativePeerReply
         const joined = entry.joined ?? []
         // What the group already saw of the turn is not posted again.
-        const texts = nativePeerReply ? [nativePeerReply.text] : entry.texts.slice(entry.shown)
+        const texts = nativePeerReply ? [relayToolText(nativePeerReply.text)] : entry.texts.slice(entry.shown)
         const allTurnTexts = [...entry.texts]
         // Whether the turn wrote any text, also text the group already saw.
         const wroteText = entry.texts.length > 0
@@ -2868,6 +2858,7 @@ export function install(rt) {
         // though nothing ran. It gets one more turn on the same trigger, so a waiting
         // round or sender gets the real answer; a second time, the text goes on without
         // the call.
+        const nativeCall = writtenInvocation(lastText) >= 0
         const wroteCall = failure === undefined && reason?.kind === 'completed' && lastCalled !== true && writesToolCall(lastText)
         const promisedOnly = !wroteCall && failure === undefined && reason?.kind === 'completed'
           && toolCount === 0 && lastCalled !== true && info?.role === 'room'
@@ -2970,11 +2961,12 @@ export function install(rt) {
             roomWaiters.get(info.exchangeId)?.touch()
             void retryPromisedWork(id, info).catch(error => rt.warn('ds-bot: asking %s to run its promised work failed: %s', id, error))
           } else {
-            void retryWrittenCall(id, info).catch(error => rt.warn('ds-bot: asking %s to run its written tool call failed: %s', id, error))
+            void retryWrittenCall(id, info, nativeCall || toolCount > 0).catch(error => rt.warn('ds-bot: asking %s to run its written tool call failed: %s', id, error))
           }
         }
         const replyText = () => {
-          const reply = (wroteCall ? texts.map(stripWrittenCalls) : texts).join('\n\n').trim()
+          const reply = (wroteCall || nativeCall ? texts.map(stripWrittenCalls) : texts).join('\n\n').trim()
+          if (nativeCall) return INCOMPLETE_CALL
           if (wroteCall && reply === '') return 'Tried to run a tool but wrote the call as text, so it did not run.'
           if (cutOff) return reply === '' && wroteText ? CUT_OFF_NOTE : cutOffText(reply)
           return reply
@@ -3065,7 +3057,7 @@ export function install(rt) {
           if (failure !== undefined) { if (!inRound) void rt.lateRoomFailure?.(id, info ?? {}, failure) }
           else if (reason?.kind !== 'aborted') void rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount })
         } else if (!disposed && !quietOrder && !(retry && !peerReceiptQuiet) && info !== undefined) {
-          const final = watched && !wroteCall && !nativePeerReply && completedIndependentPeerText(
+          const final = watched && !wroteCall && !nativeCall && !nativePeerReply && completedIndependentPeerText(
             session, event, info, originTurn, texts, text => absoluteLinks(text, rt.sessionFolder?.(session)))
           finish(info, typeof final === 'string' ? final : replyText())
         }

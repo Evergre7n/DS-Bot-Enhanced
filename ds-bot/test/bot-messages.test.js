@@ -260,6 +260,109 @@ test('a request from a name with brackets keeps its body when replayed after the
   assert.equal(textOf(again.content), `[Message from R]2 · you read it during your last task; answer it now]\n${body}`)
 })
 
+async function parentRelay(t) {
+  const { rt, agentOf, tool, stop } = await start(team())
+  t.after(stop)
+  const writer = agentOf('b')
+  writer.followup = message => { writer.calls.push(['followup',message]); writer.inbox.nextTurn.push(message) }
+  const store = rt.board.store
+  const parent = await store.offer({ source:'user', botId:'a', sessionId:'a', inputId:'p', title:'汇总文档抽检' })
+  const send = (message, patch) => tool('message_bot', {
+    to:'Writer', when:'queue', reply_to:'me', assignment:false, requires_reply:false, task_parent:parent.id,
+    priority:true, message, ...patch,
+  },'a')
+  const assign = name => send('【A→B｜快审：`文档 DOC-14`｜req='+name+'】请复核全部附件并交回结论。',
+    {assignment:true, requires_reply:true, request_id:name})
+  return {rt,writer,parent,send,assign,list:()=>store.list({user:true})}
+}
+const updateAnchor='【A→B｜同步 `DOC-14` 原地更新锚点｜req=notice-1】\n已补齐附件。若按旧版启动，以最新版补核即可；无需单独回复此通知，随原审单回报。'
+
+test('parent notice: a corroborated update stays separate from the original queued task and needs no receipt', async t=>{
+  const {rt,writer,send,assign,list}=await parentRelay(t)
+  await assign('review-1')
+  const before=await list(), work=Object.keys(rt.state.works)
+  assert.equal(before.length,2)
+  const [first]=writer.inbox.nextTurn
+  const result=await send(updateAnchor,{request_id:'notice-1'})
+  assert.match(result,/one-way notice/)
+  assert.deepEqual(await list(),before)
+  assert.deepEqual(Object.keys(rt.state.works),work)
+  assert.equal(writer.inbox.nextTurn.length,2)
+  const [old,notice]=writer.inbox.nextTurn
+  assert.equal(old.id,first.id)
+  assert.equal(old.source.role,'request')
+  assert.equal(notice.source.role,'reply')
+  assert.equal(notice.source.peerNotice,true)
+  assert.ok(textOf(notice.content).includes(updateAnchor))
+  assert.equal(await send(updateAnchor,{request_id:'notice-1'}),result)
+  assert.equal(writer.inbox.nextTurn.length,2)
+  await assert.rejects(send(updateAnchor,{request_id:'notice-1',assignment:true}),/already used/)
+})
+
+test('parent notice: an explicit informational report never opens a task or a return wait',async t=>{
+  const {rt,writer,send,list}=await parentRelay(t)
+  const body='【A→B｜进展通报：复核完成】附件已核对，记录已保存。无需回复。'
+  const result=await send(body,{request_id:'report-1'})
+  assert.match(result,/one-way notice/)
+  assert.equal((await list()).length,1)
+  assert.deepEqual(Object.keys(rt.state.works??{}),[])
+  assert.equal(writer.inbox.nextTurn[0].source.peerNotice,true)
+  await assert.rejects(send(body,{task_parent:'T-ffffffffffff'}),/Parent unavailable/)
+  assert.equal(writer.inbox.nextTurn.length,1)
+})
+
+test('parent notice: a decision, new deliverable or unresolved update keeps its own intake checks',async t=>{
+  for (const [message,patch] of [
+    ['【A→B｜拍板裁定】先停止旧测试，请核查剩余项目。无需单独回复本裁定，并入主任务进度即可。',{}],
+    ['【A→B｜进展通报】请签署 SIGN CHECK-2。无需回复。',{}],
+    [updateAnchor,{}], [updateAnchor,{assignment:true}], [updateAnchor,{requires_reply:true}],
+  ]) {
+    const {writer,send,list}=await parentRelay(t)
+    await send(message,patch)
+    assert.equal((await list()).length,2)
+    assert.equal(writer.inbox.nextTurn[0].source.role,'request')
+  }
+})
+
+test('parent notice: ambiguous, stopped and missing evidence cannot authorize an update',async t=>{
+  for (const condition of ['multiple','withdrawn','no-ledger','label','extra']) {
+    const {rt,send,assign,list,writer}=await parentRelay(t)
+    await assign('first-1')
+    if(condition==='multiple') await assign('second-2')
+    if(condition==='withdrawn') (rt.state.canceledDirectReplies??={})[writer.inbox.nextTurn[0].source.exchangeId]=true
+    if(condition==='no-ledger') rt.exchangesOf=()=>[]
+    const before=await list()
+    const body=condition==='label'?updateAnchor.replace('DOC-14','DOC-15'):
+      condition==='extra'?updateAnchor.replace('已补齐附件','请提交独立报告，已补齐附件'):updateAnchor
+    await send(body,{request_id:'update-2'})
+    assert.equal((await list()).length,before.length+1,condition)
+    assert.equal(writer.inbox.nextTurn.at(-1).source.role,'request',condition)
+  }
+})
+
+test('board reservation: refusing an inferred assignment leaves neither a phantom receipt nor an active work',async t=>{
+  const {rt,agentOf,tool,stop}=await start(team())
+  t.after(stop)
+  const original=rt.board.store.offer
+  let offers=0
+  rt.board.store.offer=async()=>{offers++;throw new Error('Parent unavailable')}
+  const writer=agentOf('b')
+  const args={to:'Writer',message:'请复核文档并提交检查结论。',when:'queue',requires_reply:true}
+  await assert.rejects(tool('message_bot',args,'a'),/Parent unavailable/)
+  assert.equal(offers,1)
+  assert.equal(writer.calls.length,0)
+  assert.deepEqual(Object.keys(rt.state.works),[])
+  assert.equal(rt.exchangesOf('a','b').length,0)
+  rt.board.store.offer=original
+  await tool('message_bot',args,'a')
+  assert.equal(writer.calls.length,1)
+  const records=rt.exchangesOf('a','b')
+  assert.equal(records.length,1)
+  assert.equal(records[0].id,writer.calls[0][1].source.exchangeId)
+  const [card]=await rt.board.store.list({user:true})
+  assert.equal(card.inputId,records[0].id)
+})
+
 async function pendingReplacement(t) {
   const fixture = await start(team())
   const { rt, agentOf, tool, stop } = fixture

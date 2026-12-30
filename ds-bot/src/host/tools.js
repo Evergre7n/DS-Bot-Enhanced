@@ -11,7 +11,7 @@ import * as dshLlm from '@deepseek-ai/dsh-llm'
 import { createSystemMessage, isAgentLoopRequest, markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import { installDSBotGate } from './gate/dsbot-host.js'
 import { install as installBoard } from './board-runtime.js'
-import { decide as decideTask } from './board-intake.js'
+import { decide as decideTask, parentNotice } from './board-intake.js'
 import { evaluateWindowsHeadlessCommandPolicy } from './headless-window-policy.js'
 import { readAvatar } from './avatar.js'
 import { COLORS, EXTRA_COLORS, MESSAGE_INLINE_MAX, REPLY_KIND, ROOM_MODES, ROOM_TODO_TEXT_MAX, SOURCE_KIND, TEXT_KEPT } from './constants.js'
@@ -560,6 +560,8 @@ export function install(rt) {
       } catch (ttlErr) {
         refuse(ttlErr.message)
       }
+      const notice = args.task_parent && args.assignment === false && args.requires_reply === false &&
+        args.reply_to !== 'user' && !room && !images.length && !requestedSupersede && parentNotice(text)
       // The request the caller named: it is admitted once, and a repeat of it is not sent again.
       const request = name === '' ? undefined : rt.requestIdentity({
         caller: sender.id,
@@ -572,7 +574,7 @@ export function install(rt) {
           when: args.when === 'queue' ? 'queue' : 'now',
           ...(requestedPriority ? { priority: true } : {}),
           ...(requestedSupersede ? { supersede: true } : {}),
-          ...(boardAssignment.assignment ? { assignment:true, task_parent:args.task_parent } : {}),
+          ...(boardAssignment.assignment ? { assignment:!notice, task_parent:args.task_parent } : {}),
           ...(explicitTtlMin !== undefined ? { ttl_minutes: Math.round(explicitTtlMin) } : {}),
           ...(typeof args.requires_reply === 'boolean' ? { requires_reply: args.requires_reply } : {}),
           ...(images.length ? { images: images.map(image => image.attachmentId) } : {}),
@@ -657,6 +659,11 @@ export function install(rt) {
       const send = async () => {
         const toUser = args.reply_to === 'user'
         // 单向知会不能并入未读请求，也不能作为当前工作的子项。派单、补充与待澄清任务保留原路径。
+        if (notice && await rt.board?.canNotifyParent?.({ issuerId:sender.id, botId:target.id,
+          parentId:args.task_parent, senderSessionId:exec.agent.id },notice)) {
+          boardAssignment.assignment = false
+          delete boardAssignment.parentId
+        }
         const intent = taskIntent('request')
         const peerNotice = !toUser && args.requires_reply === false && intent === 'chat'
         const work = toUser || peerNotice ? undefined : works[0]

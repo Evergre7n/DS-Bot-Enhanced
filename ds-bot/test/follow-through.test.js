@@ -883,6 +883,92 @@ const WRITTEN = 'Checking now.\n<tool_call>\n<function=pwsh>\n<parameter=command
 const ORPHAN_TAGS = '＜/parameter＞\n＜/function＞\n＜/tool_call＞'
 const MIXED_TAGS = '＜/parameter＞ ＜parameter=name＞length"＞15 Hi, everyone.'
 
+const wire = ']<]minimax[>['
+const incompleteTool = wire+'<invoke name="inspect">'+wire+'<code>PRIVATE_FIXTURE'+wire+'</script>'+wire+'</code>'+wire+'</invoke>'
+
+test('unexecuted invocation: do not forward serialised native arguments or treat code examples as requests',()=>{
+  for(const tail of [incompleteTool, incompleteTool.slice(0,77), incompleteTool+incompleteTool]){
+    const value='One part verified.'+tail
+    assert.equal(writesToolCall(value),true)
+    assert.equal(stripWrittenCalls(value),'One part verified.')
+  }
+  for(const value of [
+    'MiniMax reports are attached.',wire+'<invoke name="inspect">', '<invoke name="inspect">text</invoke>',
+    'Example: `'+incompleteTool+'`','Example:\n```text\n'+incompleteTool+'\n```',
+    '> '+incompleteTool,'~~~text\n'+incompleteTool+'\n~~~',
+  ]) {
+    assert.equal(writesToolCall(value),false)
+    assert.equal(stripWrittenCalls(value),value)
+  }
+})
+
+test('unexecuted invocation: preserve completed actions and issue at most one local retry',async t=>{
+  const home=freshHome(t)
+  const host=await start(home)
+  run(host,'b',1,{content:[{type:'text',text:'Review the memo'}],source:{kind:'user'}})
+  host.emit('b','assistant/message',{turn:1,message:{content:[{type:'tool-call',id:'ok',name:'inspect'}]}})
+  host.emit('b','tool/result',{turn:1,callId:'ok',message:{toolCallId:'ok',role:'tool',content:[{type:'text',text:'done'}]}})
+  const finish=turn=>{
+    host.emit('b','assistant/message',{turn,message:{role:'assistant',content:[{type:'text',text:'Saved part one.'+incompleteTool}]}})
+    host.emit('b','turn/end',{turn,reason:{kind:'completed'}})
+  }
+  finish(1)
+  await settle(()=>host.agentOf('b').calls.length===1)
+  const retry=host.agentOf('b').calls[0]
+  assert.equal(retry.source.role,'retry')
+  assert.equal(retry.source.retried,true)
+  assert.match(text(retry),/previous|prior|earlier/i)
+  assert.doesNotMatch(text(retry),/nothing ran|nothing happened|PRIVATE_FIXTURE|<invoke/)
+  run(host,'b',2,retry)
+  finish(2)
+  await rt.board.settled()
+  assert.equal(host.agentOf('b').calls.length,1)
+})
+
+for(const repeated of [false,true])test('unexecuted invocation: exact peer receives only the checked outcome, repeated='+repeated,async t=>{
+  const home=freshHome(t)
+  const host=await start(home)
+  const request=await askWriter(host,home)
+  const writer=host.agentOf('b'), sender=host.agentOf('a')
+  const end=(turn,body)=>{
+    host.emit('b','assistant/message',{turn,message:{role:'assistant',content:[{type:'text',text:body}]}})
+    host.emit('b','turn/end',{turn,reason:{kind:'completed'}})
+  }
+  end(1,'Inspecting.'+incompleteTool)
+  await settle(()=>writer.calls.length===2)
+  assert.equal(sender.calls.length,0)
+  const retry=writer.calls[1]
+  assert.equal(retry.source.exchangeId,request.source.exchangeId)
+  assert.equal(retry.source.retried,true)
+  assert.doesNotMatch(text(retry),/PRIVATE_FIXTURE/)
+  run(host,'b',2,retry)
+  end(2,repeated?'Result pending.'+incompleteTool:'Checked the report.')
+  await settle(()=>sender.calls.length===1)
+  assert.equal(writer.calls.length,2)
+  const answer=sender.calls[0]
+  assert.equal(answer.source.replyTo,request.source.exchangeId)
+  assert.doesNotMatch(text(answer),/PRIVATE_FIXTURE|minimax|<invoke/)
+  assert.match(text(answer),repeated?/Incomplete/:/Checked the report/)
+  assert.deepEqual(Object.keys(rt.state.works??{}),[])
+})
+
+test('unexecuted invocation: restart recovery does not attach a serialized call as a result',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const home=freshHome(t), logs=new Map()
+  const first=await start(home,logs)
+  const request=await askWriter(first,home,t)
+  logs.set('b',writerLog(request,'Inspecting.'+incompleteTool))
+  await first.stop()
+  const second=await start(home,logs)
+  second.emit('b','turn/end',{turn:1,reason:{kind:'completed'}})
+  t.mock.timers.tick(3000)
+  await settle(()=>second.agentOf('a').calls.length===1)
+  const reply=second.agentOf('a').calls[0]
+  assert.equal(reply.source.replyTo,request.source.exchangeId)
+  assert.doesNotMatch(text(reply),/PRIVATE_FIXTURE|minimax|<invoke/)
+  assert.match(text(reply),/Incomplete/)
+})
+
 test('a tool call written as text gets one more turn on the same round slot', async (t) => {
   const home = freshHome(t)
   const host = await start(home)

@@ -6,7 +6,7 @@ import { canceledSources } from './canceled-direct-work.js'
 // quoted by a colleague, the current live turn, or a tool's recipient argument.
 import { isAttachedToolFeedback, resolveJobNotice } from './dsh-compat/job-audience.js'
 import { isProtectedBot } from './privacy.js'
-import { stripLegacyUserReportFooter } from './text.js'
+import { stripLegacyUserReportFooter, writtenInvocation, INCOMPLETE_CALL } from './text.js'
 
 const PRIVATE = Object.freeze({ kind: 'private' })
 const PUBLIC = Object.freeze({ kind: 'public' })
@@ -235,6 +235,7 @@ export const privateReplyActorFromStage = stage => ({ kind: 'bot', role: 'reques
   ...(stage.senderChatSessionId ? { senderChatSessionId: stage.senderChatSessionId } : {}) })
 
 export const substantivePeerReply = body => typeof body === 'string' && body.trim() !== '' && body.trim() !== '[PASS]'
+  && !body.includes(INCOMPLETE_CALL) && writtenInvocation(body) < 0
 
 function privateWorkForSession(rt, sessionId, workId) {
   const work = rt.state?.works?.[workId]

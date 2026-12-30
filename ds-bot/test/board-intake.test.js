@@ -2,6 +2,18 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { decide, approval, roomAssignments, canEnforce, continuationSource } from '../src/host/board-intake.js'
 
+test('short resume: a new goal, an explicit card or discussion does not trigger an unqualified resume',()=>{
+  const yes=['请继续','接着做','请继续。','继续上次的工作','继续刚才中断的任务','please continue!']
+  for(const value of yes) assert.equal(decide(value).continuation,true,value)
+  for(const value of ['继续吗？','请继续打包并交付安装程序','先不要继续','请继续上一轮的任务，但先别执行',
+    '继续 T-111111111111','> 继续','“请继续”','继续，改一下目标','继续做第二项','继续处理这份报告']) {
+    assert.equal(decide(value).continuation,undefined,value)
+  }
+  for(const source of [{kind:'schedule'},{kind:'bot',role:'reply'},{kind:'bot',role:'request'},{kind:'user',assignment:true}]) {
+    assert.equal(decide('请继续',source).continuation,undefined)
+  }
+})
+
 test('queue reminder: require a unique matching request with a single unchanged scope', () => {
   const row={role:'request',id:'order1',text:'【B→A｜执行 **`SIGN JOB-42 AAA`** 更新 `9→10` 重启 `5000` 回执 `CLOSED`｜req=publish-42】'}
   const text='【B→A｜请优先完成队列中的 `SIGN JOB-42`（`9→10`，`req=publish-42`）】'

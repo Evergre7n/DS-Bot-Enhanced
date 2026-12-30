@@ -1,4 +1,5 @@
 // 证据引用只在当前聊天和工作区内核验。既不代用户访问网址，也不把文件内容带出工作区。
+import { writesToolCall } from './text.js'
 import { fileURLToPath } from 'node:url'
 import { boardFile } from './board-files.js'
 import { checkWorkState, healthCheckOnly, checkSummary, bareReceipt, RECEIPT_ERROR } from './task-board.js'
@@ -189,12 +190,27 @@ function formattedConclusion(original, actual) {
   return original.length >= 8 && end > 0 && same(actual.slice(0,end))
 }
 
-export function matchesConclusion(pending, text) {
-  if (typeof pending?.summary !== 'string' || typeof text !== 'string') return false
+// 有的同事先报核验结论，再引用本卡的提交原文。只认带完整卡号和提交回执的单一引用，
+// 不能从任意引文、历史对话、其他卡片或被否定的结论中搜索相似文字。
+function labelledResult(pending, text, id) {
+  if (!id || pending.complete || !pending.evidence?.includes('message:next') ||
+      text.length > 65536 || !text.includes('awaitingConclusion')) return false
+  const summary = pending.summary.trim()
+  if (summary.length < 8 || /[\r\n]/u.test(summary) || text.indexOf(summary) !== text.lastIndexOf(summary)) return false
+  const [head, blank, label, gap, quote, next] = text.split('\n',6)
+  if (head.length > 512 || blank !== '' || gap !== '' || next ||
+      !/^以下为提交给任务板的 summary 原文[：:]$/u.test(label) || quote !== '> ' + summary) return false
+  const match = /^\*\*[^*\n]{1,100}\*\* [^\n]*[，,](?:任务)?板 `(T-[a-f0-9]{12})` 已 submit（([1-9]\d*)\/\2 步勾毕，awaitingConclusion）。/u.exec(head)
+  return match?.[1] === id && text.match(/T-[a-f0-9]{12}/giu)?.length === 1 &&
+    text.match(/^[ \t]*>/gmu)?.length === 1 && !/^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/mu.test(text)
+}
+
+export function matchesConclusion(pending, text, peerId) {
+  if (typeof pending?.summary !== 'string' || typeof text !== 'string' || writesToolCall(text)) return false
   const original = pending.summary.trim().replace(/\r\n/gu,'\n')
   const actual = text.trim().replace(/\r\n/gu,'\n')
   return Boolean(original && (actual === original || (original.length >= 8 && actual.startsWith(original + '\n')) ||
-    boldHeading(original,actual) || formattedConclusion(original,actual)))
+    boldHeading(original,actual) || labelledResult(pending,actual,peerId) || formattedConclusion(original,actual)))
 }
 
 // 旧卡只有一个已确认的原始提交时才能补上同一轮的结论引用。会话缺页或存在歧义仍留待补报。
@@ -206,7 +222,7 @@ function originalAnswer(events, start, end, row) {
   }
   const textOf = m => (m?.content ?? []).filter(p => p.type === 'text').map(p => p.text).join('\n')
   const rejected = new Set()
-  let seen = false, call, receipt, answer
+  let seen = false, call, receipt, answer, peerId
   for (let i = start + 1; i < end; i++) {
     const { type, data, time } = events[i]
     if (type === 'user/message' && !boardContext(data.source) && !['time-context','ds-bot-memory-recall','user-question-reply'].includes(data.source?.kind)) {
@@ -214,6 +230,8 @@ function originalAnswer(events, start, end, row) {
       if (row.source === 'bot' && (data.source?.kind !== 'bot' || data.source.role !== 'request' ||
           data.source.senderSessionId !== row.issuerId || data.source.exchangeId !== row.inputId ||
           data.source.roomId || data.source.senderRoomId)) return
+      if (row.source === 'bot' && row.issuerId && row.inputId && data.source?.form === 'relay' &&
+          !data.source.abandoned && !data.source.resumed) peerId = id
       seen = { time }
     }
     if (type === 'tool/call' && data.name === 'task_board') {
@@ -248,10 +266,11 @@ function originalAnswer(events, start, end, row) {
           m.content?.some(p => p.type === 'tool-call')) return
       // 只有结论正文可比较排版；原提交参数、引用与成功回执仍须逐一核对。
       const actual = textOf(m).trim().replace(/\r\n/gu,'\n')
+      if (writesToolCall(actual)) return
       const original = proposal.summary.trim().replace(/\r\n/gu,'\n')
       // 含分隔线的历史多卡回复须由 separatedAnswer 核对两次成功提交，不能只凭首段补交。
       if (actual !== original && (/^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/mu.test(actual) ||
-          (!boldHeading(original,actual) && !formattedConclusion(original,actual)))) return
+          (!boldHeading(original,actual) && !labelledResult(proposal,actual,peerId) && !formattedConclusion(original,actual)))) return
       answer = m.id ?? data.id
       if (typeof answer !== 'string' || !/^\S{1,512}$/u.test(answer) || answer === 'next') return
     }
@@ -317,7 +336,7 @@ function separatedAnswer(events, start, end, row) {
       const text = parts[0].text.trim().replace(/\r\n/gu,'\n')
       const original = proposal.summary.replace(/\r\n/gu,'\n'), extra = other.replace(/\r\n/gu,'\n')
       const cut = original + '\n\n---\n'
-      if (!text.startsWith(cut) || text.indexOf(original,1) >= 0 ||
+      if (writesToolCall(text) || !text.startsWith(cut) || text.indexOf(original,1) >= 0 ||
           !('\n'+text.slice(cut.length)+'\n').includes('\n'+extra+'\n') ||
           text.indexOf(extra) !== text.lastIndexOf(extra)) return
       answer = m.id ?? data.id
