@@ -2,6 +2,14 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.109] - 2026-12-31
+
+### Fixed
+
+- Ignore late login and refresh callbacks after the user cancels or disconnects. A manual sign-in can no longer reuse a previous account's refresh grant.
+- Save connector credentials together and confirm the write before updating the in-memory values or closing a request card. Report storage failures to the user.
+- Keep a manual retry from tearing down a newly recovered connection. Clear obsolete retry state on disconnect.
+
 ## [18.45.108] - 2026-12-31
 
 ### Fixed

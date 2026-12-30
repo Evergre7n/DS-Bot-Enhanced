@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.109 - Connector sign-in and storage consistency
+
+- Correlate asynchronous login, refresh and disconnect operations with the current connection before applying their results. Ignore stale completions during shutdown.
+- Stage related credential writes and removals in the existing storage queue. Preserve existing permissions, check for cancellation before replacement, and publish changes only after the file is replaced.
+- Track the active mount attempt and release obsolete retry state on credential removal. Allow a failed connector import to be retried manually.
+- Exercise the browser callback lifecycle with a temporary store and synthetic responses. Reopen the store to verify cancellation, disconnection, account changes and duplicate callbacks.
+
 ## v18.45.108 - Voice input isolation and scoring after resumption
 
 - Pin the native voice input change to the packaged component and its exact source and result hashes. Cancel a pending capture on a synchronous conversation switch. Check the active conversation again before requesting a microphone.

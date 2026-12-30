@@ -318,12 +318,13 @@ export function install(rt) {
   }
 
   // Resolves once secrets.json holds the current map; rejects when the write failed.
-  const persist = () => {
+  const superseded = Symbol('superseded')
+  const persist = (entries = secrets, check = () => {}) => {
     if (blocked !== undefined) return Promise.reject(new Error(`The secrets file ${path} could not be read (${blocked}). DS Bot does not change it; fix or move the file and reload.`))
     const readOnly = rt.readOnly()
     if (readOnly !== undefined) return Promise.reject(new Error(readOnly))
     if (store.mode === 'encrypted' && (store.locked || store.passphrase === null)) return Promise.reject(new Error(LOCKED))
-    const payload = { version: 1, secrets: [...secrets.values()] }
+    const payload = { version: 1, secrets: [...entries.values()] }
     let snapshot
     try {
       snapshot = JSON.stringify(store.mode === 'encrypted' ? encryptSecrets(payload, store.passphrase) : payload, null, 2)
@@ -336,9 +337,11 @@ export function install(rt) {
       try {
         await writeFile(temp, snapshot, { encoding: 'utf8', mode: 0o600 })
         await chmod(temp, 0o600)
-        await replaceFile(temp, path)
+        check()
+        await replaceFile(temp, path, check)
       } catch (error) {
         await unlink(temp).catch(() => {})
+        if (error === superseded) return false
         throw error
       }
     })
@@ -419,9 +422,24 @@ export function install(rt) {
     }
   }
 
+  // 单项编辑与连接器批量编辑共用原持久化路径。磁盘确认前不发布新值或结算卡片。
+  async function persistEdit(name, value, current) {
+    const staged = new Map(secrets)
+    if (value === undefined) staged.delete(name)
+    else staged.set(name, value)
+    const check = () => {
+      if (current && !current()) throw superseded
+      const readOnly = rt.readOnly()
+      if (readOnly !== undefined) throw new Error(readOnly)
+    }
+    if (await persist(staged, check) === false) return false
+    if (value === undefined) secrets.delete(name)
+    else secrets.set(name, value)
+    return true
+  }
+
   async function commit(notes) {
     changed()
-    await persist()
     await rt.save()
     for (const [botId, text] of notes) await tell(botId, text)
   }
@@ -541,7 +559,7 @@ export function install(rt) {
       return secretStoreStatus()
     },
     // From a card (requestId) or from the settings page (name).
-    async 'secret-set'(body) {
+    async 'secret-set'(body, current) {
       const value = cleanValue(body.value)
       const now = Date.now()
       const notes = []
@@ -551,7 +569,7 @@ export function install(rt) {
         let scope
         if (existing === undefined || request.kind === 'fill') scope = body.scope === 'bot' ? [botId] : 'all'
         else scope = existing.scope === 'all' ? 'all' : [...new Set([...existing.scope, botId])]
-        secrets.set(request.name, {
+        if (!await persistEdit(request.name, {
           name: request.name,
           value,
           purpose: existing?.purpose || request.purpose,
@@ -560,7 +578,7 @@ export function install(rt) {
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
           ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
-        })
+        }, current)) return false
         settle(botId, request, 'saved')
         notes.push([botId, savedNote(request.name, `The user saved ${request.name} for ${scopeText(scope)}.`)])
         reconcile(request.name, notes, request)
@@ -570,7 +588,7 @@ export function install(rt) {
       const name = normalizeName(body.name)
       if (!SECRET_NAME.test(name)) throw new Error('A name uses capitals, digits, and underscores, and starts with a letter')
       const existing = secrets.get(name)
-      secrets.set(name, {
+      if (!await persistEdit(name, {
         name,
         value,
         purpose: typeof body.purpose === 'string' && body.purpose.trim() !== '' ? body.purpose.trim().slice(0, 300) : existing?.purpose ?? '',
@@ -579,17 +597,19 @@ export function install(rt) {
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
         ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
-      })
+      }, current)) return false
       reconcile(name, notes)
       await commit(notes)
       return secretView(secrets.get(name))
     },
-    async 'secret-allow'(body) {
+    async 'secret-allow'(body, current) {
       const { botId, request } = pendingRequest(body.requestId)
-      const secret = secrets.get(request.name)
-      if (secret === undefined) throw new Error(`${request.name} is not saved yet`)
+      const existing = secrets.get(request.name)
+      if (existing === undefined) throw new Error(`${request.name} is not saved yet`)
+      const secret = { ...existing }
       if (!canUse(secret, botId)) secret.scope = [...new Set([...secret.scope, botId])]
       secret.updatedAt = Date.now()
+      if (!await persistEdit(request.name, secret, current)) return false
       settle(botId, request, 'allowed')
       const notes = [[botId, savedNote(request.name, `The user let you use ${request.name}.`)]]
       reconcile(request.name, notes, request)
@@ -603,20 +623,23 @@ export function install(rt) {
       await tell(botId, `The user canceled your request for ${request.name}. Do not ask for it again unless the user brings it up; carry on without it, or tell the user what you cannot do without it.`)
       return true
     },
-    async 'secret-update'(body) {
-      const secret = secrets.get(normalizeName(body.name))
-      if (secret === undefined) throw new Error('No such key')
+    async 'secret-update'(body, current) {
+      const existing = secrets.get(normalizeName(body.name))
+      if (existing === undefined) throw new Error('No such key')
+      const secret = { ...existing }
       if (body.scope !== undefined) secret.scope = cleanScope(body.scope)
       if (typeof body.purpose === 'string') secret.purpose = body.purpose.trim().slice(0, 300)
       secret.updatedAt = Date.now()
+      if (!await persistEdit(secret.name, secret, current)) return false
       const notes = []
       reconcile(secret.name, notes)
       await commit(notes)
       return secretView(secret)
     },
-    async 'secret-delete'(body) {
+    async 'secret-delete'(body, current) {
       const name = normalizeName(body.name)
-      if (!secrets.delete(name)) throw new Error('No such key')
+      if (!secrets.has(name)) throw new Error('No such key')
+      if (!await persistEdit(name, undefined, current)) return false
       const notes = []
       reconcile(name, notes)
       await commit(notes)
@@ -627,11 +650,72 @@ export function install(rt) {
   // A locked store has no values to change; a write would also replace the encrypted
   // file with an empty one. Unlocking and rolling back are the exceptions.
   const LOCKED_ENDPOINTS = new Set(['secret-set', 'secret-allow', 'secret-update', 'secret-delete'])
-  function secretEndpoint(endpoint, body) {
+  function secretEndpoint(endpoint, body, current = undefined) {
     return mutate(async () => {
       await loadSecrets()
       if (store.locked && LOCKED_ENDPOINTS.has(endpoint)) throw new Error(LOCKED)
-      return endpoints[endpoint](body ?? {})
+      // 仅供内部刷新使用。在队列中重新检查，过期写入不得恢复已删除的连接器。
+      if (current && !current()) return false
+      return endpoints[endpoint](body ?? {}, current)
+    })
+  }
+
+  // 仅供连接器内部调用。队列内读旧权限，成组落盘，再发布内存值与卡片变更。
+  function commitConnectorSecrets({ set = [], remove = [] } = {}, current) {
+    return mutate(async () => {
+      await loadSecrets()
+      if (current && !current()) return false
+      if (blocked !== undefined) return persist()
+      if (store.locked) throw new Error(LOCKED)
+      const check = () => {
+        if (current && !current()) throw superseded
+        const readOnly = rt.readOnly()
+        if (readOnly !== undefined) throw new Error(readOnly)
+      }
+      const readOnly = rt.readOnly()
+      if (readOnly !== undefined) throw new Error(readOnly)
+      const staged = new Map(secrets)
+      const names = new Set()
+      const affected = new Set()
+      const unique = raw => {
+        const name = normalizeName(raw)
+        if (!SECRET_NAME.test(name)) throw new Error('A name uses capitals, digits, and underscores, and starts with a letter')
+        if (names.has(name)) throw new Error('Duplicate connector secret name')
+        names.add(name)
+        return name
+      }
+      for (const raw of remove) {
+        const name = unique(raw)
+        if (staged.delete(name)) affected.add(name)
+      }
+      const now = Date.now()
+      for (const item of set) {
+        const name = unique(item.name)
+        const existing = secrets.get(name)
+        staged.set(name, {
+          name, value: cleanValue(item.value),
+          purpose: typeof item.purpose === 'string' && item.purpose.trim() !== '' ? item.purpose.trim().slice(0, 300) : existing?.purpose ?? '',
+          scope: existing?.scope ?? [],
+          requestedBy: existing?.requestedBy ?? null,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+          ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
+        })
+        affected.add(name)
+      }
+      if (!affected.size) return true
+      if (await persist(staged, check) === false) return false
+      // 文件替换已成功，此时即使操作过期也必须同步内存，后续删除仍按队列顺序执行。
+      const notes = []
+      for (const name of affected) {
+        if (staged.has(name)) secrets.set(name, staged.get(name))
+        else secrets.delete(name)
+        reconcile(name, notes)
+      }
+      changed()
+      await rt.save()
+      for (const [botId, text] of notes) await tell(botId, text)
+      return true
     })
   }
 
@@ -890,6 +974,7 @@ export function install(rt) {
     secretValue: name => secrets.get(name)?.value,
     canUseSecret: (name, botId) => canUse(secrets.get(name), botId),
     secretEndpoint,
+    commitConnectorSecrets,
     forgetBotSecrets,
     loadSecrets,
     redactSecrets: text => redact(text),

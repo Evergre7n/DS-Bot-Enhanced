@@ -1240,3 +1240,92 @@ test('a retry attempt that fails after disposal cannot recreate a mounted connec
   assert.ok(calls.every(m=>m.disposed))
   assert.equal(rt.connectorsInternals.mounts.size,0)
 })
+
+// 令牌由本机临时生成，回调与挂载均为测试替身，不连接外部服务。
+async function loginTest(t) {
+  const home = teamHome()
+  const sessions = []
+  const open = async () => {
+    const ctx = fakeContext()
+    sessions.push(ctx)
+    mounts(ctx)
+    const rt = createRuntime(ctx, { home, github: false })
+    await rt.load()
+    await rt.loadSecrets()
+    return { rt, ctx }
+  }
+  const original = globalThis.fetch
+  t.after(async () => {
+    globalThis.fetch = original
+    for (const ctx of sessions.reverse()) await ctx.dispose()
+    assert.ok(home.startsWith(join(tmpdir(), 'dsb-eng-')))
+    rmSync(home, { recursive: true, force: true })
+  })
+  const { rt, ctx } = await open()
+  const id = 'notion'
+  const action = (name, rest = {}) => rt.connectorEndpoint('connector-' + name, { id, ...rest })
+  const gate = Promise.withResolvers()
+  const arrived = Promise.withResolvers()
+  let calls = 0
+  globalThis.fetch = async input => {
+    assert.equal(String(input?.url ?? input), AS.token_endpoint)
+    calls++
+    arrived.resolve()
+    await gate.promise
+    return json({ access_token: crypto.randomUUID(), refresh_token: crypto.randomUUID(), token_type: 'Bearer' })
+  }
+  const start = () => {
+    rt.connectorsInternals.pendings.set(id, {
+      kind: 'browser', expectedState: 'fixed', codeVerifier: 'v', redirectUri: 'http://127.0.0.1:9/callback',
+      discovery: { authorizationServerUrl: AS.issuer, metadata: AS, resource: 'https://mcp.test/mcp' },
+      clientInformation: { client_id: 'fixture' },
+    })
+    return action('sign-in-code', { input: 'placeholder' })
+  }
+  const reload = async () => {
+    await ctx.dispose()
+    sessions.pop()
+    return (await open()).rt
+  }
+  return { rt, action, start, arrived: arrived.promise, finish: gate.resolve, calls: () => calls, reload }
+}
+
+for (const mode of ['disconnect','cancel','replace','duplicate']) {
+  test('connector late callback after ' + mode, { timeout: 9000 }, async t => {
+    const f = await loginTest(t)
+    const pending = f.start()
+    await f.arrived
+    const replacement = crypto.randomUUID()
+    let duplicate
+    if (mode === 'replace') await f.action('connect', { token: replacement })
+    else if (mode === 'duplicate') duplicate = f.action('sign-in-code', { input: 'placeholder' })
+    else await f.action(mode)
+    f.finish()
+    await Promise.all([pending, duplicate])
+    assert.equal(f.calls(), 1)
+    const after = await f.reload()
+    const access = after.secretValue('CONNECTOR_NOTION_TOKEN')
+    const refresh = after.secretValue('CONNECTOR_NOTION_REFRESH')
+    if (mode === 'duplicate') {
+      assert.ok(access && refresh)
+    } else {
+      assert.ok(refresh === undefined)
+      if (mode === 'replace') assert.ok(access === replacement)
+      else assert.ok(access === undefined)
+    }
+  })
+}
+
+test('a new manual login does not inherit the previous refresh grant', async t => {
+  const f = await loginTest(t)
+  const pending = f.start()
+  await f.arrived
+  f.finish()
+  await pending
+  assert.ok(f.rt.secretValue('CONNECTOR_NOTION_REFRESH'))
+  const next = crypto.randomUUID()
+  await f.action('connect', { token: next })
+  const stored = await f.reload()
+  assert.ok(stored.secretValue('CONNECTOR_NOTION_TOKEN') === next)
+  assert.ok(stored.secretValue('CONNECTOR_NOTION_REFRESH') === undefined)
+})
