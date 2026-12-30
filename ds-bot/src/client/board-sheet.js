@@ -1,7 +1,7 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { call } from './api.js'
 import { t } from './i18n.js'
-import { initialRating, taskScore } from '../shared/board-stats.js'
+import { initialRating, REVIEW_TEXT_LIMIT, taskScore } from '../shared/board-stats.js'
 import { bucket, dateLabel, dateTimeLocal, deliveryNames, duration, phase, phaseNames, priorityNames, progressText, staleAfter } from './board-view.js'
 
 const events = {
@@ -138,18 +138,22 @@ function Execution({ card, busy, act, roster }) {
   const revision = card.deliveries.at(-1)?.id
   if (confirmation) {
     const { action, deliveryId } = confirmation
+    const tooLong = action === 'rework' && reason.length > REVIEW_TEXT_LIMIT
     const explainAction = action === 'rework' || action === 'release'
     const changed = revision !== deliveryId || action === 'release' && confirmation.heldSince !== card.blockage?.at
     return h('div', { className: 'bt-board-confirm' },
       h('b', null, t(commandHelp[action])),
       ['rework','remind'].includes(action) ? h('small', null, botName(roster,card.botId),
         card.roomId ? ' · ' + (roster.roomsById[card.roomId]?.name || t('Group chat')) : '') : null,
-      explainAction ? field(action === 'release' ? 'Decision' : 'Reason', h('textarea', { value: reason, rows: 4, required: true, maxLength: 2048, onChange: e => explain(e.target.value) })) : null,
+      explainAction ? field(action === 'release' ? 'Decision' : 'Reason', h('textarea', { value: reason, rows: 4, required: true,
+        maxLength: action === 'release' ? 2048 : undefined, 'aria-invalid': tooLong || undefined,
+        onChange: e => explain(e.target.value) })) : null,
+      tooLong ? h('span', { role: 'alert' }, t('Shorten the reason to continue.'), ' ', reason.length, ' / ', REVIEW_TEXT_LIMIT) : null,
       changed ? h('span', { role: 'alert' }, t('The delivery has changed. Review it again.')) : null,
       h('div', { className: 'bt-board-controls' },
         cssButton(t('Back'), () => set(null), '', busy),
         cssButton(t(commands[action]), submit, action === 'cancel' ? 'bt-board-destructive' : 'bt-board-primary',
-          busy || changed || (explainAction && !reason.trim()))))
+          busy || changed || tooLong || (explainAction && !reason.trim()))))
   }
   const button = (action, cls) => cssButton(t(commands[action]), () => ask(action), cls, busy)
   if (card.selfCompleted && card.status === 'done') {

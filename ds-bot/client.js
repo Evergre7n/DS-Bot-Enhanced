@@ -2205,6 +2205,7 @@ var JA = {
   "Expand work steps": "作業ステップを展開",
   "Collapse work steps": "作業ステップを折りたたむ",
   "Work steps · {count}": "作業ステップ · {count}",
+  "Possible history replay · recorded at {time}": "履歴再生の可能性 · 記録時刻 {time}",
   "Replied to": "返信先:",
   "Preparing": "準備中",
   "No result seen": "結果未確認",
@@ -5149,6 +5150,7 @@ var KO = {
   "Expand work steps": "작업 단계 펼치기",
   "Collapse work steps": "작업 단계 접기",
   "Work steps · {count}": "작업 단계 · {count}",
+  "Possible history replay · recorded at {time}": "이전 기록 재생 의심 · 기록 시각 {time}",
   "Replied to": "답장 대상:",
   "Preparing": "준비 중",
   "No result seen": "결과 미확인",
@@ -8094,6 +8096,7 @@ var ES = {
   "Expand work steps": "Expandir pasos de trabajo",
   "Collapse work steps": "Contraer pasos de trabajo",
   "Work steps · {count}": "Pasos de trabajo · {count}",
+  "Possible history replay · recorded at {time}": "Posible repetición del historial · registro de las {time}",
   "Replied to": "Respondió a",
   "Preparing": "Preparando",
   "No result seen": "Sin resultado visible",
@@ -10995,6 +10998,7 @@ var FR = {
   "Expand work steps": "Développer les étapes de travail",
   "Collapse work steps": "Réduire les étapes de travail",
   "Work steps · {count}": "Étapes de travail · {count}",
+  "Possible history replay · recorded at {time}": "Relecture possible de l’historique · enregistrée à {time}",
   "Replied to": "A répondu à",
   "Preparing": "Préparation",
   "No result seen": "Aucun résultat observé",
@@ -13939,6 +13943,7 @@ var DE = {
   "Expand work steps": "Arbeitsschritte ausklappen",
   "Collapse work steps": "Arbeitsschritte einklappen",
   "Work steps · {count}": "Arbeitsschritte · {count}",
+  "Possible history replay · recorded at {time}": "Mögliche Wiederholung des Verlaufs · erfasst um {time}",
   "Replied to": "Antwort an",
   "Preparing": "Vorbereitung",
   "No result seen": "Kein Ergebnis sichtbar",
@@ -14937,6 +14942,7 @@ var rows = [
   ["Task actions", "任务操作", "タスク操作", "작업 관리", "Acciones", "Actions", "Aktionen"],
   ["Task board", "任务看板", "タスクボード", "작업 보드", "Tablero de tareas", "Tableau des tâches", "Aufgabenübersicht"],
   ["Task details", "任务详情", "タスク詳細", "작업 상세", "Detalles de la tarea", "Détails de la tâche", "Aufgabendetails"],
+  ["Shorten the reason to continue.", "请缩短返工说明后再提交。", "理由を短くしてから送信してください。", "사유를 줄인 후 다시 제출하세요.", "Acorta el motivo para continuar.", "Raccourcissez le motif pour continuer.", "Kürze die Begründung, um fortzufahren."],
   ["The delivery has changed. Review it again.", "交付已更新，请重新核对。", "成果が更新されました。再確認してください。", "결과가 변경되었습니다. 다시 확인하세요.", "La entrega ha cambiado. Revísala de nuevo.", "La livraison a changé. Vérifiez-la à nouveau.", "Das Ergebnis wurde geändert. Bitte erneut prüfen."],
   ["Latest delivery", "回到最新交付", "最新の成果", "최신 결과", "Última entrega", "Dernier livrable", "Letzte Lieferung"],
   ["Timeline", "时间线", "履歴", "타임라인", "Cronología", "Historique", "Verlauf"],
@@ -16027,6 +16033,7 @@ var ZH = {
   "{count} images": "{count} 张图片",
   "Replies from": "群聊回复：",
   "Reply from": "收到回复：",
+  "Possible history replay · recorded at {time}": "疑似历史回放 · 记录于 {time}",
   "Replied to": "已回复：",
   "Message from": "收到消息：",
   "Stopped by": "叫停者：",
@@ -19249,6 +19256,89 @@ function mentionSpans(text, bots, { references = [] } = {}) {
   return spans;
 }
 
+// src/client/native-history.js
+var KIND = "ds-bot-native-replay";
+var MIN_PAIRS = 16;
+var BURST_MS = 500;
+var QUIET_MS = 2e3;
+function replayPrefix(event) {
+  const { message, stream } = event?.data ?? {};
+  const blocks = message?.content;
+  if (event?.type !== "assistant/message" || event.surfaceOp !== "append" || message?.source?.provider !== "local-antigravity" || message.role !== "assistant" || !message.id || !Number.isSafeInteger(event.seq) || event.seq < 0 || !Number.isSafeInteger(event.data.turn) || event.data.turn < 0 || !Number.isSafeInteger(event.data.step) || !Array.isArray(blocks) || blocks.length <= 2 * MIN_PAIRS || !Array.isArray(stream)) return 0;
+  const origin = stream[0]?.time;
+  if (!Number.isSafeInteger(origin)) return 0;
+  let end = origin, markers = 0, activities = 0;
+  for (let i = 0; i + 1 < blocks.length; i++) {
+    const type = i % 2 ? "reasoning" : "text";
+    const block = blocks[i], start = stream[3 * i], parts = stream[3 * i + 1], finish = stream[3 * i + 2];
+    if (block?.type !== type || typeof block.text !== "string" || start?.type !== "chunk" || start.chunk?.type !== "block-start" || start.chunk.index !== i || start.chunk.blockType !== type || parts?.type !== type + "-chunks" || parts.index !== i || !Array.isArray(parts.texts) || !Array.isArray(parts.dt) || parts.texts.length !== parts.dt.length + 1 || finish?.type !== "chunk" || finish.chunk?.type !== "block-end" || finish.chunk.index !== i || finish.chunk.block?.type !== type || finish.chunk.block.text !== block.text || !Number.isSafeInteger(start.time) || start.time < end || !Number.isSafeInteger(parts.time0) || parts.time0 < start.time || !Number.isSafeInteger(finish.time)) return 0;
+    let time = parts.time0, offset = 0;
+    for (const [j, text] of parts.texts.entries()) {
+      if (typeof text !== "string" || !block.text.startsWith(text, offset)) return 0;
+      offset += text.length;
+      if (j) {
+        const dt = parts.dt[j - 1];
+        if (!Number.isSafeInteger(dt) || dt < 0) return 0;
+        time += dt;
+      }
+      if (time - origin > BURST_MS) return 0;
+      if (type === "text" && text.trim() === "[PASS]") markers++;
+      if (type === "reasoning" && text.trimStart().startsWith("▸")) activities++;
+    }
+    if (offset !== block.text.length || time > finish.time) return 0;
+    end = finish.time;
+    if (end - origin <= BURST_MS) continue;
+    const next = stream[3 * i + 3];
+    if (type !== "reasoning" || i + 1 < 2 * MIN_PAIRS || markers < MIN_PAIRS || activities < MIN_PAIRS || end - time < QUIET_MS || next?.type !== "chunk" || next.chunk?.type !== "block-start" || next.chunk.index !== i + 1 || next.chunk.blockType !== blocks[i + 1]?.type || !Number.isSafeInteger(next.time) || next.time < end) return 0;
+    return i + 1;
+  }
+  return 0;
+}
+var evidence = /* @__PURE__ */ new WeakMap();
+var historyProjection = {
+  kind: KIND,
+  match: {
+    "assistant/message": (event) => {
+      const count = replayPrefix(event);
+      if (!count) return null;
+      const { turn, step, message } = event.data;
+      evidence.set(event, { turn, step, seq: event.seq, id: message.id, size: message.content.length, count });
+      return { id: String(turn), role: "start" };
+    }
+  },
+  start: (_context, match) => [evidence.get(match.event)],
+  update: (context, match) => [...context.state, evidence.get(match.event)],
+  buildLocationData({ state }, scope, previous) {
+    if (scope !== "turn" || !state?.[0]) return null;
+    if (previous?.value === state) return previous;
+    return { kind: "turn", key: KIND, turn: state[0].turn, value: state };
+  }
+};
+var views = /* @__PURE__ */ new WeakMap();
+function historyStep(data, location2) {
+  const matches3 = location2?.data?.get?.(KIND);
+  if (!matches3 || data?.status !== "settled") return data;
+  const node = data.finalNode;
+  const proof = matches3.find((p) => p && p.turn === data.turn && p.step === data.step && p.seq === node?.seq && p.id === node.messageId && p.size === data.blocks?.length);
+  if (!proof) return data;
+  const cached = views.get(data);
+  if (cached?.proof === proof) return cached.view;
+  const blocks = data.blocks.slice(proof.count);
+  const view = { ...data, blocks, finalNode: { ...node, blocks } };
+  views.set(data, { proof, view });
+  return view;
+}
+var turnViews = /* @__PURE__ */ new WeakMap();
+function historySteps(steps, location2) {
+  const matches3 = location2?.data?.get?.(KIND);
+  if (!matches3 || !Array.isArray(steps)) return steps;
+  const cached = turnViews.get(steps);
+  if (cached?.matches === matches3) return cached.view;
+  const view = steps.map((data) => historyStep(data, location2));
+  turnViews.set(steps, { matches: matches3, view });
+  return view;
+}
+
 // src/client/text.js
 var MENTION_ORIGIN = "https://bots.local/";
 var HANDOFF_ACK_TEXT = "Noted. I have my handoff note and carry on from here.";
@@ -19965,7 +20055,7 @@ function publicTurnContent(chat, turn, roster, sessionId) {
   const cache = getChatAudienceCache(chat);
   const inputs = cachedChatPatrolInputs(chat, turn, cache);
   if (!inputs.length) return null;
-  const steps = chatTurnData(chat, turn, "assistant-step");
+  const steps = historySteps(chatTurnData(chat, turn, "assistant-step"), chat?.timeline?.turns?.get?.(turn));
   const memo3 = cache?.audienceMemo ?? /* @__PURE__ */ new Map();
   const ownBotChat = isBotOwnChat(roster, sessionId);
   const hiddenTurn = isHiddenTurn(roster, sessionId, turn);
@@ -22347,6 +22437,10 @@ div:has(> nav [class*="_marks"]){display:none!important}
 .bt-uimages{display:block;font-size:12px;opacity:.7}
 .bt-utime{margin-top:-4px;font-size:11px;line-height:14px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums;white-space:nowrap}
 .bt-earlier .bt-event{margin:4px 0}
+.bt-replay{font-size:12px;line-height:20px;color:var(--bt-ink-2);margin:3px 0;min-width:0}
+.bt-replay>summary{cursor:pointer;width:fit-content;max-width:100%}
+.bt-replay>summary:hover{color:var(--bt-ink)}
+.bt-replay>pre{font:inherit;color:var(--bt-ink-2);white-space:pre-wrap;overflow-wrap:anywhere;max-height:min(35vh,260px);overflow:auto;overscroll-behavior:contain;margin:4px 0;padding:0 10px;border-left:2px solid var(--bt-line-2)}
 .bt-steps-fold{margin:3px 0 5px;max-width:100%;font-size:12.5px;line-height:18px;color:var(--bt-ink-2)}
 .bt-steps-fold[data-step-follower-open]>.bt-steps-summary{display:none!important}
 [data-step-coalesced-hidden]{display:none!important}
@@ -27983,10 +28077,10 @@ function readViewReply(text) {
     return void 0;
   }
   if (value?.kind === "answer_to_pending_view" || Array.isArray(value?.views) && value.views.length > 0 && value?.kind !== "answer_to_pending_question") {
-    const views = (Array.isArray(value.views) ? value.views : []).filter((item2) => typeof item2?.id === "string" && typeof item2.title === "string" && isRecord2(item2.view));
-    if (views.length === 0) return void 0;
+    const views2 = (Array.isArray(value.views) ? value.views : []).filter((item2) => typeof item2?.id === "string" && typeof item2.title === "string" && isRecord2(item2.view));
+    if (views2.length === 0) return void 0;
     const answers = (Array.isArray(value.answers) ? value.answers : []).filter((item2) => typeof item2?.id === "string" && typeof item2.action === "string" && isRecord2(item2.values));
-    return { views, answers };
+    return { views: views2, answers };
   }
   return void 0;
 }
@@ -35137,15 +35231,15 @@ function repeatedToolAnswer(event, history, wasVisible) {
 }
 function projectedAssistantMessage(step) {
   const node = step?.finalNode;
-  const evidence = node?.replyEvidence;
-  if (!evidence?.end || !Number.isInteger(node.seq)) return void 0;
+  const evidence2 = node?.replyEvidence;
+  if (!evidence2?.end || !Number.isInteger(node.seq)) return void 0;
   return {
     type: "assistant/message",
     seq: node.seq,
     data: {
       turn: step.turn,
-      stream: [{ type: "chunk", chunk: { type: "finish", reason: { kind: evidence.end } } }],
-      message: { source: evidence, content: step.blocks.map((block) => ({ type: block.kind, text: block.text })) }
+      stream: [{ type: "chunk", chunk: { type: "finish", reason: { kind: evidence2.end } } }],
+      message: { source: evidence2, content: step.blocks.map((block) => ({ type: block.kind, text: block.text })) }
     }
   };
 }
@@ -35432,10 +35526,21 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
   flush();
   return byKey;
 }
+function ReplayFold({ original, count }) {
+  const [open, setOpen] = (0, import_react35.useState)(false);
+  const text = (0, import_react35.useMemo)(() => open ? original.blocks.slice(0, count).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text)).filter((line) => line.trim() && line.trim() !== HANDOFF_ACK_TEXT && line.trim() !== "[PASS]").join("\n\n") : "", [open, original, count]);
+  return (0, import_react35.createElement)(
+    "details",
+    { className: "bt-replay", onToggle: (e) => setOpen(e.currentTarget.open) },
+    (0, import_react35.createElement)("summary", null, t("Possible history replay · recorded at {time}", { time: messageClock(original.time) })),
+    open ? (0, import_react35.createElement)("pre", { tabIndex: 0 }, text) : null
+  );
+}
 function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnTools, useTurnContext, useTurnTrigger, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
-  const data = node.data;
+  const location2 = node.location?.turn;
+  const data = historyStep(node.data, location2);
   const roster = useChatRoster(useRoster, sessionId, { turn: data?.turn });
-  const steps = useTurnSteps(String(data.turn));
+  const steps = historySteps(useTurnSteps(String(data.turn)), location2);
   const rawTurnTools = useTurnTools?.(String(data.turn));
   const contexts = useTurnContext(String(data.turn));
   const inputs = patrolInputs(data.turn, useTurnTrigger, contexts, useTurnUser, useTurnSteering, useTurnQuestionReply);
@@ -35592,7 +35697,8 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
   const stepEntry = coalescedMap === null ? null : isStepOwnerPart ? coalescedMap.get(stepNodeKey(data, stepFallbackIdx)) : { owner: false, lines: [], notes: [] };
   const activity = stepEntry ? stepEntry.lines : rawActivity;
   const bgNotes = stepEntry ? stepEntry.notes ?? [] : rawBgNotes;
-  if (texts2.length === 0 && !reasoning && relays.length === 0 && activity.length === 0 && bgNotes.length === 0 && !peerReplyBot) return (0, import_react35.createElement)(CellEmpty);
+  const replay = ownBotChat && data !== node.data && relayPart(node.data, groupPart) && !quietPeerPass(inputs, node.data, roster, sessionId);
+  if (!replay && texts2.length === 0 && !reasoning && relays.length === 0 && activity.length === 0 && bgNotes.length === 0 && !peerReplyBot) return (0, import_react35.createElement)(CellEmpty);
   const selfId = roster.byId[sessionId]?.id ?? sessionId;
   const speaker = layoutOf(roster.prefs) === "flat" ? roster.byId[sessionId] : void 0;
   const head = speaker !== void 0 && texts2.length > 0 && opensReply(steps, data, shown, isNonUserOwnTurn) && (reasoning !== "" || texts2.length > 0 && !(groupPart === "response" && shown && turnReasoning(steps, data) !== ""));
@@ -35613,6 +35719,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
         whole: true
       });
     }),
+    replay ? (0, import_react35.createElement)(ReplayFold, { key: data.finalNode.messageId, original: node.data, count: node.data.blocks.length - data.blocks.length }) : null,
     head ? (0, import_react35.createElement)(SpeakerHead, { bot: speaker, time: data.time }) : null,
     activity.length || bgNotes.length ? (0, import_react35.createElement)(StepActivityFold, {
       lines: activity,
@@ -36882,7 +36989,7 @@ function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, us
   const selfId = roster.byId[sessionId]?.id ?? sessionId;
   const deferred = source.kind === "bot" && source.deferred === true;
   const relayed = isRelayContext(data);
-  const steps = useTurnSteps?.(String(turn)) ?? [];
+  const steps = historySteps(useTurnSteps?.(String(turn)) ?? [], node.location?.turn);
   const tools = useTurnTools?.(String(turn)) ?? [];
   const hasAudienceSources = typeof useTurnTrigger === "function";
   const rawInputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering, useTurnQuestionReply);
@@ -37812,7 +37919,7 @@ function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, us
   const hasCardTool = allCalls.some((call2) => CARDS.has(toolName(call2)) || isComputerCall(toolName(call2)));
   const roster = useChatRoster(useRoster, sessionId, { turn, includeCards: hasCardTool });
   const heldCards = useHeldCards?.((state) => state[sessionId]);
-  const rawTurnSteps = useTurnSteps?.(String(turn)) ?? [];
+  const rawTurnSteps = historySteps(useTurnSteps?.(String(turn)) ?? [], node.location?.turn);
   const rawTurnTools = useTurnTools?.(String(turn));
   const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering, useTurnQuestionReply);
   const hasAudienceSources = typeof useTurnTrigger === "function";
@@ -38797,6 +38904,7 @@ function observeBoard({ every, request, receive, fail: fail2, env = window }) {
 
 // src/shared/board-stats.js
 var staleAfter = 24 * 60 * 60 * 1e3;
+var REVIEW_TEXT_LIMIT = 6e3;
 var pending = (card) => Boolean(card.control || card.pendingControl);
 var report = (card) => card.status === "doing" && !pending(card) && Boolean(card.reportDue);
 var review = (card) => card.status === "review" && !pending(card);
@@ -39172,6 +39280,7 @@ function Execution({ card, busy, act, roster }) {
   const revision = card.deliveries.at(-1)?.id;
   if (confirmation) {
     const { action, deliveryId } = confirmation;
+    const tooLong = action === "rework" && reason.length > REVIEW_TEXT_LIMIT;
     const explainAction = action === "rework" || action === "release";
     const changed = revision !== deliveryId || action === "release" && confirmation.heldSince !== card.blockage?.at;
     return (0, import_react37.createElement)(
@@ -39184,7 +39293,15 @@ function Execution({ card, busy, act, roster }) {
         botName(roster, card.botId),
         card.roomId ? " · " + (roster.roomsById[card.roomId]?.name || t("Group chat")) : ""
       ) : null,
-      explainAction ? field(action === "release" ? "Decision" : "Reason", (0, import_react37.createElement)("textarea", { value: reason, rows: 4, required: true, maxLength: 2048, onChange: (e) => explain(e.target.value) })) : null,
+      explainAction ? field(action === "release" ? "Decision" : "Reason", (0, import_react37.createElement)("textarea", {
+        value: reason,
+        rows: 4,
+        required: true,
+        maxLength: action === "release" ? 2048 : void 0,
+        "aria-invalid": tooLong || void 0,
+        onChange: (e) => explain(e.target.value)
+      })) : null,
+      tooLong ? (0, import_react37.createElement)("span", { role: "alert" }, t("Shorten the reason to continue."), " ", reason.length, " / ", REVIEW_TEXT_LIMIT) : null,
       changed ? (0, import_react37.createElement)("span", { role: "alert" }, t("The delivery has changed. Review it again.")) : null,
       (0, import_react37.createElement)(
         "div",
@@ -39194,7 +39311,7 @@ function Execution({ card, busy, act, roster }) {
           t(commands[action]),
           submit,
           action === "cancel" ? "bt-board-destructive" : "bt-board-primary",
-          busy || changed || explainAction && !reason.trim()
+          busy || changed || tooLong || explainAction && !reason.trim()
         )
       )
     );
@@ -42632,7 +42749,7 @@ function KeptPrivateSection({ roster, actions, run: run2, Section: Section2, Row
 var HOUR = 0;
 var OWNER = 1;
 var MODEL = 2;
-var KIND = 3;
+var KIND2 = 3;
 var HOUR_MS = 36e5;
 var DAY_MS = 864e5;
 var RANGES = [
@@ -42740,7 +42857,7 @@ function summarize(view, range, keep = () => true, seriesOf = () => "all") {
     bucket2.stacks.set(series, (bucket2.stacks.get(series) ?? 0) + tokensOf(row));
     addTo(result.owners, row[OWNER], row);
     addTo(result.models, row[MODEL], row);
-    addTo(result.kinds, row[KIND], row);
+    addTo(result.kinds, row[KIND2], row);
   }
   return result;
 }
@@ -52314,7 +52431,7 @@ function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSe
   const headRef = (0, import_react66.useRef)(null);
   const roster = useRoster((value) => value);
   const selectedView = useStore?.((state) => state.view);
-  const away = useConversationViews?.((views) => views.some((view2) => view2.id === selectedView && view2.id !== "chat")) === true && typeof selectView === "function";
+  const away = useConversationViews?.((views2) => views2.some((view2) => view2.id === selectedView && view2.id !== "chat")) === true && typeof selectView === "function";
   const title = useSessions((list) => list.byId[sessionId]?.displayTitle ?? list.byId[sessionId]?.title ?? "");
   const directMainId = (0, import_react66.useSyncExternalStore)(subscribeActiveMainSource, readActiveMainSourceKey, readActiveMainSourceKey);
   const listMainId = useSessions((list) => {
@@ -59736,7 +59853,7 @@ function browserAddress(input) {
   return `${SEARCH_URL}${encodeURIComponent(text)}`;
 }
 function createBotBrowsers({ bridge: bridge2, createSource: createSource2, storage = globalThis.localStorage, document: doc = globalThis.document, guestFactory }) {
-  const views = /* @__PURE__ */ new Map();
+  const views2 = /* @__PURE__ */ new Map();
   const owner = /* @__PURE__ */ new Map();
   const tabs = createSource2({});
   const pages = createSource2({});
@@ -59756,9 +59873,9 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
     const { botId, tabId } = change ?? {};
     if (!botId || !tabId) return;
     if (change.type === "closed") {
-      const entry2 = views.get(tabId);
+      const entry2 = views2.get(tabId);
       entry2?.stop();
-      views.delete(tabId);
+      views2.delete(tabId);
       owner.delete(tabId);
       tabs.set((snapshot) => {
         const current2 = snapshot[botId];
@@ -59790,7 +59907,7 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
       persist(botId);
       void open(tabId);
     }
-    const entry = views.get(tabId);
+    const entry = views2.get(tabId);
     if (entry?.appView) {
       entry.botAttached = change.botAttached === true;
       entry.ready = change.loading !== true;
@@ -59861,7 +59978,7 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
     });
   };
   async function preview(tabId) {
-    const entry = views.get(tabId);
+    const entry = views2.get(tabId);
     if (entry === void 0 || !entry.ready || !/^https?:/i.test(entry.element.getURL())) return false;
     let timer;
     const timeout = new Promise((resolve2) => {
@@ -59869,7 +59986,7 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
     });
     try {
       const excerpt = await Promise.race([entry.element.executeJavaScript(PREVIEW_SCRIPT), timeout]);
-      if (typeof excerpt !== "string" || excerpt === "" || views.get(tabId) !== entry) return false;
+      if (typeof excerpt !== "string" || excerpt === "" || views2.get(tabId) !== entry) return false;
       publish2(tabId, { excerpt });
       return true;
     } catch {
@@ -59955,11 +60072,11 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
       if (event.isMainFrame && event.errorCode !== -3) publish2(tabId, { loading: false, error: event.errorDescription || `Error ${event.errorCode}` });
     }, { signal });
     element.addEventListener("render-process-gone", () => {
-      if (views.get(tabId) === void 0) return;
+      if (views2.get(tabId) === void 0) return;
       void release(tabId);
       publish2(tabId, { loading: false, error: "The page crashed." });
     }, { signal });
-    views.set(tabId, entry);
+    views2.set(tabId, entry);
     if (!guest.appView) ensureLayer().append(element);
     place(entry);
     publish2(tabId, { live: true, loading: Boolean(entry.pending) });
@@ -59974,7 +60091,7 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
   }
   const opening = /* @__PURE__ */ new Map();
   function open(tabId) {
-    const entry = views.get(tabId);
+    const entry = views2.get(tabId);
     if (entry) return Promise.resolve(entry);
     let job = opening.get(tabId);
     if (job === void 0) {
@@ -59989,17 +60106,17 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
     return job;
   }
   function trim() {
-    const idle = [...views.values()].filter((entry) => !entry.appView && !entry.botAttached && entry.tabId !== shown).sort((a, b) => a.usedAt - b.usedAt);
-    while ([...views.values()].filter((entry) => !entry.appView).length > MAX_LIVE && idle.length > 0) void release(idle.shift().tabId);
+    const idle = [...views2.values()].filter((entry) => !entry.appView && !entry.botAttached && entry.tabId !== shown).sort((a, b) => a.usedAt - b.usedAt);
+    while ([...views2.values()].filter((entry) => !entry.appView).length > MAX_LIVE && idle.length > 0) void release(idle.shift().tabId);
   }
   async function release(tabId) {
-    const entry = views.get(tabId);
+    const entry = views2.get(tabId);
     if (entry === void 0) return;
     if (entry.appView) {
       await bridge2.views.place(tabId, rect ?? { left: 0, top: 0, width: 800, height: 600 }, false);
       return;
     }
-    views.delete(tabId);
+    views2.delete(tabId);
     entry.stop();
     entry.element.remove();
     publish2(tabId, { live: false, loading: false });
@@ -60024,10 +60141,10 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
     await opening.get(tabId)?.catch(() => {
     });
     if (shown === tabId) await show2(null);
-    if (views.get(tabId)?.appView) {
+    if (views2.get(tabId)?.appView) {
       await bridge2.views.close(botId, tabId);
-      views.get(tabId)?.stop();
-      views.delete(tabId);
+      views2.get(tabId)?.stop();
+      views2.delete(tabId);
     } else await release(tabId);
     tabs.set((snapshot) => {
       const current2 = snapshot[botId];
@@ -60059,18 +60176,18 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
   async function show2(tabId, box = null) {
     if (tabId !== null && tabId === shown && visible && box !== null) {
       rect = box;
-      const entry2 = views.get(tabId);
+      const entry2 = views2.get(tabId);
       if (entry2) place(entry2);
       clearTimeout(resizeLater);
       resizeLater = setTimeout(() => {
-        for (const other of views.values()) place(other);
+        for (const other of views2.values()) place(other);
       }, RESIZE_LATER_MS);
       return;
     }
     shown = tabId;
     if (box) rect = box;
     visible = tabId !== null && box !== null;
-    for (const entry2 of views.values()) place(entry2);
+    for (const entry2 of views2.values()) place(entry2);
     if (tabId === null) return;
     const entry = await open(tabId);
     if (entry === void 0 || shown !== tabId) return;
@@ -60098,10 +60215,10 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
       await opening.get(tabId)?.catch(() => {
       });
       if (shown === tabId) await show2(null);
-      if (views.get(tabId)?.appView) {
+      if (views2.get(tabId)?.appView) {
         await bridge2.views.close(botId, tabId);
-        views.get(tabId)?.stop();
-        views.delete(tabId);
+        views2.get(tabId)?.stop();
+        views2.delete(tabId);
       } else await release(tabId);
       owner.delete(tabId);
       pages.set((snapshot) => {
@@ -60135,7 +60252,7 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
     show: show2,
     navigate,
     command(tabId, name) {
-      const entry = views.get(tabId);
+      const entry = views2.get(tabId);
       if (!entry?.ready) return;
       if (name === "back" && entry.element.canGoBack()) entry.element.goBack();
       else if (name === "forward" && entry.element.canGoForward()) entry.element.goForward();
@@ -60143,7 +60260,7 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
       else if (name === "stop") entry.element.stop();
     },
     focus(tabId) {
-      views.get(tabId)?.element.focus();
+      views2.get(tabId)?.element.focus();
     },
     /** Pages a read can reach: each Bot's active tab, live and showing a document. */
     openPages() {
@@ -60151,7 +60268,7 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
       const snapshot = pages.getSnapshot();
       for (const [botId, state] of Object.entries(tabs.getSnapshot())) {
         const tabId = state.active;
-        const entry = tabId ? views.get(tabId) : void 0;
+        const entry = tabId ? views2.get(tabId) : void 0;
         const page = tabId ? snapshot[tabId] : void 0;
         if (entry?.ready && page?.url) open2[botId] = { url: page.url, title: page.title };
       }
@@ -60160,7 +60277,7 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
     /** A Bot's read reaches its active tab. */
     async read(botId) {
       const tabId = activeTab(botId);
-      const entry = tabId ? views.get(tabId) : void 0;
+      const entry = tabId ? views2.get(tabId) : void 0;
       if (!entry?.ready) throw new Error("This Bot has no browser page open.");
       let timer;
       const timeout = new Promise((_, reject) => {
@@ -60182,17 +60299,17 @@ function createBotBrowsers({ bridge: bridge2, createSource: createSource2, stora
     retain(botIds) {
       const keep = new Set(botIds);
       const known = /* @__PURE__ */ new Set([...Object.keys(tabs.getSnapshot()), ...Object.keys(saved), ...owner.values(), ...seen]);
-      for (const entry of views.values()) known.add(entry.botId);
+      for (const entry of views2.values()) known.add(entry.botId);
       for (const botId of keep) seen.add(botId);
       return Promise.all([...known].filter((botId) => !keep.has(botId)).map(forget));
     },
     dispose() {
       disposed = true;
       clearTimeout(resizeLater);
-      for (const [tabId, entry] of [...views.entries()]) {
+      for (const [tabId, entry] of [...views2.entries()]) {
         if (entry.appView) {
           entry.stop?.();
-          views.delete(tabId);
+          views2.delete(tabId);
           void Promise.resolve(bridge2.views.close?.(entry.botId, tabId) ?? bridge2.views.place?.(tabId, rect ?? { left: 0, top: 0, width: 800, height: 600 }, false)).catch(() => {
           });
         } else {
@@ -62242,6 +62359,7 @@ var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || /^W
 function apply(ctx) {
   ctx.effect(() => installLocale(ctx.get("locale")), "ds-bot: interface copy");
   migrateStorage();
+  ctx.uiConversation.events?.register?.(historyProjection);
   const PREFS_KEY = STORAGE.prefs;
   let savedPrefs = {};
   try {

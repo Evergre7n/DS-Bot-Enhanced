@@ -2088,6 +2088,7 @@ export const JA = {
   "Expand work steps": "作業ステップを展開",
   "Collapse work steps": "作業ステップを折りたたむ",
   "Work steps · {count}": "作業ステップ · {count}",
+  "Possible history replay · recorded at {time}": "履歴再生の可能性 · 記録時刻 {time}",
   "Replied to": "返信先:",
   "Preparing": "準備中",
   "No result seen": "結果未確認",
@@ -2137,7 +2138,8 @@ export const JA = {
   "AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.": "デスクトップのログインが変わった場合や CLI が未ログインの場合、AGY CLI は保存済みのデスクトップアカウントを使用します。手動での切り替えと 429 発生後の待機は引き続き有効です。",
   "To add an account, run agy acp --login, then save it in an empty slot.": "アカウントを追加するには、agy acp --login を実行してから、空いているスロットに保存してください。",
   "Switch to slot {slot}": "スロット {slot} に切り替え",
-  "Save current account to slot {slot}": "現在のアカウントをスロット {slot} に保存",
+  "Save current account to slot {slot}": "現在のアカウントをスロット {slot} に保存",
+
   "Waiting for background command": "バックグラウンドコマンドを待機中",
   "Sign in to slot {slot}": "スロット {slot} にサインイン",
   "Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.": "スロットの「サインイン」からブラウザーで Google アカウントを認証します。DS Bot がアカウントを切り替えるのは、ここで切り替えたときと 429 でフェイルオーバーしたときだけで、デスクトップ版とは連動しません。",

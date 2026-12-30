@@ -809,6 +809,9 @@ export class AcpEngine {
     }
     const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
     if (session === undefined || session.zcodeManualCompaction) return
+    // 已有绑定重开时，session/load 可能把整段历史当作实时通知发送。
+    // 限定在正在加载的会话，保留其他会话的输出和当前模式的回读。
+    if (session.historyLoads && !['current_mode_update', 'config_option_update'].includes(params?.update?.sessionUpdate)) return
     if (session.promptTurn?.cancelled) return
     const watch = session.acpPromptWatch?.peer === peer ? session.acpPromptWatch : undefined
     if (method === '_cognition.ai/compaction') {
@@ -1176,6 +1179,7 @@ export class AcpEngine {
     if (method === 'session/request_permission') {
       const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
       if (session === undefined) return Promise.reject({ code: -32603, message: 'unknown session' })
+      if (session.historyLoads) return Promise.resolve({ outcome: { outcome: 'cancelled' } })
       if (session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
       const watch = session.acpPromptWatch?.peer === peer ? session.acpPromptWatch : undefined
       const options = (params?.options ?? []).map(option => ({ optionId: option.optionId, name: option.name, kind: option.kind }))
@@ -1474,6 +1478,7 @@ export class AcpEngine {
     const prior = this.sessions.get(dshSessionId)
     const created = prior === undefined || prior.dead
     const session = this.sessionFor(dshSessionId)
+    if (resumeId !== undefined) session.historyLoads = (session.historyLoads ?? 0) + 1
 
     try {
       const strictManaged = this.isStrictManagedRoute() || verifyDshPermission === true
@@ -1689,6 +1694,8 @@ export class AcpEngine {
     } catch (error) {
       if (created && this.sessions.get(dshSessionId) === session) this.sessions.delete(dshSessionId)
       throw error
+    } finally {
+      if (resumeId !== undefined) session.historyLoads--
     }
   }
 

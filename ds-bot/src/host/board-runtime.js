@@ -755,7 +755,7 @@ export function install(rt) {
       id: { type: 'string', description: 'Task id from list. Omit for list, nextTask, backlog, backfill and intervene.' }, steps: { ...strings, description:'Plan steps in order as plain strings, one per item.' }, index: { type: 'number' },
       outcome: { type: 'string', description: 'One step or progress update, up to ' + OUTCOME_LIMIT + ' UTF-16 units.' },
       summary: { type: 'string', description: 'Summarize the verified outcome. Up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
-      evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. Use message:next only for the task addressed by this reply. Never put unrelated results in the answer.' }, reason: { type: 'string', description:'For rework, give a non-empty reason up to ' + OUTCOME_LIMIT + ' UTF-16 units. For an issuer decision of user, up to 1000 units.' },
+      evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. Use message:next only for the task addressed by this reply. Never put unrelated results in the answer.' }, reason: { type: 'string', description:'For rework, give a non-empty reason up to ' + SUMMARY_LIMIT + ' UTF-16 units. For block, up to ' + OUTCOME_LIMIT + '. For an issuer decision of user, up to 1000 units.' },
       waitKind: { type:'string', enum:['external','approval','user','dependency','capacity'], description:'For block or intervene, select the matching wait category. Time never releases an external hold.' },
       releaseWhen: { type:'string', description:'Block only: state the verifiable condition that permits resuming.' },
       blockedIndexes: { type:'array', items:{ type:'number' }, description:'Non-empty list of blocked zero-based steps. Omit for allSteps:true or no checklist. Continue the others.' },
@@ -1727,7 +1727,7 @@ export function install(rt) {
     if(r.kind==='coordinate') return intro+'受托的归口协调。完成 '+r.done+'/'+r.total+'，问题类别 '+r.reason+
       '。仅按现有分工处理协调，不查阅原卡或私聊，不代替执行或审批。'+decide
     const read='用 task_board get(id="'+r.id+'") 核对原指令、补充要求和当前版本。'
-    if(r.kind==='review') return intro+read+'作为原派单方，只用此卡及其证据核实交付和依赖，不查父卡或其他卡。依据充分才对原 deliveryId 验收，需返工则写明理由并在原卡 rework。不得代做。'
+    if(r.kind==='review') return intro+read+'作为原派单方，只用此卡及其证据核实交付和依赖，不查父卡或其他卡。依据充分才对原 deliveryId 验收，需返工则在原卡 rework。reason 简述问题和改正要求，最多 '+SUMMARY_LIMIT+' 个 UTF-16 单位。不得代做。'
     if(r.kind==='finish') return intro+read+'只核对已交付的这一版。确实满足本人交办及交付条件才可 complete(id, deliveryId)。不得重做。'
     if(r.kind==='resolve' && r.reason==='missing-progress') return intro+read+'执行回合已经结束，原卡没有清单，也没有进度或交付凭据。核对原要求、已有回传和待做工作。只有确认仍有获准且可执行的剩余工作才能 retry。已交付或证据不足时不得重做。'+decide
     if(r.kind==='resolve' && r.reason==='failed-run') return intro+read+'原执行回合异常结束，收尾未确认。核对已做的步骤、回传与解除条件。只用 task_board intervene（不填 id）选择 defer（填 waitKind 和 reviewInMinutes）或 refer（填 waitKind）。不重派、不重试、不代签。'

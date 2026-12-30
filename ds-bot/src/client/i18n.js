@@ -1069,6 +1069,7 @@ const ZH = {
   '{count} images': '{count} 张图片',
   'Replies from': '群聊回复：',
   'Reply from': '收到回复：',
+  'Possible history replay · recorded at {time}': '疑似历史回放 · 记录于 {time}',
   'Replied to': '已回复：',
   'Message from': '收到消息：',
   'Stopped by': '叫停者：',

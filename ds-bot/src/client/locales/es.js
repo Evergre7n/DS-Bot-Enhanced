@@ -2123,6 +2123,7 @@ export const ES = {
   "Expand work steps": "Expandir pasos de trabajo",
   "Collapse work steps": "Contraer pasos de trabajo",
   "Work steps · {count}": "Pasos de trabajo · {count}",
+  "Possible history replay · recorded at {time}": "Posible repetición del historial · registro de las {time}",
   "Replied to": "Respondió a",
   "Preparing": "Preparando",
   "No result seen": "Sin resultado visible",
@@ -2172,7 +2173,8 @@ export const ES = {
   "AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.": "AGY CLI usa la cuenta de escritorio guardada si cambia la sesión de escritorio o si la CLI no tiene una sesión abierta. Se mantienen los cambios manuales y los tiempos de espera tras un error 429.",
   "To add an account, run agy acp --login, then save it in an empty slot.": "Para añadir una cuenta, ejecuta agy acp --login y guárdala en una ranura vacía.",
   "Switch to slot {slot}": "Cambiar a la ranura {slot}",
-  "Save current account to slot {slot}": "Guardar la cuenta actual en la ranura {slot}",
+  "Save current account to slot {slot}": "Guardar la cuenta actual en la ranura {slot}",
+
   "Waiting for background command": "Esperando el comando en segundo plano",
   "Sign in to slot {slot}": "Iniciar sesión en la ranura {slot}",
   "Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.": "Usa Iniciar sesión en una ranura para autorizar su cuenta de Google en el navegador. DS Bot solo cambia de cuenta cuando cambias aquí o cuando un error 429 la conmuta, sin depender de la app de escritorio.",

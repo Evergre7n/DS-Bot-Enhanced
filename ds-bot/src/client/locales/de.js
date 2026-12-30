@@ -2123,6 +2123,7 @@ export const DE = {
   "Expand work steps": "Arbeitsschritte ausklappen",
   "Collapse work steps": "Arbeitsschritte einklappen",
   "Work steps · {count}": "Arbeitsschritte · {count}",
+  "Possible history replay · recorded at {time}": "Mögliche Wiederholung des Verlaufs · erfasst um {time}",
   "Replied to": "Antwort an",
   "Preparing": "Vorbereitung",
   "No result seen": "Kein Ergebnis sichtbar",
@@ -2172,7 +2173,8 @@ export const DE = {
   "AGY CLI follows a saved desktop account when the desktop sign-in changes or the CLI is signed out. Manual switches and 429 cooldowns still apply.": "AGY CLI übernimmt ein gespeichertes Desktop-Konto, wenn sich die Desktop-Anmeldung ändert oder die CLI abgemeldet ist. Manuelle Wechsel und Wartezeiten nach Fehler 429 gelten weiterhin.",
   "To add an account, run agy acp --login, then save it in an empty slot.": "Führe agy acp --login aus und speichere das Konto auf einem freien Platz.",
   "Switch to slot {slot}": "Zu Platz {slot} wechseln",
-  "Save current account to slot {slot}": "Aktuelles Konto auf Platz {slot} speichern",
+  "Save current account to slot {slot}": "Aktuelles Konto auf Platz {slot} speichern",
+
   "Waiting for background command": "Warte auf Hintergrundbefehl",
   "Sign in to slot {slot}": "Bei Platz {slot} anmelden",
   "Use Sign in on a slot to authorize its Google account in the browser. DS Bot switches accounts only when you switch here or when a 429 cooldown fails over.": "Mit Anmelden auf einem Platz autorisierst du dessen Google-Konto im Browser. DS Bot wechselt das Konto nur, wenn du hier wechselst oder nach einem Fehler 429 umgeschaltet wird, unabhängig von der Desktop-App.",

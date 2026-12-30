@@ -4,7 +4,7 @@
 
 **Production-grade multi-agent desktop orchestration for 20+ persistent Bots across heterogeneous model APIs and native local CLI harnesses.**
 
-[**Windows x64 · Download v18.45.96**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.96/DS-Bot-Enhanced-18.45.96-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.96/SHA256SUMS.txt) · [Files-only upgrade for strict Defender ASR devices](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
+[**Windows x64 · Download v18.45.97**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.97/DS-Bot-Enhanced-18.45.97-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.97/SHA256SUMS.txt) · [Files-only upgrade for strict Defender ASR devices](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
 
 English | [中文](README.zh.md) · [Modifications Ledger](MODIFICATIONS.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md)
 
@@ -61,6 +61,10 @@ Open a blocked task to check whether its recovery request was waiting in the Bot
 
 After a restart, the Host checks interrupted work and queued messages before older records at the same priority. It preserves the priority of human requests, main Bots and current chats.
 
+When a local session reloads, past replies and tool activity stay out of the incoming answer. In existing Antigravity chats, expand **Possible history replay** to read an affected passage. The label shows when the replay was recorded. Original messages and new work remain in place.
+
+Rework reasons can be as long as submission summaries, up to 6,000 UTF-16 units. If a pasted reason is too long, the board keeps your text and shows the length so you can edit it before sending.
+
 When a message interrupts a read-only review in a private chat, DS Bot handles the message first. The original reviewer can then return to the same submission. The board leaves explicit stops, pauses and uncertain tool outcomes in place.
 
 You can edit a restored draft while DS Bot checks the delivery receipt. Reopening a chat never resends a message. Retrying an unchanged draft reuses its request ID. A late receipt leaves any edits, new attachments or changes to the recipients in place.
@@ -100,7 +104,7 @@ Tell your analyst in a direct chat to count only paid orders this week. Mention 
 - [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) selects the history visible to the model. The [local adapter](ds-bot/src/host/local-agents/adapter.js) reuses the native thread for the active conversation part. The Enhanced Windows installer includes the matching runtime components.
 - The [eight-route regression suite](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js) covers Direct API, MiniMax Code, Codex, Antigravity, ZCode, DSH, Grok Build / Cursor and OpenCode. Additional suites verify [stall recovery & debloat](ds-bot/test/v18-45-stall-and-debloat.test.js), [Grok Build integration](ds-bot/test/v18-45-3-grok-build.test.js), [renderer freeze & blank-pane guards](ds-bot/test/v18-45-4-frontend-freeze.test.js), [bloated ACP rotation & Windows EPERM persistence](ds-bot/test/v18-45-5-consolidated-fixes.test.js), [per-session MCP identity isolation](ds-bot/test/v18-45-15-mcp-session-isolation.test.js), [smart work-step folding & multi-seat residency](ds-bot/test/v18-45-16-agy-stability-and-smart-step-fold.test.js), [authoritative ACP keep-alive, tool circuit breaker & 5-slot compaction](ds-bot/test/v18-45-17-host-5items-and-acp-keepalive.test.js), [in-queue alert auto-coalescing & ZCode busy retry](ds-bot/test/v18-45-18-alert-coalesce-and-zcode-busy.test.js), [sub-2s cold-start instant open](ds-bot/test/v18-45-20-cold-start-instant-open.test.js), [single-flight ACP preemption & busy guard](ds-bot/test/v18-45-22-acp-preempt-settle-and-busy-guard.test.js), and [breaker epoch isolation, handoff audience & header TDZ guards](ds-bot/test/v18-45-23-breaker-epoch-liveness-pulse-and-usage.test.js).
 
-[Full Engineering Modifications Ledger](MODIFICATIONS.md) · [Windows Release & Quiet-Exit Guide](docs/windows-release.md) · [Release Notes & Checksums](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.45.96)
+[Full Engineering Modifications Ledger](MODIFICATIONS.md) · [Windows Release & Quiet-Exit Guide](docs/windows-release.md) · [Release Notes & Checksums](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.45.97)
 
 ![Say one sentence to Chief, and it sets up the bots and the group chat](docs/images/team.png)
 

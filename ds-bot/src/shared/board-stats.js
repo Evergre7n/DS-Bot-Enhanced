@@ -1,5 +1,7 @@
 // 状态、到期和停滞的计算由宿主侧栏与前端筛选共用。
 export const staleAfter = 24 * 60 * 60 * 1000
+// 提交摘要与返工说明按 UTF-16 计数，避免界面、工具目录和落盘校验各自设限。
+export const REVIEW_TEXT_LIMIT = 6000
 // 区分流程状态与看板分列。待补报不等于正在执行，待确认也不代表已经暂停或取消。
 const pending = card => Boolean(card.control || card.pendingControl)
 const report = card => card.status === 'doing' && !pending(card) && Boolean(card.reportDue)

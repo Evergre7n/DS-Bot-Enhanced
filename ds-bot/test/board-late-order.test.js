@@ -672,7 +672,7 @@ for(const change of ['sender','owner','abandon','close']) test('a review recheck
 })
 
 // 同事在同一回合交付返工、再处理其他工作时，宿主可能按最早的输入启动恢复。
-async function returnedOrder(t,{final='done',extra=false,reworks=1}={}) {
+async function returnedOrder(t,{final='done',extra=false,reworks=1,reason:reasonText}={}) {
   const h = await host(t)
   const {rt,ctx,agent,agents,outgoing,events,pending} = h
   const issuer = agents.get('chat-a')
@@ -723,7 +723,7 @@ async function returnedOrder(t,{final='done',extra=false,reworks=1}={}) {
     emit('turn/end',{turn:turn-1,reason:{kind:'completed'}})
     await Promise.all(pending)
     await rt.board.settled()
-    const reason = '补充检查 '+turn
+    const reason = reasonText ?? '补充检查 '+turn
     const receipt = await command({action:'rework',deliveryId,reason})
     assert.equal(receipt.receiptSaved,true)
     input=take()
@@ -817,6 +817,20 @@ for(const rounds of [1,2]) test('rework recovery: startup retires only the accep
   assert.equal(delivered.length,0)
   assert.deepEqual(saved.recoveryTurns,[])
   assert.deepEqual(await h.read(),h.current)
+})
+
+test('review length: restart retains a long return on its original card',async t=>{
+  const reason='复'.repeat(5998)+'🌍'
+  const h=await returnedOrder(t,{final:'open',reason})
+  assert.equal(h.current.lastCommand.reason,reason)
+  assert.equal(h.current.deliveries.at(-1).reason,reason)
+  assert.ok(h.input.content[0].text.endsWith(reason))
+  const {delivered,saved}=await restartRework(h)
+  assert.equal(delivered.length,1)
+  assert.equal(delivered[0].resumed,true)
+  assert.equal(delivered[0].exchangeId,h.record.trigger.exchangeId)
+  assert.equal(saved.recoveryTurns.length,1)
+  assert.equal(saved.recoveryTurns[0].record.turn,h.turn)
 })
 
 test('rework recovery: startup still restores work interrupted before the next submission',async t=>{

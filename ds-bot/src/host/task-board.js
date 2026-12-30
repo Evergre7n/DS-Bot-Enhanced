@@ -3,7 +3,7 @@ import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { boardStats, initialRating, rankTasks, taskScore, validScore } from '../shared/board-stats.js'
+import { boardStats, REVIEW_TEXT_LIMIT, initialRating, rankTasks, taskScore, validScore } from '../shared/board-stats.js'
 import { replaceFile } from './files.js'
 import { blockingPlan, stepAvailable, FAILED_RUN_REASON } from './board-flow.js'
 import { createBoardDrive } from './board-drive.js'
@@ -19,7 +19,7 @@ export function checkWorkState(card) {
   }
 }
 
-export const SUMMARY_LIMIT = 6000
+export const SUMMARY_LIMIT = REVIEW_TEXT_LIMIT
 export const OUTCOME_LIMIT = 2048
 const check = (value, message) => { if (!value) throw new Error(message) }
 const required = (value, max = OUTCOME_LIMIT) => {
@@ -1427,7 +1427,7 @@ export function createTaskBoard({
           check(typeof args.deliveryId === 'string' && args.deliveryId.trim(), 'Missing deliveryId. Use get(id), review the evidence and pass that deliveryId with the task id.')
           check(submission.id === args.deliveryId, 'Submission changed. Use get(id) and review the new delivery before deciding.')
           if (args.action === 'rework') {
-            detail = required(args.reason)
+            detail = required(args.reason, REVIEW_TEXT_LIMIT)
             card.command = { id: randomUUID(), type: args.action, reason: detail, by, at, deliveryId: submission.id }
             break
           }

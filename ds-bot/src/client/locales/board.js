@@ -183,6 +183,7 @@ const rows = [
   ["Task actions","任务操作","タスク操作","작업 관리","Acciones","Actions","Aktionen"],
   ["Task board","任务看板","タスクボード","작업 보드","Tablero de tareas","Tableau des tâches","Aufgabenübersicht"],
   ["Task details","任务详情","タスク詳細","작업 상세","Detalles de la tarea","Détails de la tâche","Aufgabendetails"],
+  ["Shorten the reason to continue.","请缩短返工说明后再提交。","理由を短くしてから送信してください。","사유를 줄인 후 다시 제출하세요.","Acorta el motivo para continuar.","Raccourcissez le motif pour continuer.","Kürze die Begründung, um fortzufahren."],
   ["The delivery has changed. Review it again.","交付已更新，请重新核对。","成果が更新されました。再確認してください。","결과가 변경되었습니다. 다시 확인하세요.","La entrega ha cambiado. Revísala de nuevo.","La livraison a changé. Vérifiez-la à nouveau.","Das Ergebnis wurde geändert. Bitte erneut prüfen."],
   ["Latest delivery","回到最新交付","最新の成果","최신 결과","Última entrega","Dernier livrable","Letzte Lieferung"],
   ["Timeline","时间线","履歴","타임라인","Cronología","Historique","Verlauf"],

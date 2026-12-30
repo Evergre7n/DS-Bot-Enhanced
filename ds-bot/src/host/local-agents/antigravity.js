@@ -480,12 +480,28 @@ export class AntigravityEngine {
   }
 
   onNotice(method, params) {
+    if (typeof params?.sessionId !== 'string' || !params.sessionId) return
     if (params?.update?.sessionUpdate === 'available_commands_update') {
       this.commands.set(params.sessionId, (params.update.availableCommands ?? []).map(command => command?.name).filter(Boolean))
       return
     }
     const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
-    if (session === undefined) return
+    if (!session || session.dead) return
+    // session/load 会重放旧正文、思考和工具。重绑工具、恢复已卸载会话时，外层回合甚至仍在等待。
+    // 只在本次原生 prompt 请求内接收输出。配置和命令清单仍可在加载时更新。
+    const updateType = params?.update?.sessionUpdate
+    if (method !== 'session/update' || updateType !== 'config_option_update') {
+      const input = session.promptInput
+      if (!input || input.owner !== session.activeToolAudit || input.id !== params.sessionId) return
+      if (input.closed) {
+        // 明确拒收后迟到的输出不能归入下一轮，也不能继续自动重试。
+        if (input.rejected && method === 'session/update' &&
+            ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(updateType)) {
+          session.nativePromptProgress?.()
+        }
+        return
+      }
+    }
     if (method === '_cognition.ai/compaction') {
       session.nativeStatusOutput?.ordinary()
       session.push({ type: 'compaction', status: compactionStatus(params?.status) })
@@ -593,7 +609,12 @@ export class AntigravityEngine {
   onRequest(method, params) {
     if (method === 'session/request_permission') {
       const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
-      if (session === undefined) return Promise.reject({ code: -32603, message: 'unknown session' })
+      if (!session || session.dead || !params?.sessionId) return Promise.reject({ code: -32603, message: 'unknown session' })
+      const input = session.promptInput
+      if (!input || input.owner !== session.activeToolAudit || input.id !== params.sessionId || input.closed) {
+        if (input?.rejected) session.nativePromptProgress?.()
+        return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+      }
       session.nativeStatusOutput?.flush({ keepWitness: true })
       const options = (params?.options ?? []).map(option => ({ optionId: option.optionId, name: option.name, kind: option.kind }))
       const call = callOf(session, params?.toolCall)
@@ -1060,10 +1081,15 @@ export class AntigravityEngine {
         !audit.calls.size && !audit.nativeCalls.size && !session.agyPromptWatch?.approvals.size
       for (;;) {
         let rejectedId
+        const input = { owner:audit, id, closed:false, rejected:false }
+        session.promptInput = input
         try {
           return await peer.request('session/prompt', { sessionId:id, prompt:blocks }, {
             signal:requestSignal, timeout:0, onWritten:onPromptWritten,
             onReply(n,ok) {
+              // 同一管道批次中，响应之后还有可能紧跟旧通知，不能等到 Promise 的下一拍才关。
+              input.closed = true
+              input.rejected = !ok
               // 拒收没有产生交接。先等同一 RPC 的错误明细，不能把写管道当成原生接收。
               if (!ok) rejectedId = n
               else onPromptReply?.(n,true)
@@ -1082,6 +1108,8 @@ export class AntigravityEngine {
           await waitAntigravityRetry(CANCEL_SETTLE_MS[refused++],signal)
           if (!owned() || !untouched()) throw requestSignal?.reason ?? error
           beforePrompt?.()
+        } finally {
+          if (session.promptInput === input) session.promptInput = undefined
         }
       }
     }

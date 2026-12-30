@@ -6,6 +6,7 @@ import { isNativeHumanRestartSource, isStandalonePassText } from '../shared/nati
 import { stripRunawayRoleBoundary } from '../shared/runaway-turn-guard.js'
 import { isImplicitUserFacingReport } from '../shared/user-report-promotion.js'
 import { mentionSpans } from '../shared/mentions.js'
+import { historySteps } from './native-history.js'
 
 export const MENTION_ORIGIN = 'https://bots.local/'
 export const HANDOFF_ACK_TEXT = 'Noted. I have my handoff note and carry on from here.'
@@ -859,7 +860,7 @@ export function publicTurnContent(chat, turn, roster, sessionId) {
   const cache = getChatAudienceCache(chat)
   const inputs = cachedChatPatrolInputs(chat, turn, cache)
   if (!inputs.length) return null
-  const steps = chatTurnData(chat, turn, 'assistant-step')
+  const steps = historySteps(chatTurnData(chat, turn, 'assistant-step'), chat?.timeline?.turns?.get?.(turn))
   const memo = cache?.audienceMemo ?? new Map()
   const ownBotChat = isBotOwnChat(roster, sessionId)
   const hiddenTurn = isHiddenTurn(roster, sessionId, turn)

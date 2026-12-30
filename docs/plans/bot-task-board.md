@@ -100,7 +100,7 @@ An independent private assignment uses its own turn. The recipient registers it 
 
 ## Replacing a request or asking for rework
 
-Use `rework` with the current delivery ID and a reason. This action sends the request on the same card. Check `reworkSent` and `receiptSaved` separately. A missing receipt calls for verification with the recipient before further action. Sending a second message can duplicate the order.
+Use `rework` with the current delivery ID and a reason of up to 6,000 UTF-16 units. Keep the reason focused on the problem and requested changes. The board preserves an overlong draft while you edit it. The host rejects an overlong reason before creating a command or sending a message. This action sends the request on the same card. Check `reworkSent` and `receiptSaved` separately. A missing receipt calls for verification with the recipient before further action. Sending a second message can duplicate the order.
 
 With `supersede`, the host remembers the unread requests present before preparation and checks that they are still queued when it enqueues the replacement. A request read in the meantime stays with its recipient. A later arrival keeps its place.
 

@@ -1773,6 +1773,10 @@ div:has(> nav [class*="_marks"]){display:none!important}
 .bt-uimages{display:block;font-size:12px;opacity:.7}
 .bt-utime{margin-top:-4px;font-size:11px;line-height:14px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums;white-space:nowrap}
 .bt-earlier .bt-event{margin:4px 0}
+.bt-replay{font-size:12px;line-height:20px;color:var(--bt-ink-2);margin:3px 0;min-width:0}
+.bt-replay>summary{cursor:pointer;width:fit-content;max-width:100%}
+.bt-replay>summary:hover{color:var(--bt-ink)}
+.bt-replay>pre{font:inherit;color:var(--bt-ink-2);white-space:pre-wrap;overflow-wrap:anywhere;max-height:min(35vh,260px);overflow:auto;overscroll-behavior:contain;margin:4px 0;padding:0 10px;border-left:2px solid var(--bt-line-2)}
 .bt-steps-fold{margin:3px 0 5px;max-width:100%;font-size:12.5px;line-height:18px;color:var(--bt-ink-2)}
 .bt-steps-fold[data-step-follower-open]>.bt-steps-summary{display:none!important}
 [data-step-coalesced-hidden]{display:none!important}

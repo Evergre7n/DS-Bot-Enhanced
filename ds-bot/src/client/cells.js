@@ -32,6 +32,7 @@ import { BtwCardView } from './btw.js'
 import { partIndexOf, withBtwRows } from './btw-model.js'
 import { ViaTag } from './via-tag.js'
 import { layoutOf, stepsExpanded, thinkingShown } from './themes.js'
+import { historyStep, historySteps } from './native-history.js'
 
 export { clockLabel }
 
@@ -936,10 +937,24 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
   return byKey
 }
 
+// 只在原属私聊按需展示转录的正文，不执行链接、展开思考或把旧内容送进回复/引用流程。
+function ReplayFold({ original, count }) {
+  const [open, setOpen] = useState(false)
+  const text = useMemo(() => open ? original.blocks.slice(0, count)
+    .filter(block => block.kind === 'text')
+    .map(block => stripToolCallTags(block.text))
+    .filter(line => line.trim() && line.trim() !== HANDOFF_ACK_TEXT && line.trim() !== '[PASS]')
+    .join('\n\n') : '', [open, original, count])
+  return h('details', { className:'bt-replay', onToggle:e=>setOpen(e.currentTarget.open) },
+    h('summary', null, t('Possible history replay · recorded at {time}', { time:messageClock(original.time) })),
+    open ? h('pre', { tabIndex:0 }, text) : null)
+}
+
 export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnTools, useTurnContext, useTurnTrigger, useTurnUser, useTurnSteering, useTurnQuestionReply, actions }) {
-  const data = node.data
+  const location = node.location?.turn
+  const data = historyStep(node.data, location)
   const roster = useChatRoster(useRoster, sessionId, { turn: data?.turn })
-  const steps = useTurnSteps(String(data.turn))
+  const steps = historySteps(useTurnSteps(String(data.turn)), location)
   const rawTurnTools = useTurnTools?.(String(data.turn))
   const contexts = useTurnContext(String(data.turn))
   const inputs = patrolInputs(data.turn, useTurnTrigger, contexts, useTurnUser, useTurnSteering, useTurnQuestionReply)
@@ -1141,7 +1156,9 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
         : { owner: false, lines: [], notes: [] })
   const activity = stepEntry ? stepEntry.lines : rawActivity
   const bgNotes = stepEntry ? (stepEntry.notes ?? []) : rawBgNotes
-  if (texts.length === 0 && !reasoning && relays.length === 0 && activity.length === 0 && bgNotes.length === 0 && !peerReplyBot) return h(CellEmpty)
+  const replay = ownBotChat && data !== node.data && relayPart(node.data, groupPart) &&
+    !quietPeerPass(inputs, node.data, roster, sessionId)
+  if (!replay && texts.length === 0 && !reasoning && relays.length === 0 && activity.length === 0 && bgNotes.length === 0 && !peerReplyBot) return h(CellEmpty)
   const selfId = roster.byId[sessionId]?.id ?? sessionId
   // The flat layout heads a reply with who speaks, once per Turn: in the step that opens
   // it, in that step's reasoning part when the reasoning shows there.
@@ -1161,6 +1178,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
         whole: true,
       })
     }),
+    replay ? h(ReplayFold, { key:data.finalNode.messageId, original:node.data, count:node.data.blocks.length - data.blocks.length }) : null,
     head ? h(SpeakerHead, { bot: speaker, time: data.time }) : null,
     (activity.length || bgNotes.length) ? h(StepActivityFold, {
       lines: activity,
@@ -2378,7 +2396,7 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
   // that answers it adds no second line.
   const deferred = source.kind === 'bot' && source.deferred === true
   const relayed = isRelayContext(data)
-  const steps = useTurnSteps?.(String(turn)) ?? []
+  const steps = historySteps(useTurnSteps?.(String(turn)) ?? [], node.location?.turn)
   const tools = useTurnTools?.(String(turn)) ?? []
   const hasAudienceSources = typeof useTurnTrigger === 'function'
   const rawInputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering, useTurnQuestionReply)
@@ -3295,7 +3313,7 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
   const roster = useChatRoster(useRoster, sessionId, { turn, includeCards: hasCardTool })
   const heldCards = useHeldCards?.(state => state[sessionId])
   // Keep both subscriptions stable while the roster loads.
-  const rawTurnSteps = useTurnSteps?.(String(turn)) ?? []
+  const rawTurnSteps = historySteps(useTurnSteps?.(String(turn)) ?? [], node.location?.turn)
   const rawTurnTools = useTurnTools?.(String(turn))
   const inputs = patrolInputs(turn, useTurnTrigger, useTurnContext?.(String(turn)) ?? [], useTurnUser, useTurnSteering, useTurnQuestionReply)
   const hasAudienceSources = typeof useTurnTrigger === 'function'

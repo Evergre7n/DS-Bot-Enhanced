@@ -4,6 +4,16 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.97 - Separate conversation replay from new answers and keep review feedback
+
+- Antigravity accepts reply content only within the current native prompt request. Restoring a session, rebinding its tool catalogue and recovering an evicted session preserve configuration updates without queuing old answers, thoughts or tool calls. Late output after an explicit refusal still prevents an automatic retry.
+- ACP session reopen now isolates history for that session and leaves concurrent conversations active.
+- For existing Antigravity records, the conversation view checks the original block sequence, timing and repeated activity. It folds only the matching prefix. The original chat can show its text on demand. This leaves stored messages, timestamps and later tool calls intact.
+
+- The task board now accepts up to 6,000 UTF-16 units in a rework request, matching the submission summary. Progress updates and step outcomes retain their 2,048-unit limit.
+- Reviewers can paste a longer draft into the board. The form keeps it, displays the length when it exceeds the limit and waits for an edit. Bot tools use the same limit for rework, including compact tool descriptions.
+- The original reviewer, delivery ID and permission checks still apply. Returning a delivery records the reason on the original card.
+
 ## v18.45.96 - Resume a review after a foreground message
 
 - If a new user message interrupts a read-only review in a private chat, the user gets the next turn. The board can then offer the same submission to the original reviewer when that seat is free. It checks the current version before the review starts and before a decision is recorded.

@@ -5323,6 +5323,110 @@ for(const mode of ['private','group','recovered','clock','with-user','with-reply
   })
 }
 
+// 长返工说明必须沿用当前交付和接收者。超限时不能先写卡或先发消息。
+for (const size of [2048,2049,3245,4820,6000]) test('review length: retain the full reason and issue once at '+size+' units', async t => {
+  const { rt, store, issuer, id, exec, deliveryId } = await receiptReview(t)
+  const sent = []
+  rt.deliver = async row => { sent.push(row) }
+  const reason = '原'.repeat(size-2)+'🌍'
+  assert.equal(reason.length,size)
+  const order = { action:'rework', id, deliveryId, reason }
+  const result = await exec(order)
+  assert.ok(result.reworkSent && result.receiptSaved)
+  assert.equal(result.status,'ready')
+  const card = await store.get({user:true},id)
+  assert.equal(card.lastCommand.reason,reason)
+  assert.equal(card.lastCommand.by,issuer.botId)
+  assert.equal(card.lastCommand.deliveryId,deliveryId)
+  assert.equal(card.deliveries[0].reason,reason)
+  assert.equal(card.events.filter(e=>e.action==='rework' && e.detail===reason).length,1)
+  assert.equal(card.events.filter(e=>e.action==='rework-sent').length,1)
+  assert.equal(sent[0].text.split('\n').at(-1),reason)
+  assert.equal(sent[0].fromId,issuer.botId)
+  assert.equal(sent[0].toId,'peer')
+  assert.equal(sent[0].exchangeId,card.lastCommand.inputId)
+  await assert.rejects(exec(order))
+  assert.equal(sent.length,1)
+})
+
+test('review length: reject overflow, empty text, stale versions and wrong actors without changes', async t => {
+  const { rt, store, owner, id, exec, deliveryId } = await receiptReview(t)
+  const sent = []
+  rt.deliver = async row => { sent.push(row) }
+  const orig = await store.get({user:true},id)
+  const order = { action:'rework', id, deliveryId, reason:'甲'.repeat(5999)+'🌍' }
+  await assert.rejects(exec(order),/max 6000/)
+  await assert.rejects(exec({...order,reason:' \n '}),/non-empty/)
+  const reason = '复'.repeat(3000)
+  await assert.rejects(exec({...order,reason,deliveryId:'stale'}),/changed/i)
+  await assert.rejects(store.act(owner,{...order,reason}),/issuer/i)
+  assert.deepEqual(await store.get({user:true},id),orig)
+  assert.deepEqual(sent,[])
+})
+
+test('review length: failure to deliver leaves the same submission available for review', async t => {
+  const { rt, store, id, exec, deliveryId } = await receiptReview(t)
+  let attempts = 0
+  rt.deliver = async () => { attempts++; throw new Error('target offline') }
+  await assert.rejects(exec({action:'rework',id,deliveryId,reason:'查'.repeat(6000)}),/target offline/)
+  const card = await store.get({user:true},id)
+  assert.equal(attempts,1)
+  assert.equal(card.status,'review')
+  assert.equal(card.deliveries.at(-1).id,deliveryId)
+  assert.equal(card.deliveries.at(-1).returnedAt,undefined)
+  assert.equal(card.events.some(e=>e.action==='rework-sent'),false)
+})
+
+test('review length: user return in a room keeps the full reason and issuing room',async t=>{
+  const { rt, begin, emit, admit } = await team(t)
+  const room={id:'r',members:['lead','peer']}
+  rt.state.rooms.r=room
+  rt.roomOf = id => id === room.id ? room : undefined
+  rt.activeRoomOf = () => ({ roomId:room.id })
+  const owner = { botId:'lead',roomId:room.id }
+  const host=rt.board
+  const line={ record:{seq:3,text:'@A 修复登录',who:'User'},mentioned:[rt.botOf('lead')] }
+  host.roomLine(room,line.record,line.mentioned)
+  await host.settled()
+  const [card]=await host.store.list({user:true})
+  const refs=await host.roomInputs(room,'lead',[line])
+  const input={...msg('Group transcript','first'),source:{kind:'bot',role:'room',roomId:room.id,boardRefs:refs,exchangeId:'first'}}
+  begin(input)
+  await admit(routes[1],input)
+  emit('turn/end',{turn:1})
+  const {id}=card
+  const submitted=await host.store.act(owner,{id,action:'submit',summary:'Fixed',evidence:['message:5']})
+  const reason='验'.repeat(5998)+'🌍'
+  const command={action:'rework',id,confirmed:true,deliveryId:submitted.deliveries[0].id,reason}
+  const sent=[]
+  const send=async x=>{sent.push(x);return {ok:true}}
+  await assert.rejects(host.handle('board-action',{...command,reason:reason+'x'},send),/max 6000/)
+  assert.equal(sent.length,0)
+  await host.handle('board-action',command,send)
+  assert.equal(sent.length,1)
+  assert.equal(sent[0].sessionId,room.id)
+  assert.equal(sent[0].text.split('\n').at(-1),reason)
+  const current=await host.store.get({user:true},id)
+  assert.equal(current.lastCommand.reason,reason)
+  assert.equal(current.deliveries[0].reason,reason)
+})
+
+test('review length: normal and compact tools distinguish rework from step outcomes',async t=>{
+  const {rt}=await team(t)
+  const task=rt.teamTools.find(x=>x.name==='task_board')
+  assert.match(task.parameters.properties.reason.description,/rework[^.]*6000/i)
+  assert.match(task.parameters.properties.outcome.description,/2048/)
+  for(const mode of ['compactSchemas','compactDescriptions']){
+    const server=new LoopbackMcp(()=>[task],assert.fail,()=>{},{[mode]:true})
+    t.after(()=>server.close())
+    const rows=server.answer({id:1,method:'tools/list'}).result.tools
+    const help=rows.find(tool=>tool.name==='task_board').description
+    assert.match(help,/rework reason[^.]{0,24}6000/)
+    assert.doesNotMatch(help,/rework reason<=2048/)
+    assert.match(help,/outcome[^.]{0,12}2048/)
+  }
+})
+
 test('rework and coordination limits are visible before dispatch in ordinary and compressed catalogues', async t => {
   const { rt } = await team(t)
   const task = rt.teamTools.find(tool => tool.name === 'task_board')
