@@ -5,6 +5,7 @@ import { pickNext } from '../shared/board-stats.js'
 import { createBoardPump, createRouting } from './board-pump.js'
 import { createTaskBoard, SUMMARY_LIMIT, OUTCOME_LIMIT } from './task-board.js'
 import { resumeText } from './resume.js'
+import { STEER_CUT } from './constants.js'
 import { canonicalTeamToolName } from './turns.js'
 import { createBoardApi, commandText } from './board-api.js'
 import { createTaskLinks, resolveLinks } from './board-links.js'
@@ -557,7 +558,11 @@ export function install(rt) {
     if (verify && failures !== prior) throw new Error('Task board write failed')
   }
   pump=createBoardPump(rt,{drive:store.drive,routing,warn,observe,clearWarning:key=>warnings.delete(key)})
+  const reviewStop = new AbortController()
+  const reviewRetry = new Set()
   const shutdown = () => {
+    reviewStop.abort()
+    reviewRetry.clear()
     pump.stop()
     return closing ??= settled(true).finally(() => store.shutdown())
   }
@@ -775,6 +780,7 @@ export function install(rt) {
             dispatch.ticket.actor !== who.botId || dispatch.ticket.sessionId !== exec.agent.id ||
             dispatch.ticket.roomId !== who.roomId || run.closed || run.pending.size ||
             routing.session(who.botId,who.roomId) !== exec.agent.id) hold('续办范围已变化。')
+        if (run.reviewReads && (args.action !== 'get' || args.id !== dispatch.ticket.id)) delete run.reviewReads
         const {ticket,result} = dispatch
         const {kind,id} = result
         if (args.action === 'intervene') {
@@ -1068,6 +1074,7 @@ export function install(rt) {
     const principalScope = principal(agent)
     const who = scoped(agent, hint ?? principalScope.roomId)
     if (!who.roomId && rt.chatOf(who.botId) !== agent.id) return
+    if (!who.roomId && reviewRetry.delete(agent.id)) reconcilePriorReviews(agent.id)
     const key = 'closeout:' + agent.id
     const state = await store.checksFor(who,agent.id,run.turn)
     const prior = state.missing.filter(item => item.runId !== run.id && item.turn < run.turn)
@@ -1129,11 +1136,137 @@ export function install(rt) {
       'Do not rerun work, send reminders or describe these tasks in an unrelated reply.\n'
   }
 
+  // 只读验收让位给真人时保留同一交付。未知工具、写操作和未配对的回执均不自动接回。
+  const reviewReads = () => ({ pending:new Set(), seen:new Set() })
+  function recordReviewRead(run, event) {
+    const reads = run.reviewReads
+    const data = event.data
+    if (data?.turn !== run.turn) return false
+    if (event.type === 'tool/call') {
+      if (canonicalTeamToolName(data.name) !== 'task_board' || typeof data.callId !== 'string' || !data.callId ||
+          reads.seen.has(data.callId) || typeof data.arguments !== 'string' || data.arguments.length > 65536) return false
+      let args
+      try { args = JSON.parse(data.arguments) } catch { return false }
+      if (args?.action !== 'get' || args.id !== run.dispatch.ticket.id) return false
+      reads.seen.add(data.callId)
+      reads.pending.add(data.callId)
+      return true
+    }
+    const message = data.message
+    return !data.error && message?.role === 'tool' && message.isError === false &&
+      message.source?.kind === 'tool' && message.toolCallId === message.source.callId &&
+      reads.pending.delete(message.toolCallId)
+  }
+
+  // 只核对原会话日志中的派单标记、完整读卡回执与退出原因。不会把文本回复当作验收。
+  function priorReviewExit(events, index, row) {
+    let start=index
+    while(start>=0 && events[start].type!=='turn/start') start--
+    const first=events[start], turn=first?.data?.turn
+    if(!Number.isSafeInteger(turn) || turn<0 || !Number.isSafeInteger(first.seq) || first.seq<0 ||
+       !Number.isSafeInteger(first.time) || first.time<row.at || first.time>row.started) return
+    const run={turn,dispatch:{ticket:row},reviewReads:reviewReads()}
+    let verified=false, last=first.time
+    for(let i=start+1;i<events.length;i++) {
+      const event=events[i], {type,data,time}=event
+      if(event.seq!==first.seq+i-start || !Number.isSafeInteger(time) || time<last || type==='turn/start') return
+      last=time
+      if(type==='user/message') {
+        const src=data.source
+        if(boardContext(src)) continue
+        if(i!==index || time>row.started || !data.id || src?.kind!=='bot' || src.form!=='relay' ||
+           src.role!=='board' || src.senderSessionId!=null || src.roomId!=null || src.dsbotAdmission?.version!==1) return
+      }
+      if(type==='tool/call' || type==='tool/result') {
+        if(i<=index || !recordReviewRead(run,event)) return
+        if(type==='tool/result') {
+          const content=data.message.content
+          if(!Array.isArray(content) || content.length!==1 || content[0]?.type!=='text') return
+          let receipt
+          try { receipt=JSON.parse(content[0].text) } catch { return }
+          if(receipt?.id!==row.id || receipt.deliveryId!==row.deliveryId || receipt.status!=='review' ||
+             receipt.botId!==row.owner || (row.kind==='review' ? receipt.issuerId!==row.actor : receipt.issuerId!=null)) return
+          verified=true
+        }
+      }
+      if(type!=='turn/end') continue
+      const reason=data.reason
+      if(i<=index || !verified || run.reviewReads.pending.size || data.turn!==turn || time<row.started || reason?.kind!=='aborted') return
+      if(reason.reason?.kind==='disposed') return {turn,since:first.time,startSeq:first.seq,at:time,disposed:true}
+      if(row.state!=='failed' || time>row.ended || reason.reason?.kind!=='hook' || reason.reason.reason!==STEER_CUT) return
+      const next=events[i+1]
+      if(next?.type!=='turn/start' || next.seq!==event.seq+1 || next.data?.turn!==turn+1 ||
+         !Number.isSafeInteger(next.time) || next.time<time) return
+      last=next.time
+      for(let j=i+2;j<events.length;j++) {
+        const after=events[j]
+        if(after.seq!==event.seq+j-i || after.type==='turn/end' || after.type==='turn/start' ||
+           !Number.isSafeInteger(after.time) || after.time<last) return
+        last=after.time
+        if(after.type!=='user/message' || boardContext(after.data?.source)) continue
+        const src=after.data?.source
+        if(src?.kind==='user' && src.steered===true && typeof src.rpcId==='string' && src.rpcId &&
+           typeof after.data.id==='string' && after.data.id) return {turn,at:time}
+        return
+      }
+      return
+    }
+  }
+
+  let reviewStarted=false
+  function startDrive() {
+    pump.start()
+    if(reviewStarted || closing) return
+    reviewStarted=true
+    reconcilePriorReviews()
+  }
+
+  function reconcilePriorReviews(retry) {
+    const recovering=store.drive.reconcileReviews(async (sessionId,rows)=>{
+      const current=()=>!closing && !reviewStop.signal.aborted && rt.readOnly()===undefined && rt.ownsBoardStorage?.()===true &&
+        !rt.taskOwners?.has(sessionId) && rows.every(row=>routing.session(row.actor)===sessionId)
+      if(!current()) return
+      try {
+        const signal=AbortSignal.any([reviewStop.signal,AbortSignal.timeout(10000)])
+        const snapshot=await ctx.get('sessionQuery').observeSession(sessionId,{signal,projectionMode:'none'})
+        try {
+          signal.throwIfAborted()
+          if(!current() || snapshot.header?.id!==sessionId || snapshot.header.origin==='subagent') return
+          const found=new Map(), wanted=new Map(rows.map(row=>['board-'+row.token,row]))
+          const events=snapshot.events
+          if(!Number.isSafeInteger(snapshot.cursor) || snapshot.cursor<0 || events.at(-1)?.seq!==snapshot.cursor) return
+          for(let i=0;i<events.length;i++) {
+            if(events[i].type!=='user/message') continue
+            const row=wanted.get(events[i].data?.source?.exchangeId)
+            if(row) found.set(row,found.has(row)?-1:i)
+          }
+          const confirmed=new Map()
+          for(const [row,index] of found) {
+            if(index<0) continue
+            const proof=priorReviewExit(events,index,row)
+            if(proof) confirmed.set(row.token,proof)
+          }
+          return confirmed
+        } finally { snapshot[Symbol.dispose]() }
+      } catch {
+        if(!current()) return
+        // 读取超时只等同一席位自然收到消息，不轮询日志，也不为重查唤醒模型。
+        reviewRetry.add(sessionId)
+        warn('review:'+sessionId,rows[0].actor,new Error('中断验收的会话回执暂时无法读取。已保留原卡，待下次正常接收消息时复查。'))
+      }
+    },retry).then(()=>{
+      if(retry && !reviewRetry.has(retry)) warnings.delete('review:'+retry)
+    })
+    trackWrite('review-recovery',undefined,recovering)
+  }
+
   function finishDispatch(run,reason,retired=false) {
     if (!run?.dispatch) return
     const { ticket } = run.dispatch
     const stopped = reason?.kind==='aborted' && ['user','parent'].includes(reason.reason?.kind)
-    const outcome = stopped ? 'stopped' : !retired && reason?.kind==='completed' ? 'ok' : 'interrupted'
+    const yielded = !retired && reason?.kind === 'aborted' && reason.reason?.kind === 'hook' &&
+      reason.reason.reason === STEER_CUT && run.reviewReads?.pending.size === 0 && !run.pending.size
+    const outcome = stopped ? 'stopped' : yielded ? 'yielded' : !retired && reason?.kind==='completed' ? 'ok' : 'interrupted'
     trackWrite('auto:'+ticket.sessionId,ticket.actor,pump.settle(ticket,outcome))
   }
   function newRun(id, turn, session) {
@@ -1181,8 +1314,10 @@ export function install(rt) {
     if (event.type === 'tool/call' || event.type === 'tool/result') {
       const current = runs.get(id)
       const data = event.data
-      if (!current?.focus || generations.get(session) !== current.id ||
+      if (!current || generations.get(session) !== current.id ||
           (current.turn != null && data?.turn != null && current.turn !== data.turn)) return
+      if (current.reviewReads && !recordReviewRead(current,event)) delete current.reviewReads
+      if (!current.focus) return
       // 步骤回执可能早于并行工具。只在本轮所有对应结果返回后放开顺序，不取消任何调用。
       if (event.type === 'tool/call' && data?.name && canonicalTeamToolName(data.name) !== 'task_board') {
         current.stepStarted = true
@@ -1254,7 +1389,7 @@ export function install(rt) {
     if (run.dispatch?.result.kind==='coordinate') return '此协调轮仅允许调用任务看板。'
     return barrier(run)
   })
-  ctx.effect(() => () => { pump.stop(); dispose?.(); runs.clear(); conclusions.clear(); nextReport.clear(); nextReview.clear(); notified.clear(); warnings.clear() }, 'ds-bot: task intake')
+  ctx.effect(() => () => { reviewStop.abort(); reviewRetry.clear(); pump.stop(); dispose?.(); runs.clear(); conclusions.clear(); nextReport.clear(); nextReview.clear(); notified.clear(); warnings.clear() }, 'ds-bot: task intake')
 
   // 已经提交返工后继续处理别的卡，退出时仍可能保存最初的返工信封。只结清已验收的那一件。
   function submittedRework(agent, card, source, log, saved) {
@@ -1581,6 +1716,7 @@ export function install(rt) {
       const card=JSON.parse(await toolOf(agent).execute({action:'get',id},{agent,[internal]:who}))
       if(card.id!==id || (result.deliveryId && result.deliveryId!==card.deliveryId)) hold('待核验版本已变化。')
     }
+    if ((kind === 'review' || kind === 'finish') && result.deliveryId && !ticket.roomId) run.reviewReads = reviewReads()
     return []
   }
 
@@ -2568,7 +2704,7 @@ export function install(rt) {
   const change = writing(api.handle)
   rt.board = { store, beforeModel, beforeLocal, warnings, canNotifyParent, transmit:writing(transmit), stopped:writing(stopped), withdrawn,
     roomInputs:writing(roomInputs), stopRoomOffers:writing(stopRoomOffers), roomLine, settled, shutdown, sequence, attach:writing(attach),
-    reconcileExit:writing(reconcileExit), completedRework, restartReceipt, startDrive:pump.start, pollDrive:pump.poll,
+    reconcileExit:writing(reconcileExit), completedRework, restartReceipt, startDrive, pollDrive:pump.poll,
     ownsRoomContinuation(id,info) {
       const dispatch=runs.get(id)?.dispatch
       const ticket=dispatch?.ticket

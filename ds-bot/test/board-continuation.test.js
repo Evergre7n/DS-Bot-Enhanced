@@ -818,3 +818,280 @@ for(const mode of ['error','aborted','other-issuer','frozen','paused']) {
     if(mode!=='paused') assert.equal(c.status,'blocked')
   })
 }
+
+// 只用本地 DSH 模拟处理进入验收轮时随后到达的真人消息。
+async function preparePeerReview(rt, store, bot) {
+  const member = { id:'member', sessionId:'worker', model:bot.model }
+  rt.state.bots.member = member
+  rt.botOf = id => rt.state.bots[id]
+  rt.chatOf = id => rt.botOf(id)?.sessionId
+  rt.selfOf = sid => sid === 'seat' ? bot.id : sid === 'worker' ? member.id : undefined
+  rt.workDirOf = () => rt.home
+  rt.sessionFolder = () => rt.home
+  rt.allowedBoardFile = async () => true
+  const worker = { botId:member.id, sessionId:'worker' }
+  const file = join(rt.home, 'review.txt')
+  await writeFile(file, 'Matched two measurements.')
+  const { boardFile } = await import('../src/host/board-files.js')
+  const proof = await boardFile(rt, worker, { id:'worker' }, file)
+  assert.ok(proof)
+  const base = { source:'bot', botId:member.id, issuerId:bot.id, title:'Compare measurements', sessionId:'worker',
+    inputId:'review-order', messageId:'original-message', steps:['Compare'] }
+  const { id } = await store.offer(base)
+  await store.act(worker, { id, action:'register' })
+  const receipt = { id, sessionId:'worker', inputId:base.inputId, runId:'comparison', turn:16, messageId:base.messageId, checkedAt:Date.now() }
+  await store.admit(worker, receipt)
+  await store.act(worker, { id, action:'step', index:0, outcome:'Matched.' })
+  const sent = await store.act(worker, { action:'submit', id, sessionId:'worker', summary:'Measurements match.',
+    evidence:['file:' + file], files:[{ ...proof.meta, index:0 }] })
+  await store.closeout(worker, [receipt])
+  await store.settled(true)
+  return { id, deliveryId:sent.deliveries.at(-1).id, member }
+}
+
+test('review yield: handle the human message first and return to the same delivery exactly once', async t => {
+  const input = createUserMessage({ source:{ kind:'user', rpcId:'review-priority' },
+    content:[{ type:'text', text:'What time is it?' }] })
+  const prompts = []
+  let task
+  const { rt, store, bot, agent, events, tool } = await setup(t, async ({ prompt, agent }) => {
+    const review = prompt.includes('作为原派单方')
+    prompts.push(review ? 'review' : 'user')
+    if (!review) return
+    const detail = JSON.parse(await tool.execute({ action:'get', id:task.id }, { agent }))
+    assert.equal(detail.deliveryId, task.deliveryId)
+    if (prompts.length === 1) {
+      const turn = events.findLast(e => e.type === 'turn/start').data.turn
+      rt.live.set(agent.id, { turn, info:{ kind:'bot', role:'board' }, calls:new Set() })
+      try {
+        agent.steer(input)
+        await new Promise(resolve => setImmediate(resolve))
+      } finally { rt.live.delete(agent.id) }
+    } else await tool.execute({ action:'accept', id:task.id, deliveryId:detail.reviewRef }, { agent })
+  })
+  const { install:installSteer } = await import('../src/host/steer.js')
+  const cuts = []
+  rt.chatOwners = new Map([[agent.id, bot.id]])
+  rt.markSteerCut = id => cuts.push(id)
+  installSteer(rt)
+  task = await preparePeerReview(rt, store, bot)
+  await rt.board.pollDrive()
+  await agent.whenIdle()
+  await rt.board.settled(true)
+  assert.deepEqual(cuts,[agent.id])
+  assert.equal(events.find(e => e.type === 'user/message' && e.data.id === input.id)?.data.source.steered,true)
+  assert.deepEqual(prompts, ['review','user'])
+  assert.deepEqual(events.find(e => e.type === 'turn/end').data.reason,
+    { kind:'aborted', reason:{ kind:'hook', reason:'ds-bot/steer' } })
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.id === input.id).length, 1)
+  const snapshot = await store.get({ user:true }, task.id)
+  assert.equal(snapshot.status,'review')
+  const order = await store.drive.scan()
+  assert.deepEqual(order.map(row => [row.id,row.actor,row.kind]), [[task.id,bot.id,'review']])
+  await Promise.all([rt.board.pollDrive(),rt.board.pollDrive()])
+  await agent.whenIdle()
+  await rt.board.settled(true)
+  assert.deepEqual(prompts, ['review','user','review'])
+  const result = await store.get({ user:true }, task.id)
+  assert.equal(result.status, 'done')
+  assert.equal(result.deliveries.length, 1)
+  assert.equal(result.deliveries[0].id, task.deliveryId)
+  assert.deepEqual(await store.drive.scan(), [])
+})
+
+// 保留真实 DSH 回合和收件箱。用本地合成事件覆盖各种退出原因与不确定的工具结果。
+for (const mode of ['read', 'no-read', 'pending', 'wrong-card', 'wrong-result', 'tool-error', 'write', 'duplicate',
+  'bad-arguments', 'other-tool', 'other-hook', 'user-stop', 'parent-stop', 'retired', 'accepted', 'edited', 'changed-session']) {
+  test('review yield: only a read-only foreground cut can reclaim the review - ' + mode, async t => {
+    let task
+    const { rt, bot, store, events, tool, agent, calls } = await setup(t, async ({ agent }) => {
+      const turn = events.findLast(e => e.type === 'turn/start').data.turn
+      const call = { turn, step:1, callId:'read-r', name:mode === 'other-tool' ? 'write' : 'task_board',
+        arguments:mode === 'bad-arguments' ? '{' : JSON.stringify({ action:mode === 'write' ? 'rework' : 'get', id:mode === 'wrong-card' ? 'other' : task.id }) }
+      const result = { turn, step:1, message:{ id:'result', role:'tool', isError:mode === 'tool-error', content:[],
+        toolCallId:'read-r', source:{ kind:'tool', callId:mode === 'wrong-result' ? 'different' : 'read-r' } } }
+      const emit = (type,data) => agent.session.append(type, data, type === 'tool/result' ? { surfaceOp:'append' } : undefined)
+      if (mode !== 'no-read') {
+        emit('tool/call', call)
+        if (mode === 'duplicate') emit('tool/call', call)
+        if (mode !== 'pending') emit('tool/result', result)
+      }
+      if (mode === 'accepted') {
+        const card = JSON.parse(await tool.execute({ action:'get', id:task.id }, { agent }))
+        await tool.execute({ action:'accept', id:task.id, deliveryId:card.reviewRef }, { agent })
+      }
+      if (mode === 'edited') await store.act({ user:true }, { id:task.id, action:'edit', notes:'Re-check the file.' })
+      if (mode === 'retired') rt.isBotSession = () => false
+      if (mode === 'changed-session') rt.chatOf = id => id === bot.id ? 'other' : 'worker'
+      const cause = mode === 'user-stop' ? { kind:'user' } : mode === 'parent-stop' ? { kind:'parent' } :
+        { kind:'hook', reason:mode === 'other-hook' ? 'unrelated' : 'ds-bot/steer' }
+      agent.cancel(cause, { keepInbox:true })
+    })
+    task = await preparePeerReview(rt, store, bot)
+    await rt.board.pollDrive()
+    await agent.whenIdle()
+    await rt.board.settled(true)
+    assert.equal(calls.length, 1)
+    const reason = events.find(e => e.type === 'turn/end').data.reason
+    assert.equal(reason.kind, 'aborted', JSON.stringify(reason))
+    const card = await store.get({ user:true },task.id)
+    assert.equal(card.status, mode === 'accepted' ? 'done' : 'review')
+    const allowed = ['read','no-read'].includes(mode)
+    assert.equal((await store.drive.scan()).some(row => row.id === task.id), allowed)
+    if (!allowed) {
+      await rt.board.pollDrive()
+      await rt.board.settled(true)
+      assert.equal(calls.length, 1)
+    }
+  })
+}
+
+test('review yield: a submitted user task returns to its owner for verification without repeating the work', async t => {
+  let id, delivery
+  const { rt, store, add, tool, agent, calls } = await setup(t, async ({ agent, calls, prompt }) => {
+    assert.match(prompt, /只核对已交付的这一版/)
+    if (calls.length === 1) agent.cancel({ kind:'hook', reason:'ds-bot/steer' }, { keepInbox:true })
+    else await tool.execute({ action:'complete', id, deliveryId:delivery }, { agent })
+  })
+  id = await add()
+  await store.act(actor, { id, action:'step', index:1, outcome:'Verified.' })
+  const sent = await store.act(actor, { id, action:'submit', complete:false, sessionId:agent.id,
+    summary:'Both steps passed.', evidence:['message:output'] })
+  delivery = sent.deliveries.at(-1).id
+  for (const status of ['review','done']) {
+    await rt.board.pollDrive()
+    await agent.whenIdle()
+    await rt.board.settled(true)
+    const card = await store.get({ user:true }, id)
+    assert.equal(card.status, status)
+    assert.equal(card.deliveries.length, 1)
+    assert.equal(card.progress.done, 2)
+  }
+  assert.equal(calls.length, 2)
+  assert.deepEqual(await store.drive.scan(), [])
+})
+
+// 旧版本会把真人插话记成失败。只准在原实例的已登记记录与同一席位的完整回执相符时接回验收。
+async function olderReview(t, mode) {
+  const { createTaskBoard } = await import('../src/host/task-board.js')
+  const { rt, bot, agent, store, ctx, calls } = await setup(t)
+  const saved = ['shutdown','missing-queue','older-start'].includes(mode)
+  let now = Date.now() - 420000
+  const previous = createTaskBoard({ home:rt.home, now:() => now, bot:id => rt.botOf(id),
+    routing:{ session:id => rt.botOf(id)?.sessionId, leader:() => bot.id, approvals:new Map() } })
+  const task = await preparePeerReview(rt, previous, bot)
+  const [row] = await previous.drive.scan()
+  const ticket = await previous.drive.reserve(row)
+  const input = 'board-' + ticket.token
+  const t0 = now
+  now += 40
+  const started = await previous.drive.begin(ticket,bot.id,'seat')
+  assert.equal(started.deliveryId,task.deliveryId)
+  now += 540
+  if (!saved) await previous.drive.finish(ticket,'interrupted')
+  await previous.settled(true)
+  const turn = 23
+  const events = []
+  function add(type,data,elapsed) {
+    events.push({ type, data, time:t0+elapsed, seq:events.length })
+  }
+  add('turn/start',{turn},5)
+  add('user/message',{ id:'marker', source:{ kind:'bot',form:'relay',role:'board',
+    exchangeId:mode === 'other-token' ? 'board-another' : input, dsbotAdmission:{version:1} } },25)
+  add('tool/call',{ turn,callId:'r',name:'task_board',arguments:JSON.stringify({action:'get',id:task.id}) },80)
+  const result = { id:task.id,issuerId:bot.id,botId:'member',status:'review',deliveryId:mode === 'other-result' ? 'older' : task.deliveryId }
+  if (mode !== 'pending') add('tool/result',{ turn,message:{ role:'tool',isError:false,toolCallId:'r',source:{kind:'tool',callId:'r'},
+    content:[{type:'text',text:JSON.stringify(result)}] } },120)
+  if (mode === 'side-effect') add('tool/call',{ turn,callId:'w',name:'write',arguments:'{}' },130)
+  if (mode === 'extra-input') add('user/message',{ id:'another',source:{kind:'user'} },140)
+  const termination = saved ? { kind:'disposed' } : mode === 'user-stop' ? {kind:'user'} : {kind:'hook',reason:'ds-bot/steer'}
+  if (mode !== 'unfinished') add('turn/end',{ turn,reason:{kind:'aborted',reason:termination} },500)
+  if (!saved) {
+    add('turn/start',{turn:turn+1},550)
+    add('user/message',{ id:'new',source:{kind:'user',rpcId:'input',steered:mode !== 'not-steered'} },600)
+  }
+  if (mode === 'gap') events[2].seq++
+  if (mode === 'timeless') delete events[0].time
+  if (mode === 'not-private') events[1].data.source.roomId = 'foreign'
+  if (mode === 'invalid-stamp') events[1].data.source.dsbotAdmission.version = 2
+  if (mode === 'late-steer') events.at(-1).time = t0 - 1
+  if (mode === 'false-request') events.at(-1).data.source.rpcId = 5
+  if (mode === 'second-marker') events[1].data.source.senderSessionId = 'other'
+  if (mode === 'reused-call') {
+    const repeated = events.slice(2,4).map(e=>structuredClone(e))
+    events.splice(4,0,...repeated)
+    events.forEach((e,i)=>{e.seq=i})
+    events[4].time=t0+122
+    events[5].time=t0+123
+  }
+  if (mode === 'duplicate') add('user/message',{id:'duplicate',source:events[1].data.source},700)
+  const record = { botId:bot.id, turn, startSeq:mode === 'older-start' ? 3 : 0,
+    since:t0+5, trigger:{ role:'board',exchangeId:input } }
+  store.noteInterrupted(saved && mode !== 'missing-queue' ? [{sessionId:'seat',record}] : [])
+  const reading=Promise.withResolvers(), finish=Promise.withResolvers()
+  let opened=0, disposed=0
+  ctx.provide('sessionQuery', {
+    async observeSession(id,options) {
+      assert.equal(id, 'seat')
+      assert.equal(options.projectionMode, 'none')
+      opened++
+      if (mode === 'unavailable' || (mode === 'retry' && opened===1)) throw new Error('offline')
+      if (mode === 'shutdown-read') {
+        reading.resolve(options.signal)
+        await finish.promise
+        options.signal.throwIfAborted()
+      }
+      if (mode === 'concurrent-edit') await store.act({user:true},{id:task.id,action:'edit',notes:'New result needed.'})
+      if (mode === 'frozen') task.member.frozen=true
+      return { header:{id:mode === 'other-session' ? 'other' : 'seat'}, events, cursor:mode === 'older-cursor' ? 1 : events.at(-1).seq,
+        [Symbol.dispose]() { disposed++ } }
+    }
+  })
+  rt.board.startDrive()
+  rt.board.startDrive()
+  if (mode === 'shutdown-read') {
+    const signal=await reading.promise
+    const closing=rt.board.shutdown()
+    const stopped=signal.aborted
+    finish.resolve()
+    await closing
+    assert.equal(stopped,true)
+    assert.equal(calls.length,0)
+    assert.equal(disposed,0)
+    return
+  }
+  await rt.board.settled(true)
+  if (mode === 'retry') {
+    assert.equal(opened,1)
+    assert.equal(calls.length,0)
+    assert.deepEqual(await store.drive.scan(),[])
+    await rt.board.pollDrive()
+    assert.equal(opened,1)
+    assert.ok(rt.board.warnings.size)
+    agent.followup(createUserMessage({source:{kind:'user',rpcId:'new-user'},content:[{type:'text',text:'What time is it?'}]}))
+    await agent.whenIdle()
+    await rt.board.settled(true)
+    assert.equal(opened,2)
+    assert.equal(disposed,1)
+    assert.equal(calls.length,1)
+    assert.equal(rt.board.warnings.size,0)
+    assert.deepEqual((await store.drive.scan()).map(r=>[r.id,r.kind]),[[task.id,'review']])
+    await rt.board.shutdown()
+    return
+  }
+  const available=await store.drive.scan()
+  const card=await store.get({user:true},task.id)
+  assert.equal(card.status,'review')
+  assert.equal(card.deliveries.length,1)
+  assert.equal(calls.length,0)
+  assert.equal(opened,1)
+  assert.equal(disposed,mode === 'unavailable'?0:1)
+  assert.deepEqual(available.map(r => [r.id,r.kind,r.actor]),['steered','shutdown'].includes(mode) ? [[task.id,'review','owner']] : [])
+  await rt.board.shutdown()
+}
+
+for (const mode of ['steered','shutdown','missing-queue','older-start','pending','other-token','other-result',
+  'side-effect','extra-input','user-stop','unfinished','not-steered','gap','duplicate','concurrent-edit','frozen','other-session','unavailable',
+  'timeless','not-private','invalid-stamp','late-steer','false-request','second-marker','reused-call','older-cursor','retry','shutdown-read']) {
+  test('review restore: prove a read-only receipt from the original private review - ' + mode,t => olderReview(t,mode))
+}

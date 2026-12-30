@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.96 - Resume a review after a foreground message
+
+- If a new user message interrupts a read-only review in a private chat, the user gets the next turn. The board can then offer the same submission to the original reviewer when that seat is free. It checks the current version before the review starts and before a decision is recorded.
+- On startup the host checks the receipts for interrupted reviews from an earlier process. It reads each relevant session once, releases the snapshot, and retries an unavailable read when that seat next receives a message. A normal shutdown also requires the corresponding saved turn.
+- An explicit stop, a pause, an uncertain tool result, a changed submission or a different conversation prevents automatic recovery of that review. The host neither approves the delivery nor issues the original work again.
+
 ## v18.45.95 - Restore drafts without waiting for chat history
 
 - The Enhanced desktop composer restores the local draft and releases the editor before checking for a delayed receipt. An explicit retry keeps the original request ID. Opening the conversation never submits that request.

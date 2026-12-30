@@ -858,3 +858,97 @@ for(const mode of ['due','restart','permission','owner-moved','leader-removed','
     assert.equal(after.runs.length,1)
   })
 }
+
+async function submittedForReview(t, peer=true) {
+  const env=await setup(t)
+  const {add,drive,store,policy}=env
+  policy.leader=()=> 'issuer'
+  const id=await add(peer ? {source:'bot',issuerId:'issuer',messageId:'message1'} : {})
+  await store.act(owner,{id,action:'step',index:1,outcome:'Checked both samples.'})
+  const sent=await store.act(owner,{id,action:'submit',sessionId:'worker',complete:false,
+    summary:'Both samples agree.',evidence:['message:result']})
+  const [row]=await drive.scan()
+  assert.equal(row.id,id)
+  const ticket=await drive.reserve(row)
+  const review=await drive.begin(ticket,ticket.actor,ticket.sessionId)
+  assert.equal(review.deliveryId,sent.deliveries.at(-1).id)
+  return {...env,id,ticket,review}
+}
+
+for (const change of ['same','reopen','owner','issuer','session','pause','cancel','edited','accepted','reserved','concurrent','priority']) {
+  test('review yield: a pending delivery stays bound to its original issuer - '+change,async t=>{
+    const {store,drive,open,advance,policy,roster,id,ticket,review}=await submittedForReview(t)
+    const before=await store.get(user,id)
+    assert.equal(await drive.finish(ticket,'yielded'),'yielded')
+    assert.equal(await drive.finish(ticket,'interrupted'),undefined)
+    await store.settled(true)
+    if (change==='owner') roster.get('worker').frozen=true
+    if (change==='issuer') roster.get('issuer').frozen=true
+    if (change==='session') policy.session=actor=>actor==='issuer'?'new-session':actor
+    if (change==='pause'||change==='cancel') await store.act(user,{id,action:change})
+    if (change==='edited') await store.act(user,{id,action:'edit',notes:'Recheck the latest report.'})
+    if (change==='priority') await store.act(user,{id,action:'edit',importance:98,urgency:98})
+    if (change==='accepted') await store.act({botId:'issuer'},{id,action:'accept',deliveryId:review.deliveryId})
+    advance(360000)
+    const active=change==='reopen'?open():store
+    const choices=await active.drive.scan()
+    if (!['same','reopen','reserved','concurrent','priority'].includes(change)) {
+      assert.deepEqual(choices,[])
+      return
+    }
+    assert.deepEqual(choices.map(row=>[row.id,row.actor,row.kind]),[[id,'issuer','review']])
+    const request=choices[0]
+    const candidates=await Promise.all([active.drive.reserve(request),active.drive.reserve(request)])
+    assert.equal(candidates.filter(Boolean).length,1)
+    const next=candidates.find(Boolean)
+    assert.notEqual(next.token,ticket.token)
+    if (change==='reserved') {
+      await active.drive.finish(next,'withdrawn')
+      assert.equal((await active.drive.scan())[0].kind,'review')
+      return
+    }
+    if (change==='concurrent') {
+      await active.act(user,{id,action:'edit',notes:'Changed while waiting.'})
+      assert.equal(await active.drive.begin(next,next.actor,next.sessionId),undefined)
+      await active.drive.finish(next,'withdrawn')
+      assert.deepEqual(await active.drive.scan(),[])
+      return
+    }
+    const work=await active.drive.begin(next,next.actor,next.sessionId)
+    assert.equal(work.deliveryId,review.deliveryId)
+    const after=await active.get(user,id)
+    assert.equal(after.lastProgressAt,before.lastProgressAt)
+    assert.equal(after.deliveries.length,1)
+    assert.equal(after.status,'review')
+    assert.equal(await active.drive.finish(next,'ok'),'stalled')
+    advance(360000)
+    assert.deepEqual(await active.drive.scan(),[])
+  })
+}
+
+for (const mode of ['stopped','interrupted','other-actor','other-session','other-token','other-kind','finish','execute']) {
+  test('review yield: do not infer a handoff or silently renew permission - '+mode,async t=>{
+    if (mode==='execute') {
+      const {drive,add,advance}=await setup(t)
+      const id=await add()
+      const ticket=await drive.reserve((await drive.scan())[0])
+      await drive.begin(ticket,'worker','worker')
+      assert.equal(await drive.finish(ticket,'yielded'),'failed')
+      advance(360000)
+      assert.ok(!(await drive.scan()).some(row=>row.id===id && row.actor==='worker'))
+      return
+    }
+    const {drive,id,ticket,advance}=await submittedForReview(t,mode!=='finish')
+    if (mode.startsWith('other-')) {
+      const field=mode==='other-session'?'sessionId':mode.slice(6)
+      await drive.finish({...ticket,[field]:'other'},'yielded')
+      assert.deepEqual(await drive.scan(),[])
+      return
+    }
+    await drive.finish(ticket,mode==='finish'?'yielded':mode)
+    advance(360000)
+    const items=await drive.scan()
+    if(mode==='finish') assert.deepEqual(items.map(s=>[s.id,s.actor,s.kind]),[[id,'worker','finish']])
+    else assert.deepEqual(items,[])
+  })
+}

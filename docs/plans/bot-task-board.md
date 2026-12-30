@@ -78,6 +78,14 @@ The receiving Bot can send both rating values with its first plan, progress upda
 
 A step receipt for a different card cannot release the current step. With concurrent tools, the selection stays on the active card until all tracked calls in that turn have returned. The next safe selection checks eligibility again, including tasks that became available after the prompt. This also applies to local agents that only see tool results between prompts.
 
+## Returning to a review
+
+In a private chat, a new user message may interrupt the model while it is checking a submission. Once the user turn and any earlier queued work have finished, the original reviewer can pick up the same delivery. It competes with other eligible work under the usual 60/40 priority rule. The reviewer must check the delivery again. Restoring the review does not count as progress, acceptance or a new assignment.
+
+The host checks that the earlier turn had only read the card, with every tool result accounted for. A change to the reviewer, conversation, delivery, authority or dependencies invalidates that claim. An explicit stop remains in effect. The board does not replay a write or a tool call whose outcome is unknown.
+
+After a restart, the host checks unfinished private reviews against the earlier session events. A foreground interruption requires the matching user turn. A shutdown requires the matching saved turn. Missing or conflicting evidence leaves the card in review. If a session read fails, the next ordinary message to that seat gives the host another opportunity to check the receipt without a separate model call.
+
 ## Completing a user assignment
 
 When a Bot finishes an assignment from the user, it may set `complete: true` in `task_board submit`. The board checks the same evidence, checklist and required child results as an ordinary submission. A pending `message:next` proposal stays open until the matching final message is recorded. Omitting the flag leaves the result available for user review.

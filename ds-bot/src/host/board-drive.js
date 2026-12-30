@@ -99,7 +99,7 @@ function issuerDecision(card,children,order,action) {
     taskVersion({...card,events:card.events.slice(0,-1)},children)===order.version
 }
 
-export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible,isolated,deadline,skip,record,routing}) {
+export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible,isolated,deadline,skip,record,routing,savedReview}) {
   const boot=randomUUID()
   // 看板以写时复制替换卡片。只缓存与时间无关的版本，子卡、权限和分数仍在每次领取时核对。
   const versions=new WeakMap()
@@ -179,6 +179,9 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
     const legacy=card.flowVersion!==1 && routing.approvals?.get(card.id)!==version
     if(legacy) return {...info,state:'verify'}
     const action=nextAction(card,children,at)
+    // 中断前只是读卡。仍由原席位核实同一版本，验收决定不能沿用，也不重派执行。
+    if(order?.state==='yielded' && (!action || order.version!==version || order.kind!==action?.kind ||
+       order.actor!==action.actor || routing.session(order.actor,card.roomId)!==order.sessionId)) return {...info,state:'held'}
     if(reviewOnly && action?.kind!=='review') return {...info,state:'held'}
     // 历史报阻缺少范围，核准版本只允许复核，不推定已经解除。
     const b=card.blockage ?? (card.status==='blocked'?{incomplete:true}:undefined)
@@ -308,7 +311,7 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
   // 原授权、交付和依赖在决定落盘前仍由 validClaim 复核，旧卡继续逐版核准。
   function recordCloseout(db,card,run,at,result) {
     const d=card.drive
-    const pending=result==='review' && card.flowVersion===1 && held(d) && d.boot===boot &&
+    const pending=result==='review' && card.flowVersion===1 && (held(d) && d.boot===boot || d?.state==='yielded') &&
       (d.kind==='review' || d.kind==='finish') && !run.closeout
     const children=pending ? deps(db,card) : undefined
     const unchanged=pending && taskVersion(card,children)===d.version
@@ -390,10 +393,56 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
     }, ticket ? {ticket,who:{botId:actor,sessionId,roomId:ticket.roomId}} : undefined)
   }
 
+  // 启动时只检查上一进程中断的私聊验收。投递者、执行者和版本均须与当时相同。
+  function priorReview(db,card) {
+    const d=card?.drive
+    if(card?.status!=='review' || card.flowVersion!==1 || card.roomId || !d || !d.boot ||
+       d.boot===boot || !d.token || d.decision || d.previous || !['review','finish'].includes(d.kind) ||
+       !['running','failed'].includes(d.state) || !Number.isSafeInteger(d.at) ||
+       !Number.isSafeInteger(d.started) || d.started<d.at ||
+       (d.state==='failed' && (!Number.isSafeInteger(d.ended) || d.ended<d.started))) return
+    const row=inspect(db,card,now(),true)
+    if(row?.state!=='ready' || row.kind!==d.kind || row.actor!==d.actor || row.sessionId!==d.sessionId ||
+       row.key!==d.key || row.version!==d.version || !row.deliveryId) return
+    return {id:card.id,actor:d.actor,sessionId:d.sessionId,token:d.token,version:d.version,kind:d.kind,
+      owner:card.botId,deliveryId:row.deliveryId,at:d.at,started:d.started,ended:d.ended,state:d.state}
+  }
+  async function reconcileReviews(prove,onlySession) {
+    const groups=new Map()
+    const db=await read()
+    for(const card of db.cards) {
+      if(onlySession && card.drive?.sessionId!==onlySession) continue
+      const row=priorReview(db,card)
+      if(!row) continue
+      if(!groups.has(row.sessionId)) groups.set(row.sessionId,[])
+      groups.get(row.sessionId).push(row)
+    }
+    for(const [sessionId,items] of groups) {
+      const confirmed=await prove(sessionId,items)
+      if(!confirmed?.size) continue
+      await command(current=>{
+        for(const row of items) {
+          const proof=confirmed.get(row.token)
+          if(!proof) continue
+          const card=find(current,row.id)
+          const fresh=priorReview(current,card)
+          if(!fresh || !Object.keys(row).every(k=>fresh[k]===row[k])) continue
+          if(proof.disposed && !savedReview?.(row,proof)) continue
+          const d=mutable(current,row.id).drive
+          d.state='yielded'
+          d.ended??=proof.at
+          delete d.notBefore
+        }
+      })
+    }
+  }
+
   function finish(ticket,outcome) {
     return command(db=>{
       const current=find(db,ticket.id)
       if(!same(current?.drive,ticket) || current.drive.boot!==boot || !held(current.drive)) return
+      const yielded=outcome==='yielded' && !ticket.roomId && ['review','finish'].includes(ticket.kind) &&
+        validClaim(db,ticket,{botId:ticket.actor,sessionId:ticket.sessionId})
       const card=mutable(db,current.id), d=card.drive
       if(outcome==='withdrawn' && d.state==='reserved') {
         if(d.previous) card.drive=d.previous
@@ -403,7 +452,7 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       const at=now()
       delete d.previous
       d.ended=at
-      d.state=outcome==='stopped'?'stopped':outcome!=='ok'?'failed':
+      d.state=outcome==='stopped'?'stopped':yielded?'yielded':outcome!=='ok'?'failed':
         !open(card)||d.key!==milestone(card,deps(db,card))?'progress':'stalled'
       // 历史授权不能在刚领取时永久转正。原版本仍获准且已有有效进展或协调决定才承接。
       if(ticket.verified && outcome==='ok' && routing.approvals?.get(card.id)===ticket.verified &&
@@ -416,5 +465,5 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       return d.state
     })
   }
-  return {drive:{scan,audit,reserve,begin,finish,intervene},describe,validClaim,recordCloseout}
+  return {drive:{scan,audit,reserve,begin,finish,intervene,reconcileReviews},describe,validClaim,recordCloseout}
 }

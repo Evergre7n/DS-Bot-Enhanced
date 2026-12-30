@@ -327,9 +327,9 @@ export function createTaskBoard({
       if (!sessionId || !record?.botId || !Number.isSafeInteger(record.turn) ||
           !Number.isSafeInteger(record.since) || !Number.isSafeInteger(record.startSeq)) continue
       const key = JSON.stringify([sessionId,record.turn])
-      const { botId, roomId, since, trigger, nativeHuman } = record
+      const { botId, roomId, since, startSeq, trigger, nativeHuman } = record
       savedTurns.set(key, savedTurns.has(key) || record.scheduleOrigin || record.scheduleInputId ? null : {
-        botId, roomId, since, role:trigger?.role, sender:trigger?.senderSessionId,
+        botId, roomId, since, startSeq, role:trigger?.role, sender:trigger?.senderSessionId,
         exchange:trigger?.exchangeId, message:nativeHuman?.messageId,
       })
     }
@@ -1724,6 +1724,11 @@ export function createTaskBoard({
   const { drive,describe,validClaim,recordCloseout }=createBoardDrive({
     read:async()=>{await tail;return load()},
     command,find,mutable,deps,now,bot,visible,isolated,deadline,record,routing,
+    savedReview:(row,proof)=>{
+      const saved=savedTurns.get(JSON.stringify([row.sessionId,proof.turn]))
+      return saved?.role==='board' && saved.exchange==='board-'+row.token && saved.botId===row.actor &&
+        !saved.roomId && saved.since===proof.since && saved.startSeq===proof.startSeq
+    },
     skip:(db,card)=>recoveryPending(card) && 'recovery' || needsCloseout(card,bootAt) && 'closeout' ||
       noticeReview(db,card) && 'notice' || related(db,card,{user:true})?.foldedInto && 'linked' ||
       reminderOnly(db,card,{botId:card.botId,roomId:card.roomId}) && 'linked',
