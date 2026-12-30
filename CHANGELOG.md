@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.105] - 2026-12-31
+
+### Fixed
+
+- Let intake and backfill recognize private file assignments that previously appeared in the backlog and then failed confirmation.
+- Include saved checklist progress when a delayed private recovery arrives after work has already advanced. Closed-task and permission checks remain in force.
+
 ## [18.45.104] - 2026-12-31
 
 ### Changed

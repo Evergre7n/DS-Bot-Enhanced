@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.105 - Task intake and progress on delayed recovery
+
+- Recognize a narrowly specified file handoff in a private request to another bot. An explicit file write for the recipient and a subsequent numbered verification and return instruction are required. Quoted examples, acknowledgments and negative instructions retain their existing handling.
+- Tell the original assignee which checklist indexes are already complete when a verified recovery arrives late. This uses the existing card without forwarding private outcomes, replaying tools or changing the assignment.
+
 ## v18.45.104 - Desktop error signals and cached conversation rendering
 
 - The desktop main window forwards fixed error categories from its client and preload to the existing local log. The main process validates the sending frame, category and count. No raw error, stack, file path or message is transmitted by this channel.

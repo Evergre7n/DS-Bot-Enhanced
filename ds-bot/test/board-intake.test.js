@@ -900,3 +900,96 @@ test('a requested delivery after a review is one job with an explicit prerequisi
     assert.equal(decide(text).laterCondition,undefined,text)
   }
 })
+
+test('private file order needs both the delivery and a later instruction to verify and return', () => {
+  const request = { kind:'bot', role:'request' }
+  const forms = [request, { ...request, form:'relay' }]
+  const file = '1. 你的 \x60example.md\x60 落盘。'
+  const confirm = '2. 验证后返回。'
+  const ordered = file + '\n' + confirm
+  const heading = '**第一部分由你负责** \x60notes/part-2.md\x60 单独落盘。'
+  const check = '2) 由你对清单逐项验证后回传。'
+  const structured = heading + '\n1) 参考附表。\n' + check
+  const cases = [
+    ['普通编号', ordered],
+    ['单独加粗的交付段和后续编号', structured],
+    ['前文提到已收上一份回执，另有交付', '【第二轮】\n上轮回执已收。\n' + structured],
+    ['全角序号、工作区子目录', '（1）由你将 \x60draft/my-file_2.txt\x60 落盘；（2）验证后回传。'],
+    ['正文加粗编号', '**1. 你的** \x60example.md\x60 落盘。\n**2.** 验证后返回。'],
+    ['标题和引用背景不遮蔽正文新指令', '【第二轮】\n> 上次的历史通知。\n' + ordered],
+  ]
+  const controls = [
+    ['普通收件确认','收到，谢谢。'],
+    ['仅供参考','仅供参考\n' + ordered],
+    ['已完成','已完成\n' + ordered],
+    ['整段引用','> ' + ordered.replace('\n','\n> ')],
+    ['禁止落盘',ordered.replace('落盘','禁止落盘')],
+    ['否定验证',ordered.replace('验证','不验证')],
+    ['仅单独文件',file],
+    ['只有回传',confirm],
+    ['仅回执', '【同事回执】\n' + structured],
+    ['仅通知','【通知】\n' + structured],
+    ['仅转发','仅转发供参考\n' + structured],
+    ['建议','建议如下\n' + structured],
+    ['咨询','以下操作可行吗？\n' + structured],
+    ['请问','请问是否需要下面操作\n' + ordered],
+    ['示例','以下是示例\n' + ordered],
+    ['转述','转述同事的原话\n' + ordered],
+    ['暂缓','暂缓当前事项\n' + structured],
+    ['撤回','已撤回\n' + ordered],
+    ['没有授权','尚未授权\n' + structured],
+    ['禁止执行','禁止执行以下内容\n' + structured],
+    ['尾部禁止操作',ordered + '\n不允许实际操作。'],
+    ['已撤销',ordered + '\n当日撤销。'],
+    ['尾部禁止开工',ordered + '\n严禁开工。'],
+    ['尾部取消',ordered + '\n该单已取消。'],
+    ['无需处理',ordered + '\n无需处理。'],
+    ['已回传',ordered.replace('验证后返回','验证后已返回')],
+    ['文件已落盘',ordered.replace('落盘','已落盘')],
+    ['否定回传',structured.replace('回传','不必回传')],
+    ['行内引用动作',ordered.replace('落盘','“落盘”')],
+    ['引用主体',ordered.replace('你的','「你的」')],
+    ['引号跨行','“' + structured + '”'],
+    ['引号包含多句', '“说明。' + ordered.replace('\n','') + '”'],
+    ['引用完整交付段', '“背景。' + file + '”\n' + confirm],
+    ['引用完整回传段', file + '\n「参考。' + confirm + '」'],
+    ['他人复述','同事说：\n' + structured],
+    ['代码围栏','~~~\n' + structured + '\n~~~'],
+    ['无主语',ordered.replace('你的','附件')],
+    ['第三人执行',ordered.replace('你的','同事的')],
+    ['仅文件名提及主体',ordered.replace('你的','').replace('example','你的example')],
+    ['无有效文件名',ordered.replace('example.md','example')],
+    ['无文件序号或加粗交付段',ordered.slice(3)],
+    ['缺回传编号且无独立明令',ordered.replace('2. ','后续由你')],
+    ['同事回执标题','同事回执\n' + ordered],
+    ['仅做存档','仅做资料存档\n' + ordered],
+    ['本轮反馈','本轮反馈\n' + structured],
+    ['不再执行','不用再执行\n' + ordered],
+    ['召回','召回\n' + ordered],
+    ['第三人转述',ordered.replace('你的','他交给你的')],
+    ['第三人给出',ordered.replace('你的','他给你')],
+    ['替收件人执行',ordered.replace('你的','我替你')],
+    ['群体主语',ordered.replace('你的','你们的')],
+    ['转述收件人',ordered.replace('你的','你说的')],
+    ['已落盘成功',ordered.replace('落盘','落盘成功')],
+    ['回传已结束',ordered.replace('返回','返回完毕')],
+    ['末尾否定',ordered + '\n没有必要继续执行。'],
+    ['重复序号',ordered.replace('2. ','1. ')],
+    ['顺序颠倒',confirm + '\n' + file],
+    ['正文仅提到收到','收到同事回执。\n' + structured],
+    ['无验证动作',ordered.replace('验证后','')],
+    ['无返回要求',ordered.replace('返回','记录')],
+    ['他人建议',structured.replace('由你','建议你')],
+    ['假设条件', '如果获准\n' + ordered],
+    ['长文边界','背景'.repeat(3000) + '\n' + ordered],
+  ]
+  for (const src of forms) {
+    for (const [label, text] of cases) {
+      const plan = decide(text, src)
+      assert.equal(plan.kind, 'assign', label)
+      assert.ok(plan.title.length && plan.title.length <= 120)
+      assert.equal(plan.goals, undefined)
+    }
+    for (const [label, text] of controls) assert.equal(decide(text, src).kind, 'chat', label)
+  }
+})

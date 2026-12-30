@@ -2549,7 +2549,20 @@ export function install(rt) {
         run.closed = run.pending.size > 0
         if (run.closed || runs.get(id) !== run) hold('接单轮次已变更。')
         const first = single && cards.length === 1 && simpleResponse(cards[0],last) ? cards[0].id : undefined
-        return allowed(run, options.provider, agent, last, first) + prior
+        // 旧恢复包排队期间，原席可能在别的回合恢复并推进过同一卡。
+        // 不吞掉唯一的续办入口。只在这次已核实的恢复入场时附上最新完成项，不回放消息或工具参数。
+        const card = single && cards.length === 1 ? cards[0] : undefined
+        const binding = card?.runs.at(-1)
+        let saved = ''
+        if (card?.status === 'doing' && card.source === 'bot' && !card.roomId && !run.dispatch &&
+            last.source?.role === 'request' && last.source.resumed === true && !last.source.senderRoomId &&
+            card.inputId === last.source.exchangeId && card.issuerId === last.source.senderSessionId &&
+            binding?.sessionId === agent.id && binding.recovery?.runId === run.id && binding.recovery.messageId === last.id) {
+          const done = card.steps.flatMap((step, index) => step.done ? [index] : [])
+          if (done.length) saved = '\n[task_board late recovery] ' + card.id + ' done indexes ' + done.join(',') +
+            '. Verify the live card first. Continue only remaining work. Do not replay completed actions or submissions.'
+        }
+        return allowed(run, options.provider, agent, last, first) + prior + saved
       } catch (error) {
         if (error instanceof Clarify) return question(error.message)
         const reason = String(error?.message ?? error)

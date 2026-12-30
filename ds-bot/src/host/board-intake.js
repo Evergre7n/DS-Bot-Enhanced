@@ -252,6 +252,32 @@ const itemPrefix = /^(?:[-*•]\s+|#{1,6}\s+|[（(]?([0-9]{1,2})[、.）)](?![0-
 const example = /^(?:如果|假如|若|仅供参考|例如|比如|示例|举例|转述|以下是样例|原文如下|上(?:一)?次的|建议|仅同步|仅通知|仅抄送)/u
 const taskVerb = /^(?:原地更新|接力收尾|新开(?:冻结)?目录|(?:纯)?只读起草|停跑|调整当前|把.{1,64}集中跑完|顺排(?:纳入|接入).{0,80}(?:实测|重测)|推进.{0,80}(?:预演|隔离预备)|(?:在|对|用).{1,80}(?:构建|修正|复核|重判出卡)|待.{1,70}满.{1,60}(?:后|时)(?:立即|立刻)把.{0,20}(?:报告|评判卡|结果)回传)/u
 
+// 同事私聊须同时有指向收件人的文件落盘项和后续编号验证回传项。
+// 行内代码只能提供文件名，不能提供动作、主体或授权。
+function numberedFileOrder(text, source) {
+  if (source.kind !== 'bot' || source.role !== 'request' || source.roomId || source.senderRoomId ||
+      !text.includes('落盘') || !text.includes('验证') || !/(?:返回|回传)/u.test(text)) return false
+  const signal = maskQuotes(text)
+  if (/^.{0,100}(?:回执|存档|备忘|汇报|进度|进展|收悉|说[：:]|原单|回放|复盘|日志摘录)|[?？“”「」『』"‘’]|通知|通报|抄送|转述|转发|引用|原文如下|原话|示例|样例|举例|例如|比如|模板|仅供|仅作|仅做|知悉|供参考|仅参考|备查|建议|如果|若|假设|讨论|咨询|请问|能否|是否|如何|历史|旧单|回顾|上次|反馈/u.test(signal) ||
+      /已(?:完成|提交|交付|通过|处理|执行|落盘|回传|验证)|完毕|召回|撤销|撤回|撤单|取消|暂停|作废|暂缓|未授权|待批|没有必要|(?:禁止|请勿|切勿|无须|无需|不要|不用|不必|不得|不能|不可|不再|暂不|尚未|先别|不需要|严禁|不允许|不准)(?:再|你|继续|实际|任何)?(?:执行|落盘|回传|返回|验证|处理|开工|操作|行动)/u.test(signal)) return false
+  let delivery = false
+  // 先在掩码后划分分句，避免带标点的整段引文被拆成独立指令。
+  for (const part of signal.matchAll(/[^。！!；;\n]+/gu)) {
+    if (!/落盘|验证/u.test(part[0])) continue
+    const raw = text.slice(part.index,part.index + part[0].length).trim()
+    const item = raw.replaceAll('**','')
+    const prefix = itemPrefix.exec(item)
+    const index = Number(prefix?.[1])
+    const body = item.slice(prefix?.[0].length ?? 0).trim()
+    const visible = maskQuotes(body)
+    if (example.test(visible) || /已|未|不|勿|没|禁|待|如|可以|准备|打算|可能|曾经|希望|了|回执|进度|成功|我|他|她|替你|给你|帮你|你们|你说/u.test(visible)) continue
+    if (delivery && index > 1 && /^(?:验证|.{0,12}你.{0,130}验证).{0,52}(?:返回|回传)/u.test(visible)) return true
+    if ((index === 1 || raw.startsWith('**')) && visible.includes('落盘') && /^.{0,12}(?:由你|请你|你(?:的|来|负责|需|须|现|独立|执行|完成|在|对|把|将|本轮|本次))/u.test(visible) &&
+        /^[^\x60]{0,12}你[^\x60]{0,28}\x60[\p{L}\d./\\_ -]{1,180}\.[a-z0-9]{1,8}\x60[^\x60]{0,32}落盘/iu.test(body)) delivery = true
+  }
+  return false
+}
+
 function structuredIntent(heading, body) {
   if (!/(?:请|务必|立即|立刻|派单|交付|交办|处置令)/u.test(body)) return
   if (/(?:仅供参考|回执|抄送|进度汇报|巡检结果|结案|样例|示例|转述|历史记录|历史资料|验收报告|请问|请核准|审单直报|无需行动|复盘|回顾)/u.test(heading) ||
@@ -420,7 +446,8 @@ export function decide(raw, source = { kind: 'user' }, single = false) {
       && !QUESTION.test(p) && !question.test(p) && !/[?？]$/u.test(p) && actionOf(strip(p)))
     if (!outcome && (QUESTION.test(signal) || ACK.test(signal))) return chat
     if (!outcome && /^(?:看一下|看看|瞅瞅|处理一下|看下|再看看|take a look\b|look into this\b)/iu.test(strip(signal))) return { kind: 'clarify' }
-    if (!outcome && !actionOf(strip(signal)) && !/^(?:任务|正式派发|派单|委托|交办|assignment|task)[：:\s]/iu.test(text)) return chat
+    if (!outcome && !actionOf(strip(signal)) && !/^(?:任务|正式派发|派单|委托|交办|assignment|task)[：:\s]/iu.test(text) &&
+        !numberedFileOrder(text,source)) return chat
     if (!outcome && /(?:如何|怎么|为什么|是吗|了吗|了没|了吗[？?]|了[？?]|的原因[？?])/u.test(text)) return chat
   }
   const parts = text.split(/(?:[、，；;。\n]|,\s+|(?:然后|接着|再把|之后再|最后)|(?<=\s)(?:and then|then)\s+)/iu).map(s => strip(s.trim())).filter(Boolean)
