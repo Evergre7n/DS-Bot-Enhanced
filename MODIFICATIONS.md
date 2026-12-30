@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.99 - Verify the original session before retrying
+
+- ZCode and MiniMax recheck the native session, current turn and active tools when a transport retry wakes up. If another session owns the connection or new activity makes a repeat unsafe, the retry stops.
+- Cursor applies the same ownership check to transport errors returned by the request and errors delivered inside the response stream. A finished cancellation also triggers a fresh check before another ACP message can be written.
+- Antigravity checks the original Bot, conversation and worker before network retries, reply recovery or cancellation. Only the current recovery can adopt a replacement session returned by its own reload.
+- The checks preserve retries in a stable session and keep a partial reply separate from the original request. Provider outages and unconfirmed actions still require verification.
+
 ## v18.45.98 - Keep task recovery tied to the verified delivery
 
 - In a private chat, a short request to continue can still identify an interrupted peer assignment after a coordinator referred a dependency. The reply explains the pending check and preserves the hold.

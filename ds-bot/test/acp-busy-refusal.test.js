@@ -30,8 +30,10 @@ function fixture(scenario, spec = { nativeMiniMax: true }) {
     engine.nativeProjectMeta = { purpose: 'session' }
   }
   const prompts = []
+  const destinations = []
   const peer = new JsonRpcPeer(message => {
     if (message.method !== 'session/prompt') return
+    destinations.push(message.params.sessionId)
     prompts.push(message.params.prompt)
     queueMicrotask(() => {
       const update = params => engine.onNotice('session/update', { sessionId: 'native', update: params }, peer)
@@ -55,7 +57,7 @@ function fixture(scenario, spec = { nativeMiniMax: true }) {
       if (['done', 'error'].includes(status.type)) return status
     }
   }
-  return { engine, session, prompts, invoke }
+  return { engine, session, prompts, destinations, invoke }
 }
 
 test('the observed MiniMax error is recognized by the busy classifier', () => {
@@ -191,3 +193,117 @@ test('只对模型解析前的同步延迟退避，混合拒绝、连接断开�
     assert.equal(refused.prompts.length,1)
   }
 })
+
+const transportFailures = [
+  ['ZCode', { nativeZcode: true }, { code: -32603, message: 'ZCode turn failed: body_read_timeout' }],
+  ['ZCode provider', { nativeZcode: true }, { code: -32603, message: 'model_request_failed Provider returned a server error.' }],
+  ['MiniMax', { nativeMiniMax: true, owned: true }, { code: -32603, message: 'MiniMax Code Runtime failed: fetch failed' }],
+]
+for (const [label, spec, error] of transportFailures) {
+  for (const event of [
+    'session', 'replaced', 'attempt', 'permission', 'usage', 'host', 'unfinished', 'abort',
+    'late-text', 'settled', 'thought', 'partial', 'same',
+  ]) {
+    test(label + ' transport backoff: ' + event, async () => {
+      const controller = new AbortController()
+      let active = false
+      let fired = false
+      const f = fixture(({ engine, session, prompts, update, reject, finish }) => {
+        if (prompts.length > 1) return finish()
+        if (event === 'thought') update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'pending' } })
+        if (event === 'partial') update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial' } })
+        reject(error)
+        setTimeout(() => {
+          fired = true
+          if (event === 'session') session.acpSessionId = 'other-native'
+          if (event === 'replaced') engine.sessions.set(session.dshSessionId, engine.createSession(session.dshSessionId))
+          if (event === 'attempt') session.acpAttemptProgress = { ...session.acpAttemptProgress }
+          if (event === 'permission') session.nativePermissions = new Map([['check', {}]])
+          if (event === 'late-text') update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'late' } })
+          if (event === 'settled') update({ sessionUpdate: 'tool_call', toolCallId: 'late', status: 'completed', title: 'completed' })
+          if (event === 'usage') update({ sessionUpdate: 'usage_update', used: 23 })
+          if (event === 'host') active = true
+          if (event === 'unfinished') session.toolCalls.set('pending', { status: 'in_progress' })
+          if (event === 'abort') controller.abort()
+        }, 4)
+      }, spec)
+      f.engine.acpRetryDelaysMs = [18]
+      const [out] = await Promise.all([f.invoke({ signal: controller.signal, acpHostBusy: () => active }), delay(27)])
+      assert.equal(fired, true)
+      const retry = event === 'same' || event === 'partial'
+      assert.deepEqual(f.destinations, retry ? ['native', 'native'] : ['native'])
+      assert.equal(f.prompts.length, retry ? 2 : 1)
+      if (event !== 'abort') assert.equal(out.type, retry ? 'done' : 'error')
+      if (event === 'partial') assert.match(f.prompts[1][0].text, /^\[DS Bot transport recovery\]/)
+      if (event === 'same') assert.deepEqual(f.prompts[1], f.prompts[0])
+    })
+  }
+}
+
+for (const failure of ['rpc', 'stream']) {
+  for (const event of ['session', 'host', 'unfinished', 'late-text', 'closed', 'same', 'partial']) {
+    test('Cursor ' + failure + ' transport backoff: ' + event, async () => {
+      let active = false
+      let fired = false
+      const f = fixture(({ session, prompts, update, reject, finish }) => {
+        if (prompts.length > 1) return finish()
+        const say = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+        if (event === 'partial') say('partial output\n')
+        if (failure === 'rpc') reject({ code: -32603, message: 'ECONNRESET' })
+        else {
+          say('Error: RetriableError: [unavailable]')
+          finish()
+        }
+        setTimeout(() => {
+          fired = true
+          if (event === 'session') session.acpSessionId = 'different-native'
+          if (event === 'host') active = true
+          if (event === 'unfinished') session.toolCalls.set('pending', { status: 'in_progress' })
+          if (event === 'closed') session.dead = true
+          if (event === 'late-text') say('late')
+        }, 4)
+      }, {})
+      f.engine.route = 'local-cursor-cli'
+      f.engine.cursorRetryDelayMs = 18
+      f.engine.cursorPolicy = { refresh() {}, beginPrompt() {}, finishPrompt() {}, cancelPrompt() {} }
+      f.session.cursorDefault = true
+      f.session.cursorHostProject = { verify() {}, scope: { kind: 'outside' } }
+      const [out] = await Promise.all([f.invoke({ turnId: 'fixture-turn', acpHostBusy: () => active }), delay(27)])
+      assert.equal(fired, true)
+      const retry = event === 'same' || event === 'partial'
+      assert.deepEqual(f.destinations, retry ? ['native', 'native'] : ['native'])
+      assert.equal(f.prompts.length, retry ? 2 : 1)
+      assert.equal(out.type, retry ? 'done' : 'error')
+      if (event === 'same') assert.deepEqual(f.prompts[1], f.prompts[0])
+      if (event === 'partial') assert.match(f.prompts[1][0].text, /^\[DS Bot transport recovery\]/)
+    })
+  }
+}
+
+for (const action of ['session', 'peer', 'host', 'turn', 'same']) {
+  test('while settling an old ACP cancellation: ' + action, async () => {
+    const f = fixture(({ finish }) => finish(), { nativeZcode: true })
+    const { engine, session } = f
+    let active = false
+    let release
+    const settledPromise = new Promise(resolve => { release = resolve })
+    let started
+    const waiting = new Promise(resolve => { started = resolve })
+    session.acpPromptWatch = { cancelledOrPreempted: true, get settledPromise() { started(); return settledPromise } }
+    engine.cancelAckTimeoutMs = 150
+    engine.acpRetryDelaysMs = []
+    const pending = f.invoke({ acpHostBusy: () => active })
+    await waiting
+    assert.equal(f.prompts.length, 0)
+    assert.ok(session.acpAttemptProgress)
+    if (action === 'session') session.acpSessionId = 'other-native'
+    if (action === 'peer') engine.peer = undefined
+    if (action === 'host') active = true
+    if (action === 'turn') session.acpAttemptProgress = { ...session.acpAttemptProgress }
+    session.acpPromptWatch = undefined
+    release()
+    const out = await pending
+    assert.equal(f.prompts.length, action === 'same' ? 1 : 0)
+    assert.equal(out.type, action === 'same' ? 'done' : 'error')
+  })
+}

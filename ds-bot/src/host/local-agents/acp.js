@@ -140,6 +140,12 @@ export function isRetriableCursorTransportError(error) {
   return CURSOR_TRANSIENT_RE.test(detail)
 }
 
+function hasUnsettledTools(session) {
+  return [...(session.toolCalls?.values() ?? [])].some(
+    call => !['completed', 'failed', 'cancelled'].includes(call.status),
+  )
+}
+
 function waitRetryDelay(ms, signal) {
   if (ms <= 0) return Promise.resolve()
   return new Promise((resolve) => {
@@ -1946,8 +1952,16 @@ export class AcpEngine {
         || (Number.isFinite(session.lastCancelAt) && performance.now() - session.lastCancelAt <= 60_000)
       if (recentlyCancelled && prevWatch.settledPromise) {
         const graceMs = Math.min(5_000, Number.isFinite(this.cancelAckTimeoutMs) ? this.cancelAckTimeoutMs : CANCEL_ACK_TIMEOUT_MS)
+        const { activePrompt, promptTurn, openCodePrompt, acpAttemptProgress } = session
         await Promise.race([prevWatch.settledPromise, waitRetryDelay(graceMs, signal)])
         signal?.throwIfAborted()
+        // 等待旧请求退出时，宿主可能已经切换会话或转交本轮。
+        if (this.peer !== peer || session.dead || session.acpSessionId !== params.sessionId
+            || this.sessions.get(session.dshSessionId) !== session || session.activePrompt !== activePrompt
+            || session.promptTurn !== promptTurn || session.openCodePrompt !== openCodePrompt
+            || session.acpAttemptProgress !== acpAttemptProgress || isHostBusy?.()) {
+          throw Object.assign(new Error('The native ACP request was preempted.'), { code: 'ACP_TURN_PREEMPTED' })
+        }
       }
       if (session.acpPromptWatch) {
         throw Object.assign(new Error('The previous native ACP request is still active.'), { code: 'ACP_SESSION_BUSY', beforeNativeWrite: true })
@@ -2163,6 +2177,7 @@ export class AcpEngine {
       if (session.activePrompt !== undefined) throw Object.assign(new Error('The previous native Cursor turn has not ended.'), { code: 'LOCAL_AGENT_BUSY' })
       session.activePrompt = turnId
       session.running = true
+      const nativeSessionId = session.acpSessionId
       try {
         await this.cursorPolicy.refresh()
         const peer = await this.ensure()
@@ -2179,30 +2194,33 @@ export class AcpEngine {
         let result
         let nativeToolOutcome
         const cursorDelayMs = typeof this.cursorRetryDelayMs === 'number' ? this.cursorRetryDelayMs : 1_800
+        // 流内错误与请求拒绝共用退避校验，不能对新绑定发送旧输入。
+        const waitForRetry = async () => {
+          const count = session.cursorTurnToolCount
+          const chunks = session.cursorAnswerChunks
+          const length = chunks.length
+          const valid = () => !signal?.aborted && this.peer === peer && (!this.child || this.child.exitCode === null)
+            && !session.dead && session.activePrompt === turnId && session.acpSessionId === nativeSessionId
+            && this.sessions.get(session.dshSessionId) === session
+            && !hasUnsettledTools(session) && !acpHostBusy?.() && !session.nativePermissions?.size
+            && session.cursorTurnToolCount === count && session.cursorAnswerChunks === chunks && chunks.length === length
+          if (!valid()) return false
+          await waitRetryDelay(cursorDelayMs, signal)
+          signal?.throwIfAborted()
+          return valid()
+        }
         for (let cursorAttempt = 0; cursorAttempt < 2; cursorAttempt += 1) {
           session.cursorAnswerChunks = []
           session.cursorTurnToolCount = 0
-          this.cursorPolicy.beginPrompt(session.acpSessionId, turnId)
+          this.cursorPolicy.beginPrompt(nativeSessionId, turnId)
           try {
             result = await this.requestPrompt(peer, session, nextPrompt, { isHostBusy: acpHostBusy })
           } catch (error) {
-            nativeToolOutcome = this.cursorPolicy.finishPrompt(session.acpSessionId, turnId)
-            const unsettledTools = [...(session.toolCalls?.values() ?? [])].some(
-              call => !['completed', 'failed', 'cancelled'].includes(call.status),
-            )
+            nativeToolOutcome = this.cursorPolicy.finishPrompt(nativeSessionId, turnId)
             const partialText = session.cursorAnswerChunks.join('').trim()
             const hadProgress = (session.cursorTurnToolCount ?? 0) > 0 || partialText !== ''
-            if (cursorAttempt === 0
-                && isRetriableCursorTransportError(error)
-                && !unsettledTools
-                && this.peer === peer
-                && (!this.child || this.child.exitCode === null)
-                && !session.dead
-                && !signal?.aborted) {
+            if (cursorAttempt === 0 && isRetriableCursorTransportError(error) && await waitForRetry()) {
               nextPrompt = hadProgress ? continuationPrompt : initialPrompt
-              await waitRetryDelay(cursorDelayMs, signal)
-              signal?.throwIfAborted()
-              if (this.peer !== peer || (this.child && this.child.exitCode !== null) || session.dead) throw error
               continue
             }
             throw error
@@ -2212,18 +2230,13 @@ export class AcpEngine {
             ? cursorStreamRetriable.exec(joinedCursorText)
             : null
           if (streamErr) {
-            nativeToolOutcome = this.cursorPolicy.finishPrompt(session.acpSessionId, turnId)
+            nativeToolOutcome = this.cursorPolicy.finishPrompt(nativeSessionId, turnId)
             const reviewCode = contentReviewCode({ message: streamErr[0] })
             if (reviewCode) throw Object.assign(new Error('The upstream service blocked this response during content review.'), { code: reviewCode })
             const cleanPrefix = joinedCursorText.slice(0, streamErr.index).trim()
-            const unsettledTools = [...(session.toolCalls?.values() ?? [])].some(
-              call => !['completed', 'failed', 'cancelled'].includes(call.status),
-            )
             const hadProgress = (session.cursorTurnToolCount ?? 0) > 0 || cleanPrefix !== ''
-            if (cursorAttempt === 0 && !unsettledTools && this.peer === peer && !signal?.aborted) {
+            if (cursorAttempt === 0 && await waitForRetry()) {
               nextPrompt = hadProgress ? continuationPrompt : initialPrompt
-              await waitRetryDelay(cursorDelayMs, signal)
-              signal?.throwIfAborted()
               continue
             }
             throw Object.assign(new Error(streamErr[0].trim()), { code: 'LOCAL_AGENT_ERROR' })
@@ -2232,7 +2245,7 @@ export class AcpEngine {
             if (verifyCompletion) await verifyCompletion()
             if (session.cursorAnswerChunks.length) session.push({ type: 'text', turnId, text: joinedCursorText })
           }
-          nativeToolOutcome = this.cursorPolicy.finishPrompt(session.acpSessionId, turnId)
+          nativeToolOutcome = this.cursorPolicy.finishPrompt(nativeSessionId, turnId)
           break
         }
         session.push({
@@ -2245,11 +2258,13 @@ export class AcpEngine {
       } catch (error) {
         session.push({ type: 'error', turnId, error })
       } finally {
-        this.cursorPolicy.cancelPrompt(session.acpSessionId, turnId)
-        session.cursorAnswerChunks = undefined
-        session.cursorTurnToolCount = undefined
-        session.activePrompt = undefined
-        session.running = false
+        this.cursorPolicy.cancelPrompt(nativeSessionId, turnId)
+        if (session.activePrompt === turnId) {
+          session.cursorAnswerChunks = undefined
+          session.cursorTurnToolCount = undefined
+          session.activePrompt = undefined
+          session.running = false
+        }
       }
       return
     }
@@ -2474,9 +2489,6 @@ export class AcpEngine {
           })
         } catch (error) {
           if (error?.code === 'ACP_PROGRESS_TIMEOUT' || error?.code === 'ACP_TURN_PREEMPTED') throw error
-          const unsettledTools = [...(session.toolCalls?.values() ?? [])].some(
-            call => !['completed', 'failed', 'cancelled'].includes(call.status),
-          )
           const hadProgress = acpProgress.toolEvents > 0 || acpProgress.textChars > 0
           let retryDelays = null
           const miniMaxBusy = isMiniMax && isMiniMaxTransientBusyError(error)
@@ -2522,6 +2534,17 @@ export class AcpEngine {
               ? this.acpRetryDelaysMs
               : (Array.isArray(this.zcodeRetryDelaysMs) ? this.zcodeRetryDelaysMs : ZCODE_TRANSIENT_RETRY_DELAYS_MS)
           }
+          // 传输错误不保证原请求未被接收。退避前后都要核对同一回合、原生会话及在途工具。
+          const originalAttempt = () => session.acpSessionId === nativeSessionId
+            && session.acpAttemptProgress === acpProgress
+            && (!turn || session.promptTurn === turn)
+            && this.sessions.get(session.dshSessionId) === session
+          const { textChars, toolEvents, hostToolCalls, acceptanceUncertain } = acpProgress
+          const transportReady = () => !hasUnsettledTools(session) && !acpHostBusy?.()
+            && !session.nativePermissions?.size
+            && (hadProgress || (!acceptanceUncertain && !hostToolCalls))
+            && acpProgress.textChars === textChars && acpProgress.toolEvents === toolEvents
+            && acpProgress.hostToolCalls === hostToolCalls && acpProgress.acceptanceUncertain === acceptanceUncertain
           const canRetry = retryDelays !== null
             && attempt < retryDelays.length
             && !signal?.aborted
@@ -2530,7 +2553,7 @@ export class AcpEngine {
             && !session.dead
             && this.peer === peer
             && (!this.child || this.child.exitCode === null)
-            && (busy || !unsettledTools)
+            && originalAttempt() && (busy || transportReady())
             && !admittedPlan
             && !miniMaxPrompt?.pending
             && !miniMaxPrompt?.answer
@@ -2540,10 +2563,9 @@ export class AcpEngine {
           await waitRetryDelay(retryDelays[attempt], requestSignal ?? signal)
           if (signal?.aborted || requestSignal?.aborted || turn?.cancelled || session.dead
               || this.peer !== peer || (this.child && this.child.exitCode !== null)
-              || (busy && (session.acpSessionId !== nativeSessionId
-                || (!recentCancelRefusal && (acpProgress.acceptanceUncertain || acpProgress.toolEvents > 0))
-                || acpProgress.hostToolCalls > 0 || acpHostBusy?.() || miniMaxPrompt?.pending
-                || miniMaxPrompt?.answer || miniMaxPrompt?.failure))) {
+              || !originalAttempt() || miniMaxPrompt?.pending || miniMaxPrompt?.answer || miniMaxPrompt?.failure
+              || (busy ? ((!recentCancelRefusal && (acpProgress.acceptanceUncertain || acpProgress.toolEvents > 0))
+                || acpProgress.hostToolCalls > 0 || acpHostBusy?.()) : !transportReady())) {
             throw error
           }
           if (recentCancelRefusal) {

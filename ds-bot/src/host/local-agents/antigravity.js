@@ -494,10 +494,11 @@ export class AntigravityEngine {
       const input = session.promptInput
       if (!input || input.owner !== session.activeToolAudit || input.id !== params.sessionId) return
       if (input.closed) {
-        // 明确拒收后迟到的输出不能归入下一轮，也不能继续自动重试。
-        if (input.rejected && method === 'session/update' &&
+        // 迟到的输出不能归入下一轮，也不能继续自动重试。
+        if (method === 'session/update' &&
             ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(updateType)) {
-          session.nativePromptProgress?.()
+          input.owner.lateActivity = true
+          if (input.rejected) session.nativePromptProgress?.()
         }
         return
       }
@@ -612,6 +613,7 @@ export class AntigravityEngine {
       if (!session || session.dead || !params?.sessionId) return Promise.reject({ code: -32603, message: 'unknown session' })
       const input = session.promptInput
       if (!input || input.owner !== session.activeToolAudit || input.id !== params.sessionId || input.closed) {
+        if (input?.closed) input.owner.lateActivity = true
         if (input?.rejected) session.nativePromptProgress?.()
         return Promise.resolve({ outcome: { outcome: 'cancelled' } })
       }
@@ -851,12 +853,13 @@ export class AntigravityEngine {
     return session
   }
 
-  async reloadEvictedSession(peer, session) {
+  async reloadEvictedSession(peer, session, acceptReload) {
     if (session?.acpSessionId === undefined) return false
     const cwd = session.openCwd ?? this.engine.spawnCwd ?? process.cwd()
     const mcp = session.openMcp
     const { reply, loaded } = await this.loadSession(peer, { cwd, mcp, resumeId: session.acpSessionId, allowFreshFallback: true })
     const nextId = reply?.sessionId ?? session.acpSessionId
+    if (acceptReload && !acceptReload(nextId)) return false
     if (nextId !== session.acpSessionId) {
       this.commands.delete(session.acpSessionId)
       this.sessionEfforts.delete(session.acpSessionId)
@@ -1050,6 +1053,7 @@ export class AntigravityEngine {
     let progressed = false
     session.nativePromptProgress = () => {
       if (session.activePrompt !== turnId) return
+      if (session.promptInput?.closed) session.promptInput.owner.lateActivity = true
       progressed = true
       onPromptProgress?.()
     }
@@ -1068,17 +1072,30 @@ export class AntigravityEngine {
     const audit = { calls: new Map(), nativeCalls: new Map(), hostCalls: 0, sawUserHandoff: false }
     session.activeToolAudit = audit
     session.promptPending = true
-    const cancel = () => this.cancel(session)
+    // 退避前后共同核对原回合及席位。只有本次驱逐恢复可以接替原生会话 ID。
+    const { dshSessionId, ownerBotId, hostContextKey, _worker } = session
+    let nativeId = session.acpSessionId
+    const owns = () => session.activePrompt === turnId && session.activeToolAudit === audit && session.promptPending &&
+      !session.dead && !session.nativeClosed && !session.mcpReloadUnverified && session.acpSessionId === nativeId &&
+      session.dshSessionId === dshSessionId && this.sessions.get(dshSessionId) === session &&
+      session.ownerBotId === ownerBotId && session.hostContextKey === hostContextKey && session._worker === _worker &&
+      (!this.poolParent || this.poolParent.sessionWorkers.get(dshSessionId) === this) &&
+      this.peer === peer && (!this.child || this.child.exitCode === null)
+    const cancel = () => { if (owns()) this.cancel(session) }
     signal?.addEventListener('abort', cancel, { once: true })
+    const retryable = () => owns() && !signal?.aborted && !audit.stopped && !audit.lateActivity && !acpHostBusy?.()
+    const toolCount = () => audit.hostCalls + audit.calls.size + audit.nativeCalls.size
+    const untouched = () => retryable() && !progressed && !visibleText && !session.sawPromptThought &&
+      !toolCount() && !session.agyPromptWatch?.approvals.size
+    const retry = allowed => {
+      if (!allowed()) return false
+      beforePrompt?.()
+      return allowed()
+    }
     let refused = 0
     const requestPrompt = async (blocks, requestSignal) => {
-      const id = session.acpSessionId
-      const owned = () => !signal?.aborted && !requestSignal?.aborted && !audit.stopped &&
-        session.activePrompt === turnId && session.activeToolAudit === audit && session.promptPending &&
-        !session.dead && session.acpSessionId === id && this.sessions.get(session.dshSessionId) === session &&
-        this.peer === peer && (!this.child || this.child.exitCode === null)
-      const untouched = () => !progressed && !visibleText && !session.sawPromptThought && !audit.hostCalls &&
-        !audit.calls.size && !audit.nativeCalls.size && !session.agyPromptWatch?.approvals.size
+      const id = nativeId
+      const canResend = () => !requestSignal?.aborted && untouched()
       for (;;) {
         let rejectedId
         const input = { owner:audit, id, closed:false, rejected:false }
@@ -1100,16 +1117,16 @@ export class AntigravityEngine {
             if (rejectedId !== undefined) onPromptReply?.(rejectedId,false)
             throw error
           }
-          if (!owned() || !untouched()) throw error
+          if (!canResend()) throw error
           if (refused >= CANCEL_SETTLE_MS.length) {
             throw Object.assign(new Error('Antigravity did not accept this message while the previous prompt was cancelling. Check the original message before sending it again.'),
               { code:'AGY_PROMPT_NOT_ACCEPTED', cause:error })
           }
           await waitAntigravityRetry(CANCEL_SETTLE_MS[refused++],signal)
-          if (!owned() || !untouched()) throw requestSignal?.reason ?? error
-          beforePrompt?.()
+          if (!retry(canResend)) throw requestSignal?.reason ?? error
         } finally {
-          if (session.promptInput === input) session.promptInput = undefined
+          // 退避期间只记录迟到进展，加载历史前及回合结束时再解除绑定。
+          input.closed = true
         }
       }
     }
@@ -1261,7 +1278,7 @@ export class AntigravityEngine {
             text: '▸ 已向用户移交交互面板并输出说明，自动释放后台挂起回合以接收用户回复',
           })
           try { nativeStatusOutput.flush({ keepWitness: false }) } catch {}
-          try { this.cancel(session) } catch {}
+          try { cancel() } catch {}
           controller.abort(Object.assign(
             new Error('Antigravity interactive handoff released turn boundary while background helper stays detached.'),
             { code: 'AGY_HANDOFF_BG_RELEASED' },
@@ -1291,7 +1308,7 @@ export class AntigravityEngine {
               : 'Antigravity native tool stayed active with no progress past the absolute idle limit. Inspect the original turn before submitting it again.'),
             { code: consecutiveStalledProbes >= 2 ? 'EXECUTION_STALLED_TIMEOUT' : 'ACP_PROGRESS_TIMEOUT' },
           )
-          try { this.cancel(session) } catch {}
+          try { cancel() } catch {}
           controller.abort(error)
           return
         }
@@ -1304,7 +1321,7 @@ export class AntigravityEngine {
             type: 'activity',
             text: '▸ Released native CLI in-turn timer so turn can finish (bridging to DS Bot schedule if one-shot)',
           })
-          try { this.cancel(session) } catch {}
+          try { cancel() } catch {}
           controller.abort(Object.assign(
             new Error('Antigravity native in-turn schedule timer released at turn boundary.'),
             { code: 'AGY_NATIVE_TIMER_RELEASED', releasedNativeTimers },
@@ -1328,7 +1345,7 @@ export class AntigravityEngine {
             : 'No Antigravity progress was observed within the idle deadline. Inspect the original turn before submitting it again.'),
           { code: isConfirmedStall ? 'EXECUTION_STALLED_TIMEOUT' : 'ACP_PROGRESS_TIMEOUT' },
         )
-        try { this.cancel(session) } catch {}
+        try { cancel() } catch {}
         controller.abort(error)
       }, tickMs)
       timer.unref?.()
@@ -1363,25 +1380,26 @@ export class AntigravityEngine {
             )
           }
           if (contentReviewCode(error) || error?.code === 'ACP_PROGRESS_TIMEOUT' || error?.code === 'EXECUTION_STALLED_TIMEOUT') throw error
-          const noActivityYet = !visibleText && audit.hostCalls === 0 && audit.calls.size === 0 && audit.nativeCalls.size === 0 && !signal?.aborted
-          if (noActivityYet && !sessionReloaded && error?.code === -32602 && /session not found/i.test(String(error?.message ?? error))) {
+          if (untouched() && !sessionReloaded && error?.code === -32602 && /session not found/i.test(String(error?.message ?? error))) {
             sessionReloaded = true
-            await this.reloadEvictedSession(peer, session)
+            session.promptInput = undefined
+            const loaded = await this.reloadEvictedSession(peer, session, nextId => {
+              if (!untouched()) return false
+              nativeId = nextId
+              return true
+            })
+            if (!loaded || !untouched()) throw error
             if (session.modelKey === HYDROGEN && resolvedEffort === 'xhigh') {
               await this.selectHydrogenXhigh(peer, session, signal).catch(() => {})
             }
+            if (!retry(untouched)) throw error
             continue
           }
-          if (noActivityYet
-              && networkAttempt < networkDelays.length
-              && isRetriableAntigravityNetworkError(error)
-              && !session.dead
-              && this.peer === peer
-              && (!this.child || this.child.exitCode === null)) {
+          if (untouched() && networkAttempt < networkDelays.length && isRetriableAntigravityNetworkError(error)) {
             const delayMs = networkDelays[networkAttempt]
             networkAttempt += 1
             await waitAntigravityRetry(delayMs, signal)
-            if (signal?.aborted || session.dead || this.peer !== peer || (this.child && this.child.exitCode !== null)) {
+            if (!retry(untouched)) {
               if (signal?.aborted) {
                 throw Object.assign(new Error(error?.message || 'The turn was aborted by user or host stop.'), { code: 'TURN_ABORTED_BY_USER', cause: error })
               }
@@ -1403,7 +1421,8 @@ export class AntigravityEngine {
       async (initialResult) => {
         let result = initialResult
         const noHostTools = audit.hostCalls === 0 && audit.calls.size === 0
-        const noAnyTools = noHostTools && audit.nativeCalls.size === 0
+        const completedToolCount = toolCount()
+        const noAnyTools = completedToolCount === 0
         const nativeReads = noHostTools ? [...audit.nativeCalls.values()].map(call =>
           (call.kind === 'read' && call.status === 'completed' ? nativeReadPath(call.rawInput) : undefined)) : []
         let error = await nativeStatusOutput.finish({
@@ -1412,13 +1431,9 @@ export class AntigravityEngine {
           noTools: noAnyTools,
           completedReads: nativeReads.every(Boolean) ? nativeReads : [],
         })
-        if (error?.executorError === true
-            && !command
-            && !signal?.aborted
-            && !session.dead
-            && this.peer === peer
-            && (!this.child || this.child.exitCode === null)) {
-          const canReplayCleanPrompt = noAnyTools && !visibleText
+        const canRecover = () => retryable() && toolCount() === completedToolCount
+        if (error?.executorError === true && !command && canRecover()) {
+          const canReplayCleanPrompt = noAnyTools && !visibleText && !session.sawPromptThought
           const canRecoverFinalReply = error.executorRecoveryEligible === true
           if (canReplayCleanPrompt || canRecoverFinalReply) {
             const retryBlocks = canReplayCleanPrompt
@@ -1434,7 +1449,7 @@ export class AntigravityEngine {
               ? this.antigravityExecutorRecoveryDelayMs
               : 2_000
             await waitAntigravityRetry(retryDelayMs, signal)
-            if (!signal?.aborted && !session.dead && this.peer === peer && (!this.child || this.child.exitCode === null)) {
+            if (retry(canRecover)) {
               const recWitness = beginNativeStatusWitness({ ...nativeFiles, turnId, blocks: retryBlocks, freshSession: false })
               const recOutput = createAntigravityPromptOutput({
                 witness: recWitness,
@@ -1467,12 +1482,7 @@ export class AntigravityEngine {
         if (result?.stopReason === 'end_turn' && !visibleText && audit.hostCalls === 0 && !signal?.aborted) {
           if (await confirmCompaction?.() && !signal?.aborted) {
             session.push({ type: 'text', text: 'Context compacted.', turnId })
-          } else if (noAnyTools && nativeStatusWitness?.emptyTurn() === true && !progressed
-              && !session.sawPromptThought
-              && !command
-              && !session.dead
-              && this.peer === peer
-              && (!this.child || this.child.exitCode === null)) {
+          } else if (!command && untouched() && nativeStatusWitness?.emptyTurn() === true) {
             session.push({
               type: 'activity',
               text: '▸ 上游模型返回空回合（0 输出 / 0 工具），正在自动退避重发…',
@@ -1481,9 +1491,7 @@ export class AntigravityEngine {
               ? this.antigravityEmptyTurnRetryDelayMs
               : 1_500
             await waitAntigravityRetry(emptyDelayMs, signal)
-            if (!signal?.aborted && !session.dead && this.peer === peer && (!this.child || this.child.exitCode === null) &&
-                !progressed && !visibleText && !session.sawPromptThought && audit.hostCalls === 0 &&
-                audit.calls.size === 0 && audit.nativeCalls.size === 0 && nativeStatusWitness.emptyTurn()) {
+            if (retry(untouched) && nativeStatusWitness.emptyTurn()) {
               const recWitness = beginNativeStatusWitness({ ...nativeFiles, turnId, blocks: prompt, freshSession: false })
               const recOutput = createAntigravityPromptOutput({
                 witness: recWitness,
@@ -1511,6 +1519,11 @@ export class AntigravityEngine {
                 retryErr = e
               }
               if (retryErr) { session.push({ type: 'error', turnId, error: retryErr }); return }
+            } else if (!owns() && !signal?.aborted && !audit.stopped && !toolCount() && !visibleText) {
+              // 原生会话已被替换。不能让旧空回合的完成事件推进新会话的队列。
+              const message = 'The native turn ended without an assistant response or tool action. Inspect the native turn before retrying.'
+              session.push({ type: 'error', turnId, error: Object.assign(new Error(message), { code: 'LOCAL_AGENT_EMPTY_RESPONSE' }) })
+              return
             }
           }
         }
@@ -1535,12 +1548,13 @@ export class AntigravityEngine {
       async (error) => { await nativeStatusOutput.finish(); session.push({ type: 'error', turnId, error }) },
     ).finally(() => {
       signal?.removeEventListener('abort', cancel)
-      session.promptPending = false
-      if (session.nativeStatusOutput === nativeStatusOutput) session.nativeStatusOutput = undefined
-      if (session.nativeStatusWitness === nativeStatusWitness) session.nativeStatusWitness = undefined
-      session.sawPromptThought = false
-      if (session.activeToolAudit === audit) session.activeToolAudit = undefined
-      if (session.activePrompt === turnId) {
+      if (session.promptInput?.owner === audit) session.promptInput = undefined
+      if (session.activeToolAudit === audit && session.activePrompt === turnId) {
+        session.promptPending = false
+        session.nativeStatusOutput = undefined
+        session.nativeStatusWitness = undefined
+        session.sawPromptThought = false
+        session.activeToolAudit = undefined
         session.nativePromptProgress = undefined
         session.activePrompt = undefined
       }
