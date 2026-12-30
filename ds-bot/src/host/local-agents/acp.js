@@ -193,6 +193,9 @@ async function dshBridgePath() {
   return dshBridgePromise
 }
 
+const desktopBinaries = new Set(['ds bot', 'ds-bot', 'ds bot enhanced', 'dsbot-enhanced'])
+const desktopExecutable = base => desktopBinaries.has(base) || base === 'ds bot.exe' || base === 'ds bot enhanced.exe'
+
 // 兼容跨平台桌面壳与独立 Node 启动布局（Windows / macOS `.app` / Linux / `runtime/node`）。
 export function hostRootFromExecutable(execPath = process.env.DS_BOT_APP_EXEC || process.execPath) {
   if (typeof process.env.DS_BOT_HOST_ROOT === 'string' && process.env.DS_BOT_HOST_ROOT) {
@@ -220,14 +223,14 @@ export function hostRootFromExecutable(execPath = process.env.DS_BOT_APP_EXEC ||
   }
   // macOS packaged bundle: `<.../DS Bot.app>/Contents/MacOS/DS Bot`
   if (
-    (base === 'ds bot' || base === 'ds-bot')
+    desktopBinaries.has(base)
     && basename(installed).toLowerCase() === 'macos'
     && basename(dirname(installed)).toLowerCase() === 'contents'
   ) {
     return dirname(installed)
   }
   // Windows / Linux desktop binary: `DS Bot.exe`, `DS Bot`, or `ds-bot`
-  if (base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot') {
+  if (desktopExecutable(base)) {
     return isHostAppDirName(basename(installed)) && basename(dirname(installed)).toLowerCase() === 'app'
       ? dirname(dirname(installed))
       : installed
@@ -242,10 +245,12 @@ export function preferredNodeExecutable(execPath = process.env.DS_BOT_APP_EXEC |
     if (existsSync(candidate)) return { command: candidate, isElectron: false }
   } catch {}
   const base = basename(execPath).toLowerCase()
-  return {
-    command: execPath,
-    isElectron: Boolean(process.versions.electron) && (base === 'ds bot.exe' || base === 'ds bot' || base === 'ds-bot'),
+  // 独立 Node 宿主的应用路径用于查找安装目录，桥接脚本仍由当前 Node 解释。
+  if (!process.versions.electron && execPath === process.env.DS_BOT_APP_EXEC && desktopExecutable(base)
+      && /^node(?:\.exe)?$/i.test(basename(process.execPath))) {
+    return { command: process.execPath, isElectron: false }
   }
+  return { command: execPath, isElectron: Boolean(process.versions.electron) && desktopExecutable(base) }
 }
 
 export function nativeHarnessRoot() {
@@ -922,7 +927,13 @@ export class AcpEngine {
         const team = ownToolCall(call)
         const described = describeCall(call)
         const reported = id !== undefined && session.reportedToolCalls.has(id)
-        const result = this.engine.custom && !team && call.kind === 'execute' ? commandResult(update) : undefined
+        const receipt = this.engine.custom && !team && call.kind === 'execute' ? commandResult(update) : undefined
+        // 已加载的历史工具、无标识通知及团队工具不参与本次运行的统计。
+        if (receipt && peer && watch && session.running && typeof id === 'string' && id && !known?.[COMMAND_CHECKED]) {
+          call[COMMAND_CHECKED] = true
+          session.onCommandReceipt?.(receipt.outcome)
+        }
+        const result = receipt?.message
         if (result && !known?.[COMMAND_RESULT_REPORTED]) {
           // 合并后的旧输出不等于已经展示过的回执，后到的空对象也不能清掉标记。
           call[COMMAND_RESULT_REPORTED] = true
@@ -3136,6 +3147,7 @@ const mergeCall = (known, update) => ({
 })
 const callOf = (session, toolCall) => mergeCall(toolCall?.toolCallId === undefined ? undefined : session.toolCalls.get(toolCall.toolCallId), toolCall ?? {})
 const COMMAND_RESULT_REPORTED = Symbol('command result reported')
+const COMMAND_CHECKED = Symbol('command receipt accounted for')
 const CHANGE_KINDS = new Set(['edit', 'delete', 'move', 'execute'])
 const VERBS = { read: 'Read', edit: 'Edit', delete: 'Delete', move: 'Move', search: 'Search', execute: 'Run', think: 'Think', fetch: 'Fetch' }
 const inputOf = call => (call.rawInput !== null && typeof call.rawInput === 'object' ? call.rawInput : {})
@@ -3150,12 +3162,13 @@ function commandResult(update) {
   if (output.exitCode != null && output.exit_code != null && output.exitCode !== output.exit_code) return
   const nonzero = Number.isSafeInteger(code) && code !== 0
   const failed = update.status === 'failed'
-  if (!failed && !nonzero) return
+  if (!failed && !nonzero) return code === 0 ? { outcome:'ok' } : undefined
   const core = typeof output.stderr === 'string' && /\bregistered Core launch requires an installed app\b/i.test(output.stderr)
   if (!core && !nonzero) return
   const exit = nonzero ? `exit code ${code}` : ''
   const result = failed ? (exit ? `failed (${exit})` : 'failed') : exit
-  return core ? `${result}. Windows Core launch reported that an installed app is required.` : result
+  return { outcome:core ? 'core' : 'nonzero',
+    message:core ? `${result}. Windows Core launch reported that an installed app is required.` : result }
 }
 
 export const describeCall = (call) => {

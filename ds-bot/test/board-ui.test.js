@@ -243,3 +243,25 @@ test('follow-up details explain a hold without implying execution or changing ei
   assert.equal(followUpText({...row,followUp:{state:'unknown-private-value'}}),undefined)
   assert.equal(followUpText({...row,followUp:{state:'constructor'}}),undefined)
 })
+
+test('parent progress stays in collapsed details and the delegation label has translations',async()=>{
+  const { ParentProgress }=await import('../src/client/board-sheet.js')
+  const { DICTIONARY }=await import('../src/client/i18n.js')
+  const activity={ownerAt:10,childAt:20,deliveryAt:30,acceptedAt:40,issueAt:50,
+    required:76,remaining:4,blocked:3,reviewing:1,paused:0,stopped:0}
+  const result=renderToStaticMarkup(h(ParentProgress,{activity}))
+  assert.match(result,/Required subtasks remaining 4\/76/)
+  assert.match(result,/Blocked 3/)
+  assert.match(result,/Awaiting acceptance 1/)
+  assert.doesNotMatch(result,/<details[^>]+open|Paused 0/)
+  assert.equal(renderToStaticMarkup(h(ParentProgress,{})),'')
+  for (const label of ['Required subtasks remaining','Owner progress','Subtask progress',
+    'Latest submission','Latest acceptance','Latest issue','User-delegated review']){
+    for (const lang of ['zh','zh-TW','ja','ko','es','fr','de'])assert.ok(DICTIONARY[lang][label],lang+' '+label)
+  }
+  assert.equal(DICTIONARY.zh['User-delegated review'],'用户委托核验')
+  for(const compact of [false,true]){
+    const render=card=>renderToStaticMarkup(h(TaskTile,{card,roster,compact})).replace(/<svg.*?<\/svg>/gs,'')
+    assert.equal(render({...row,activity}),render(row))
+  }
+})

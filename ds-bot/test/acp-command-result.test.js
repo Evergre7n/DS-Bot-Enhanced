@@ -125,3 +125,101 @@ test('an executable path with spaces stays one argument through lookup and direc
   assert.deepEqual(launch.args, ['acp','one argument'])
   assert.equal(launch.options?.shell, undefined)
 })
+
+test('custom command checks track real final receipts only, once per call, without command or output text',()=>{
+  const engine = new AcpEngine('local-acp-check',engineOf('local-acp-check',[{id:'check',command:'test'}]))
+  const session = engine.sessionFor('host')
+  session.acpSessionId='local'
+  session.push=()=>{}
+  const peer={}, seen=[]
+  session.onCommandReceipt=kind=>seen.push(kind)
+  const call=(id,rawOutput,fields={},sender=peer)=>engine.onNotice('session/update',{
+    sessionId:'local',update:{sessionUpdate:'tool_call_update',toolCallId:id,kind:'execute',
+      status:'completed',rawOutput,...fields},
+  },sender)
+  call('replay',{exitCode:0})
+  session.running=true
+  session.acpPromptWatch={peer,toolStates:new Map(),progress:()=>{}}
+  call('other',{exitCode:0},{},{})
+  call('team',{exitCode:0},{rawInput:{serverName:'dsbot'}})
+  call('file',{exitCode:0},{kind:'read'})
+  call('mixed',{exitCode:0,exit_code:1})
+  call('wrong',{stdout:'exit code 0',exitCode:'0'})
+  call('cancel',{exitCode:0},{status:'cancelled'})
+  call('failed',{exitCode:0},{status:'failed'})
+  call('not-ready',{exitCode:0},{status:'in_progress'})
+  assert.deepEqual(seen,[])
+  call('ok',{exitCode:0,stdout:'fixture sensitive output'})
+  call('ok',{exitCode:0})
+  call('err',{exit_code:1,stderr:'fixture path'})
+  call('core',{exit_code:1,stderr:'fixture path '+core})
+  call('core',{exit_code:1,stderr:core})
+  call('core-again',{stderr:core},{status:'failed'})
+  assert.deepEqual(seen,['ok','nonzero','core','core'])
+})
+
+test('custom command checks isolate registrations, edited routes, owner and local settings',async()=>{
+  const {createCommandChecks}=await import('../src/host/local-agents/index.js')
+  let seat='self',isolated=false,entries=[{id:'one',command:'custom',args:[]},{id:'two',command:'custom',args:[]}]
+  const rt={selfOf:()=>seat,botOf:id=>({id}),isPrivate:()=>false,isIsolatedForUnify:()=>isolated}
+  const checks=createCommandChecks(rt,()=>entries)
+  const spec=engineOf('local-acp-one',entries)
+  const watch=checks.bind('local-acp-one',spec,'original')
+  assert.equal(typeof watch,'function')
+  assert.equal(checks.read(entries[0],false),undefined)
+  assert.equal(checks.read(entries[0],true),undefined)
+  watch('core')
+  watch('core')
+  watch('ok')
+  watch('arbitrary output')
+  assert.deepEqual(checks.read(entries[0],true),{last:'ok',coreFailures:2})
+  assert.equal(checks.read(entries[0],false),undefined)
+  assert.equal(checks.read(entries[1],true),undefined)
+  isolated=true
+  watch('core')
+  assert.equal(checks.bind('local-acp-one',spec,'original'),undefined)
+  isolated=false
+  seat='another'
+  watch('core')
+  assert.deepEqual(checks.read(entries[0],true),{last:'ok',coreFailures:2})
+  seat='self'
+  entries=[{...entries[0],command:'replacement'}]
+  watch('nonzero')
+  assert.equal(checks.read(entries[0],true),undefined)
+  assert.equal(checks.bind('local-acp-one',spec,'original'),undefined)
+})
+
+test('custom ACP settings keep model discovery separate from structured command results',async()=>{
+  const { build }=await import('esbuild')
+  const { runInNewContext }=await import('node:vm')
+  const react = await import('react')
+  const { renderToStaticMarkup }=await import('react-dom/server')
+  const {outputFiles}=await build({
+    stdin:{contents:"export { CommandHealth } from './src/client/local-agents-page.js'",resolveDir:process.cwd()},
+    bundle:true,format:'cjs',platform:'browser',write:false,logLevel:'silent',
+    external:['react','react-dom','@deepseek-ai/dsh-client-ui-primitives'],
+  })
+  const mod={exports:{}}
+  runInNewContext(outputFiles[0].text,{
+    module:mod,exports:mod.exports,btoa,
+    document:{documentElement:{lang:''},querySelectorAll:()=>[]},
+    navigator:{},window:{matchMedia:()=>({matches:false}),dshDesktop:{}},
+    require:name=>name==='react'?react:{},
+  })
+  const show=agent=>renderToStaticMarkup(react.createElement(mod.exports.CommandHealth,{agent}))
+  assert.equal(show({available:true}),'')
+  assert.match(show({available:true,modelListSeen:false}),/ACP registered/)
+  const unseen=show({available:true,modelListSeen:true})
+  assert.match(unseen,/Models listed/)
+  assert.match(unseen,/Command unverified/)
+  assert.doesNotMatch(unseen,/exit code 0|https:/)
+  const failed=show({available:true,modelListSeen:true,commandCheck:{last:'core',coreFailures:2}})
+  assert.match(failed,/Windows Core/)
+  assert.match(failed,/developers\.openai\.com\/codex\/windows/)
+  assert.match(failed,/<details/)
+  assert.doesNotMatch(failed,/<details [^>]*open=/)
+  const ok=show({available:true,modelListSeen:true,commandCheck:{last:'ok',coreFailures:2}})
+  assert.match(ok,/exit code 0/)
+  assert.match(ok,/Windows Core.*2/)
+  assert.doesNotMatch(show({available:true,modelListSeen:false,commandCheck:{last:'private input',coreFailures:0}}),/private input/)
+})

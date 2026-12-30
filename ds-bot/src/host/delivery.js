@@ -282,7 +282,7 @@ export function install(rt) {
   // result that came back goes on with. `merged`: a request that takes in an earlier
   // one its recipient had not read, under that one's exchange. `fromPart`: the Session
   // of the sending Bot, which a reply comes back to when that is a background part.
-  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, peerNotice = false, workAlert = false, unifiedBrain, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, boardAssignment, boardRefs, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply }) {
+  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, peerNotice = false, workAlert = false, unifiedBrain, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, boardAssignment, boardRefs, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply, admitQuotaRetry }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw new Error(`Unknown Bot ${toId}`)
@@ -464,6 +464,16 @@ export function install(rt) {
     if (review && (agent.session.id !== targetSessionId || !reviewRoute(fromId, toId, targetSessionId, parentExchangeId))) {
       throw Object.assign(new Error('Review target changed'), { code:'WORK_REVIEW_STALE' })
     }
+    // 解析会话和准备工具都有异步间隙。仅在入队前核实本次自动续办，校验函数不进入日志。
+    if (admitQuotaRetry) {
+      if (role !== 'continue' || !admitQuotaRetry(agent)) {
+        throw Object.assign(new Error('Quota recovery target changed'), { code:'QUOTA_RETRY_STALE' })
+      }
+      const seen = agent.session.snapshotEvents().some(event =>
+        event.type === 'user/message' && event.data.source?.exchangeId === exchangeId ||
+        event.type === 'agent/inbox/spliced' && event.data.inserted.some(item => item.source?.exchangeId === exchangeId))
+      if (seen) throw Object.assign(new Error('Previously admitted quota recovery'), { code:'QUOTA_RETRY_REVIEW' })
+    }
     const humanUrgentFollowup = audience === 'user' && (resumed === true || role === 'continue')
     const enqueue = () => {
       if (steer) agent.steer(message)
@@ -504,6 +514,7 @@ export function install(rt) {
       } : enqueue)
     } else enqueue()
     const durable = await ctx.sessions.flush(agent.session)
+    if (admitQuotaRetry && durable !== true) throw new Error('Quota recovery journal unacknowledged')
     if ((review || verifiedPeerReply) && durable !== true) throw new Error('Private reply recipient journal unacknowledged')
     // The staged-reply owner verifies the exact journal envelope and writes its
     // delivered marker. The ordinary queue must not also replay this reply.

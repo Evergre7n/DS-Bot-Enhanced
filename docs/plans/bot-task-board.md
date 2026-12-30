@@ -26,6 +26,16 @@ A worker may record a final receipt after a review starts. For new assignments t
 
 An interrupted turn without a confirmed input stays in recovery. Check the original conversation and its delivery history before requesting a retry. Reading the board does not wake a Bot.
 
+### Continuing work in a private conversation
+
+Send **继续**, **请继续**, **接着做**, **继续处理** or **continue** to resume a conversation. The host matches a registered assignment using its original input, conversation, owner and turn. It can follow the most recent interruption even if the owner has other work. A time snapshot or a model selection notice does not change the recipient. A scheduled check or a peer reply can resume in the same conversation without creating a new order.
+
+For peer work, the assignee verifies the saved steps and checks for side effects before using resume. The original Bot retains review authority. A pause, a cancellation, a waived dependency or a pending decision still applies. The host will not skip a retry that ran a tool or returned a business result.
+
+### Reading progress
+
+Expand the required subtask count in the parent details to see when the owner and the subtasks last made progress, when a result was submitted and accepted, and when an issue was reported. The count includes dependencies outside the visible page. Adding a child, returning a submission and updating an optional dependency do not refresh the parent inactivity clock. Historical delegated reviews have a separate attribution. They grant no authority over future submissions.
+
 ### Stop notifications and interrupted requests
 
 A stop notice records why the previous turn was interrupted. When it arrives alone, the platform returns a receipt without asking the model to act. Send a separate assignment to request new work. Independent user messages keep their own intake and approval checks.

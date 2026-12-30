@@ -69,6 +69,36 @@ function submittedByOwner(card,last,run) {
   return submitted?.by===card.botId && submitted.at===proof.at && submitted.detail===proof.id
 }
 
+// 没有清单也不能把已登记的独立派单永久搁置。仅由收尾凭据证明缺报，不据此重做原任务。
+function unreportedPeer(card,children) {
+  if(card.flowVersion!==1 || card.status!=='doing' || card.reportDue!=='progress' || card.source!=='bot' ||
+     !card.issuerId || card.issuerId===card.botId || card.roomId || card.delivery!=='delivered' ||
+     card.steps.length || card.links.length || card.additions.length || card.deliveries.length || children.length ||
+     card.lastCommand || card.reason || card.blockage || card.expiresAt || card.runs.length!==1) return
+  const last=card.runs[0], run=last.recovery??last
+  if(!boundAssignment(card,last,run) || last.sessionId!==card.sessionId || !run.messageId ||
+     ![card.createdAt,card.registeredAt,run.checkedAt,run.turn,run.at,run.closeout?.at].every(Number.isSafeInteger) ||
+     run.checkedAt<card.createdAt || run.checkedAt>run.at || run.at<card.registeredAt ||
+     run.closeout.at<run.at || run.closeout.result!=='progress') return
+  const start=card.events[last.eventIndex]
+  if(!Number.isSafeInteger(last.eventIndex) || last.eventIndex<1 || !last.runId || last.turn<0 ||
+     start?.action!=='start' || start.by!==card.botId || start.at!==last.at ||
+     !card.events.some((event,i)=>i<last.eventIndex && event.action==='register' &&
+       event.by===card.botId && event.at===card.registeredAt)) return
+  const missing=card.events.findLast(e=>!['edit','score','intervene'].includes(e.action))
+  if(missing?.action!=='report-progress' || missing.by!=='host' || missing.at!==run.closeout.at) return
+  return missing.at+5*minutes
+}
+
+// 原派单席明确核实剩余工作后，只放行一次相同版本。新增要求、交付、变更备注等都不能沿用旧决定。
+function issuerDecision(card,children,order,action) {
+  const event=card.events.at(-1)
+  return order?.kind==='resolve' && order.actor===card.issuerId && order.decision?.decision===action &&
+    event?.action==='intervene' && event.by===card.issuerId && event.at===order.decision.at &&
+    event.detail===action+'/'+order.decision.kind &&
+    taskVersion({...card,events:card.events.slice(0,-1)},children)===order.version
+}
+
 export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible,isolated,deadline,skip,record,routing}) {
   const boot=randomUUID()
   // 看板以写时复制替换卡片。只缓存与时间无关的版本，子卡、权限和分数仍在每次领取时核对。
@@ -154,6 +184,26 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
     const b=card.blockage ?? (card.status==='blocked'?{incomplete:true}:undefined)
     if(!action && (b?.kind==='user'||b?.kind==='approval')) {
       return {...info,state:'decision',at:b.reviewAt}
+    }
+    const reviewAt=!action && !b ? unreportedPeer(card,children) : undefined
+    // 归口与派单方是同一席时，没有第二个人可以接手。保留它自己明确约定的到期判断。
+    // 只允许核对当前版本。不会解除外部等待、重跑原件或在未作新决定时反复唤醒。
+    if(order?.state==='stalled' && order.decision?.decision==='defer' &&
+       Number.isSafeInteger(order.notBefore) && order.notBefore===order.decision.reviewAt &&
+       order.notBefore>order.decision.at && order.notBefore<=at && !card.roomId &&
+       card.issuerId && card.issuerId!==card.botId && order.actor===card.issuerId &&
+       routing.leader?.(card.botId)===card.issuerId && routing.session(card.issuerId)===order.sessionId &&
+       issuerDecision(card,children,order,'defer')) {
+      const reason=failedRun?'failed-run':reviewAt!==undefined?'missing-progress':'overdue'
+      return {...info,...route(card,card.issuerId,'resolve',reason)}
+    }
+    if(reviewAt!==undefined) {
+      if(!enabled(card.issuerId)) return {...info,state:'unassigned',reason:'missing-progress'}
+      const due=Math.max(reviewAt,order?.notBefore??0)
+      if(due>at) return {...info,state:'scheduled',at:due}
+      if(order?.state==='retry' && order.decision?.kind==='capacity' &&
+         routing.session(card.issuerId)===order.sessionId && issuerDecision(card,children,order,'retry')) return {...info,...route(card,card.botId,'work'),indexes:[]}
+      return {...info,...escalate(card,order,'missing-progress')}
     }
     if(!action && (!b || !b.incomplete && b.reviewAt>at)) {
       return {...info,state:b?'waiting':'held',at:b?.reviewAt}
@@ -316,7 +366,9 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       const result={decision}
       if(decision==='retry') {
         // 只重排仍可做的步骤，等待授权、外部条件及待验收的结果不在此处放行。
-        if(waitKind!=='capacity' || nextAction(card,children,at)?.kind!=='work' || card.blockage) invalid()
+        const missingAt=unreportedPeer(card,children)
+        const reviewed=d.kind==='resolve' && actor===card.issuerId && missingAt!==undefined && missingAt<=at
+        if(waitKind!=='capacity' || card.blockage || !reviewed && nextAction(card,children,at)?.kind!=='work') invalid()
       } else if(decision==='defer' || decision==='user') {
         if(!Number.isSafeInteger(reviewInMinutes) || reviewInMinutes<=0 ||
            at+reviewInMinutes*minutes>8640000000000000) throw new Error('请指定正整数分钟后复核。')

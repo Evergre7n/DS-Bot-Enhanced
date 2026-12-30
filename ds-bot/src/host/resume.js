@@ -694,6 +694,13 @@ export function install(rt) {
   rt.deliver = async (args) => {
     const noted = { ...args, exchangeId: args.exchangeId ?? randomUUID() }
     const sessionId = noted.sessionId ?? rt.chatOf(noted.toId)
+    // 配额重试由原阻塞记录驱动。不能把临时触发器另存为重启后可无条件执行的普通消息。
+    // 跟踪至写入返回，保证退出和其他派单仍能看见这次在途操作。
+    if (typeof noted.admitQuotaRetry === 'function' && noted.role === 'continue' && !noted.fromId) {
+      inProgressDeliveries.set(noted.admitQuotaRetry, sessionId)
+      try { return await deliver(noted) }
+      finally { inProgressDeliveries.delete(noted.admitQuotaRetry) }
+    }
     const repeat = noted.deferred === true && noted.resent !== true
     const key = `${sessionId}\u0000${noted.exchangeId}`
     if (repeat) {
@@ -1785,11 +1792,11 @@ export function install(rt) {
     }
     return false
   }
-  rt.boardQueueClear = id => {
+  rt.boardQueueClear = (id, checking) => {
     if (!startupResumeSettled || stopped || rt.readOnly() !== undefined) return false
     if (!id) return true
     return !turns[id] && !queued[id]?.length &&
-      ![...inProgressDeliveries.values()].includes(id) && !recoveryApprovalSessions.has(id) &&
+      ![...inProgressDeliveries].some(([key, sid]) => sid === id && key !== checking) && !recoveryApprovalSessions.has(id) &&
       !state.questions?.[id] && !state.views?.[id]
   }
   const recoveryApprovalSessions = new Set([...pendingRecoveryTurns.values()].filter(row => row.record?.approval !== undefined).map(row => row.sessionId))

@@ -41,6 +41,58 @@ const textOf = message => (message?.content ?? []).filter(p => p.type === 'text'
 const inputOf = m => m.source?.rpcId || m.source?.exchangeId || m.id
 const business = m => m?.source?.kind === 'user' || (m?.source?.kind === 'bot' && (['request', 'room', 'board'].includes(m.source.role) ||
   (m.source.role === 'resume' && m.source.resumed === true && m.source.form === 'relay')))
+// 模型变更提示不改变本次继续指令的归属。其它工具、审批、群消息仍按原边界处理。
+const modelNotice = source => source?.kind === 'model-selection' && source.form === 'notice' &&
+  typeof source.summary === 'string' && Object.keys(source).every(k => ['kind','form','summary'].includes(k))
+// 仅识别旧版发出的固定拦截回复。普通聊天中的引用或附带结果都不是一次空续接。
+const priorPrompts = new Set([
+  '请提供要继续的任务编号或明确的交付目标。已提交、暂停或取消的任务不会重跑。',
+  '你希望继续哪项任务？请提供任务编号或明确的交付目标。',
+])
+const canResumeSeat = bot => Boolean(bot && !bot.archived && !bot.frozen && !bot.disabled && bot.role !== '已冻结')
+
+function continuationPoint(log, turn) {
+  let end = log.findLastIndex(e => e.type === 'turn/end')
+  let expected = turn - 1
+  while (end >= 0) {
+    const exit = log[end].data
+    if (!Number.isSafeInteger(expected) || exit?.turn !== expected) return { reason:'无法核实上一轮的边界，已保留进度。请回复原消息以接续。' }
+    let previous, answer, changed = false, i = end - 1
+    for (; i >= 0; i--) {
+      const { type, data } = log[i]
+      if (type === 'turn/start' || type === 'turn/end') break
+      if (type === 'user/message') {
+        if (boardContext(data.source) || modelNotice(data.source)) continue
+        if (previous) return { reason:'上一轮有多条独立输入，请回复要接着处理的那条原消息。' }
+        previous = data
+      } else if (type === 'assistant/message') {
+        const msg = data.message ?? data
+        if (answer || data.interrupted || msg.content?.length !== 1 || msg.content[0].type !== 'text') changed = true
+        answer = textOf(msg)
+      } else if (type === 'tool/call' || type === 'tool/result') changed = true
+    }
+    const direct = previous?.source?.kind === 'user' && !previous.source.roomId && previous.source.rpcId
+    const retry = direct && previous.content?.length === 1 && decide(textOf(previous),previous.source).continuation
+    const rejected = exit.reason?.kind === 'completed' && priorPrompts.has(answer)
+    const failed = ['error','aborted','interrupted','disposed'].includes(exit.reason?.kind)
+    if (rejected && !retry) return { reason:'上次被拦截的消息包含其他要求，请回复原消息以接续。' }
+    if (!retry || changed || !(rejected || failed && answer === undefined)) {
+      return { exit, end, previous, direct, retry, failed }
+    }
+    // 仅跨过无工具、无业务输出且有连续回合记录的失败或拦截。不得越过已执行的操作。
+    if (log[i]?.type !== 'turn/start' || log[i].data.turn !== expected) break
+    let earlier = i - 1
+    while (earlier >= 0 && log[earlier].type !== 'turn/end') {
+      if (['user/message','tool/call','tool/result','turn/start'].includes(log[earlier].type)) break
+      earlier--
+    }
+    if (log[earlier]?.type !== 'turn/end') break
+    end = earlier
+    expected--
+  }
+  return end < 0 ? {} : { reason:'没有找到连续的中断记录，已保留进度。请回复原消息以接续。' }
+}
+
 const isOpen = card => !['done','ended','cancelled'].includes(card.status)
 const refused = error => Object.assign(new Error(String(error?.message ?? error), { cause:error }), { code:'BOARD_DELIVERY_REFUSED' })
 const rejected = value => value === false || value?.ok === false || value?.accepted === false
@@ -601,7 +653,7 @@ export function install(rt) {
     description: 'Rate each assignment with score(id,importance,urgency), whole numbers 0 to 100. Work in 60/40 order at safe boundaries. nextTask() reads this turn only. list (scope: next for ranked work, reviews for your decisions, completions for your submitted user orders, history for closed tasks), get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome). Match each outcome to its own step. Check checklist.openIndexes and remainingRequired before submitting. Use progress(id, outcome), block(id, reason, releaseWhen, waitKind, reviewInMinutes, blockedIndexes or allSteps), resume(id) only when cleared, submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL). For a verified user assignment only, explicitly pass complete:true on submit or use get(id) then complete(id, deliveryId) if canComplete. Never self-complete a peer assignment. Issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
     parameters: {
       action: { type: 'string', required: true },
-      decision: { type:'string', description:'intervene only in your assigned coordination turn. retry for available work, defer with reviewInMinutes, refer to escalate, or issuer-only user for an actual decision. Include waitKind.' },
+      decision: { type:'string', description:'intervene only in your assigned coordination turn. Include waitKind. retry requires capacity. defer requires reviewInMinutes. refer escalates. Only the issuer may use user, with user or approval, reason and reviewInMinutes.' },
       scope: { type:'string', description:'For list: next (runnable), open (default). In this chat: mine (assigned to you, unfinished), active (all unfinished), blocked, reviews, completions, history or all.' },
       importance: { type:'number', description:'Impact, integer 0-100. Include with urgency in score or your first plan, step, progress, block or submit.' },
       urgency: { type:'number', description:'Time pressure, integer 0-100. The deadline floor is applied separately.' },
@@ -609,13 +661,13 @@ export function install(rt) {
       id: { type: 'string', description: 'Task id from list. Omit for list, nextTask, backlog, backfill and intervene.' }, steps: { ...strings, description:'Plan steps in order as plain strings, one per item.' }, index: { type: 'number' },
       outcome: { type: 'string', description: 'One step or progress update, up to ' + OUTCOME_LIMIT + ' UTF-16 units.' },
       summary: { type: 'string', description: 'Summarize the verified outcome. Up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
-      evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. Use message:next only for the task addressed by this reply. Never put unrelated results in the answer.' }, reason: { type: 'string' },
-      waitKind: { type:'string', description:'Block only: external, approval, user, dependency or capacity. Time never releases an external hold.' },
+      evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. Use message:next only for the task addressed by this reply. Never put unrelated results in the answer.' }, reason: { type: 'string', description:'For rework, give a non-empty reason up to ' + OUTCOME_LIMIT + ' UTF-16 units. For an issuer decision of user, up to 1000 units.' },
+      waitKind: { type:'string', enum:['external','approval','user','dependency','capacity'], description:'For block or intervene, select the matching wait category. Time never releases an external hold.' },
       releaseWhen: { type:'string', description:'Block only: state the verifiable condition that permits resuming.' },
-      blockedIndexes: { type:'array', items:{ type:'number' }, description:'Only blocked zero-based steps. Continue the others.' },
+      blockedIndexes: { type:'array', items:{ type:'number' }, description:'Non-empty list of blocked zero-based steps. Omit for allSteps:true or no checklist. Continue the others.' },
       allSteps: { type:'boolean', description:'Set true only if no independent work remains.' },
       afterTaskId: { type:'string', description:'For dependency, the required child id.' },
-      reviewInMinutes: { type:'number', description:'Block only: positive integer minutes until reassessment.' },
+      reviewInMinutes: { type:'number', description:'Required for block and for intervene with defer or user. Positive whole minutes until reassessment.' },
       reviewPassed: { type:'boolean', description:'For reviewFirst tasks only. Set true on step 0 only after verifying and recording a passing review.' },
       complete: { type:'boolean', description:'Submit only, true to mark your verified user-assigned task complete once its evidence is recorded. Omit to request user review.' },
       deliveryId: { type: 'string', description: 'Required for accept, rework and complete. After verifying get(id), copy its short reviewRef here if present, or copy the exact deliveryId. Never repair or guess an ID.' },
@@ -1059,6 +1111,7 @@ export function install(rt) {
         ? stopEnvelope(event.data) ?? null : null
       run.stopReceipt = false
       run.fresh = event.data?.id
+      if (!modelNotice(event.data?.source)) run.lastInput = run.fresh
       const peer = privateReply(event.data)
       run.reply = peer && Number.isSafeInteger(run.turn) && generations.get(session) === run.id
         ? { ...peer, at:event.time } : undefined
@@ -1284,6 +1337,7 @@ export function install(rt) {
     const read='用 task_board get(id="'+r.id+'") 核对原指令、补充要求和当前版本。'
     if(r.kind==='review') return intro+read+'作为原派单方，只用此卡及其证据核实交付和依赖，不查父卡或其他卡。依据充分才对原 deliveryId 验收，需返工则写明理由并在原卡 rework。不得代做。'
     if(r.kind==='finish') return intro+read+'只核对已交付的这一版。确实满足本人交办及交付条件才可 complete(id, deliveryId)。不得重做。'
+    if(r.kind==='resolve' && r.reason==='missing-progress') return intro+read+'执行回合已经结束，原卡没有清单，也没有进度或交付凭据。核对原要求、已有回传和待做工作。只有确认仍有获准且可执行的剩余工作才能 retry。已交付或证据不足时不得重做。'+decide
     if(r.kind==='resolve' && r.reason==='failed-run') return intro+read+'原执行回合异常结束，收尾未确认。核对已做的步骤、回传与解除条件。只用 task_board intervene（不填 id）选择 defer（填 waitKind 和 reviewInMinutes）或 refer（填 waitKind）。不重派、不重试、不代签。'
     if(r.kind==='resolve') return intro+read+'处理停滞或未通过的依赖，先核对阻塞范围。仅在原要求确实取消后可 waive 并说明依据。'+decide+'原派单方确实需用户决定时才可选 user，并填 reason、releaseWhen、reviewInMinutes。'
     return intro+read+'仅推进仍未交付且当前可做的步骤，先核对已完成结果。'+
@@ -1293,27 +1347,35 @@ export function install(rt) {
       '交付请用 submit 和可核验的真实文件、消息或链接。已核验的用户任务可传 complete:true。'
   }
 
-  // 简短的续办请求仅提示同一私聊上一失败轮已登记的同事原单。
-  // 不把用户改成派单方，不自动解锁，也不把这一轮的用户回复当成同事收件凭证。
-  function failedPeer(agent, run, card) {
+  // 只接同一私聊的原单，不把用户改成派单方，不把用户回复当作同事收件凭证。
+  function previousPeer(agent, run, card, log, end) {
     const last = card.runs.at(-1)
     const row = last?.recovery ?? last
-    const block = card.events.findLast(e => !['score','edit'].includes(e.action))
-    if (card.source !== 'bot' || !card.issuerId || !rt.botOf(card.issuerId) || card.roomId ||
-        card.sessionId !== agent.id || last?.sessionId !== agent.id || card.status !== 'blocked' ||
-        block?.action !== 'block' || block.by !== 'host' || block.detail !== card.reason ||
+    const exit = log[end]
+    const saved = exit?.data.reason?.kind === 'completed' && card.status === 'doing' &&
+      row?.turn === exit.data.turn && row.closeout && card.steps.some(step => !step.done)
+    let block = card.events.findLast(e => !['score','edit'].includes(e.action))
+    if (block?.action === 'intervene') {
+      // 派单方已约定复查的场景，不把到期的复查事件误认作新任务或取消。
+      const order = card.drive, decision = order?.decision
+      if (order?.kind !== 'resolve' || order.state !== 'stalled' || order.actor !== card.issuerId ||
+          block.by !== card.issuerId || decision?.decision !== 'defer' || decision.at !== block.at ||
+          !['external','capacity'].includes(decision.kind) || block.detail !== 'defer/' + decision.kind ||
+          order.sessionId !== rt.chatOf(card.issuerId) || !Number.isSafeInteger(decision.reviewAt) ||
+          order.notBefore !== decision.reviewAt || decision.reviewAt <= decision.at || decision.reviewAt > Date.now()) return false
+      block = card.events.findLast(e => !['score','edit','intervene'].includes(e.action))
+    }
+    if (card.source !== 'bot' || !card.issuerId || !canResumeSeat(rt.botOf(card.issuerId)) || card.roomId ||
+        card.sessionId !== agent.id || last?.sessionId !== agent.id ||
+        !saved && (card.status !== 'blocked' || block?.action !== 'block' || block.by !== 'host' || block.detail !== card.reason) ||
         card.isolatedOrder || card.blockage || card.waiver || card.links.length || card.deliveries.length ||
         card.additions.length || card.proposal || card.control || card.command || card.lastCommand ||
         card.delivery !== 'delivered' || !Number.isSafeInteger(card.registeredAt) ||
         !Number.isSafeInteger(row.turn) || !Number.isSafeInteger(row.checkedAt) ||
         !Number.isSafeInteger(run.turn) || row.turn >= run.turn || last.inputId !== card.inputId ||
         rt.state.canceledDirectReplies?.[card.inputId]) return false
-    const log = agent.session.snapshotEvents?.()
-    if (!Array.isArray(log)) return false
-    const end = log.findLastIndex(e => e.type === 'turn/end')
-    const exit = log[end]
-    if (exit?.data.reason?.kind !== 'error' || exit.data.turn + 1 !== run.turn ||
-        exit.data.turn < row.turn || !Number.isFinite(exit.time) || exit.time > block.at) return false
+    if (!saved && (!['error','interrupted','disposed'].includes(exit?.data.reason?.kind) ||
+        exit.data.turn < row.turn || !Number.isFinite(exit.time) || exit.time > block.at)) return false
     let original = false, resumed = false
     const receipts = new Set()
     for (let i = end - 1; i >= 0; i--) {
@@ -1525,26 +1587,58 @@ export function install(rt) {
       }
     }
     if (!known.length && plan.continuation) {
-      const clarify = () => { throw new Clarify('请提供要继续的任务编号或明确的交付目标。已提交、暂停或取消的任务不会重跑。') }
-      if (!single || !diagnostic.only() || run.cards.size || run.fresh !== message.id || message.content.length !== 1 ||
+      // 继续是对当前对话的操作，不是新的交办。先定位中断轮次，再看卡片。
+      // 其它未结卡的多少、分数和更新时间都不能决定这条消息接到哪里。
+      const stopped = (reason = '上轮记录无法与本次会话安全匹配。可回复中断前的原消息接续，其他任务没有重跑。') => { throw new Clarify(reason) }
+      if (!canResumeSeat(rt.botOf(botId))) stopped('当前席位已冻结或停用，原有进度已保留。')
+      if (!single || !diagnostic.only(true) || run.cards.size || run.lastInput !== message.id || message.content.length !== 1 ||
           source.resumed || source.retried || source.deferred || !source.rpcId || source.roomId ||
-          rt.chatOf(botId) !== agent.id || rt.taskOwners?.has(agent.id) || boardIsolated(rt,botId)) clarify()
-      const rows = await store.list(who, { ownerId:botId, limit:2, filter:card => !card.roomId &&
-        card.sessionId === agent.id && isOpen(card) && card.status !== 'review' })
-      const [card] = rows
-      if (rows.length !== 1 || card.control || card.command || card.proposal || card.blockage ||
-          !['ready','doing','blocked'].includes(card.status) || card.links.length ||
-          card.delivery !== 'delivered' || !Number.isSafeInteger(card.registeredAt)) clarify()
-      if (!canEnforce(provider)) hold('接入端尚未通过登记验证。')
-      if (card.source === 'bot' && failedPeer(agent,run,card)) {
-        await checkIn(agent,run,card.id)
-        run.cards.add(card.id)
-        run.followUp = '[task_board] The previous turn failed on peer order '+card.id+
-          '. Verify saved results and current authorization with get before resume. Do not re-register, repeat work, disclose peer content or change the issuer. Keep delivery on the original card.\n'
+          rt.chatOf(botId) !== agent.id || rt.taskOwners?.has(agent.id) || boardIsolated(rt,botId)) stopped()
+      const snapshot = agent.session.snapshotEvents?.()
+      const log = Array.isArray(snapshot) ? snapshot : []
+      const { end, exit, previous, direct, retry, failed, reason } = continuationPoint(log,run.turn)
+      if (reason) stopped(reason)
+      const rows = await store.list(who, { ownerId:botId, limit:2, filter:card => {
+        if (card.roomId || card.sessionId !== agent.id) return false
+        const last = card.runs.at(-1), row = last?.recovery ?? last
+        if (!exit) return card.source === 'user' && !card.issuerId && last?.sessionId === agent.id &&
+          Number.isSafeInteger(row.turn) && row.turn + 1 === run.turn && row.checkedAt != null
+        if (card.source === 'bot') return (card.status === 'blocked' || card.status === 'doing') &&
+          (!direct || retry) && previousPeer(agent,run,card,log,end)
+        return direct && card.source === 'user' && !card.issuerId && last?.sessionId === agent.id &&
+          row.turn === exit.turn && row.messageId === previous.id && last.inputId === inputOf(previous)
+      } })
+      if (!rows.length && direct && !retry && decide(textOf(previous),previous.source).kind === 'chat') return []
+      if (!rows.length && failed && previous?.source && !previous.source.roomId &&
+          (previous.source.kind === 'schedule' || previous.source.kind === 'bot' && previous.source.role === 'reply')) {
+        // 定时运行和同事回执本身不建卡。交还原会话处理，不借其他卡的身份继续。
+        run.followUp = '[task_board] Resume only the interrupted session context. Check existing results. Do not create a new schedule, disclose private content or repeat completed actions.\n'
         return []
       }
-      if (card.source !== 'user' || card.issuerId) clarify()
-      plan = { ...plan, reference:card.id }
+      if (!rows.length && !exit) {
+        const history = await store.list(who,{ownerId:botId,compact:true,limit:1,
+          filter:c=>!c.roomId && c.sessionId===agent.id})
+        if (!history.length) return []
+      }
+      const [card] = rows
+      if (rows.length > 1) stopped('上一轮关联多项工作，请回复要继续的那条原消息。')
+      if (!card) stopped()
+      if (card.status === 'review' || card.status === 'done') stopped('上一项已经提交或验收，未重复执行。')
+      if (card.control || card.command || ['paused','cancelled','ended'].includes(card.status)) {
+        stopped('上一项已暂停、终止或有待处理的控制操作，保留原进度。')
+      }
+      if (card.blockage || card.waiver) stopped('原任务仍有等待条件或已被替换，没有自动解除。')
+      if (card.proposal || !['ready','doing','blocked'].includes(card.status) || card.links.length ||
+          card.delivery !== 'delivered' || !Number.isSafeInteger(card.registeredAt)) stopped()
+      if (!canEnforce(provider)) hold('接入端尚未通过登记验证。')
+      const receipt = await checkIn(agent,run,card.id)
+      const current = store.controlState(card.id)
+      if (current?.type || current?.status !== card.status || receipt.status !== card.status ||
+          rt.chatOf(botId) !== agent.id || rt.state.canceledDirectReplies?.[card.inputId]) stopped()
+      run.cards.add(card.id)
+      run.followUp = '[task_board] Continue exactly the prior work on '+card.id+
+        '. Use get to verify saved steps, external state and current authorization. Only use resume if blocked and the condition has cleared. Continue unfinished work without re-registering, repeating writes, disclosing peer content or changing the issuer. Keep delivery on the original card.\n'
+      return []
     }
     if (!known.length && plan.kind === 'append') {
       const ref = plan.reference ?? taskReference(requestText(text))?.toLowerCase()
@@ -1844,9 +1938,9 @@ export function install(rt) {
     }
     if (run.preparing) return run.preparing
     run.preparing = (async () => {
-      const diagnostic = { signal:options.signal, only:() => !ids?.length ||
+      const diagnostic = { signal:options.signal, only:(continuing = false) => !ids?.length ||
         (ids.includes(last?.id) && ids.every(mid => mid === last.id ||
-          messages.some(m => m.id === mid && boardContext(m.source)))) }
+          messages.some(m => m.id === mid && (boardContext(m.source) || continuing && modelNotice(m.source))))) }
       try {
         const batch = []
         const inputs = [...run.pending.values()]

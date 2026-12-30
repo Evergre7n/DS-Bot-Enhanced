@@ -1,5 +1,12 @@
 // 看板文案依次为英文键、简体中文、日、韩、西、法、德。繁体中文沿用客户端转换。
 const rows = [
+  ["Required subtasks remaining","必需子任务待完成","未完了の必須サブタスク","남은 필수 하위 작업","Subtareas obligatorias pendientes","Sous-tâches requises restantes","Offene Pflichtaufgaben"],
+  ["Owner progress","负责人实质进展","担当者の実績","담당자 작업 진척","Avance del responsable","Avancement du responsable","Fortschritt des Verantwortlichen"],
+  ["Subtask progress","子任务实质进展","サブタスクの実績","하위 작업 진척","Avance de subtareas","Avancement des sous-tâches","Fortschritt der Teilaufgaben"],
+  ["Latest submission","最近交付","最終提出","최근 제출","Última entrega","Dernière livraison","Letzte Abgabe"],
+  ["Latest acceptance","最近正式验收","最終承認","최근 승인","Última aceptación","Dernière validation","Letzte Abnahme"],
+  ["Latest issue","最近异常或返工","直近の問題・差し戻し","최근 문제 또는 반려","Última incidencia o devolución","Dernier incident ou retour","Letzte Störung oder Rückgabe"],
+  ["User-delegated review","用户委托核验","ユーザーの委任による確認","사용자 위임 검토","Revisión delegada por el usuario","Vérification déléguée par l’utilisateur","Vom Nutzer beauftragte Prüfung"],
   ["Automatic follow-up","自动续办","自動フォロー","자동 후속 처리","Seguimiento automático","Suivi automatique","Automatische Fortsetzung"],
   ["Verify the original assignment","待核对原指令和当前授权","元の依頼と権限を確認","원래 요청과 권한 확인","Revisar encargo y permisos","Vérifier la demande et les droits","Auftrag und Rechte prüfen"],
   ["Verify the conversation","待核对原会话","元の会話を確認","원래 대화 확인","Verificar conversación","Vérifier la conversation","Unterhaltung prüfen"],

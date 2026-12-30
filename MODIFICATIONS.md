@@ -4,6 +4,14 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.90 - Resume interrupted work and keep reviews moving
+
+- A short request to continue now uses the current conversation and its previous turn. Unrelated open tasks and model notices no longer hide the interrupted task. A verified retry can pass through earlier attempts that stopped before any action.
+- Show the owner's progress separately from subtask activity, submissions, acceptances and setbacks. The inactivity clock advances when a required result is accepted. Opening, planning or returning a subtask leaves that clock unchanged.
+- Send an unreported peer order back to its issuer for review. Preserve a scheduled recheck when the issuer is also the department lead. The review does not authorize a replay.
+- Respect dated Codex usage resets and confirm a saved retry before clearing a pending recovery. Check the current session and account again before delivery.
+- Show model discovery and command results separately for custom ACP connections. Preserve the Windows launch error, keep the details collapsed and wrap the settings controls on narrow screens.
+
 ## v18.45.89 - Preserve final replies and stop work cleanly
 
 - Read the final response before settling an exited native process. Keep a verified turn result when the process closes. A process that exits without a result still reports a failure.

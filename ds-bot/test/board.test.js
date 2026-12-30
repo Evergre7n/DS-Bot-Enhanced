@@ -811,3 +811,97 @@ test('notice review: renewed work takes precedence and clears the old hint in th
   assert.equal(full.status,'doing')
   assert.equal(full.required,false)
 })
+
+test('parent progress separates worker steps, child work, review and rejection from activity', async t => {
+  const {home}=await bench(t)
+  let at=1700000000000
+  const open=()=>createTaskBoard({home,bot:id=>({id}),now:()=>at})
+  const board=open()
+  const id=await started(board,assignment,['Build','Sign off'])
+  const direct=++at
+  await board.act(owner,{id,action:'step',index:0,outcome:'Built'})
+  at+=25*3600000
+  const sub=await started(board,{botId:'review',issuerId:'lead',source:'bot',inputId:'sub',title:'Verify',parentId:id})
+  const get=()=>board.get(human,id,{events:0,dependencies:0})
+  assert.equal((await get()).lastProgressAt,direct)
+  const progressTime=++at
+  await board.act(reviewer,{id:sub,action:'progress',outcome:'Collected test output'})
+  const parent=await get()
+  assert.equal(parent.lastProgressAt,direct)
+  assert.equal(parent.activity.ownerAt,direct)
+  assert.equal(parent.activity.childAt,progressTime)
+  assert.equal(parent.activity.remaining,1)
+  assert.equal(parent.activity.required,1)
+  assert.equal((await board.workspace(human,{countsOnly:true})).stats.stale,1)
+  const list=await board.workspace(human,{})
+  const summary=list.cards.find(c=>c.id===id)
+  assert.equal(summary.lastProgressAt,direct)
+  assert.ok(!('activity' in summary))
+  const delivered=++at
+  const submission={id:sub,action:'submit',summary:'Release check report',evidence:['file:report.txt']}
+  const result=await board.act(reviewer,submission)
+  assert.equal((await get()).activity.deliveryAt,delivered)
+  const failed=++at
+  const returned=await board.act(owner,{action:'rework',id:sub,deliveryId:result.deliveries[0].id,reason:'Need signed file'})
+  assert.equal((await get()).activity.issueAt,failed)
+  assert.equal((await get()).lastProgressAt,direct)
+  await board.complete(sub,returned.command.id,{inputId:'repeat'})
+  await board.act(reviewer,{id:sub,action:'start'})
+  ++at
+  const replacement=await board.act(reviewer,{...submission,summary:'Signed report'})
+  const accepted=++at
+  await board.act(owner,{action:'accept',id:sub,deliveryId:replacement.deliveries.at(-1).id})
+  const final=await open().get(human,id)
+  assert.equal(final.activity.acceptedAt,accepted)
+  assert.equal(final.activity.deliveryAt,accepted-1)
+  assert.equal(final.activity.childAt,progressTime)
+  assert.equal(final.activity.ownerAt,direct)
+  assert.equal(final.activity.issueAt,failed)
+  assert.equal(final.activity.remaining,0)
+  assert.equal(final.lastProgressAt,accepted)
+  assert.equal((await board.workspace(human,{countsOnly:true})).stats.stale,0)
+})
+
+test('parent progress ignores optional dependencies and rebuilds from legacy events on disk', async t=>{
+  const {home,board}=await bench(t)
+  const id=await started(board,assignment,['Start'])
+  const sub=await started(board,{botId:'review',issuerId:'lead',inputId:'child',source:'bot',title:'Verify',parentId:id})
+  await board.act(owner,{id,action:'progress',outcome:'Verified input file'})
+  const raw=join(home,'task-board-v1.json')
+  const snapshot=JSON.parse(await readFile(raw,'utf8'))
+  const main=snapshot.cards.find(c=>c.id===id)
+  const at=main.events.findLast(e=>e.action==='progress').at
+  main.lastProgressAt=at+100000
+  main.events.push({action:'child-register',by:'review',at:main.lastProgressAt,detail:sub,status:'doing'})
+  await writeFile(raw,JSON.stringify(snapshot))
+  const replay=createTaskBoard({home,bot:id=>({id}),now:()=>at+100001})
+  assert.equal((await replay.get(human,id)).lastProgressAt,at)
+  assert.equal(await readFile(raw,'utf8'),JSON.stringify(snapshot))
+  await replay.act(owner,{id:sub,action:'waive',reason:'Optional only'})
+  const report=await replay.act(reviewer,{id:sub,action:'submit',summary:'Optional report',evidence:['message:report']})
+  await replay.act(owner,{id:sub,action:'accept',deliveryId:report.deliveries[0].id})
+  const visible=await replay.get(human,id)
+  assert.equal(visible.lastProgressAt,at)
+  assert.equal(visible.activity.remaining,0)
+  assert.equal(visible.activity.required,0)
+  assert.equal(visible.activity.acceptedAt,at+100001)
+})
+
+test('parent progress summarizes every required child before paging and does not expose hidden activity', async t=>{
+  const {home}=await bench(t)
+  let at=1700000000000
+  const board=createTaskBoard({home,bot:id=>({id}),now:()=>++at})
+  const id=await started(board,{...assignment,source:'bot',issuerId:'third'},['Test'])
+  for(let i=0;i<26;i++){
+    const sub=await started(board,{botId:'review',issuerId:'lead',source:'bot',inputId:'job-'+i,title:'Child '+i,parentId:id})
+    if(i===0)await board.act(reviewer,{action:'block',id:sub,reason:'Missing file'})
+  }
+  const page=await board.get(human,id,{})
+  assert.equal(page.dependencies.length,24)
+  assert.equal(page.activity.remaining,26)
+  assert.equal(page.activity.blocked,1)
+  assert.ok(page.activity.issueAt)
+  const privateView=await board.get({botId:'third'},id,{})
+  assert.ok(!privateView.activity)
+  assert.ok(!JSON.stringify(privateView).includes('Missing file'))
+})

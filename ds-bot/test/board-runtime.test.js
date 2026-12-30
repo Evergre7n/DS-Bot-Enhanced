@@ -5283,3 +5283,281 @@ for(const mode of ['private','group','recovered','clock','with-user','with-reply
     assert.deepEqual(await rt.board.store.list({user:true}),[])
   })
 }
+
+test('rework and coordination limits are visible before dispatch in ordinary and compressed catalogues', async t => {
+  const { rt } = await team(t)
+  const task = rt.teamTools.find(tool => tool.name === 'task_board')
+  const { OUTCOME_LIMIT, SUMMARY_LIMIT } = await import('../src/host/task-board.js')
+  const params = task.parameters.properties
+  assert.ok(params.reason.description?.includes('rework'))
+  assert.ok(params.reason.description.includes(String(OUTCOME_LIMIT)))
+  assert.ok(params.summary.description.includes(String(SUMMARY_LIMIT)))
+  assert.ok(params.waitKind.description.includes('intervene'))
+  assert.deepEqual(params.waitKind.enum, ['external','approval','user','dependency','capacity'])
+  assert.match(params.blockedIndexes.description,/omit.*allSteps/i)
+  assert.match(params.blockedIndexes.description,/non-empty/i)
+  assert.ok(params.reviewInMinutes.description.includes('defer'))
+  assert.ok(params.decision.description.includes('capacity'))
+  assert.ok(params.decision.description.includes('approval'))
+  for (const mode of ['compactDescriptions', 'compactSchemas']) {
+    const extras = Array.from({ length: 34 }, (_, i) => ({
+      name: 'item' + i, description: 'extra '.repeat(50), parameters:{ type:'object', properties:{} },
+    }))
+    const server = new LoopbackMcp(() => [...extras,task], assert.fail, () => {}, { [mode]:true })
+    t.after(() => server.close())
+    const tools = server.answer({ id:1, method:'tools/list' }).result.tools
+    const help = tools.find(tool=>tool.name==='task_board').description
+    assert.ok(help.includes('reason') && help.includes(String(OUTCOME_LIMIT)))
+    assert.ok(help.includes('summary') && help.includes(String(SUMMARY_LIMIT)))
+    assert.ok(help.includes('allSteps') && help.includes('blockedIndexes'))
+    assert.deepEqual(tools.find(tool=>tool.name==='task_board').inputSchema.properties.waitKind.enum, params.waitKind.enum)
+    if (mode === 'compactSchemas') assert.ok(Buffer.byteLength(JSON.stringify(tools)) <= 19_000)
+  }
+})
+
+async function interruptedWithHistory(t,{notice=false,other=0,kind='peer',defer=false,guard='',age=0,end='error',
+  retries=[],short='请继续',provider='local-acp-agent-zcode1'}={}) {
+  const first=await team(t)
+  const {store}=first.rt.board
+  const prior=kind==='peer'?oldRequest(Date.now()+60000):msg(kind==='chat'?'你好':'请编写回归报告','prev')
+  const history=[{type:'turn/start',data:{turn:52}},{type:'user/message',data:prior}]
+  first.agent.session.snapshotEvents=()=>history
+  for(let i=0;i<other;i++){
+    const {id}=await store.offer({botId:'lead',sessionId:'s',inputId:'older-'+i,title:'Unrelated',source:'user'})
+    await store.act({botId:'lead'},{id,action:'register'})
+  }
+  first.begin(prior,52)
+  await first.admit('local-codex-cli',prior)
+  const [card]=await store.list({user:true},{filter:c=>c.inputId===(kind==='peer'?'original':'prev')})
+  if(kind!=='chat') {
+    assert.ok(card)
+    const exec=first.ctx.registeredTools.get('task_board')
+    await exec.execute({action:'plan',id:card.id,steps:['Verify','Finish']},{agent:first.agent})
+    await exec.execute({action:'step',id:card.id,index:0,outcome:'verified'},{agent:first.agent})
+  }
+  const stop={turn:52,reason:{kind:end,error:{code:'body_read_timeout'}}}
+  history.push({type:'turn/end',data:stop,time:Date.now()})
+  first.emit('turn/end',stop)
+  await first.rt.board.settled()
+  const path=join(first.home,'task-board-v1.json')
+  if(defer||guard) {
+    const db=JSON.parse(await readFile(path,'utf8'))
+    const target=db.cards.find(c=>c.id===card.id)
+    const {taskVersion}=await import('../src/host/board-drive.js')
+    const at=Date.now()-120000, reviewAt=at+60000+age
+    if(defer){
+      const decision={at,kind:'external',decision:'defer',reviewAt}
+      target.drive={state:'stalled',kind:'resolve',actor:'peer',sessionId:'p',notBefore:reviewAt,decision,version:taskVersion(target,[])}
+      target.events.push({action:'intervene',by:'peer',at,detail:'defer/external',status:'blocked'})
+    }
+    if(guard==='pause')target.control={type:'pause'}
+    if(guard==='replaced')target.waiver={reason:'replaced'}
+    if(guard==='decision')target.blockage={kind:'approval',all:true}
+    if(guard==='retired')target.status='cancelled'
+    if(guard==='changed')target.reason='another issue'
+    if(guard==='conflict')db.cards.push({...target,id:'T-000000000abc'})
+    if(guard==='moved')target.sessionId='previous-part'
+    if(guard==='new-order')target.runs.at(-1).messageId='other'
+    await writeFile(path,JSON.stringify(db))
+  }
+  const current=await team(t,first.home)
+  const {rt,agent,ctx,begin,emit}=current
+  if(['frozen','archived','disabled'].includes(guard))rt.botOf('lead')[guard]=true
+  if(guard==='issuer-frozen')rt.botOf('peer').frozen=true
+  let turn=53
+  for(const attempt of retries){
+    if(attempt==='gap')turn++
+    const earlier=msg(attempt==='other'?'改问一件事':'继续','retry-'+turn)
+    const question=attempt==='old-2'?'你希望继续哪项任务？请提供任务编号或明确的交付目标。':
+      '请提供要继续的任务编号或明确的交付目标。已提交、暂停或取消的任务不会重跑。'
+    const answer=attempt==='answer'?'已执行写入':question
+    history.push({type:'turn/start',data:{turn}},{type:'user/message',data:earlier})
+    if(attempt==='multi')history.push({type:'user/message',data:msg('其他要求','additional')})
+    if(attempt==='invalid-notice')history.push({type:'user/message',data:{...msg('other'),source:{kind:'model-selection',form:'notice',summary:'notice',extra:'value'}}})
+    if(attempt==='tool')history.push({type:'tool/call',data:{turn,name:'external_write',callId:'tool'}})
+    if(!['error','unproved'].includes(attempt))history.push({type:'assistant/message',data:{turn,
+      interrupted:attempt==='partial',message:{role:'assistant',content:[{type:'text',text:answer}]}}})
+    if(attempt==='unrelated')history.push({type:'user/message',data:oldRequest(Date.now()+60000)})
+    history.push({type:'turn/end',time:Date.now(),data:{turn,reason:{kind:attempt==='error'?'error':'completed'}}})
+    turn++
+  }
+  const input=msg(short,'follow')
+  agent.session.snapshotEvents=()=>history
+  history.push({type:'turn/start',data:{turn}},{type:'user/message',data:input})
+  begin(input,turn)
+  const messages=[input]
+  if(notice)for(const source of [{kind:'time-context',form:'snapshot',sections:[]},
+    {kind:'model-selection',form:'notice',summary:'model changed'}]){
+    const extra={...msg('notice',source.kind),source}
+    messages.push(extra)
+    emit('user/message',extra)
+    history.push({type:'user/message',data:extra})
+  }
+  const read=()=>rt.board.store.list({user:true})
+  if(guard==='while-reading'){
+    const lookup=rt.board.store.readReceipt
+    rt.board.store.readReceipt=async(...args)=>{
+      const saved=await lookup(...args)
+      await rt.board.store.act({user:true},{action:'pause',id:card.id})
+      return saved
+    }
+  }
+  const before=await read()
+  const value=await rt.board.beforeModel(agent,{provider,sessionId:'s',messages,
+    nativeDelivery:{admittedIds:messages.map(m=>m.id)}})
+  const exec=async(action,params={})=>JSON.parse(await ctx.registeredTools.get('task_board')
+    .execute({action,id:card.id,...params},{agent}))
+  return {before,value,read,id:card?.id,exec}
+}
+
+for(const options of [{other:5},{defer:true},{notice:true},{notice:true,other:5,defer:true},
+  {kind:'user',other:4},{kind:'user',other:3,notice:true}])test('continue after interruption follows the failed turn '+JSON.stringify(options),async t=>{
+  const {before,value,read,id,exec}=await interruptedWithHistory(t,options)
+  assert.equal(typeof value,'string')
+  assert.ok(value.includes(id))
+  const after=await read()
+  assert.equal(after.length,before.length)
+  assert.deepEqual(after.filter(c=>c.id!==id),before.filter(c=>c.id!==id))
+  for(const other of before.filter(c=>c.id!==id))assert.ok(!value.includes(other.id))
+  const original=before.find(c=>c.id===id)
+  if(options.kind!=='user'){
+    assert.deepEqual(after,before)
+    await exec('get')
+    await exec('resume')
+    await exec('step',{index:1,outcome:'finished after checking the saved output'})
+    assert.equal((await read()).find(c=>c.id===id).steps[1].done,true)
+  }
+  const current=(await read()).find(c=>c.id===id)
+  assert.equal(current.issuerId,original.issuerId)
+  assert.deepEqual(current.steps[0],original.steps[0])
+})
+
+for(const guard of ['pause','replaced','decision','retired','changed','conflict','moved','new-order','not-due']){
+  test('continue after interruption respects '+guard+' without asking for a card number',async t=>{
+    const {value,read,before}=await interruptedWithHistory(t,{guard,other:1,defer:guard==='not-due',age:120000})
+    assert.ok(value.clarification)
+    assert.doesNotMatch(JSON.stringify(value),/任务编号|交付目标/)
+    assert.deepEqual(await read(),before)
+  })
+}
+
+for(const other of [0,1,4])test('continue after interruption of ordinary conversation preserves native delivery with '+other+' unrelated cards',async t=>{
+  const {value,read,before}=await interruptedWithHistory(t,{kind:'chat',other,notice:true})
+  assert.equal(typeof value,'string')
+  assert.deepEqual(await read(),before)
+  for(const c of before)assert.ok(!value.includes(c.id))
+})
+
+for (const end of ['completed','aborted','disposed'])test('a native conversation continues past '+end+' without reassigning the only unrelated card',async t=>{
+  const {value,before,read}=await interruptedWithHistory(t,{kind:'chat',other:1,notice:true,end})
+  assert.equal(typeof value,'string')
+  assert.ok(!value.includes(before[0].id))
+  assert.deepEqual(await read(),before)
+})
+for (const end of ['aborted','disposed'])test('only the direct user can request continuation from a '+end+' user turn',async t=>{
+  const {before,value,id,read}=await interruptedWithHistory(t,{kind:'user',other:2,notice:true,end})
+  assert.equal(typeof value,'string')
+  assert.ok(value.includes(id))
+  const others=before.filter(c=>c.id!==id)
+  assert.deepEqual((await read()).filter(c=>c.id!==id),others)
+  assert.ok(others.every(c=>!value.includes(c.id)))
+})
+test('a control accepted while reading an interrupted task prevents continuation',async t=>{
+  const {value,id,read}=await interruptedWithHistory(t,{guard:'while-reading'})
+  assert.ok(value.clarification)
+  assert.doesNotMatch(JSON.stringify(value),/任务编号|交付目标/)
+  assert.equal((await read()).find(c=>c.id===id).control.type,'pause')
+})
+test('a direct stop cannot fall through to the one remaining open task',async t=>{
+  const {value,read,before}=await interruptedWithHistory(t,{guard:'retired',kind:'user',other:1,end:'aborted'})
+  assert.ok(value.clarification)
+  assert.deepEqual(await read(),before)
+})
+
+for (const [provider,short] of routes.map((p,i)=>[p,['继续','请继续','接着做','继续处理'][i%4]])) {
+  test('a repeated continue preserves the original interruption through two failed attempts on '+provider,async t=>{
+    const {before,value,id,read}=await interruptedWithHistory(t,{provider,short,notice:true,other:5,defer:true,retries:['old','error']})
+    assert.equal(typeof value,'string')
+    assert.ok(value.includes(id) && value.includes('resume'))
+    assert.deepEqual(await read(),before)
+  })
+}
+for (const retries of [['old'],['old-2','old'],['error','old','error'],['old','old','old','error']]) {
+  test('a repeated continue of a direct user order ignores only proved no-op turns '+retries,async t=>{
+    const {before,value,id,read}=await interruptedWithHistory(t,{kind:'user',other:4,retries})
+    assert.equal(typeof value,'string')
+    assert.ok(value.includes(id))
+    assert.deepEqual(await read(),before)
+  })
+}
+for (const prior of ['other','tool','answer','unrelated','gap','multi','partial','invalid-notice','unproved']) {
+  test('a repeated continue never crosses a different instruction or side effect '+prior,async t=>{
+    const {before,value,read}=await interruptedWithHistory(t,{other:1,retries:[prior]})
+    assert.ok(value.clarification)
+    assert.doesNotMatch(JSON.stringify(value),/任务编号|交付目标/)
+    assert.deepEqual(await read(),before)
+  })
+}
+for (const guard of ['frozen','issuer-frozen','archived','disabled']) {
+  test('a repeated continue checks live seat eligibility '+guard,async t=>{
+    const {before,value,read}=await interruptedWithHistory(t,{guard})
+    assert.ok(value.clarification)
+    assert.doesNotMatch(JSON.stringify(value),/任务编号|交付目标/)
+    assert.deepEqual(await read(),before)
+  })
+}
+
+for (const role of ['reply','schedule'])for(const route of ['local-codex-cli','local-antigravity']){
+  test('unassigned failed '+role+' reaches the same native conversation on '+route,async t=>{
+    const {rt,agent,begin,admit}=await team(t)
+    const {store}=rt.board
+    const unrelated=await store.offer({botId:'lead',sessionId:'s',source:'user',title:'Do not open',inputId:'prior'})
+    await store.act({botId:'lead'},{action:'register',id:unrelated.id})
+    const before=await store.get({user:true},unrelated.id)
+    const prior={...msg('non-task','input'),source:role==='schedule'?{kind:'schedule'}:
+      {kind:'bot',form:'relay',role,exchangeId:'x',senderSessionId:'peer'}}
+    const input=msg('继续处理','next')
+    agent.session.snapshotEvents=()=>[
+      {type:'turn/start',data:{turn:14}},{type:'user/message',data:prior},
+      {type:'turn/end',data:{turn:14,reason:{kind:'error',error:{code:'LOCAL_AGENT_SIGNIN'}}}},
+      {type:'turn/start',data:{turn:15}},{type:'user/message',data:input}]
+    begin(input,15)
+    const value=await admit(route,input)
+    assert.equal(typeof value,'string')
+    assert.ok(!value.includes(unrelated.id))
+    assert.deepEqual(await store.get({user:true},unrelated.id),before)
+  })
+}
+
+test('the last unfinished peer order can continue at a saved step with other open cards',async t=>{
+  const {before,value,id,read}=await interruptedWithHistory(t,{kind:'peer',other:4,notice:true,end:'completed'})
+  assert.equal(typeof value,'string')
+  assert.ok(value.includes(id))
+  assert.deepEqual(await read(),before)
+  assert.equal(before.find(c=>c.id===id).steps[0].done,true)
+})
+
+test('the last unfinished user order continues without appending the word as another assignment',async t=>{
+  const {before,value,id,read}=await interruptedWithHistory(t,{kind:'user',other:4,notice:true,end:'completed'})
+  assert.equal(typeof value,'string')
+  assert.ok(value.includes(id))
+  assert.deepEqual(await read(),before)
+})
+
+test('a partial event snapshot uses only the preceding user turn even with several open cards',async t=>{
+  const {rt,begin,admit,emit}=await team(t)
+  const first=msg('编写回归报告','original')
+  begin(first,4)
+  await admit(routes[0],first)
+  emit('turn/end',{turn:4,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const [original]=await rt.board.store.list({user:true})
+  const another=await rt.board.store.offer({botId:'lead',sessionId:'s',inputId:'test',title:'Other work',source:'user'})
+  await rt.board.store.act({botId:'lead'},{action:'register',id:another.id})
+  const input=msg('接着做','follow')
+  begin(input,5)
+  const context=await admit(routes[0],input)
+  assert.equal(typeof context,'string')
+  assert.ok(context.includes(original.id))
+  assert.ok(!context.includes(another.id))
+})

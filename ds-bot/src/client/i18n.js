@@ -2338,6 +2338,45 @@ const HOST_ZH = {
 Object.assign(ZH, HOST_ZH)
 
 installBoardLabels(ZH, JA, KO, ES, FR, DE)
+// 本机适配器的命令回执。繁中由下方现有转换器生成。
+for (const [key, zh, ja, ko, es, fr, de] of [
+  ['ACP unavailable', 'ACP 不可用', 'ACP を利用できません', 'ACP 사용 불가', 'ACP no disponible', 'ACP indisponible', 'ACP nicht verfügbar'],
+  ['ACP registered', 'ACP 已注册', 'ACP 登録済み', 'ACP 등록됨', 'ACP registrado', 'ACP enregistré', 'ACP registriert'],
+  ['Models listed', '已列出模型', 'モデル一覧を取得済み', '모델 목록 확인됨', 'Modelos enumerados', 'Modèles répertoriés', 'Modelle aufgelistet'],
+  ['Command unverified', '命令未验证', 'コマンド未確認', '명령 미확인', 'Comando sin verificar', 'Commande non vérifiée', 'Befehl ungeprüft'],
+  ['Last command · exit code 0', '最近命令退出码 0', '直近のコマンド · 終了コード 0', '최근 명령 종료 코드 0',
+    'Último comando · código de salida 0', 'Dernière commande · code de sortie 0', 'Letzter Befehl · Exitcode 0'],
+  ['Last command failed', '最近命令失败', '直近のコマンドが失敗', '최근 명령 실패',
+    'Error en el último comando', 'Échec de la dernière commande', 'Letzter Befehl fehlgeschlagen'],
+  ['Windows Core launch failed', 'Windows Core 启动失败', 'Windows Core の起動失敗', 'Windows Core 실행 실패',
+    'Error al iniciar Windows Core', 'Échec du lancement de Windows Core', 'Windows Core konnte nicht gestartet werden'],
+  ['Windows Core launch failures · {count}', 'Windows Core 启动失败 {count} 次', 'Windows Core の起動失敗 {count} 回',
+    'Windows Core 실행 실패 {count}회', 'Errores al iniciar Windows Core · {count}', 'Échecs du lancement de Windows Core · {count}',
+    'Fehlstarts von Windows Core · {count}'],
+  ['Codex on Windows', 'Codex 的 Windows 排查指南', 'Windows 版 Codex ガイド', 'Windows용 Codex 안내',
+    'Codex en Windows', 'Codex sous Windows', 'Codex unter Windows'],
+  ['Results cover this adapter since startup. Permissions can vary by workspace.',
+    '仅统计本次启动后该适配器返回的命令结果。各工作区的权限可能不同。',
+    '起動後にこのアダプターから受け取った実行結果です。権限はワークスペースごとに異なる場合があります。',
+    '앱 시작 후 이 어댑터에서 받은 결과입니다. 작업 공간마다 권한이 다를 수 있습니다.',
+    'Resultados de este adaptador desde el inicio. Los permisos pueden variar según el espacio de trabajo.',
+    'Résultats de cet adaptateur depuis le démarrage. Les permissions peuvent varier selon l’espace de travail.',
+    'Ergebnisse dieses Adapters seit dem Start. Berechtigungen können je nach Arbeitsbereich variieren.'],
+  ['For a manual check, use the same adapter and permissions in an empty test folder. Run a local echo command and check the exit code.',
+    '手动检查时，请用同一适配器和原有权限，在空测试目录运行本地回显命令，核对退出码。',
+    '手動で確認するには、同じアダプターと権限で空のテストフォルダーからローカルの echo コマンドを実行し、終了コードを確認してください。',
+    '수동 확인 시 같은 어댑터와 권한으로 빈 테스트 폴더에서 로컬 echo 명령을 실행한 후 종료 코드를 확인하세요.',
+    'Para verificarlo, mantén el adaptador y los permisos. Ejecuta echo localmente en una carpeta de prueba vacía y revisa el código de salida.',
+    'Pour vérifier, gardez le même adaptateur et les mêmes permissions. Exécutez echo en local dans un dossier de test vide et vérifiez le code de sortie.',
+    'Zum Prüfen mit demselben Adapter und denselben Rechten in einem leeren Testordner lokal echo ausführen und den Exitcode prüfen.'],
+]) {
+  ZH[key] = zh
+  JA[key] = ja
+  KO[key] = ko
+  ES[key] = es
+  FR[key] = fr
+  DE[key] = de
+}
 const ZH_TW = convertDict(ZH)
 const HOST_ERRORS_ZH_TW = convertHostErrors(HOST_ERRORS)
 

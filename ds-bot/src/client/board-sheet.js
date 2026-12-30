@@ -36,7 +36,7 @@ const cssButton = (text, onClick, cls = '', disabled = false) =>
   h('button', { type: 'button', className: cls, disabled, onClick }, text)
 const item = (name, value) => h('div', { className: 'bt-board-kv' }, h('dt', null, t(name)), h('dd', null, value))
 const section = (title, ...body) => h('section', { className: 'bt-board-part' }, h('h4', null, t(title)), ...body)
-const botName = (roster, id) => id === 'user' || !id ? t('You') : id === 'host' ? 'DS Bot' : (roster.byId[id]?.name || t('Former Bot'))
+const botName = (roster, id) => id === 'user-delegated' ? t('User-delegated review') : id === 'user' || !id ? t('You') : id === 'host' ? 'DS Bot' : (roster.byId[id]?.name || t('Former Bot'))
 const field = (title, control) => h('label', { className: 'bt-board-field' }, h('span', null, t(title)), control)
 const option = (id, text) => h('option', { key: id, value: id }, text)
 const idFor = () => 'board-' + crypto.randomUUID()
@@ -178,7 +178,8 @@ function EvidenceDetail({ proof }) {
 }
 function Evidence({ delivery, inspect, proof }) {
   return h('article', { className: 'bt-board-delivery' },
-    h('small', null, dateLabel(delivery.at), delivery.acceptedAt ? ' · ' + t('Accepted') : null),
+    h('small', null, dateLabel(delivery.at), delivery.acceptedAt ? ' · ' +
+      t(delivery.acceptedBy === 'user-delegated' ? 'User-delegated review' : 'Accepted') : null),
     h('p', null, delivery.summary),
     ...delivery.steps.map((step, i) => h('div', { className: 'bt-board-outcome', key: i }, step.text, ' · ', step.outcome)),
     ...delivery.evidence.map((value,i) => h('div',{ key: 'e' + i, className: 'bt-board-proof' },
@@ -209,6 +210,22 @@ export function followUpText(card) {
   if (!label || state.state==='waiting' && card.blockage?.reviewAt) return
   return t(label) + (state.at && state.at!==card.blockage?.reviewAt ? ' · '+dateLabel(state.at) : '')
 }
+export function ParentProgress({ activity }) {
+  if (!activity) return null
+  const reasons = [
+    [activity.blocked, phaseNames.blocked], [activity.paused, phaseNames.paused],
+    [activity.reviewing, phaseNames.review], [activity.stopped, 'Stopped'],
+  ].filter(([count]) => count).map(([count,key]) => t(key) + ' ' + count)
+  return h('details', { className:'bt-board-part' },
+    h('summary', null, t('Required subtasks remaining'), ' ', activity.remaining, '/', activity.required,
+      reasons.length ? ' · ' + reasons.join(' · ') : null),
+    h('dl', null, item('Owner progress',dateLabel(activity.ownerAt)),
+      item('Subtask progress',dateLabel(activity.childAt)),
+      item('Latest submission',dateLabel(activity.deliveryAt)),
+      item('Latest acceptance',dateLabel(activity.acceptedAt)),
+      item('Latest issue',dateLabel(activity.issueAt))))
+}
+
 function CardBody({ data, roster, actions, choose, now, canChange, act, busy, inspect, proof, page, icon }) {
   const { origin, card } = data
   const live = bucket(card) !== 'archive'
@@ -248,6 +265,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       run?.closeout ? item('Turn checked',dateLabel(run.closeout.at)) : null,
       card.sameGoal ? item('Same deliverable', cssButton(card.sameGoal, () => choose(card.sameGoal), 'bt-board-link')) : null,
       parent ? item('Parent task', cssButton(parent, () => choose(parent), 'bt-board-link')) : null),
+    card.activity ? h(ParentProgress, { activity:card.activity }) : null,
     live && now - card.lastProgressAt >= staleAfter ? h('p', { className: 'bt-board-alert' }, t('No progress in 24 hr'), ' · ', duration(now - card.lastProgressAt)) : null,
     due ? h('p', { className: 'bt-board-alert' }, t('Overdue'), ' · ', duration(now - card.dueAt)) : null,
     live && card.stoppedRequired > 0 ? h('p',{ className:'bt-board-alert' },

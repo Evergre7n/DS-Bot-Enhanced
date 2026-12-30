@@ -15,7 +15,7 @@ const KEEPALIVE_MS = 20_000
 const MAX_ANTIGRAVITY_TOOLS_JSON_BYTES = 19_000
 
 // 压缩会去掉字段说明。两种目录都要指明卡号与交付编号，紧凑版仍控制在原有 147 字节内。
-const BOARD_HELP = 'Use id. get(id) returns deliveryId. list(scope:next) score(id,importance,urgency) 0-100. submit(id,summary,evidence) complete:true for verified user orders. complete/accept/rework(id,deliveryId) rework needs reason. register/backfill/link/plan/start/step(index,outcome)/progress(id,outcome)/block/resume/waive/checkpoint.'
+const BOARD_HELP = 'get(id) returns deliveryId. list(scope:next) score(id,importance,urgency) 0-100. submit(id,summary,evidence) complete:true for verified user orders. complete/accept/rework(id,deliveryId) rework reason<=2048, summary<=6000 UTF-16 units. block: waitKind,releaseWhen,reviewInMinutes; if allSteps:true omit blockedIndexes (never []). register/backfill/link/plan/start/step(index,outcome)/progress(id,outcome)/block/resume/waive/checkpoint.'
 const COMPACT_TOP_DESCRIPTIONS = Object.freeze({
   message_bot: 'Message another Bot (when="now"|"queue"; reply_to="me"|"user"; Main Bot priority=true; request_id dedupes).',
   task_board: 'get list(next) score(id,importance,urgency) submit(id,summary,evidence) complete/accept/rework(id,deliveryId) plan/step/progress/block/resume',

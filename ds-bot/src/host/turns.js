@@ -7,11 +7,12 @@ import { installCanceledDirectWorks, isCanceledDirectReceipt } from './canceled-
 // triggered, the waiters and inboxes of group rounds, and routing a finished turn's reply.
 //
 // Turn tracking: which turns were triggered by another Bot, and what they said.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import { HANDOFF_ACK, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPLY_KIND, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { pruneExpiredUnreadRequests } from './delivery.js'
+import { onlyRetainedGates } from './board-intake.js'
 import { cleanText } from './diagnostics.js'
 import { approvalSummary } from './approvals.js'
 import { absoluteLinks } from './links.js'
@@ -123,9 +124,35 @@ function clonePeerSource(src) {
   return out
 }
 
+// 本地 CLI 也会返回带日期的重置时间。只解释完整的本地时间，不能把显式时区当成本地时间。
+const QUOTA_MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december']
+function datedQuotaReset(text, nowMs) {
+  const match = /\btry again at\s+([a-z]{3,9})\s+(\d{1,2})(st|nd|rd|th)?,\s+(\d{4})\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?\s*[.!]?\s*$/i.exec(text)
+  if (!match) return
+  const [, name, dayText, suffix, yearText, hourText, minuteText, period] = match
+  const month = QUOTA_MONTHS.findIndex(m => m === name.toLowerCase() || m.slice(0, 3) === name.toLowerCase())
+  const day = Number(dayText), year = Number(yearText), minute = Number(minuteText)
+  let hour = Number(hourText)
+  if (month < 0 || day < 1 || day > 31 || hour > 23 || minute > 59) return
+  if (suffix) {
+    const ordinal = day >= 11 && day <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][day % 10] ?? 'th'
+    if (suffix.toLowerCase() !== ordinal) return
+  }
+  if (period) {
+    if (hour < 1 || hour > 12) return
+    hour = hour % 12 + (period.toUpperCase() === 'PM' ? 12 : 0)
+  }
+  const target = new Date(year, month, day, hour, minute)
+  if (target.getFullYear() !== year || target.getMonth() !== month || target.getDate() !== day ||
+      target.getHours() !== hour || target.getMinutes() !== minute || target.getTime() <= nowMs - 120_000) return
+  return Math.max(nowMs + 60_000, target.getTime() + 45_000)
+}
+
 // 解析配额错误消息中的重置时刻（仅返回纯数字毫秒时间戳，绝不持久化原始错误文本以防密钥片段泄漏）。
 export function parseQuotaResetAtMs(message, nowMs = Date.now()) {
   const text = typeof message === 'string' ? message : ''
+  const dated = datedQuotaReset(text, nowMs)
+  if (dated !== undefined) return dated
   const clockMatch = /\btry again at\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?/i.exec(text)
   if (clockMatch !== null) {
     let hour = Number(clockMatch[1])
@@ -1592,33 +1619,111 @@ export function install(rt) {
     delete bot.blocked
     void rt.save().catch(() => {})
   }
+  const quotaDelivering = new WeakMap()
+  const quotaUncertain = new WeakSet()
+  const quotaTimers = new Map()
+  let quotaClosed = false
+
+  function quotaSeatAvailable(bot, marker, delivery) {
+    if (!marker || !QUOTA_CODES.has(marker.code) || quotaClosed || rt.readOnly?.() !== undefined ||
+        rt.botOf(bot.id) !== bot || bot.blocked !== marker || bot.kickoff || bot.frozen || bot.disabled ||
+        bot.archived || bot.role === '已冻结' || rt.isPrivate?.(bot.id) || isPhysicallyIsolatedBot(bot) ||
+        rt.isIsolatedForUnify?.(bot) || quotaUncertain.has(marker) ||
+        quotaDelivering.has(marker) && quotaDelivering.get(marker) !== delivery) return false
+    const provider = splitRef(bot.appliedModel ?? bot.model)?.provider
+    if (!provider || marker.provider && marker.provider !== provider ||
+        bot.appliedModel && bot.model && bot.appliedModel !== bot.model) return false
+    const id = rt.chatOf(bot.id)
+    return !!id && rt.selfOf(id) === bot.id && live.get(id)?.turn === undefined && !rt.greetingOut?.(bot.id) &&
+      !state.questions?.[id] && !state.views?.[id] && !rt.isSwitchingPart?.(id) &&
+      !rt.waitOpeningHandoff?.(id) && rt.boardQueueClear?.(id, delivery) !== false
+  }
+
+  // 只结算本次投递对应的阻塞对象。排队写入期间，席位可能已换模型或出现新的阻塞。
+  async function deliverQuotaRetry(bot, marker, sibling, verifiedPool) {
+    if (!quotaSeatAvailable(bot, marker)) return
+    const sessionId = rt.chatOf(bot.id)
+    const { appliedModel, model, workDir } = bot
+    const priorCode = marker.code
+    const pool = quotaPoolKeyOf(bot)
+    // 同一失败即使重启或回执丢失仍使用相同编号，避免重复追加已入队或已被撤回的输入。
+    const exchangeId = 'quota:' + createHash('sha256')
+      .update(JSON.stringify([bot.id, sessionId, priorCode, marker.provider, marker.at])).digest('hex')
+    const current = () => !quotaClosed && rt.readOnly?.() === undefined &&
+      rt.botOf(bot.id) === bot && bot.blocked === marker && marker.code === priorCode &&
+      rt.chatOf(bot.id) === sessionId && rt.selfOf(sessionId) === bot.id &&
+      bot.appliedModel === appliedModel && bot.model === model && bot.workDir === workDir && quotaPoolKeyOf(bot) === pool
+    const admitQuotaRetry = agent => {
+      const agents = ctx.get?.('agents')
+      return current() && quotaSeatAvailable(bot, marker, admitQuotaRetry) && (!sibling || verifiedPool(bot)) &&
+        agent.session?.id === sessionId && agent.status === 'idle' &&
+        (!agents?.get || agents.get(sessionId) === agent) && agent.inbox?.nextTurn?.length === 0 &&
+        (agent.inbox.nextStep?.length === 0 ? !agent.inbox.hasPending : onlyRetainedGates(agent.inbox))
+    }
+    quotaDelivering.set(marker, admitQuotaRetry)
+    try {
+      const sent = await rt.deliver({
+        toId: bot.id,
+        sessionId,
+        role: 'continue',
+        exchangeId,
+        admitQuotaRetry,
+        text: sibling
+          ? `Your last turn failed (${priorCode}) and shared provider quota has recovered. Continue and finish any unanswered work.`
+          : `Your last turn failed (${priorCode}) and the quota cooldown window has elapsed. Continue and finish any unanswered work.`,
+      })
+      if (sent !== exchangeId) throw new Error('Quota recovery delivery is unconfirmed')
+      if (current()) unblockBot(bot.id)
+    } catch (err) {
+      if (err?.code === 'QUOTA_RETRY_STALE') return
+      if (current() && err?.code === 'QUOTA_RETRY_REVIEW') {
+        quotaUncertain.add(marker)
+        rt.noteFailure?.({ level:'warn', source:'turn', code:err.code, sessionId,
+          text:'The previous quota retry already entered this session. Check the original turn before retrying.' })
+        return
+      }
+      if (current()) {
+        marker.retryAfter = Math.max(marker.retryAfter ?? 0, Date.now() + upstreamBackoffMs(1))
+        void rt.save().catch(() => {})
+      }
+      rt.warn?.(sibling ? 'ds-bot: sibling quota auto-resume of %s failed: %s'
+        : 'ds-bot: scheduled quota probe of %s failed: %s', bot.name, err)
+    } finally {
+      quotaDelivering.delete(marker)
+    }
+  }
+
   const unblockQuotaPoolSiblings = (completedBotId, session) => {
-    if (rt.readOnly?.() !== undefined) return
+    if (rt.readOnly?.() !== undefined || quotaClosed) return
     const completedBot = rt.botOf(completedBotId)
-    if (completedBot === undefined) return
+    if (!completedBot || isPhysicallyIsolatedBot(completedBot) || rt.isPrivate?.(completedBotId) ||
+        rt.isIsolatedForUnify?.(completedBot)) return
     const provider = session?.requestHeader?.()?.config?.provider ?? splitRef(completedBot.appliedModel ?? completedBot.model)?.provider
     const poolKey = quotaPoolKeyOf(completedBot, provider)
-    if (poolKey === '') return
-    const siblings = Object.values(state.bots ?? {}).filter(other => other && other.id !== completedBotId
-      && other.blocked !== undefined && QUOTA_CODES.has(other.blocked.code)
-      && quotaPoolKeyOf(other) === poolKey)
-    if (siblings.length === 0) return
-    const priorCodes = new Map(siblings.map(b => [b.id, b.blocked.code]))
-    for (const sibling of siblings) delete sibling.blocked
-    void rt.save().catch(() => {})
-    siblings.forEach((sibling, idx) => {
-      const delayMs = 800 * (idx + 1)
+    if (!poolKey) return
+    const home = completedBot.workDir ?? ''
+    const originalModel = completedBot.appliedModel ?? completedBot.model
+    const inPool = bot => rt.botOf(completedBotId) === completedBot &&
+      !completedBot.blocked && !completedBot.frozen && !completedBot.archived && !completedBot.disabled &&
+      completedBot.role !== '已冻结' && !rt.isPrivate?.(completedBotId) && !isPhysicallyIsolatedBot(completedBot) &&
+      !rt.isIsolatedForUnify?.(completedBot) && (completedBot.appliedModel ?? completedBot.model) === originalModel &&
+      quotaPoolKeyOf(completedBot, provider) === poolKey && quotaPoolKeyOf(bot) === poolKey &&
+      (provider !== 'local-codex-cli' || (bot.workDir ?? '') === home && (completedBot.workDir ?? '') === home)
+    let index = 0
+    for (const sibling of Object.values(state.bots ?? {})) {
+      const marker = sibling?.blocked
+      if (!marker || sibling.id === completedBotId || !inPool(sibling) ||
+          !quotaSeatAvailable(sibling, marker) || quotaTimers.has(marker)) continue
+      const sessionId = rt.chatOf(sibling.id)
+      const model = sibling.appliedModel ?? sibling.model
       const timer = setTimeout(() => {
-        if (rt.greetingOut?.(sibling.id) || live.get(rt.chatOf(sibling.id))?.turn !== undefined) return
-        const priorCode = priorCodes.get(sibling.id) ?? 'LOCAL_AGENT_QUOTA'
-        void rt.deliver({
-          toId: sibling.id,
-          role: 'continue',
-          text: `Your last turn failed (${priorCode}) and shared provider quota has recovered. Continue and finish any unanswered work.`,
-        }).catch(err => rt.warn?.('ds-bot: sibling quota auto-resume of %s failed: %s', sibling.name, err))
-      }, delayMs)
+        quotaTimers.delete(marker)
+        if (inPool(sibling) && rt.chatOf(sibling.id) === sessionId &&
+            (sibling.appliedModel ?? sibling.model) === model) void deliverQuotaRetry(sibling, marker, true, inPool)
+      }, 800 * ++index)
       timer.unref?.()
-    })
+      quotaTimers.set(marker, timer)
+    }
   }
 
   // 不以发起调用代替投递。失败或本地队列仍在写入时保留原记录，下次只复核原请求。
@@ -3098,6 +3203,7 @@ export function install(rt) {
   }
 
   ctx.effect(() => {
+    quotaClosed = false
     const quotaSweep = setInterval(() => {
       if (rt.readOnly?.() !== undefined) return
       const now = Date.now()
@@ -3111,17 +3217,9 @@ export function install(rt) {
         const dueAt = Number.isFinite(bot.blocked.retryAfter) ? bot.blocked.retryAfter : (Number(bot.blocked.at ?? 0) + 15 * 60_000)
         if (now < dueAt) continue
         const poolKey = quotaPoolKeyOf(bot) || bot.id
-        if (probedPools.has(poolKey)) continue
-        if (rt.greetingOut?.(bot.id) || live.get(rt.chatOf(bot.id))?.turn !== undefined) continue
+        if (probedPools.has(poolKey) || quotaTimers.has(bot.blocked) || !quotaSeatAvailable(bot, bot.blocked)) continue
         probedPools.add(poolKey)
-        const priorCode = bot.blocked.code
-        delete bot.blocked
-        void rt.save().catch(() => {})
-        void rt.deliver({
-          toId: bot.id,
-          role: 'continue',
-          text: `Your last turn failed (${priorCode}) and the quota cooldown window has elapsed. Continue and finish any unanswered work.`,
-        }).catch(err => rt.warn?.('ds-bot: scheduled quota probe of %s failed: %s', bot.name, err))
+        void deliverQuotaRetry(bot, bot.blocked, false)
       }
       // One-time bootstrap adoption of recent pre-upgrade / post-restart upstream failures.
       let adoptedAny = false
@@ -3191,7 +3289,12 @@ export function install(rt) {
       }
     }, RECOVERY_SWEEP_INTERVAL_MS)
     quotaSweep.unref?.()
-    return () => clearInterval(quotaSweep)
+    return () => {
+      quotaClosed = true
+      clearInterval(quotaSweep)
+      for (const timer of quotaTimers.values()) clearTimeout(timer)
+      quotaTimers.clear()
+    }
   }, 'ds-bot: quota and upstream recovery sweep')
 
   Object.assign(rt, { live, liveOf, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, stopSubagents, adoptLiveWork })

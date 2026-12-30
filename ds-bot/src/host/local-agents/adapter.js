@@ -2490,9 +2490,17 @@ export class LocalAgentAdapter extends LlmAdapter {
         system: live.spec.kind === 'claude' ? instructions : undefined,
       }
       if (live.route === 'local-opencode' || live.spec.nativeMiniMax === true) await this.deps.flushRecords?.()
+      const recordCommand = live.spec.kind === 'acp' && live.spec.custom && !aside
+        ? this.deps.commandCheck?.(live.route, live.spec, sessionId) : undefined
       try {
         live.engineSession = await live.engine.open(live.contextKey ?? sessionId, openArgs)
           .catch((error) => { throw toLlmError(error, live) })
+        if (recordCommand) {
+          const session = live.engineSession
+          session.onCommandReceipt = outcome => {
+            if (!live.dead && !live.closing && !this.disposed && session === live.engineSession) recordCommand(outcome)
+          }
+        }
       } catch (openError) {
         if (await this.tryAgyFailover(live, options, openError)) {
           yield* this.stream({ ...options, [AGY_FAILOVER_RETRIED]: true })

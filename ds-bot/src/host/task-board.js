@@ -96,10 +96,12 @@ function deadline(card) {
   const at = declaredDeadline(card.title)
   return at && !card.events.some(e => e.action === 'edit') ? at : card.dueAt
 }
-function* withDeadlines(cards) {
-  for (const card of cards) {
+function* withDeadlines(db) {
+  const parents = index(db).children
+  for (const card of db.cards) {
     const dueAt = deadline(card)
-    yield dueAt === card.dueAt ? card : { ...card, dueAt }
+    const lastProgressAt = parents.has(card.id) ? parentActivity(db,card,deps(db,card)).lastProgressAt : card.lastProgressAt
+    yield dueAt === card.dueAt && lastProgressAt === card.lastProgressAt ? card : { ...card, dueAt, lastProgressAt }
   }
 }
 
@@ -133,6 +135,58 @@ function index(db) {
 }
 const find = (db, id) => id ? db.cards[index(db).byId.get(id)] : undefined
 const deps = (db, card) => (index(db).children.get(card.id) ?? []).map(i => db.cards[i])
+// 从执行记录还原时间。登记、改分、建子卡和返工通知不表示交付更接近完成。
+// 已提交卡片采用写时复制。仅缓存提交后的时间，始终在分页前计算。
+const activityCache = new WeakMap()
+function activityOf(db, card) {
+  const cached = activityCache.get(card)
+  if (cached) return cached
+  let ownerAt = 0, issueAt = 0, deliveryAt = 0, acceptedAt = 0
+  for (const event of card.events) {
+    if (event.by === card.botId && (event.action === 'step' || event.action === 'progress')) {
+      ownerAt = Math.max(ownerAt, event.at)
+    }
+    if (['block','rework','decline','expired','cancel','failed'].includes(event.action) ||
+        (event.action === 'checkpoint' && ['paused','cancelled'].includes(event.status))) {
+      issueAt = Math.max(issueAt, event.at)
+    }
+  }
+  for (const row of card.deliveries) {
+    deliveryAt = Math.max(deliveryAt, row.at || 0)
+    acceptedAt = Math.max(acceptedAt, row.acceptedAt || 0)
+    issueAt = Math.max(issueAt, row.returnedAt || 0)
+  }
+  const times = { ownerAt, deliveryAt, acceptedAt, issueAt }
+  if (!pending.has(db)) activityCache.set(card, times)
+  return times
+}
+
+function parentActivity(db, card, children) {
+  if (!children.length) return
+  const self = activityOf(db,card)
+  let milestone = Math.max(card.createdAt, self.ownerAt, self.deliveryAt, self.acceptedAt)
+  const activity = { ...self, childAt:0, required:0, remaining:0, blocked:0, reviewing:0, paused:0, stopped:0 }
+  for (const child of children) {
+    const part = activityOf(db,child)
+    activity.childAt = Math.max(activity.childAt,part.ownerAt)
+    activity.deliveryAt = Math.max(activity.deliveryAt,part.deliveryAt)
+    activity.acceptedAt = Math.max(activity.acceptedAt,part.acceptedAt)
+    activity.issueAt = Math.max(activity.issueAt,part.issueAt)
+    if (!child.required) continue
+    activity.required++
+    if (child.status === 'done') {
+      milestone = Math.max(milestone,part.acceptedAt)
+      continue
+    }
+    activity.remaining++
+    if (child.status === 'blocked') activity.blocked++
+    if (child.status === 'review') activity.reviewing++
+    if (child.status === 'paused') activity.paused++
+    if (child.status === 'ended' || child.status === 'cancelled') activity.stopped++
+  }
+  return { lastProgressAt:milestone, activity }
+}
+
 function mutable(db, id) {
   if (!id) return
   const i = index(db).byId.get(id)
@@ -581,7 +635,8 @@ export function createTaskBoard({
     if (card.isolatedOrder && isIssuer(card,who)) return isolatedReview(card,who)
     const hidden = new Set()
     let stopped = 0
-    const dependencies = deps(db, card).map(child => {
+    const children = deps(db,card)
+    const dependencies = children.map(child => {
       const detail = dependencyVisible(card,child,who)
       if (stoppedRequired(card,child,who)) stopped++
       if (!detail) hidden.add(child.id)
@@ -592,6 +647,11 @@ export function createTaskBoard({
     })
     const items = [...card.steps, ...dependencies.filter(row => row.required)]
     const result = { ...card, dueAt:deadline(card), deliveryId: reviewId(card, who), dependencies, progress: { done: items.filter(row => row.done).length, total: items.length } }
+    const progress = parentActivity(db,card,children)
+    if (progress) {
+      result.lastProgressAt = progress.lastProgressAt
+      if (!hidden.size && (who.user || isOwner(card,who))) result.activity = progress.activity
+    }
     delete result.drive
     delete result.flowVersion
     if (stopped) result.stoppedRequired = stopped
@@ -682,7 +742,7 @@ export function createTaskBoard({
       }
       record(card, 'offer', issuerId || 'user', at)
       db.cards.push(card)
-      if (parent) record(parent, 'dependency', issuerId, at, card.id)
+      if (parent) record(parent, 'dependency', issuerId, at, card.id, false)
       return view(db, card, { user: true })
     }
     return command(db => {
@@ -1341,7 +1401,7 @@ export function createTaskBoard({
       const parent = mutable(db, card.parentId)
       if (['step','resume','unpause'].includes(args.action)) checkDelivery(db,card,at)
       if (progress && parent && !closed(parent)) {
-        record(parent, 'child-' + args.action, by, at, card.id)
+        record(parent, 'child-' + args.action, by, at, card.id, args.action === 'accept' && card.required)
         if (args.action === 'accept' || args.action === 'waive') checkDelivery(db,parent,at)
       }
       if (continuation && owner && card.status === 'doing' && card.roomId === who.roomId &&
@@ -1388,11 +1448,13 @@ export function createTaskBoard({
   }
   function summary(db, card, who) {
     if (card.isolatedOrder && isIssuer(card,who)) return isolatedReview(card,who)
-    const { id, botId, issuerId, status, title, priority, delivery, lastProgressAt, roomId,
+    const { id, botId, issuerId, status, title, priority, delivery, roomId,
       updatedAt, createdAt, reason, parentId, messageId, inputId, source, control } = card
+    const children = deps(db,card)
+    const lastProgressAt = parentActivity(db,card,children)?.lastProgressAt ?? card.lastProgressAt
     let done = 0, total = card.steps.length
     for (const item of card.steps) if (item.done) done++
-    for (const child of deps(db, card)) if (child.required) {
+    for (const child of children) if (child.required) {
       total++
       if (child.status === 'done') done++
     }
@@ -1412,7 +1474,7 @@ export function createTaskBoard({
     await tail
     const db = await load()
     const include = card => visible(card, who) && (!botId || card.botId === botId || card.issuerId === botId)
-    if (countsOnly === true) return { stats: boardStats(withDeadlines(db.cards), now(),
+    if (countsOnly === true) return { stats: boardStats(withDeadlines(db), now(),
       card => include(card) && !related(db,card,who)?.foldedInto) }
     const stamp = seq => JSON.stringify([viewEpoch, seq, who.roomId || '', botId || ''])
     const version = stamp(db.revision)

@@ -147,6 +147,32 @@ export async function prefetchLocalModels(routes, probe, stopped) {
   return results
 }
 
+// 统计属于本机当前注册项。仅记录执行器明确返回的类别，配置替换、席位变更后旧回执失效。
+export function createCommandChecks(rt, entries) {
+  const results = new WeakMap()
+  function bind(route, spec, sessionId) {
+    if (!spec?.custom || !sessionId) return
+    const agent = entries().find(item => customRoute(item.id) === route)
+    const owner = rt.selfOf?.(sessionId)
+    const current = () => {
+      const bot = owner && rt.botOf?.(owner)
+      return !!bot && rt.selfOf(sessionId) === owner && !rt.isPrivate?.(owner) && !rt.isIsolatedForUnify?.(bot) &&
+        !bot.private && !bot.isPrivate && entries().includes(agent)
+    }
+    if (!agent || agent.command !== spec.command || JSON.stringify(agent.args ?? []) !== JSON.stringify(spec.args ?? []) ||
+        !current()) return
+    return kind => {
+      if (!['core','nonzero','ok'].includes(kind) || !current()) return
+      const previous = results.get(agent)
+      results.set(agent, { last:kind, coreFailures:(previous?.coreFailures ?? 0) + Number(kind === 'core') })
+    }
+  }
+  return { bind, read(agent, localSettings) {
+    const receipt = localSettings === true && results.get(agent)
+    return receipt ? { ...receipt } : undefined
+  } }
+}
+
 export function install(rt) {
   const { ctx, state } = rt
   const root = safeHarnessRoot()
@@ -189,6 +215,7 @@ export function install(rt) {
     const diskCustom = peekDiskBootstrapState()?.localAgents?.custom
     return Array.isArray(diskCustom) ? diskCustom : liveCustom
   }
+  const commandChecks = createCommandChecks(rt, customAgents)
   const customRouteId = () => customAgents().map(agent => customRoute(agent.id))
   const allRoutes = () => [...Object.keys(ENGINES), ...customRouteId()]
 
@@ -231,7 +258,7 @@ export function install(rt) {
       agyAccounts.syncFromSystem({ notify: true }).catch(() => undefined),
     ])
     const accounts = showAccounts ? await agyAccounts.settingsView() : undefined
-    return { available: supported(), detected: detected(accounts), custom: customView() }
+    return { available: supported(), detected: detected(accounts), custom: customView(showAccounts) }
   }
 
   let adapter
@@ -318,6 +345,7 @@ export function install(rt) {
     trackCodexAttempt:codexLogin.attempt,
     mcpSecret,
     customAgents,
+    commandCheck: commandChecks.bind,
     findExecutable,
     agyAccountId: () => agyAccounts.cachedAccountId(),
     ensureAgyAccountId: () => agyAccounts.ensureCurrentAccountId(),
@@ -743,7 +771,7 @@ export function install(rt) {
       ...(agyStatus?.supported ? { agyAccounts: agyStatus } : {}),
     }
   })
-  const customView = () => store().custom.map((agent) => {
+  const customView = (settings = false) => store().custom.map((agent) => {
     const route = customRoute(agent.id)
     const spec = engineOfRoute(route, store().custom)
     const customWin = isValidContextWindow(agent.contextWindow)
@@ -754,6 +782,10 @@ export function install(rt) {
       ...agent,
       route,
       available: registeredRoutes.has(route),
+      ...(settings === true ? {
+        modelListSeen: Boolean(adapter?.modelCache?.get(route)?.length),
+        commandCheck: commandChecks.read(agent, settings),
+      } : {}),
       contextWindow: customWin ?? null,
       detectedContextWindow: reportedWin ?? null,
     }

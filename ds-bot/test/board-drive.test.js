@@ -673,3 +673,188 @@ for (const stage of ['failed','submitted']) {
     })
   }
 }
+
+async function unreportedTask(t, options={}) {
+  const fixture=await setup(t)
+  const {store}=fixture
+  const row={source:'bot',issuerId:'issuer',botId:'worker',sessionId:'worker',messageId:'original',
+    inputId:'job',title:'Private task pending evidence',...options}
+  const {id}=await store.offer(row)
+  await store.act(owner,{id,action:'register'})
+  const receipt={id,runId:'first-run',turn:1,sessionId:'worker',inputId:'job',checkedAt:1800000000000,messageId:'original'}
+  await store.admit(owner,receipt)
+  assert.deepEqual(await store.closeout(owner,[receipt]),[{id,result:'progress'}])
+  return {...fixture,id}
+}
+
+test('unreported peer work without steps goes to its issuer, and only an explicit decision can allow one attempt',async t=>{
+  const {store,drive,advance,id}=await unreportedTask(t)
+  assert.deepEqual(await drive.scan(),[])
+  advance(299999)
+  assert.deepEqual(await drive.scan(),[])
+  advance(1)
+  const [row]=await drive.scan()
+  assert.equal(row?.actor,'issuer')
+  assert.equal(row?.kind,'resolve')
+  assert.equal(row?.reason,'missing-progress')
+  const ticket=await drive.reserve(row)
+  assert.equal((await drive.begin(ticket,'issuer','issuer')).id,id)
+  const decision={decision:'retry',waitKind:'capacity'}
+  await assert.rejects(drive.intervene(ticket,'worker','issuer',decision))
+  await assert.rejects(drive.intervene(ticket,'issuer','issuer',{...decision,waitKind:'external'}))
+  assert.deepEqual(await drive.intervene(ticket,'issuer','issuer',decision),{decision:'retry'})
+  await drive.finish(ticket,'ok')
+  const [next]=await drive.scan()
+  assert.equal(next?.actor,'worker')
+  assert.equal(next?.kind,'work')
+  const retry=await drive.reserve(next)
+  assert.equal((await drive.begin(retry,'worker','worker')).id,id)
+  assert.equal(await drive.finish(retry,'ok'),'stalled')
+  assert.deepEqual(await drive.scan(),[])
+  advance(300001)
+  const [lead]=await drive.scan()
+  assert.equal(lead?.kind,'coordinate')
+  assert.equal(lead?.actor,'chief')
+  const chief=await drive.reserve(lead)
+  const summary=await drive.begin(chief,'chief','chief')
+  assert.doesNotMatch(JSON.stringify(summary),/Private task|worker|original|issuer/)
+  await assert.rejects(drive.intervene(chief,'chief','chief',decision))
+  await drive.finish(chief,'ok')
+  advance(300001)
+  assert.deepEqual(await drive.scan(),[])
+  const current=await store.get(user,id)
+  assert.equal(current.reportDue,'progress')
+  assert.equal(current.status,'doing')
+  assert.equal(current.deliveries.length,0)
+})
+
+test('unreported peer work never uses a stale retry or overrides a pause',async t=>{
+  const {store,drive,advance,id}=await unreportedTask(t)
+  advance(300001)
+  const [row]=await drive.scan()
+  assert.equal(row?.actor,'issuer')
+  const ticket=await drive.reserve(row)
+  await drive.begin(ticket,'issuer','issuer')
+  await drive.intervene(ticket,'issuer','issuer',{decision:'retry',waitKind:'capacity'})
+  await drive.finish(ticket,'ok')
+  await store.act(user,{id,action:'edit',notes:'hold this version for confirmation'})
+  assert.equal((await drive.scan()).some(item=>item.actor==='worker'),false)
+  await store.act(user,{id,action:'pause'})
+  assert.deepEqual(await drive.scan(),[])
+})
+
+for(const [label,patch]of [
+  ['missing message',{messageId:undefined}],
+  ['human reminder',{source:'user',issuerId:undefined}],
+  ['linked background',{links:[{kind:'background',id:'other'}]}],
+]) test('unreported peer work excludes '+label,async t=>{
+  const {drive,advance}=await unreportedTask(t,patch)
+  advance(3600000)
+  assert.deepEqual(await drive.scan(),[])
+})
+
+for(const mode of ['valid','disabled','no-registration','changed-input','wrong-event','unconfirmed','moved',
+    'early-recovery','held','old','wrong-actor','missing-start','progress-later','bad-owner']) {
+  test('missing progress after interrupted delivery uses the original receipt: '+mode, async t=>{
+    const {store,open,advance,home,policy,roster}=await setup(t)
+    const task={botId:'worker',issuerId:'issuer',sessionId:'worker',source:'bot',
+      messageId:'original',inputId:'input',title:'Do not reissue this title'}
+    const {id}=await store.offer(task)
+    await store.act(owner,{id,action:'register'})
+    await store.admit(owner,{id,runId:'run',inputId:'input',turn:1,messageId:'original',sessionId:'worker',checkedAt:1800000000000})
+    await store.interrupted('run',[id],'aborted')
+    advance(700)
+    const receipt={id,inputId:'input',sessionId:'worker',messageId:'resumption',runId:'resumption-run',
+      turn:3,recoveryOf:'run',checkedAt:1800000000700}
+    await store.admit(owner,receipt)
+    advance(10)
+    assert.deepEqual(await store.closeout(owner,[receipt]),[{id,result:'progress'}])
+    if(mode==='progress-later') await store.act(owner,{id,action:'progress',outcome:'Completed the first part'})
+    await store.settled(true)
+    const file=join(home,'task-board-v1.json')
+    const db=JSON.parse(await readFile(file,'utf8'))
+    const c=db.cards[0], primary=c.runs[0], next=primary.recovery
+    if(mode==='disabled')roster.get('issuer').disabled=true
+    if(mode==='no-registration')c.events[primary.eventIndex-1].by='other'
+    if(mode==='changed-input')primary.inputId='other'
+    if(mode==='wrong-event')c.events.at(-1).by='worker'
+    if(mode==='unconfirmed')delete next.closeout
+    if(mode==='moved')policy.session=id=>id==='worker'?'replacement':id
+    if(mode==='early-recovery')next.checkedAt=primary.at-1
+    if(mode==='held')policy.recovering=()=>true
+    if(mode==='old')delete c.flowVersion
+    if(mode==='wrong-actor')c.events[next.eventIndex-1].by='issuer'
+    if(mode==='missing-start')c.events[primary.eventIndex].action='edit'
+    if(mode==='bad-owner')primary.sessionId='other'
+    await writeFile(file,JSON.stringify(db))
+    const {drive}=open()
+    advance(300000)
+    const rows=await drive.scan()
+    if(mode==='valid') {
+      assert.deepEqual(rows.map(row=>[row.actor,row.kind,row.reason]),[['issuer','resolve','missing-progress']])
+      const ticket=await drive.reserve(rows[0])
+      await drive.begin(ticket,'issuer','issuer')
+      await drive.intervene(ticket,'issuer','issuer',{decision:'defer',waitKind:'external',reviewInMinutes:12})
+      await drive.finish(ticket,'ok')
+      advance(719999)
+      assert.deepEqual(await drive.scan(),[])
+      advance(1)
+      assert.equal((await drive.scan())[0]?.actor,'chief')
+    } else if(mode==='progress-later') {
+      assert.equal(rows.some(row=>row.reason==='missing-progress'),false)
+    } else assert.deepEqual(rows,[])
+  })
+}
+
+async function deferredToSameIssuer(t) {
+  const env=await setup(t)
+  const {store,add,policy,drive}=env
+  policy.leader=()=> 'issuer'
+  const id=await add({source:'bot',issuerId:'issuer',messageId:'message1'},false)
+  await store.interrupted('run1',[id],'error')
+  const [row]=await drive.scan()
+  assert.equal(row.kind,'resolve')
+  const ticket=await drive.reserve(row)
+  assert.equal((await drive.begin(ticket,'issuer','issuer')).reason,'failed-run')
+  await drive.intervene(ticket,'issuer','issuer',{decision:'defer',waitKind:'external',reviewInMinutes:6})
+  assert.equal(await drive.finish(ticket,'ok'),'stalled')
+  return {...env,id}
+}
+
+for(const mode of ['due','restart','permission','owner-moved','leader-removed','stopped','paused','missing-deadline']){
+  test('same issuer and department lead can perform a due decision without replay: '+mode,async t=>{
+    const {store,id,drive,policy,roster,advance,home,open}=await deferredToSameIssuer(t)
+    advance(359999)
+    assert.deepEqual(await drive.scan(),[])
+    if(mode==='permission')roster.get('issuer').disabled=true
+    if(mode==='owner-moved')policy.session=id=>id==='worker'?'replacement':id
+    if(mode==='leader-removed')policy.leader=()=>undefined
+    if(mode==='paused')await store.act(user,{action:'pause',id})
+    if(mode==='stopped')await store.act(user,{action:'cancel',id})
+    await store.settled(true)
+    if(mode==='missing-deadline'){
+      const p=join(home,'task-board-v1.json')
+      const data=JSON.parse(await readFile(p,'utf8'))
+      delete data.cards[0].drive.decision.reviewAt
+      await writeFile(p,JSON.stringify(data))
+    }
+    const active=mode==='due'?store:open()
+    advance(1)
+    const due=await active.drive.scan()
+    if(mode!=='due'&&mode!=='restart')return assert.deepEqual(due,[])
+    assert.deepEqual(due.map(r=>[r.actor,r.kind]),[['issuer','resolve']])
+    const tickets=(await Promise.all([active.drive.reserve(due[0]),active.drive.reserve(due[0])])).filter(Boolean)
+    assert.equal(tickets.length,1)
+    const [ticket]=tickets
+    const action=await active.drive.begin(ticket,'issuer','issuer')
+    assert.equal(action.reason,'failed-run')
+    await assert.rejects(active.drive.intervene(ticket,'issuer','issuer',{decision:'retry',waitKind:'capacity'}))
+    await active.drive.finish(ticket,'ok')
+    advance(3600000)
+    assert.deepEqual(await active.drive.scan(),[])
+    const after=await active.get(user,id)
+    assert.equal(after.status,'blocked')
+    assert.equal(after.deliveries.length,0)
+    assert.equal(after.runs.length,1)
+  })
+}

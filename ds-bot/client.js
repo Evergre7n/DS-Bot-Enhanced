@@ -14754,6 +14754,13 @@ var DSH_DE = {
 
 // src/client/locales/board.js
 var rows = [
+  ["Required subtasks remaining", "必需子任务待完成", "未完了の必須サブタスク", "남은 필수 하위 작업", "Subtareas obligatorias pendientes", "Sous-tâches requises restantes", "Offene Pflichtaufgaben"],
+  ["Owner progress", "负责人实质进展", "担当者の実績", "담당자 작업 진척", "Avance del responsable", "Avancement du responsable", "Fortschritt des Verantwortlichen"],
+  ["Subtask progress", "子任务实质进展", "サブタスクの実績", "하위 작업 진척", "Avance de subtareas", "Avancement des sous-tâches", "Fortschritt der Teilaufgaben"],
+  ["Latest submission", "最近交付", "最終提出", "최근 제출", "Última entrega", "Dernière livraison", "Letzte Abgabe"],
+  ["Latest acceptance", "最近正式验收", "最終承認", "최근 승인", "Última aceptación", "Dernière validation", "Letzte Abnahme"],
+  ["Latest issue", "最近异常或返工", "直近の問題・差し戻し", "최근 문제 또는 반려", "Última incidencia o devolución", "Dernier incident ou retour", "Letzte Störung oder Rückgabe"],
+  ["User-delegated review", "用户委托核验", "ユーザーの委任による確認", "사용자 위임 검토", "Revisión delegada por el usuario", "Vérification déléguée par l’utilisateur", "Vom Nutzer beauftragte Prüfung"],
   ["Automatic follow-up", "自动续办", "自動フォロー", "자동 후속 처리", "Seguimiento automático", "Suivi automatique", "Automatische Fortsetzung"],
   ["Verify the original assignment", "待核对原指令和当前授权", "元の依頼と権限を確認", "원래 요청과 권한 확인", "Revisar encargo y permisos", "Vérifier la demande et les droits", "Auftrag und Rechte prüfen"],
   ["Verify the conversation", "待核对原会话", "元の会話を確認", "원래 대화 확인", "Verificar conversación", "Vérifier la conversation", "Unterhaltung prüfen"],
@@ -17277,6 +17284,82 @@ var HOST_ZH = {
 };
 Object.assign(ZH, HOST_ZH);
 installBoardLabels(ZH, JA, KO, ES, FR, DE);
+for (const [key, zh, ja, ko, es, fr, de] of [
+  ["ACP unavailable", "ACP 不可用", "ACP を利用できません", "ACP 사용 불가", "ACP no disponible", "ACP indisponible", "ACP nicht verfügbar"],
+  ["ACP registered", "ACP 已注册", "ACP 登録済み", "ACP 등록됨", "ACP registrado", "ACP enregistré", "ACP registriert"],
+  ["Models listed", "已列出模型", "モデル一覧を取得済み", "모델 목록 확인됨", "Modelos enumerados", "Modèles répertoriés", "Modelle aufgelistet"],
+  ["Command unverified", "命令未验证", "コマンド未確認", "명령 미확인", "Comando sin verificar", "Commande non vérifiée", "Befehl ungeprüft"],
+  [
+    "Last command · exit code 0",
+    "最近命令退出码 0",
+    "直近のコマンド · 終了コード 0",
+    "최근 명령 종료 코드 0",
+    "Último comando · código de salida 0",
+    "Dernière commande · code de sortie 0",
+    "Letzter Befehl · Exitcode 0"
+  ],
+  [
+    "Last command failed",
+    "最近命令失败",
+    "直近のコマンドが失敗",
+    "최근 명령 실패",
+    "Error en el último comando",
+    "Échec de la dernière commande",
+    "Letzter Befehl fehlgeschlagen"
+  ],
+  [
+    "Windows Core launch failed",
+    "Windows Core 启动失败",
+    "Windows Core の起動失敗",
+    "Windows Core 실행 실패",
+    "Error al iniciar Windows Core",
+    "Échec du lancement de Windows Core",
+    "Windows Core konnte nicht gestartet werden"
+  ],
+  [
+    "Windows Core launch failures · {count}",
+    "Windows Core 启动失败 {count} 次",
+    "Windows Core の起動失敗 {count} 回",
+    "Windows Core 실행 실패 {count}회",
+    "Errores al iniciar Windows Core · {count}",
+    "Échecs du lancement de Windows Core · {count}",
+    "Fehlstarts von Windows Core · {count}"
+  ],
+  [
+    "Codex on Windows",
+    "Codex 的 Windows 排查指南",
+    "Windows 版 Codex ガイド",
+    "Windows용 Codex 안내",
+    "Codex en Windows",
+    "Codex sous Windows",
+    "Codex unter Windows"
+  ],
+  [
+    "Results cover this adapter since startup. Permissions can vary by workspace.",
+    "仅统计本次启动后该适配器返回的命令结果。各工作区的权限可能不同。",
+    "起動後にこのアダプターから受け取った実行結果です。権限はワークスペースごとに異なる場合があります。",
+    "앱 시작 후 이 어댑터에서 받은 결과입니다. 작업 공간마다 권한이 다를 수 있습니다.",
+    "Resultados de este adaptador desde el inicio. Los permisos pueden variar según el espacio de trabajo.",
+    "Résultats de cet adaptateur depuis le démarrage. Les permissions peuvent varier selon l’espace de travail.",
+    "Ergebnisse dieses Adapters seit dem Start. Berechtigungen können je nach Arbeitsbereich variieren."
+  ],
+  [
+    "For a manual check, use the same adapter and permissions in an empty test folder. Run a local echo command and check the exit code.",
+    "手动检查时，请用同一适配器和原有权限，在空测试目录运行本地回显命令，核对退出码。",
+    "手動で確認するには、同じアダプターと権限で空のテストフォルダーからローカルの echo コマンドを実行し、終了コードを確認してください。",
+    "수동 확인 시 같은 어댑터와 권한으로 빈 테스트 폴더에서 로컬 echo 명령을 실행한 후 종료 코드를 확인하세요.",
+    "Para verificarlo, mantén el adaptador y los permisos. Ejecuta echo localmente en una carpeta de prueba vacía y revisa el código de salida.",
+    "Pour vérifier, gardez le même adaptateur et les mêmes permissions. Exécutez echo en local dans un dossier de test vide et vérifiez le code de sortie.",
+    "Zum Prüfen mit demselben Adapter und denselben Rechten in einem leeren Testordner lokal echo ausführen und den Exitcode prüfen."
+  ]
+]) {
+  ZH[key] = zh;
+  JA[key] = ja;
+  KO[key] = ko;
+  ES[key] = es;
+  FR[key] = fr;
+  DE[key] = de;
+}
 var ZH_TW = convertDict(ZH);
 var HOST_ERRORS_ZH_TW = convertHostErrors(HOST_ERRORS);
 var LANGUAGES = [
@@ -21380,15 +21463,15 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-chevron{color:var(--bt-ink-3);display:inline-flex;flex:none;transition:transform .16s ease,color .16s ease}
 .bt-la-sec-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:28px}
 .bt-la-sec-head>h3{margin:0}
-.bt-la-row{padding:12px 16px}
+.bt-la-row{padding:12px 16px;flex-wrap:wrap}
 .bt-la-logo{width:32px;height:32px;border-radius:8px}
-.bt-la-copy{gap:3px}
+.bt-la-copy{gap:3px;flex-basis:8em}
 .bt-la-head{display:flex;align-items:baseline;gap:8px;min-width:0}
 .bt-la-name{font-size:13px;line-height:18px;font-weight:500;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-la-ver{flex:none;font-size:12px;line-height:16px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
 .bt-la-path{font-size:12px;line-height:16px;font-family:var(--bt-mono);color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-la-note{margin-top:2px}
-.bt-la-actions{gap:8px}
+.bt-la-actions{gap:8px;flex-wrap:wrap;max-width:100%}
 .bt-la-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
 .bt-la-state[data-state=true] .bt-cli-dot{background:var(--bt-green)}
 .bt-la-agy-row{flex-wrap:wrap;row-gap:10px}
@@ -38926,7 +39009,7 @@ var commandHelp = {
 var cssButton = (text, onClick, cls = "", disabled = false) => (0, import_react37.createElement)("button", { type: "button", className: cls, disabled, onClick }, text);
 var item = (name, value) => (0, import_react37.createElement)("div", { className: "bt-board-kv" }, (0, import_react37.createElement)("dt", null, t(name)), (0, import_react37.createElement)("dd", null, value));
 var section = (title, ...body) => (0, import_react37.createElement)("section", { className: "bt-board-part" }, (0, import_react37.createElement)("h4", null, t(title)), ...body);
-var botName = (roster, id) => id === "user" || !id ? t("You") : id === "host" ? "DS Bot" : roster.byId[id]?.name || t("Former Bot");
+var botName = (roster, id) => id === "user-delegated" ? t("User-delegated review") : id === "user" || !id ? t("You") : id === "host" ? "DS Bot" : roster.byId[id]?.name || t("Former Bot");
 var field = (title, control) => (0, import_react37.createElement)("label", { className: "bt-board-field" }, (0, import_react37.createElement)("span", null, t(title)), control);
 var option = (id, text) => (0, import_react37.createElement)("option", { key: id, value: id }, text);
 var idFor = () => "board-" + crypto.randomUUID();
@@ -39149,7 +39232,7 @@ function Evidence({ delivery, inspect, proof }) {
   return (0, import_react37.createElement)(
     "article",
     { className: "bt-board-delivery" },
-    (0, import_react37.createElement)("small", null, dateLabel(delivery.at), delivery.acceptedAt ? " · " + t("Accepted") : null),
+    (0, import_react37.createElement)("small", null, dateLabel(delivery.at), delivery.acceptedAt ? " · " + t(delivery.acceptedBy === "user-delegated" ? "User-delegated review" : "Accepted") : null),
     (0, import_react37.createElement)("p", null, delivery.summary),
     ...delivery.steps.map((step, i) => (0, import_react37.createElement)("div", { className: "bt-board-outcome", key: i }, step.text, " · ", step.outcome)),
     ...delivery.evidence.map((value, i) => (0, import_react37.createElement)(
@@ -39186,6 +39269,38 @@ function followUpText(card) {
   const label = state.state === "ready" ? ["resolve", "coordinate"].includes(state.kind) ? "Waiting for coordination" : state.kind === "review" ? "Waiting for an available reviewer" : "Waiting for an available seat" : Object.hasOwn(followUpLabels, state.state) ? followUpLabels[state.state] : void 0;
   if (!label || state.state === "waiting" && card.blockage?.reviewAt) return;
   return t(label) + (state.at && state.at !== card.blockage?.reviewAt ? " · " + dateLabel(state.at) : "");
+}
+function ParentProgress({ activity }) {
+  if (!activity) return null;
+  const reasons = [
+    [activity.blocked, phaseNames.blocked],
+    [activity.paused, phaseNames.paused],
+    [activity.reviewing, phaseNames.review],
+    [activity.stopped, "Stopped"]
+  ].filter(([count]) => count).map(([count, key]) => t(key) + " " + count);
+  return (0, import_react37.createElement)(
+    "details",
+    { className: "bt-board-part" },
+    (0, import_react37.createElement)(
+      "summary",
+      null,
+      t("Required subtasks remaining"),
+      " ",
+      activity.remaining,
+      "/",
+      activity.required,
+      reasons.length ? " · " + reasons.join(" · ") : null
+    ),
+    (0, import_react37.createElement)(
+      "dl",
+      null,
+      item("Owner progress", dateLabel(activity.ownerAt)),
+      item("Subtask progress", dateLabel(activity.childAt)),
+      item("Latest submission", dateLabel(activity.deliveryAt)),
+      item("Latest acceptance", dateLabel(activity.acceptedAt)),
+      item("Latest issue", dateLabel(activity.issueAt))
+    )
+  );
 }
 function CardBody({ data, roster, actions, choose, now, canChange, act, busy, inspect, proof, page, icon: icon3 }) {
   const { origin, card } = data;
@@ -39244,6 +39359,7 @@ function CardBody({ data, roster, actions, choose, now, canChange, act, busy, in
       card.sameGoal ? item("Same deliverable", cssButton(card.sameGoal, () => choose(card.sameGoal), "bt-board-link")) : null,
       parent ? item("Parent task", cssButton(parent, () => choose(parent), "bt-board-link")) : null
     ),
+    card.activity ? (0, import_react37.createElement)(ParentProgress, { activity: card.activity }) : null,
     live && now - card.lastProgressAt >= staleAfter ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("No progress in 24 hr"), " · ", duration(now - card.lastProgressAt)) : null,
     due ? (0, import_react37.createElement)("p", { className: "bt-board-alert" }, t("Overdue"), " · ", duration(now - card.dueAt)) : null,
     live && card.stoppedRequired > 0 ? (0, import_react37.createElement)(
@@ -48079,7 +48195,7 @@ function LocalAgentContextWindow({ agent, onAction }) {
     (0, import_react55.createElement)("span", { className: "bt-set-hint", style: { fontSize: "12px" } }, t("Context window")),
     (0, import_react55.createElement)("input", {
       className: "bt-input bt-la-code-input",
-      style: { width: "132px", height: "26px", fontSize: "12px", padding: "0 8px" },
+      style: { width: "132px", maxWidth: "100%", minWidth: 0, boxSizing: "border-box", height: "26px", fontSize: "12px", padding: "0 8px" },
       "aria-label": t("{name} context window", { name: agent.name }),
       placeholder,
       value: text,
@@ -48246,6 +48362,27 @@ function AgentSignInRow({ agent, onAction }) {
     hasAgySlots ? (0, import_react55.createElement)(AgyAccountSlots, { agyAccounts: agent.agyAccounts, onAction }) : null
   );
 }
+function CommandHealth({ agent }) {
+  if (typeof agent.modelListSeen !== "boolean") return null;
+  const last = agent.commandCheck?.last;
+  const failures = agent.commandCheck?.coreFailures;
+  const model = !agent.available ? t("ACP unavailable") : agent.modelListSeen ? t("Models listed") : t("ACP registered");
+  const command = last === "ok" ? t("Last command · exit code 0") : last === "nonzero" ? t("Last command failed") : last === "core" ? t("Windows Core launch failed") : t("Command unverified");
+  return (0, import_react55.createElement)(
+    "details",
+    { className: "bt-set-hint", style: { overflowWrap: "anywhere" } },
+    (0, import_react55.createElement)("summary", { style: { cursor: "pointer" } }, model, " · ", command),
+    (0, import_react55.createElement)("div", null, t("Results cover this adapter since startup. Permissions can vary by workspace.")),
+    Number.isSafeInteger(failures) && failures > 0 ? (0, import_react55.createElement)(
+      "div",
+      null,
+      t("Windows Core launch failures · {count}", { count: failures }),
+      " · ",
+      (0, import_react55.createElement)("a", { href: "https://developers.openai.com/codex/windows/", target: "_blank", rel: "noopener noreferrer" }, t("Codex on Windows"))
+    ) : null,
+    (0, import_react55.createElement)("div", null, t("For a manual check, use the same adapter and permissions in an empty test folder. Run a local echo command and check the exit code."))
+  );
+}
 function LocalAgentsPage({ run: run2, Row: Row4 }) {
   const [view, setView] = (0, import_react55.useState)(null);
   const [editing, setEditing] = (0, import_react55.useState)(null);
@@ -48306,7 +48443,8 @@ function LocalAgentsPage({ run: run2, Row: Row4 }) {
               (0, import_react55.createElement)("span", { className: "bt-la-name" }, cleanAgentDisplayName(agent.name)),
               agent.contextWindow ? (0, import_react55.createElement)("span", { className: "bt-la-ver" }, formatContextWindow(agent.contextWindow)) : null
             ),
-            (0, import_react55.createElement)(LocalAgentContextWindow, { agent, onAction: (ep, body) => load(ep, body) })
+            (0, import_react55.createElement)(LocalAgentContextWindow, { agent, onAction: (ep, body) => load(ep, body) }),
+            (0, import_react55.createElement)(CommandHealth, { agent })
           ),
           (0, import_react55.createElement)(
             "div",

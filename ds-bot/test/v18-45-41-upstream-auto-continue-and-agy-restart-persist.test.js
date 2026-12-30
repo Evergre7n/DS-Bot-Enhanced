@@ -469,3 +469,408 @@ test('v18.45.42: adapter.js tryAgyFailover does NOT switch away from user slot o
   const indexSrc = fs.readFileSync(path.join(REPO_ROOT, 'ds-bot/src/host/local-agents/index.js'), 'utf8')
   assert.ok(indexSrc.includes("swapReason.startsWith('auto-failover:')"))
 })
+
+function withQuotaHarness(t) {
+  const saved = globalThis.setInterval
+  const oldNow = Date.now
+  let sweep
+  globalThis.setInterval = (callback, ms, ...args) => {
+    if (ms === 15_000) sweep = callback
+    return saved(callback, ms, ...args)
+  }
+  let h
+  try {
+    h = createMockTurnsHarness()
+  } finally {
+    globalThis.setInterval = saved
+  }
+  t.after(() => { Date.now = oldNow; h.dispose() })
+  assert.equal(typeof sweep, 'function')
+  const bot = h.state.bots.childA
+  bot.model = bot.appliedModel = 'local-codex-cli/test'
+  const session = h.makeSession('childA', 'local-codex-cli', 'test')
+  const emit = (type, data, seq) => h.emitter.emit('session/event', session, { type, data, seq })
+  const now = new Date(2026, 11, 30, 9, 26, 19).getTime()
+  const due = new Date(2027, 0, 5, 18, 4, 45).getTime()
+  let clock = now
+  Date.now = () => clock
+  function begin(turn) {
+    emit('turn/start', { turn }, 3 * turn - 2)
+    emit('user/message', { source: { kind: 'schedule' }, content: [{ type: 'text', text: 'local fixture' }] }, 3 * turn - 1)
+  }
+  begin(1)
+  emit('turn/end', { turn: 1, reason: { kind: 'error', error: {
+    code: 'LOCAL_AGENT_QUOTA', message: 'Usage limit. Try again at Jan 5th, 2027 6:04 PM.',
+  } } }, 3)
+  assert.equal(bot.blocked?.code, 'LOCAL_AGENT_QUOTA')
+  assert.equal(bot.upstreamRetry, undefined)
+  assert.equal(JSON.stringify(bot.blocked).includes('Usage limit'), false)
+  return { ...h, bot, due, now, begin, emit, async tick(at) {
+    clock = at
+    sweep()
+    await new Promise(resolve => setImmediate(resolve))
+  } }
+}
+
+test('quota sweep waits for the calendar reset across a year boundary and a persisted block', async t => {
+  const h = withQuotaHarness(t)
+  h.bot.blocked = JSON.parse(JSON.stringify(h.bot.blocked))
+  assert.equal(h.bot.blocked.retryAfter, h.due)
+  await h.tick(h.now + 15 * 60_000)
+  await h.tick(h.due - 1)
+  assert.equal(h.deliveries.length, 0)
+  await h.tick(h.due)
+  assert.deepEqual(h.deliveries.map(d => [d.role, d.toId]), [['continue', 'childA']])
+  await h.tick(h.due + 15_000)
+  assert.equal(h.deliveries.length, 1)
+})
+
+test('legitimate success before a dated quota reset retires the stale retry', async t => {
+  const h = withQuotaHarness(t)
+  h.begin(2)
+  h.emit('turn/end', { turn: 2, reason: { kind: 'completed' } }, 6)
+  assert.equal(h.bot.blocked, undefined)
+  await h.tick(h.due)
+  assert.equal(h.deliveries.length, 0)
+})
+
+test('quota recovery must leave frozen and disabled seats untouched', async t => {
+  const h = withQuotaHarness(t)
+  const blocked = h.bot.blocked
+  for (const flag of ['frozen', 'disabled', 'archived', 'private', 'isPrivate']) {
+    h.bot[flag] = true
+    await h.tick(h.due)
+    assert.equal(h.deliveries.length, 0, flag)
+    assert.equal(h.bot.blocked, blocked)
+    delete h.bot[flag]
+  }
+  h.bot.role = '已冻结'
+  await h.tick(h.due)
+  assert.equal(h.deliveries.length, 0)
+})
+
+test('an unsuccessful quota delivery retains the original blocker and does not spin', async t => {
+  const h = withQuotaHarness(t)
+  const old = h.bot.blocked
+  let attempts = 0
+  h.rt.deliver = async () => {
+    attempts++
+    throw new Error('storage unavailable')
+  }
+  await h.tick(h.due)
+  assert.equal(attempts, 1)
+  assert.equal(h.bot.blocked?.code, old.code)
+  assert.equal(h.bot.blocked?.at, old.at)
+  await h.tick(h.due + 15_000)
+  assert.equal(attempts, 1)
+})
+
+test('quota sweep waits for saved input and approvals before making a single delivery', async t => {
+  const h = withQuotaHarness(t)
+  let pending = true
+  h.rt.boardQueueClear = id => id === h.bot.id && !pending
+  await h.tick(h.due)
+  assert.equal(h.deliveries.length, 0)
+  pending = false
+  h.state.questions[h.bot.id] = {}
+  await h.tick(h.due + 15_000)
+  assert.equal(h.deliveries.length, 0)
+  delete h.state.questions[h.bot.id]
+  let resolve
+  h.rt.deliver = msg => {
+    h.deliveries.push(msg)
+    return new Promise(ok => { resolve = ok })
+  }
+  await h.tick(h.due + 30_000)
+  await h.tick(h.due + 45_000)
+  assert.equal(h.deliveries.length, 1)
+  assert.equal(h.bot.blocked.code, 'LOCAL_AGENT_QUOTA')
+  const replacement = h.bot.blocked = { code:'LOCAL_AGENT_SIGNIN', at:h.due + 50_000 }
+  resolve(h.deliveries[0].exchangeId)
+  await h.tick(h.due + 60_000)
+  assert.equal(h.bot.blocked, replacement)
+})
+
+test('completion in a different Codex workspace cannot clear a blocked seat', async t => {
+  const h = withQuotaHarness(t)
+  const sibling = h.state.bots.childB
+  sibling.model = sibling.appliedModel = h.bot.model
+  sibling.workDir = 'another-seat'
+  const marker = sibling.blocked = { ...h.bot.blocked }
+  h.begin(2)
+  h.emit('turn/end', { turn: 2, reason: { kind: 'completed' } }, 6)
+  assert.equal(sibling.blocked, marker)
+  await new Promise(resolve => setTimeout(resolve, 915))
+  assert.equal(h.deliveries.length, 0)
+})
+
+test('a quota peer frozen during the stagger remains blocked without a model wakeup', async t => {
+  const h = withQuotaHarness(t)
+  const sibling = h.state.bots.childB
+  sibling.model = sibling.appliedModel = h.bot.model
+  const marker = sibling.blocked = { ...h.bot.blocked }
+  h.begin(2)
+  h.emit('turn/end', { turn: 2, reason: { kind: 'completed' } }, 6)
+  sibling.frozen = true
+  await new Promise(resolve => setTimeout(resolve, 915))
+  assert.equal(h.deliveries.length, 0)
+  assert.equal(sibling.blocked, marker)
+})
+
+test('matching quota recovery accepts exactly one verified delivery even when the due sweep overlaps', async t => {
+  const h = withQuotaHarness(t)
+  const sibling = h.state.bots.childB
+  sibling.model = sibling.appliedModel = h.bot.model
+  sibling.blocked = { ...h.bot.blocked }
+  h.begin(2)
+  h.emit('turn/end', { turn: 2, reason: { kind: 'completed' } }, 6)
+  await h.tick(h.due)
+  await new Promise(resolve => setTimeout(resolve, 925))
+  await h.tick(h.due + 15_000)
+  assert.equal(h.deliveries.length, 1)
+  assert.equal(h.deliveries[0].toId, 'childB')
+  assert.equal(h.deliveries[0].role, 'continue')
+  assert.equal(sibling.blocked, undefined)
+})
+
+test('a mismatched quota dispatch receipt is not a verified enqueue', async t => {
+  const h = withQuotaHarness(t)
+  const marker = h.bot.blocked
+  const attempts = []
+  h.rt.deliver = async args => {
+    attempts.push(args.exchangeId)
+    return 'unrelated'
+  }
+  await h.tick(h.due)
+  await h.tick(h.due + 15_000)
+  assert.equal(attempts.length, 1)
+  assert.equal(h.bot.blocked, marker)
+  assert.ok(marker.retryAfter > h.due + 15_000)
+})
+
+test('a quota retry never races with new work or a seat crossing its authorization boundary', async t => {
+  const h = withQuotaHarness(t)
+  const marker = h.bot.blocked
+  h.rt.isIsolatedForUnify = bot => bot === h.bot
+  await h.tick(h.due)
+  h.rt.isIsolatedForUnify = () => false
+  h.rt.isSwitchingPart = () => true
+  await h.tick(h.due + 15_000)
+  h.rt.isSwitchingPart = () => false
+  h.begin(2)
+  await h.tick(h.due + 30_000)
+  assert.equal(h.deliveries.length, 0)
+  assert.equal(h.bot.blocked, marker)
+  h.emit('turn/end', { turn: 2, reason: { kind: 'completed' } }, 6)
+  assert.equal(h.bot.blocked, undefined)
+})
+
+test('provider recovery does not supersede a new block recorded while a peer wakeup waits', async t => {
+  const h = withQuotaHarness(t)
+  const sibling = h.state.bots.childB
+  sibling.model = sibling.appliedModel = h.bot.model
+  sibling.blocked = { ...h.bot.blocked }
+  h.begin(2)
+  h.emit('turn/end', { turn: 2, reason: { kind: 'completed' } }, 6)
+  const next = sibling.blocked = { code: 'LOCAL_AGENT_SIGNIN', at: h.now + 500 }
+  await new Promise(resolve => setTimeout(resolve, 925))
+  assert.equal(sibling.blocked, next)
+  assert.equal(h.deliveries.length, 0)
+})
+
+// 覆盖真实投递函数与恢复扫描之间的边界，绝不连接模型或访问用户配置。
+async function quotaWithDelivery(t) {
+  const h = withQuotaHarness(t)
+  const { install } = await import('../src/host/delivery.js')
+  const { rt, bot } = h
+  const events = []
+  const accepted = []
+  const agent = {
+    id:bot.id, status:'idle', inbox:{ nextTurn:[], nextStep:[] },
+    session:{ id:bot.id, snapshotEvents:()=>events.slice() },
+    followup(message) {
+      accepted.push(message)
+      events.push({type:'agent/inbox/spliced',data:{target:'next-turn',start:0,inserted:[message]}})
+      this.inbox.nextTurn.push(message)
+    },
+  }
+  rt.ledger = { importer: () => {} }
+  rt.groupOwners = new Map()
+  rt.ctx.sessions = { flush: async () => true }
+  rt.ctx.sessionController = { resolveAgent:async () => ({agent}) }
+  rt.ensureCapabilities = async () => {}
+  rt.hideBotUnusedTools = () => {}
+  rt.ctx.get = key => key === 'agents' ? new Map([[agent.id, agent]]) : undefined
+  rt.state.exchanges ??= []
+  const warnings = []
+  rt.warn = (...args) => warnings.push(args)
+  install(rt)
+  return {...h,agent,events,accepted,warnings}
+}
+
+test('quota journal requires a durable acknowledgement before removing the blocker',async t=>{
+  const h=await quotaWithDelivery(t)
+  const original=h.bot.blocked
+  let flushes=0
+  h.rt.ctx.sessions.flush=async()=>{flushes++;return false}
+  await h.tick(h.due)
+  assert.equal(h.accepted.length,1)
+  assert.equal(flushes,1)
+  assert.equal(h.bot.blocked,original)
+  assert.ok(h.bot.blocked.retryAfter>h.due)
+  assert.ok(h.warnings.length)
+})
+
+test('quota journal accepts one real continuation in the original idle session',async t=>{
+  const h=await quotaWithDelivery(t)
+  await h.tick(h.due)
+  assert.equal(h.accepted.length,1)
+  assert.equal(h.bot.blocked,undefined)
+  assert.equal(h.accepted[0].source.role,'continue')
+  assert.equal(h.accepted[0].source.senderSessionId,undefined)
+  assert.equal(h.warnings.length,0)
+})
+
+for (const action of ['freeze','switch','model','workspace','marker','ownership','pending','start','shutdown','approval','handoff']) {
+  test('quota journal rechecks at enqueue: '+action,async t=>{
+    const h=await quotaWithDelivery(t)
+    const stop={code:'LOCAL_AGENT_SIGNIN',at:h.due}
+    const expected=action==='marker'?stop:h.bot.blocked
+    let calls=0
+    h.rt.ensureCapabilities=async()=>{
+      calls++
+      if(action==='freeze')h.bot.frozen=true
+      if(action==='switch')h.rt.chatOf=()=> 'another'
+      if(action==='model')h.bot.model=h.bot.appliedModel='local-codex-cli/other'
+      if(action==='workspace')h.bot.workDir='different'
+      if(action==='marker')h.bot.blocked=stop
+      if(action==='ownership')h.rt.selfOf=()=> 'other'
+      if(action==='pending')h.agent.inbox.nextStep.push({id:'user'})
+      if(action==='start')h.agent.status='running'
+      if(action==='shutdown')h.dispose()
+      if(action==='approval')h.state.questions[h.bot.id]={}
+      if(action==='handoff')h.rt.isSwitchingPart=()=>true
+    }
+    await h.tick(h.due)
+    assert.equal(calls,1)
+    assert.equal(h.accepted.length,0)
+    assert.equal(h.bot.blocked,expected)
+  })
+}
+
+test('quota journal never repeats a partially confirmed admission across reload or withdrawal',async t=>{
+  const h=await quotaWithDelivery(t)
+  h.rt.ctx.sessions.flush=async()=>{throw Error('late write failure')}
+  await h.tick(h.due)
+  assert.equal(h.accepted.length,1)
+  const marker=JSON.parse(JSON.stringify(h.bot.blocked))
+  const first=h.agent.inbox.nextTurn.shift()
+  h.events.push({type:'agent/inbox/spliced',data:{target:'next-turn',start:0,removedCount:1,inserted:[]}})
+  h.bot.blocked=marker
+  h.rt.ctx.sessions.flush=async()=>true
+  await h.tick(marker.retryAfter+1000)
+  assert.equal(h.accepted.length,1)
+  assert.ok(first.source.exchangeId)
+  assert.equal(h.bot.blocked,marker)
+})
+
+async function quotaWithRestart(t) {
+  const h = await quotaWithDelivery(t)
+  const {install} = await import('../src/host/resume.js')
+  const {rt,bot} = h
+  const home = await mkdtemp(path.join(tmpdir(),'quota-resume-'))
+  const get = rt.ctx.get
+  const sessions = { ...rt.ctx.sessions, get:id=>id===bot.id ? h.agent.session : undefined }
+  rt.ctx.get = key => key==='sessions' ? sessions : key==='sessionQuery' ? {} : get(key)
+  const close = []
+  const ready = Promise.withResolvers()
+  rt.ctx.effect = fn => {
+    const dispose=fn()
+    if (typeof dispose === 'function') close.push(dispose)
+  }
+  Object.assign(rt,{
+    home, taskOwners:new Map(), chatOwners:new Map([[bot.id,bot.id]]),
+    isLegacyGroupContext:()=>false, isMain:()=>false,
+    reconcileTasksAfterRestart:async()=>{}, settleRoomBatches:async()=>{},
+    reconcileCanceledDirectWorks:async()=>{}, recoverStagedPrivateReplies:async()=>{},
+    reconcileLostWorks:()=>ready.resolve(),
+  })
+  const closeAndRead=async()=>{
+    for(const finish of close.splice(0))await finish()
+    return JSON.parse(await fs.promises.readFile(path.join(home,'inflight.json'),'utf8'))
+  }
+  t.after(async()=>{
+    for(const finish of close.splice(0))await finish()
+    await rm(home,{recursive:true,force:true})
+  })
+  const timer=setTimeout(()=>ready.reject(Error('restart readiness was not observed')),3500)
+  try {
+    install(rt)
+    await ready.promise
+    await new Promise(resolve=>setImmediate(resolve))
+  } finally { clearTimeout(timer) }
+  assert.equal(rt.boardQueueClear(bot.id),true)
+  return {...h,closeAndRead}
+}
+
+for(const mode of ['normal','freeze','unconfirmed','different-input']){
+  test('quota restart journal keeps normal messages and never replays an automatic check: '+mode,async t=>{
+    const h=await quotaWithRestart(t)
+    const {bot,rt}=h
+    const before=bot.blocked
+    const state={busy:false,observed:0}
+    rt.ensureCapabilities=async()=>{
+      state.observed++
+      state.busy ||= !rt.boardQueueClear(bot.id)
+      if(mode==='freeze')bot.frozen=true
+      if(mode==='different-input'&&state.observed===1) {
+        await rt.deliver({toId:bot.id,role:'continue',exchangeId:'saved-user-task',text:'Keep this input'})
+      }
+    }
+    if(mode==='unconfirmed')rt.ctx.sessions.flush=async()=>false
+    await h.tick(h.due)
+    assert.ok(state.busy)
+    assert.ok(state.observed>=1)
+    const result=await h.closeAndRead()
+    assert.deepEqual((result.queued[bot.id]??[]).map(r=>r.args.exchangeId),mode==='different-input'?['saved-user-task']:[])
+    assert.equal(h.accepted.length,mode==='freeze'?0:1)
+    if(mode==='different-input')assert.equal(h.accepted[0].source.exchangeId,'saved-user-task')
+    assert.equal(bot.blocked,mode==='normal'?undefined:before)
+  })
+}
+
+for (const kind of ['idle-gate','gate-with-user','active-gate','unknown-gate','mixed-gate']) {
+  test('quota recovery distinguishes an idle policy gate from runnable input: '+kind,async t=>{
+    const h=await quotaWithDelivery(t)
+    const gate={id:'policy',role:'user',source:{kind:'harness-policy-gate'},content:[{type:'text',text:'fixture'}]}
+    const inbox=h.agent.inbox
+    inbox.hasPending=true
+    inbox.hasRunnablePending=kind==='active-gate'
+    inbox.nextStep.push(gate)
+    if(kind==='unknown-gate')delete inbox.hasRunnablePending
+    if(kind==='mixed-gate')inbox.nextStep.push({id:'next',source:{kind:'user'}})
+    if(kind==='gate-with-user')inbox.nextTurn.push({id:'newer',source:{kind:'user'}})
+    await h.tick(h.due)
+    assert.equal(h.accepted.length,Number(kind==='idle-gate'))
+    assert.equal(inbox.nextStep[0],gate)
+    assert.equal(h.bot.blocked===undefined,kind==='idle-gate')
+  })
+}
+
+for(const change of ['session','provider','disable-source','change-source-model']){
+  test('a scheduled quota sibling rechecks both ends before activation: '+change,async t=>{
+    const h=withQuotaHarness(t)
+    const sibling=h.state.bots.childB
+    sibling.model=sibling.appliedModel=h.bot.model
+    const marker=sibling.blocked={...h.bot.blocked}
+    h.begin(2)
+    h.emit('turn/end',{turn:2,reason:{kind:'completed'}},6)
+    if(change==='session')h.rt.chatOf=id=>id==='childB'?'changed':id
+    if(change==='provider')sibling.model=sibling.appliedModel='local-codex-cli/different'
+    if(change==='disable-source')h.bot.disabled=true
+    if(change==='change-source-model')h.bot.model=h.bot.appliedModel='local-codex-cli/different'
+    await new Promise(resolve=>setTimeout(resolve,920))
+    assert.equal(h.deliveries.length,0)
+    assert.equal(sibling.blocked,marker)
+  })
+}

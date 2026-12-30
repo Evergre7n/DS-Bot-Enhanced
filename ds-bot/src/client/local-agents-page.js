@@ -117,7 +117,7 @@ function LocalAgentContextWindow({ agent, onAction }) {
   h('span', { className: 'bt-set-hint', style: { fontSize: '12px' } }, t('Context window')),
   h('input', {
     className: 'bt-input bt-la-code-input',
-    style: { width: '132px', height: '26px', fontSize: '12px', padding: '0 8px' },
+    style: { width: '132px', maxWidth: '100%', minWidth: 0, boxSizing: 'border-box', height: '26px', fontSize: '12px', padding: '0 8px' },
     'aria-label': t('{name} context window', { name: agent.name }),
     placeholder,
     value: text,
@@ -242,6 +242,25 @@ export function AgentSignInRow({ agent, onAction }) {
     hasAgySlots ? h(AgyAccountSlots, { agyAccounts: agent.agyAccounts, onAction }) : null)
 }
 
+// 仅查看设置页已有的回执，不启动命令，也不改变权限。
+export function CommandHealth({ agent }) {
+  if (typeof agent.modelListSeen !== 'boolean') return null
+  const last = agent.commandCheck?.last
+  const failures = agent.commandCheck?.coreFailures
+  const model = !agent.available ? t('ACP unavailable') : agent.modelListSeen ? t('Models listed') : t('ACP registered')
+  const command = last === 'ok' ? t('Last command · exit code 0')
+    : last === 'nonzero' ? t('Last command failed')
+      : last === 'core' ? t('Windows Core launch failed') : t('Command unverified')
+  return h('details', { className:'bt-set-hint', style:{ overflowWrap:'anywhere' } },
+    h('summary', { style:{ cursor:'pointer' } }, model, ' · ', command),
+    h('div', null, t('Results cover this adapter since startup. Permissions can vary by workspace.')),
+    Number.isSafeInteger(failures) && failures > 0
+      ? h('div', null, t('Windows Core launch failures · {count}', { count: failures }), ' · ',
+        h('a', { href:'https://developers.openai.com/codex/windows/', target:'_blank', rel:'noopener noreferrer' }, t('Codex on Windows')))
+      : null,
+    h('div', null, t('For a manual check, use the same adapter and permissions in an empty test folder. Run a local echo command and check the exit code.')))
+}
+
 export function LocalAgentsPage({ run, Row }) {
   const [view, setView] = useState(null)
   const [editing, setEditing] = useState(null) // 'new' | agent.id
@@ -282,7 +301,8 @@ export function LocalAgentsPage({ run, Row }) {
               h('span', { className: 'bt-la-head' },
                 h('span', { className: 'bt-la-name' }, cleanAgentDisplayName(agent.name)),
                 agent.contextWindow ? h('span', { className: 'bt-la-ver' }, formatContextWindow(agent.contextWindow)) : null),
-              h(LocalAgentContextWindow, { agent, onAction: (ep, body) => load(ep, body) })),
+              h(LocalAgentContextWindow, { agent, onAction: (ep, body) => load(ep, body) }),
+              h(CommandHealth, { agent })),
             h('div', { className: 'bt-set-control bt-la-actions' },
               h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { setArmedRemove(null); setEditing(agent.id) } }, t('Edit')),
               h('button', {
