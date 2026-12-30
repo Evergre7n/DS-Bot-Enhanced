@@ -17,6 +17,7 @@ import {
   UPSTREAM_PEER_HOLD_MAX_ATTEMPTS,
   buildUpstreamContinueText,
   install as installTurns,
+  turnFailure,
   isUpstreamRecoverableFailure,
   upstreamBackoffMs,
   upstreamPoolKeyOf,
@@ -173,6 +174,82 @@ function createMockTurnsHarness() {
     dispose: () => { for (const fn of cleanups) try { fn() } catch {} },
   }
 }
+
+const nativeLoginErrors = [
+  'Internal error: MiniMax Code Runtime failed: invalid access token',
+  'Internal error: MiniMax Code Runtime failed: LocalModelResolver: managed OAuth bearer is not synced for provider "minimax".',
+]
+for (const [index,message] of nativeLoginErrors.entries()) test('native sign-in: no repeated upstream turns after terminal login failure '+index, async()=>{
+  const h=createMockTurnsHarness()
+  try {
+    const provider='local-acp-agent-minimax1', session=h.makeSession('childA',provider,'local')
+    const self=h.state.bots.childA
+    self.appliedModel=self.model=provider+'/local'
+    const src={kind:'bot',form:'relay',role:'request',peerRequest:true,exchangeId:'exchange',senderSessionId:'parent',senderName:'ParentBot'}
+    h.state.works.exchange={id:'exchange',from:'parent',to:'childA',asker:src}
+    const error={code:'ACP_UPSTREAM_ERROR',message}
+    h.emitter.emit('session/event',session,{type:'turn/start',seq:1,data:{turn:1}})
+    h.emitter.emit('session/event',session,{type:'user/message',seq:2,data:{source:src,content:[{type:'text',text:'verify the memo'}]}})
+    h.emitter.emit('session/event',session,{type:'turn/end',seq:3,data:{turn:1,reason:{kind:'error',error}}})
+    assert.equal(self.blocked?.code,'LOCAL_AGENT_SIGNIN')
+    assert.equal(self.blocked.provider,provider)
+    assert.equal(self.upstreamRetry,undefined)
+    assert.equal(h.state.bots.childB.blocked,undefined)
+    assert.equal(isUpstreamRecoverableFailure(error),false)
+    assert.equal(turnFailure(error).message,'')
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(h.deliveries.length,1)
+    assert.equal(h.deliveries[0].replyTo,'exchange')
+    assert.equal(h.deliveries[0].toId,'parent')
+    assert.doesNotMatch(h.deliveries[0].text,/access token|OAuth bearer/)
+  } finally {h.dispose()}
+})
+
+test('native sign-in: a terminal failure while retrying a held request notifies the original sender exactly once',async()=>{
+  const h=createMockTurnsHarness()
+  try {
+    const provider='local-acp-agent-minimax1',session=h.makeSession('childA',provider,'local')
+    const self=h.state.bots.childA
+    self.appliedModel=self.model=provider+'/local'
+    const src={kind:'bot',form:'relay',role:'request',peerRequest:true,exchangeId:'held',senderSessionId:'parent',senderName:'ParentBot'}
+    h.state.works.held={id:'held',from:'parent',to:'childA',asker:src}
+    let seq=0
+    const emit=(type,data)=>h.emitter.emit('session/event',session,{type,data,seq:++seq})
+    const fail=(turn,source,error)=>{
+      emit('turn/start',{turn})
+      emit('user/message',{source,content:[{type:'text',text:'test request'}]})
+      emit('turn/end',{turn,reason:{kind:'error',error}})
+    }
+    fail(1,src,{code:'503',message:'service unavailable'})
+    assert.equal(self.upstreamRetry.heldPeers.length,1)
+    assert.equal(h.deliveries.length,0)
+    const retry=await runRetry(h)
+    fail(2,retry,{code:'ACP_UPSTREAM_ERROR',message:nativeLoginErrors[1]})
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(self.blocked?.code,'LOCAL_AGENT_SIGNIN')
+    assert.equal(self.upstreamRetry,undefined)
+    assert.equal(h.deliveries.length,1)
+    assert.equal(h.deliveries[0].replyTo,'held')
+    assert.equal(h.deliveries[0].toId,'parent')
+    assert.doesNotMatch(h.deliveries[0].text,/access token|OAuth bearer/)
+  } finally {h.dispose()}
+})
+
+test('native sign-in: keep existing local diagnostic guidance',()=>{
+  const e={code:'LOCAL_AGENT_SIGNIN',message:'Use the application sign-in dialog.'}
+  assert.equal(turnFailure(e).message,e.message)
+})
+
+test('native sign-in: transport, quoted and moderation failures do not masquerade as a login error',()=>{
+  for(const message of ['MiniMax Code Runtime failed: socket hang up','A report about invalid access token',
+    'Another provider: invalid access token','MiniMax Code Runtime failed: network error']){
+    const e={code:'ACP_UPSTREAM_ERROR',message}
+    assert.equal(turnFailure(e).code,e.code)
+    assert.equal(isUpstreamRecoverableFailure(e),true)
+  }
+  assert.equal(turnFailure({code:'CONTENT_REVIEW',message:nativeLoginErrors[0]}).code,'CONTENT_REVIEW')
+  assert.equal(isUpstreamRecoverableFailure({code:'503',message:'ZCode turn failed: no healthy upstream'}),true)
+})
 
 test('v18.45.41: Option 2 holds peer failure across attempts 1-2 and delivers real answer on retry 2 success', async () => {
   const h = createMockTurnsHarness()

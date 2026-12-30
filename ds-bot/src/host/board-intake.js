@@ -351,7 +351,7 @@ function reviewedOrder(text) {
   return { kind:'assign', title:text.slice(0,120), steps:[parts[1],parts[2]], reviewFirst:true }
 }
 
-const resumeInstruction = /^(?:(?:(?:请|麻烦)[ \t]*)?(?:继续(?:做|处理)?|接着做)(?:(?:上次|刚才|刚刚|上一轮)(?:被?(?:打断|中断))?的(?:任务|工作))?|(?:please\s+)?continue)[。.!！…]{0,4}$/iu
+const resumeInstruction = /^(?:(?:(?:请|麻烦)[ \t]*)?(?:继续(?:做|处理|工作|执行)?|接着做)(?:(?:上次|刚才|刚刚|上一轮)(?:被?(?:打断|中断))?的(?:任务|工作))?|(?:please\s+)?continue)[。.!！…]{0,4}$/iu
 
 export function decide(raw, source = { kind: 'user' }, single = false) {
   const chat = { kind: 'chat' }

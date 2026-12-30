@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.92 - Resume through failed retries and distinguish sign-in failures
+
+- Follow the original interruption when an automatic retry failed before performing work. A model switch and a prior resume prompt can no longer hide an interrupted conversation. Preserve later actions, explicit stops and separate instructions.
+- Accept 继续工作 and 继续执行 as standalone continuation requests. A new objective in the same message still goes through normal intake.
+- Once MiniMax Code reports a terminal sign-in failure, surface the existing sign-in action for that Bot. Notify a waiting sender once and keep unrelated Bots available. Transient connection failures still use the existing retry policy.
+
 ## v18.45.91 - Keep replies, work and evidence together
 
 - Recognize short requests to resume the previous interruption even with a polite prefix or extra punctuation. A separate request to add requirements explains what is missing if the host cannot identify the task.

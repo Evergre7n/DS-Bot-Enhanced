@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { fakeContext } from './fake-ctx.js'
 import { install } from '../src/host/board-runtime.js'
+import { buildUpstreamContinueText } from '../src/host/turns.js'
 import { LoopbackMcp } from '../src/host/local-agents/mcp.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { installDSBotGate } from '../src/host/gate/dsbot-host.js'
@@ -5353,6 +5354,62 @@ test('rework and coordination limits are visible before dispatch in ordinary and
   }
 })
 
+// 模拟宿主自动续办、换模型、私聊继续，不携带原会话正文。
+function retryEnvelope(turn, source={}) {
+  const msgText='[Retry after a failed turn]\n'+buildUpstreamContinueText('503',turn===475?2:1)
+  return {...msg(msgText,'auto-'+turn),source:{kind:'bot',form:'relay',role:'continue',
+    exchangeId:'attempt-'+turn,unifiedBrain:true,senderName:'You',
+    dsbotAdmission:{version:1,cursor:3,burst:0,humanUsed:false,scheduleResume:false,scheduleRun:0},...source}}
+}
+const switchInfo={type:'user/message',data:{...msg('changed','notice'),source:{kind:'model-selection',form:'notice',summary:'changed'}}}
+const formerFailure='上轮记录无法与本次会话安全匹配。可回复中断前的原消息接续，其他任务没有重跑。'
+for(const provider of routes)test('retry envelope: interrupted schedule before three idle retries on '+provider,async t=>{
+  const {rt,agent,begin,admit}=await team(t)
+  const store=rt.board.store
+  for(const name of ['a','b']){
+    const c=await store.offer({botId:'lead',sessionId:'s',source:'user',title:'Unrelated',inputId:name})
+    await store.act({botId:'lead'},{action:'register',id:c.id})
+  }
+  const before=await store.list({user:true})
+  const log=[]
+  for(let turn=473;turn<=476;turn++){
+    const data=turn===473?{...msg('Report status','prior'),source:{kind:'schedule'}}:retryEnvelope(turn)
+    log.push({type:'turn/start',data:{turn}},{type:'user/message',data})
+    if(turn===473||turn===476)log.push({...switchInfo,data:{...switchInfo.data,id:'change-'+turn}})
+    if(turn===473||turn===475)log.push({type:'user/message',data:{...msg('time','time-'+turn),source:{kind:'time-context',form:'snapshot',sections:[]}}})
+    const reason=turn===476?{kind:'aborted',reason:{kind:'hook'}}:{kind:'error',error:{code:'503'}}
+    log.push({type:'turn/end',data:{turn,reason}})
+  }
+  const input=msg('继续','follow')
+  log.push({type:'turn/start',data:{turn:477}},{type:'user/message',data:input})
+  agent.session.snapshotEvents=()=>log
+  begin(input,477)
+  const value=await admit(provider,input)
+  assert.equal(typeof value,'string')
+  assert.match(value,/Resume only the interrupted session context/)
+  for(const c of before)assert.ok(!value.includes(c.id))
+  assert.deepEqual(await store.list({user:true}),before)
+})
+
+for(const kind of ['user','peer','chat'])for(const short of ['继续','请继续','继续工作','接着做','继续执行']){
+  test('retry envelope: recover '+kind+' with '+short+' after switch and former guard',async t=>{
+    const {value,id,read,before}=await interruptedWithHistory(t,{kind,other:4,short,retries:['auto-fail','auto-switch','old-3','error']})
+    assert.equal(typeof value,'string')
+    if(id)assert.ok(value.includes(id))
+    for(const c of before.filter(c=>c.id!==id))assert.ok(!value.includes(c.id))
+    assert.deepEqual((await read()).filter(c=>c.id!==id),before.filter(c=>c.id!==id))
+    assert.equal((await read()).length,before.length)
+  })
+}
+for(const prior of ['peer','room','other','expired','unverified','target','multi','tool','answer','stop','success']){
+  test('retry envelope: preserve separate work or stop '+prior,async t=>{
+    const {value,read,before}=await interruptedWithHistory(t,{other:2,retries:['auto-'+prior]})
+    assert.ok(value.clarification)
+    assert.doesNotMatch(JSON.stringify(value),/任务编号|交付目标/)
+    assert.deepEqual(await read(),before)
+  })
+}
+
 async function interruptedWithHistory(t,{notice=false,other=0,kind='peer',defer=false,guard='',age=0,end='error',
   retries=[],short='请继续',provider='local-acp-agent-zcode1'}={}) {
   const first=await team(t)
@@ -5404,11 +5461,27 @@ async function interruptedWithHistory(t,{notice=false,other=0,kind='peer',defer=
   if(guard==='issuer-frozen')rt.botOf('peer').frozen=true
   let turn=53
   for(const attempt of retries){
+    if(attempt.startsWith('auto-')){
+      const o=attempt==='auto-peer'?{senderSessionId:'peer'}:attempt==='auto-room'?{roomId:'other'}:
+        attempt==='auto-other'?{taskId:'other'}:attempt==='auto-expired'?{abandoned:true}:
+        attempt==='auto-unverified'?{dsbotAdmission:undefined}:attempt==='auto-target'?{replyTo:'other'}:{}
+      const envelope=retryEnvelope(turn,o)
+      history.push({type:'turn/start',data:{turn}},{type:'user/message',data:envelope})
+      if(attempt==='auto-multi')history.push({type:'user/message',data:msg('new work','another')})
+      if(attempt==='auto-tool')history.push({type:'tool/call',data:{turn,name:'write',callId:'t'}})
+      if(attempt==='auto-answer')history.push({type:'assistant/message',data:{turn,message:{role:'assistant',content:[{type:'text',text:'updated'}]}}})
+      if(attempt==='auto-switch')history.push(switchInfo)
+      const reason=attempt==='auto-switch'?{kind:'aborted',reason:{kind:'hook'}}:attempt==='auto-stop'?{kind:'aborted',reason:{kind:'user'}}:
+        attempt==='auto-success'?{kind:'completed'}:{kind:'error',error:{code:'503'}}
+      history.push({type:'turn/end',time:Date.now(),data:{turn,reason}})
+      turn++
+      continue
+    }
     if(attempt==='gap')turn++
     const earlier=msg(attempt==='other'?'改问一件事':'继续','retry-'+turn)
     const question=attempt==='old-2'?'你希望继续哪项任务？请提供任务编号或明确的交付目标。':
       '请提供要继续的任务编号或明确的交付目标。已提交、暂停或取消的任务不会重跑。'
-    const answer=attempt==='answer'?'已执行写入':question
+    const answer=attempt==='old-3'?formerFailure:attempt==='answer'?'已执行写入':question
     history.push({type:'turn/start',data:{turn}},{type:'user/message',data:earlier})
     if(attempt==='multi')history.push({type:'user/message',data:msg('其他要求','additional')})
     if(attempt==='invalid-notice')history.push({type:'user/message',data:{...msg('other'),source:{kind:'model-selection',form:'notice',summary:'notice',extra:'value'}}})

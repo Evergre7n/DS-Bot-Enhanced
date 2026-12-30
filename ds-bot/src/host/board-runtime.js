@@ -48,8 +48,23 @@ const modelNotice = source => source?.kind === 'model-selection' && source.form 
 const priorPrompts = new Set([
   '请提供要继续的任务编号或明确的交付目标。已提交、暂停或取消的任务不会重跑。',
   '你希望继续哪项任务？请提供任务编号或明确的交付目标。',
+  '上轮记录无法与本次会话安全匹配。可回复中断前的原消息接续，其他任务没有重跑。',
 ])
 const canResumeSeat = bot => Boolean(bot && !bot.archived && !bot.frozen && !bot.disabled && bot.role !== '已冻结')
+
+// 只认宿主生成、无同事发送方的失败续办。正文里的“重试”和同事发来的内容均不能充当来源。
+const retryFields = new Set(['kind','form','role','exchangeId','unifiedBrain','senderName','dsbotAdmission','audience'])
+function hostRetry(message) {
+  const source = message?.source
+  return source?.kind === 'bot' && source.form === 'relay' && source.role === 'continue' &&
+    source.senderName === 'You' && source.dsbotAdmission?.version === 1 &&
+    typeof source.exchangeId === 'string' && source.exchangeId.length > 0 &&
+    (source.audience === undefined || source.audience === 'user') &&
+    (source.unifiedBrain === true || source.unifiedBrain === undefined) &&
+    Object.keys(source).every(k => retryFields.has(k)) &&
+    message.content?.length === 1 && message.content[0]?.type === 'text' &&
+    textOf(message).startsWith('[Retry after a failed turn]\n')
+}
 
 function continuationPoint(log, turn) {
   let end = log.findLastIndex(e => e.type === 'turn/end')
@@ -57,12 +72,13 @@ function continuationPoint(log, turn) {
   while (end >= 0) {
     const exit = log[end].data
     if (!Number.isSafeInteger(expected) || exit?.turn !== expected) return { reason:'无法核实上一轮的边界，已保留进度。请回复原消息以接续。' }
-    let previous, answer, changed = false, i = end - 1
+    let previous, answer, changed = false, switched = false, i = end - 1
     for (; i >= 0; i--) {
       const { type, data } = log[i]
       if (type === 'turn/start' || type === 'turn/end') break
       if (type === 'user/message') {
-        if (boardContext(data.source) || modelNotice(data.source)) continue
+        if (modelNotice(data.source)) { switched = true; continue }
+        if (boardContext(data.source)) continue
         if (previous) return { reason:'上一轮有多条独立输入，请回复要接着处理的那条原消息。' }
         previous = data
       } else if (type === 'assistant/message') {
@@ -76,7 +92,11 @@ function continuationPoint(log, turn) {
     const rejected = exit.reason?.kind === 'completed' && priorPrompts.has(answer)
     const failed = ['error','aborted','interrupted','disposed'].includes(exit.reason?.kind)
     if (rejected && !retry) return { reason:'上次被拦截的消息包含其他要求，请回复原消息以接续。' }
-    if (!retry || changed || !(rejected || failed && answer === undefined)) {
+    // 无业务输出的宿主续办仍指向较早的请求。用户停止、工具执行及未核实的输入均保留边界。
+    const idleRetry = !changed && answer === undefined && hostRetry(previous) &&
+      (exit.reason?.kind === 'error' || exit.reason?.kind === 'disposed' ||
+        exit.reason?.kind === 'aborted' && exit.reason.reason?.kind === 'hook' && switched)
+    if (!idleRetry && (!retry || changed || !(rejected || failed && answer === undefined))) {
       return { exit, end, previous, direct, retry, failed }
     }
     // 仅跨过无工具、无业务输出且有连续回合记录的失败或拦截。不得越过已执行的操作。

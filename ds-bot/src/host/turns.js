@@ -68,13 +68,20 @@ export function upstreamBackoffMs(attempts) {
   return UPSTREAM_BACKOFF_SCHEDULE_MS[index]
 }
 
+// 接入层已对尚未开始工作的短暂同步延迟执行有限重试。回合最终仍收到
+// 本地解析器的登录错误时，继续轮询同一凭据无法恢复，还会让原派单方一直等待。
+function miniMaxSignIn(code, message) {
+  return code === 'ACP_UPSTREAM_ERROR' && typeof message === 'string' &&
+    /^(?:Internal error:\s*)?MiniMax Code Runtime failed:\s*(?:invalid access token|LocalModelResolver:\s*managed OAuth bearer is not synced for provider ["']minimax["'])\.?$/i.test(message.trim())
+}
+
 export function isUpstreamRecoverableFailure(failure) {
   if (!failure || typeof failure !== 'object') return false
   if (contentReviewCode(failure)) return false
   const code = typeof failure.code === 'string' ? failure.code.trim() : ''
   if (QUOTA_CODES.has(code) || NON_RETRYABLE_UPSTREAM_CODES.has(code)) return false
   const message = typeof failure.message === 'string' ? failure.message : ''
-  if (NON_RETRYABLE_MESSAGE_RE.test(message)) return false
+  if (miniMaxSignIn(code, message) || NON_RETRYABLE_MESSAGE_RE.test(message)) return false
   if (typeof failure.status === 'number'
     && (failure.status === 408 || failure.status === 409 || failure.status === 425 || failure.status === 429
       || (failure.status >= 500 && failure.status <= 599))) {
@@ -201,8 +208,9 @@ const requestIdOf = (message) => {
 export function turnFailure(error) {
   const rawCode = typeof error?.code === 'string' && error.code !== '' ? error.code : 'UNKNOWN'
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
-  const code = contentReviewCode(error) ?? rawCode
-  const message = code === 'AUTH' || raw === '' ? '' : cleanText(raw).slice(0, 500)
+  const signIn = miniMaxSignIn(rawCode, raw)
+  const code = contentReviewCode(error) ?? (signIn ? 'LOCAL_AGENT_SIGNIN' : rawCode)
+  const message = code === 'AUTH' || signIn || raw === '' ? '' : cleanText(raw).slice(0, 500)
   const requestId = typeof error?.requestId === 'string' && error.requestId !== '' ? error.requestId : requestIdOf(raw)
   return {
     code,

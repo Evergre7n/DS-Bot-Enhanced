@@ -28,9 +28,11 @@ An interrupted turn without a confirmed input stays in recovery. Check the origi
 
 ### Continuing work in a private conversation
 
-Send **继续**, **请继续**, **接着做**, **继续处理** or **continue** to resume a conversation. The host matches a registered assignment using its original input, conversation, owner and turn. It can follow the most recent interruption even if the owner has other work. A time snapshot or a model selection notice does not change the recipient. A scheduled check or a peer reply can resume in the same conversation without creating a new order.
+Send **继续**, **请继续**, **接着做**, **继续处理**, **继续工作**, **继续执行** or **continue** to resume a conversation. The host matches a registered assignment using its original input, conversation, owner and turn. It can follow the most recent interruption even if the owner has other work. A time snapshot or a model selection notice does not change the recipient. A scheduled check or a peer reply can resume in the same conversation without creating a new order.
 
 For peer work, the assignee verifies the saved steps and checks for side effects before using resume. The original Bot retains review authority. A pause, a cancellation, a waived dependency or a pending decision still applies. The host will not skip a retry that ran a tool or returned a business result.
+
+A retry that failed before it produced output or called a tool can be traced back to the interrupted turn. The host verifies who sent the retry and checks the intervening events. A stop, a separate message or an executed action prevents this shortcut. For an interrupted scheduled conversation, resume in the same session without creating another schedule or choosing an unrelated task.
 
 ### Confirming a peer reply
 
