@@ -144,3 +144,39 @@ test('uptime: patches never mutate previous cards or lose notices and cannot rep
   assert.equal(first.cards[0].n,undefined)
   assert.equal(mergeBoardPage(first,{version:'2',base:'1',patch:[{id:'c'},{id:'c'}]}),undefined)
 })
+
+test('a refresh just before a poll reuses that read and hidden windows release the timer', async () => {
+  const listeners = new Map(), polls = new Map()
+  let now = 0, count = 0
+  const events = {
+    addEventListener: (k, f) => listeners.set(k, f),
+    removeEventListener: k => listeners.delete(k),
+  }
+  const env = {
+    ...events, document: { ...events, visibilityState: 'visible' },
+    setInterval(f, ms) { polls.set(f, now + ms); return f },
+    clearInterval: id => polls.delete(id),
+    setTimeout, clearTimeout,
+  }
+  const stop = observeBoard({ every: 15000, env,
+    request: async () => { count++; return first },
+    receive: () => {}, fail: assert.fail })
+  try {
+    await tick()
+    now = 14990
+    listeners.get('ds-bot:board-change')()
+    await tick()
+    assert.equal(count, 2)
+    assert.deepEqual([...polls.values()], [29990])
+    env.document.visibilityState = 'hidden'
+    listeners.get('visibilitychange')()
+    assert.equal(polls.size, 0)
+    now = 30000
+    env.document.visibilityState = 'visible'
+    listeners.get('visibilitychange')()
+    await tick()
+    assert.equal(count, 3)
+    assert.deepEqual([...polls.values()], [45000])
+  } finally { stop() }
+  assert.equal(listeners.size + polls.size, 0)
+})

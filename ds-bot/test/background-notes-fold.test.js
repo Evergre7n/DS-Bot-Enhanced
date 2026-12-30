@@ -733,3 +733,18 @@ test('v18.8 #9 (Late-handoff EarlierParts dislocation fix): locks EarlierParts s
   assert.equal(containsEarlierParts(UserMessageCell(umProps(2, 'user'))), false, 'Turn 2 user message must NOT mount EarlierParts')
   assert.equal(containsEarlierParts(UserMessageCell(umProps(1, 'steering'))), false, 'Steering message must NOT mount EarlierParts')
 })
+
+import { splitPreToolStepTexts as splitReceipt, promoteOwnTurnTexts as projectReceipt } from '../src/client/text.js'
+
+test('malformed background receipts stay out of summaries while real text and tools remain', () => {
+  const artifact = '[PASS]qc synthetic noise [PASS]'
+  const valid = 'Verified output'
+  const blocks = [{ kind: 'text', text: artifact }, { kind: 'tool-call' }, { kind: 'text', text: valid }]
+  const opts = { suppressNonUserPass: true }
+  const expected = splitReceipt(blocks.slice(1), opts)
+  assert.deepEqual(splitReceipt(blocks, opts), expected)
+  assert.deepEqual(splitReceipt([{ kind: 'text', text: '[PA' }, { kind: 'text', text: artifact.slice(3) }], opts), { preToolBgTexts: [], tailTexts: [] })
+  assert.deepEqual(projectReceipt({ rawTexts:[artifact, valid], isNonUserOwnTurn:true, ownBotChat:true, isPeerRequestReply:true }), { visibleTexts:[], bgTexts:[valid] })
+  assert.deepEqual(projectReceipt({ rawTexts:[artifact], isNonUserOwnTurn:false, ownBotChat:true }), { visibleTexts:[artifact], bgTexts:[] })
+  assert.deepEqual(splitReceipt([{ kind:'text', text:artifact }]).tailTexts, [artifact])
+})

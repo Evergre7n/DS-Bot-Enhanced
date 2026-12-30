@@ -1,4 +1,5 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
+import { invalidBackgroundReceipt } from '../shared/runaway-turn-guard.js'
 import { stoppedPeerNotice, privateChildReplyReady, privateReplyCanceled, privateWorkReceiptStillPending, stagedPrivateReplyAttachments, stagedReplyCanceled, substantivePeerReply } from './peer-audience.js'
 import { peerOriginForReply } from './peer-origin.js'
 import { resolveJobNotice } from './dsh-compat/job-audience.js'
@@ -319,6 +320,7 @@ export function resolveStrandedColleagueReply({
   if (!selfBot || isPhysicallyIsolatedBot(selfBot)) return undefined
   const trimmed = String(text ?? '').trim()
   if (trimmed === '' || trimmed === '已知悉' || /^\[TO_USER\]/iu.test(trimmed)) return undefined
+  if (invalidBackgroundReceipt(trimmed)) return undefined
   const normPass = trimmed.replace(/^[`*\s]+|[`*\s.。!！]+$/gu, '')
   if (/^\[PASS\](?:$|[\s:：—\-·,，;；(（/]|[A-Za-z0-9_.-]{1,64}$)/i.test(normPass)) return undefined
 
@@ -1235,7 +1237,7 @@ export function install(rt) {
   // acknowledge, exactly like a request.
   const expectsReply = info => info.role === 'request' || info.role === 'stopped'
   // 独立的同事回执只确认上一笔交换，不自动占用用户私聊的发言面。
-  // 判断只用宿主来源；正文内容从不决定转发对象，也不被当作已投递。
+  // 这里只按宿主来源判断回执类型。正文是否可转交另由 resolveStrandedColleagueReply 核验。
   const standalonePeerReceipt = (id, info) => standalonePeerReceiptSource(rt, id, info)
   // 只撤销本策略建立的展示标记；不触碰 request/group 的原生隐藏。
   const exposePeerReceipt = (id, entry) => {
@@ -2576,7 +2578,15 @@ export function install(rt) {
         break
       case 'assistant/message': {
         const content = event.data?.message?.content
-        const text = textOf(content)
+        const body = textOf(content)
+        const background = entry.patrolQuiet || entry.peerReceiptQuiet || entry.info?.kind === SOURCE_KIND
+        const invalid = background && (invalidBackgroundReceipt(body) || (Array.isArray(content) && content.length > 1 &&
+          invalidBackgroundReceipt(content.filter(block => block?.type === 'text').map(block => block.text).join(''))))
+        if (invalid) rt.noteFailure?.({ source: 'turn', level: 'warn', code: 'INVALID_BACKGROUND_RECEIPT',
+          text: 'Malformed background acknowledgment withheld. No result was inferred.', sessionId: id })
+        if (invalid) entry.invalidReceipt = true
+        else if (body.trim() && body.trim() !== '[PASS]') entry.invalidReceipt = false
+        const text = invalid ? '' : body
         const called = Array.isArray(content) && content.some(block => block?.type === 'tool-call')
         const messageUsage = event.data?.usage ?? usageChunk(event.data?.stream)
         if (messageUsage !== undefined) entry.usage = messageUsage
@@ -2592,6 +2602,8 @@ export function install(rt) {
       }
       case 'turn/end': {
         setActivity(id, undefined)
+        const invalidReceipt = entry.invalidReceipt === true
+        delete entry.invalidReceipt
         if (event.data?.reason?.kind === 'yielded') {
           // 尚未完成：不投递正文、不解封私有回执、不结算 work/room waiter。
           // 路由快照已在同 ID 的继续件中；保留原始起始时间映射与过渡防抖供续件无缝恢复。
@@ -2878,7 +2890,7 @@ export function install(rt) {
         // 隐式同事终回执只在本物理回合真实落终态后结算；正文收据本身不放行。
         if (watched && nativePeerReply) void rt.finalizeNativePeerReply(session, event, nativePeerReply.id, { retry: retry && !peerReceiptQuiet }).catch(() => {})
         const rawReceiptReply = texts.join('\n').trim()
-        const isPassToken = s => /^\[PASS\](?:$|[\s:：—\-·,，;；(（/]|[A-Za-z0-9_.-]{1,64}$)/i.test(s)
+        const isPassToken = s => invalidBackgroundReceipt(s) || /^\[PASS\](?:$|[\s:：—\-·,，;；(（/]|[A-Za-z0-9_.-]{1,64}$)/i.test(s)
         const isProgressReceipt = info?.role === 'reply' && info?.parentExchangeId !== undefined && info?.replyTo === undefined
 
         // v18.28：自动拯救滞留在后台小结（回执轮/巡检轮/后台同事轮）中忘了调用 message_bot 的跨席位回复（严守 IsolatedBot6 隔离与 1 跳防乒乓）
@@ -2891,7 +2903,7 @@ export function install(rt) {
           && !naturallyAnswersPeer && info?.peerNotice !== true && owner !== undefined && !rt.groupOwners.has(id) && !rt.taskOwners?.has(id)
           && info?.role !== 'room'
           && (peerReceiptQuiet || patrolQuiet || info?.kind === SOURCE_KIND)
-          && !peerReceiptEscalated && rawReceiptReply !== '') {
+          && !invalidReceipt && !peerReceiptEscalated && rawReceiptReply !== '') {
           const selfBotId = rt.selfOf(id)
           const selfBot = selfBotId !== undefined ? rt.botOf(selfBotId) : undefined
           const origEx = (peerReceiptQuiet && info?.exchangeId && info?.senderSessionId && selfBotId)
@@ -3025,6 +3037,18 @@ export function install(rt) {
         // what came back. A failed or stopped turn answers at once.
         const finish = (source, reply) => {
           if (source?.nativeDeliveryHandled === true) return // exact native receipt already handed to its original peer
+          if (reason?.kind === 'completed' && !failure && (invalidReceipt || invalidBackgroundReceipt(reply))) {
+            const pendingWork = rt.workOf?.(source)
+            if (rt.ownsWork?.(rt.selfOf(id), pendingWork) && rt.waitsWork(pendingWork)) {
+              rt.retainInterruptedReply?.(pendingWork)
+              return
+            }
+            // 不让异常回执变成空答复，否则会回退到上次尚未交付的暂存文本。
+            if (expectsReply(source) && !answersUser(source) && source.replyOptional !== true) {
+              tellSender(id, source, name + ' returned an invalid acknowledgment. The original work remains unfinished.')
+            }
+            return
+          }
           const work = rt.workOf?.(source)
           if (!rt.ownsWork?.(rt.selfOf(id), work)) return answer(source, reply)
           const asker = rt.workAsker(work)

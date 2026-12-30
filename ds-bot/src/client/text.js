@@ -3,7 +3,7 @@
 // Text helpers
 import { dateLocale, t } from './i18n.js'
 import { isNativeHumanRestartSource, isStandalonePassText } from '../shared/native-human-restart.js'
-import { stripRunawayRoleBoundary } from '../shared/runaway-turn-guard.js'
+import { stripRunawayRoleBoundary, invalidBackgroundReceipt } from '../shared/runaway-turn-guard.js'
 import { isImplicitUserFacingReport } from '../shared/user-report-promotion.js'
 import { mentionSpans } from '../shared/mentions.js'
 import { historySteps } from './native-history.js'
@@ -641,7 +641,7 @@ export function quietPeerPass(inputs, data, roster, sessionId) {
 }
 
 function passMarker(text, status) {
-  return isStandalonePassText(text) || (status === 'running' && '[PASS]'.startsWith(text.trim()))
+  return isStandalonePassText(text) || invalidBackgroundReceipt(text) || (status === 'running' && '[PASS]'.startsWith(text.trim()))
 }
 
 // Unloaded outlines lack input provenance. Only the response may be a control token.
@@ -757,6 +757,9 @@ export function splitPreToolStepTexts(
   } = {},
 ) {
   const list = Array.isArray(blocks) ? blocks : []
+  // 后台接入端可将同一条回执分成多个文本块。不要跨过工具拼接独立结论。
+  if (suppressNonUserPass && list.length > 1 && list.every(b => b?.kind === 'text') &&
+      invalidBackgroundReceipt(list.map(b => b.text).join(''))) return { preToolBgTexts: [], tailTexts: [] }
   const canImplicitPromote = allowImplicitReport && !isPeerRequestInputs(inputs)
   const preToolBgTexts = []
   const tailTexts = []
@@ -765,7 +768,7 @@ export function splitPreToolStepTexts(
     if (!b || b.kind !== 'text') continue
     const cleaned = stripTags(b.text)
     const trimmed = cleaned.trim()
-    if (trimmed === '' || trimmed === handoffAck || (suppressNonUserPass && trimmed === '[PASS]')) continue
+    if (trimmed === '' || trimmed === handoffAck || (suppressNonUserPass && (trimmed === '[PASS]' || invalidBackgroundReceipt(trimmed)))) continue
     let followedByTool = hasLaterStepWork
     let sawInterveningReasoning = false
     let followedBySeparatedText = false
@@ -781,7 +784,7 @@ export function splitPreToolStepTexts(
           sawInterveningReasoning = true
         } else if (nb.kind === 'text' && sawInterveningReasoning) {
           const nt = stripTags(nb.text).trim()
-          if (nt !== '' && nt !== handoffAck && !(suppressNonUserPass && nt === '[PASS]')) {
+          if (nt !== '' && nt !== handoffAck && !(suppressNonUserPass && (nt === '[PASS]' || invalidBackgroundReceipt(nt)))) {
             followedBySeparatedText = true
             break
           }
@@ -819,7 +822,7 @@ export function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, in
     return { visibleTexts, bgTexts }
   }
   if (!ownBotChat) return { visibleTexts: [], bgTexts: rawTexts }
-  const nonPass = (rawTexts ?? []).filter(text => text.trim() !== '[PASS]')
+  const nonPass = (rawTexts ?? []).filter(text => text.trim() !== '[PASS]' && !invalidBackgroundReceipt(text))
   if (isPeerRequestReply) return { visibleTexts: [], bgTexts: nonPass }
   const peerReq = isPeerRequestInputs(inputs)
   const isGroupReport = !onlyExplicit && !peerReq && isOwnGroupReportInputs(inputs, sessionId)

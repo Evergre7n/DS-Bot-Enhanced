@@ -1,5 +1,5 @@
 // 接单在 Bot 本身的工具作用域内完成。登记前不把业务输入交给本地引擎或 API。
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { pickNext } from '../shared/board-stats.js'
 import { createBoardPump, createRouting } from './board-pump.js'
@@ -15,8 +15,7 @@ import { matchesConclusion, pinReview, reviewIntent, submission, verifiedHeading
 import { boardContext, boardIsolated, canEnforce, continuationSource, decide, potentialContinuation, supplementTarget, priorHandoff, requestText, taskReference, roomAssignments } from './board-intake.js'
 
 // 部分原生工具目录压缩了字段说明，接单和补报时也要给出同一组限制。
-const reportLimits = 'Use a few short sentences. Limits: outcome ' + OUTCOME_LIMIT +
-  ', summary ' + SUMMARY_LIMIT + ' UTF-16 units. Keep full details in evidence. '
+const reportLimits = 'Use short sentences. Max outcome ' + OUTCOME_LIMIT + ', summary ' + SUMMARY_LIMIT + ' UTF-16 units. Details in evidence. '
 const strings = { type: 'array', items: { type: 'string' } }
 // 只返回本次写入后的清单快照。子任务计入总进度，但不能用 step 代为勾选。
 function checklistReceipt(card, who, args) {
@@ -681,6 +680,28 @@ export function install(rt) {
     if (saved.size > 128) saved.delete(saved.keys().next().value)
     return { ...detail, reviewRef: slot.ref }
   }
+  // 只压缩执行席在当前范围主动请求的工作视图。验收、返工、暂停及恢复均保留完整记录。
+  function compactWork(card, who) {
+    if (card.botId !== who.botId || card.roomId !== who.roomId || card.sessionId !== who.sessionId ||
+        card.status !== 'doing' || card.control || card.command || card.blockage || card.proposal ||
+        card.isolatedOrder || card.reminderOf || card.deliveries?.length || !card.runs?.length ||
+        !Array.isArray(card.events) || card.runs.some(r => r.recovery || r.interrupted)) return false
+    return !card.reportDue && !card.links?.length && !card.stoppedRequired && !card.reviewFirst
+  }
+  function workDetail(card, who) {
+    if (!compactWork(card, who)) return card
+    const { runs, events, ...detail } = card
+    const timeline = []
+    for (const event of events) {
+      // 每条带内容的事件保持原顺序和原文。其他字段留在原结构中，避免丢失未来扩展。
+      if (Object.keys(event).some(k => !['at','by','action','status','detail'].includes(k))) return card
+      if (['offer','register','start'].includes(event.action) && !event.detail) continue
+      timeline.push([event.at,event.by,event.action,event.status,event.detail])
+    }
+    if (timeline.length) detail.timeline = { columns:['at','by','action','status','detail'], rows:timeline }
+    detail.audit = { runs:runs.length, events:events.length, full:'get(id) without scope' }
+    return detail
+  }
   async function botDetail(card, who, agent) {
     if (card.isolatedOrder) {
       const { id, title, status, deliveryId, steps, progress, reportDue, control } = card
@@ -751,33 +772,33 @@ export function install(rt) {
     const next = nextWork(run,agent)
     if (!next || (!next.waiting && run.cards.has(next.id) && run.cards.size === 1)) return ''
     return '[task_board] Next ' + next.id + ' (' + next.score + '/100). ' +
-      'Work highest first. Finish and record the current step safely before changing tasks. Keep each reply in its original scope.\n'
+      'Highest first. Finish and save the current step safely before switching. Reply in the original scope.\n'
   }
   const definition = defineTool({
     name: 'task_board',
-    description: 'Rate each assignment with score(id,importance,urgency), whole numbers 0 to 100. Work in 60/40 order at safe boundaries. nextTask() reads this turn only. list (scope: next for ranked work, reviews for your decisions, completions for your submitted user orders, history for closed tasks), get(id), register, backlog, backfill (confirmed, record_kind, record_id, room_seq or message_id), link (background, group_task, group_todo, schedule), plan(id, steps), start(id), step(id, zero-based index, outcome). Match each outcome to its own step. Check checklist.openIndexes and remainingRequired before submitting. Use progress(id, outcome), block(id, reason, releaseWhen, waitKind, reviewInMinutes, blockedIndexes or allSteps), resume(id) only when cleared, submit(id, summary, evidence: message:next only for this reply and task, then repeat summary in the final answer, message:<id>, file:<path> or https URL). For a verified user assignment only, explicitly pass complete:true on submit or use get(id) then complete(id, deliveryId) if canComplete. Never self-complete a peer assignment. Issuer review: get(id) to check details, then accept(id, deliveryId) or rework(id, deliveryId, reason) for that exact submission. Rework sends the request on the same card. If stoppedRequired is present, get the parent and review dependencies. Only the issuer can waive(child id, reason). Other actions: decline or checkpoint (controlId, reason).',
+    description: 'Rate each task via score(id,importance,urgency) or both scores on first plan/step/progress/block/submit. Follow 60/40 rank at safe boundaries. nextTask() reads this turn only. list(scope), get(id), register(id), decline(id,reason), backlog, backfill(confirmed=true,record_kind,record_id,room_seq or message_id), link(id,record_kind,record_id) for background/group_task/group_todo/schedule. plan(id,steps), start(id), step(id,zero-based index,outcome), progress(id,outcome), block(id,reason,releaseWhen,waitKind,reviewInMinutes,blockedIndexes or allSteps), resume(id) only when cleared, checkpoint(id,controlId,reason). Check checklist.openIndexes and remainingRequired before submit(id,summary,evidence). Verified user tasks only: submit with complete:true or complete(id,deliveryId) if get(id).canComplete. Never self-complete peer work. Issuer: verify get(id) then accept(id,deliveryId) or rework(id,deliveryId,reason) for that submission. Rework sends on the same card. For stoppedRequired, get parent and check dependencies. Only issuer can waive(child id,reason).',
     parameters: {
       action: { type: 'string', required: true },
-      decision: { type:'string', description:'intervene only in your assigned coordination turn. Include waitKind. retry requires capacity. defer requires reviewInMinutes. refer escalates. Only the issuer may use user, with user or approval, reason and reviewInMinutes.' },
-      scope: { type:'string', description:'For list: next (runnable), open (default). In this chat: mine (assigned to you, unfinished), active (all unfinished), blocked, reviews, completions, history or all.' },
-      importance: { type:'number', description:'Impact, integer 0-100. Include with urgency in score or your first plan, step, progress, block or submit.' },
-      urgency: { type:'number', description:'Time pressure, integer 0-100. The deadline floor is applied separately.' },
-      after: { type:'string', description:'For list, copy the last row\'s next field to continue in the same scope.' },
-      id: { type: 'string', description: 'Task id from list. Omit for list, nextTask, backlog, backfill and intervene.' }, steps: { ...strings, description:'Plan steps in order as plain strings, one per item.' }, index: { type: 'number' },
-      outcome: { type: 'string', description: 'One step or progress update, up to ' + OUTCOME_LIMIT + ' UTF-16 units.' },
-      summary: { type: 'string', description: 'Summarize the verified outcome. Up to ' + SUMMARY_LIMIT + ' UTF-16 units. Keep detailed results in evidence.' },
-      evidence: { ...strings, description:'For files use file:reports/result.md relative to your workspace. Each item must verify this delivery. Use message:next only for the task addressed by this reply. Never put unrelated results in the answer.' }, reason: { type: 'string', description:'For rework, give a non-empty reason up to ' + SUMMARY_LIMIT + ' UTF-16 units. For block, up to ' + OUTCOME_LIMIT + '. For an issuer decision of user, up to 1000 units.' },
-      waitKind: { type:'string', enum:['external','approval','user','dependency','capacity'], description:'For block or intervene, select the matching wait category. Time never releases an external hold.' },
-      releaseWhen: { type:'string', description:'Block only: state the verifiable condition that permits resuming.' },
-      blockedIndexes: { type:'array', items:{ type:'number' }, description:'Non-empty list of blocked zero-based steps. Omit for allSteps:true or no checklist. Continue the others.' },
-      allSteps: { type:'boolean', description:'Set true only if no independent work remains.' },
-      afterTaskId: { type:'string', description:'Required for block with dependency. Use the exact open required child ID. Use external for a verified outside condition.' },
-      heldSince: { type:'number', description:'Block correction only. Copy blockage.at from get(id) when following waitRule. This never releases a hold.' },
-      reviewInMinutes: { type:'number', description:'Required for block and for intervene with defer or user. Positive whole minutes until reassessment.' },
-      reviewPassed: { type:'boolean', description:'For reviewFirst tasks only. Set true on step 0 only after verifying and recording a passing review.' },
-      complete: { type:'boolean', description:'Submit only, true to mark your verified user-assigned task complete once its evidence is recorded. Omit to request user review.' },
-      deliveryId: { type: 'string', description: 'Required for accept, rework and complete. After verifying get(id), copy its short reviewRef here if present, or copy the exact deliveryId. Never repair or guess an ID.' },
-      controlId: { type: 'string', description: 'Checkpoint only. Keep the task id in id.' },
+      decision: { type:'string', description:'intervene only on assigned coordination turns with waitKind. retry requires capacity. defer requires reviewInMinutes. refer escalates. user is issuer-only with waitKind user/approval, reason and reviewInMinutes.' },
+      scope: { type:'string', description:'get: work for compact current work, omit for full history. list: open (default), next (ranked runnable). In this chat: mine (my unfinished), active (all unfinished), blocked, reviews (my decisions), completions (my submitted user tasks), history (closed), all.' },
+      importance: { type:'number', description:'Impact, integer 0-100.' },
+      urgency: { type:'number', description:'Time pressure, integer 0-100 before deadline floor.' },
+      after: { type:'string', description:'list: copy last row.next in same scope.' },
+      id: { type: 'string', description: 'Task ID from list. Omit for list, nextTask, backlog, backfill, intervene.' }, steps: { ...strings, description:'Ordered plain strings, one per step.' }, index: { type: 'number' },
+      outcome: { type: 'string', description: 'Match the indexed step or report progress. Max ' + OUTCOME_LIMIT + ' UTF-16 units.' },
+      summary: { type: 'string', description: 'Verified result, max ' + SUMMARY_LIMIT + ' UTF-16 units. Details in evidence.' },
+      evidence: { ...strings, description:'Each must prove this delivery: message:<id>, workspace-relative file:<path>, https URL or message:next only for this reply and task. For message:next repeat summary in final answer. No unrelated results.' }, reason: { type: 'string', description:'UTF-16 units: rework non-empty <=' + SUMMARY_LIMIT + ', block <=' + OUTCOME_LIMIT + ', issuer decision user <=1000.' },
+      waitKind: { type:'string', enum:['external','approval','user','dependency','capacity'], description:'Match block/intervene. Time never releases external holds.' },
+      releaseWhen: { type:'string', description:'block only: verifiable resume condition.' },
+      blockedIndexes: { type:'array', items:{ type:'number' }, description:'Non-empty blocked step indexes (zero-based). Omit for allSteps:true or no checklist. Continue others.' },
+      allSteps: { type:'boolean', description:'True only if no independent work remains.' },
+      afterTaskId: { type:'string', description:'dependency block requires exact open required child ID. For verified outside conditions use external.' },
+      heldSince: { type:'number', description:'block correction per waitRule only: copy get(id).blockage.at. Never releases holds.' },
+      reviewInMinutes: { type:'number', description:'Positive whole minutes until review. Required for block and intervene defer/user.' },
+      reviewPassed: { type:'boolean', description:'reviewFirst step 0 only, true after verifying and recording a pass.' },
+      complete: { type:'boolean', description:'submit only. True completes verified user tasks once evidence is recorded. Omit for user review.' },
+      deliveryId: { type: 'string', description: 'accept/rework/complete: verify get(id), copy short reviewRef if present, else exact deliveryId. Never fix or guess.' },
+      controlId: { type: 'string', description: 'checkpoint only. Keep task id in id.' },
       record_kind: { type:'string' }, record_id: { type:'string' }, confirmed: { type:'boolean' },
       room_seq: { type:'number' }, message_id: { type:'string' },
     },
@@ -891,10 +912,21 @@ export function install(rt) {
           if (!receipt) hold('读卡范围不符。')
           return JSON.stringify(receipt)
         }
+        const version = store.sequence()
         const card = await store.get(who, args.id)
         if (!card) throw new Error('Task unavailable')
         const detail = await botDetail(card, who, exec.agent)
-        return JSON.stringify(reviewDetail(exec.agent, who, card, detail))
+        const result = reviewDetail(exec.agent, who, card, detail)
+        const text = JSON.stringify(args.scope === 'work' && !run?.dispatch ? workDetail(result, who) : result)
+        if (!exec[internal] && run?.cards.size === 1 && !run.dispatch && run.binding.has(args.id) &&
+            compactWork(card, who) && card.submitRule && !card.dueAt && !card.dependencies.length &&
+            exec.agent === run.agent && card.sessionId === exec.agent.id && who.botId === card.botId &&
+            typeof exec.callId === 'string' && exec.callId && exec.callId.length <= 256 &&
+            text.length <= 16384 && store.sequence() === version) {
+          run.cardRead = { id:args.id, call:exec.callId, version, provider:run.provider,
+            length:text.length, digest:createHash('sha256').update(text).digest('hex') }
+        }
+        return text
       }
       if (['accept','rework','complete'].includes(args.action) && typeof args.deliveryId === 'string'
           && args.deliveryId.startsWith('R-')) {
@@ -913,10 +945,15 @@ export function install(rt) {
         continuation = run.continuation ??= { runId:run.id, turn:run.turn, sessionId:exec.agent.id, ids:new Set() }
       }
       const ticket = !exec[internal] ? run?.dispatch?.ticket : undefined
-      let result = await store.act(who, action, guardReply, continuation, ticket)
+      const saving = store.act(who, action, guardReply, continuation, ticket)
+      const submittedVersion = draft ? store.sequence() : undefined
+      let result = await saving
       if (draft && result.proposal) {
         if (!canUseReply(run, exec.agent, result)) throw new Error('message:next reply changed. Leave this result on the original card.')
         remember(who, result, exec.agent.id, run)
+        const { id, botId, issuerId, sessionId, roomId, source, inputId } = result
+        run.pendingDelivery = { id, botId, issuerId, sessionId, roomId, source, inputId,
+          ref:result.proposal.id, version:submittedVersion, provider:run.provider }
       }
       if (args.action === 'rework') {
         // 发出返工和记录回执是两步。回执未落盘时不沿用旧交付编号，不诱导再次派单。
@@ -1141,12 +1178,10 @@ export function install(rt) {
     if (first && !more) nextReport.delete(key)
     if (!due.length) return ''
     return '[task_board follow-up] ' + due.join(', ') +
-      (more ? ' and ' + more + ' more. Use list for reportDue.' : '.') +
-      ' During this normal turn, use task_board get(id) on each original task. Use tool_search if hidden. ' +
-      'Report only verified progress with step(id,index,outcome) or progress(id,outcome), ' +
-      'submit(id,summary,evidence) for a verified delivery, or block(id,reason) if you cannot verify. ' +
-      (run.cards.size ? '' : reportLimits) +
-      'Do not rerun work, send reminders or describe these tasks in an unrelated reply.\n'
+      (more ? ' and ' + more + ' more (list for reportDue).' : '.') +
+      ' This turn: task_board get(id) for each original task (tool_search if hidden). Verify before step(id,index,outcome), progress(id,outcome) or submit(id,summary,evidence). ' +
+      'Otherwise block(id,reason). ' + (run.cards.size ? '' : reportLimits) +
+      'No reruns, reminders or unrelated disclosures.\n'
   }
 
   // 只读验收让位给真人时保留同一交付。未知工具、写操作和未配对的回执均不自动接回。
@@ -2183,7 +2218,25 @@ export function install(rt) {
       card.runs.length === 1 && !card.deliveries.length && !card.parentId && !card.runs[0].recovery &&
       /^(?:可以|好的?|行|嗯)?[，, ]*(?:请)?(?:把|将)[^。；;，,！？?!\n]{0,70}(?:清单|建议|结论|报告|明细|结果|方案|摘要|进度|问题)(?:发给我|发我|列出来|告诉我|给我)[。！! ]*$/u.test(card.title)
   }
-  function context(run,agent,first) {
+  // 只在本次请求仍带同一读卡结果时省略重复读卡指引。切段、压缩或内容变化立即回到完整说明。
+  function visibleRead(run, agent, messages) {
+    const read = run.cardRead
+    if (!read || !messages || run.focus !== read.id || read.provider !== run.provider || read.version !== store.sequence() ||
+        run.cards.size !== 1 || !run.cards.has(read.id) || run.binding.get(read.id)?.messageId !== run.fresh ||
+        generations.get(agent.session) !== run.id || agent !== run.agent) return
+    for (let i = messages.length - 1; i >= Math.max(0, messages.length - 12); i--) {
+      const msg = messages[i]
+      if (msg.role === 'user') break
+      if (msg.role !== 'tool' || msg.toolCallId !== read.call) continue
+      if (msg.source?.kind !== 'tool' || msg.source.callId !== read.call || msg.isError !== false ||
+          msg.content?.length !== 1 || msg.content[0]?.type !== 'text') return
+      const text = msg.content[0].text
+      if (typeof text === 'string' && text.length === read.length &&
+          createHash('sha256').update(text).digest('hex') === read.digest) return read.id
+      return
+    }
+  }
+  function context(run,agent,first,messages) {
     let notice = (run?.followUp ?? '') + reportNotice(run,agent) + (run?.notice ?? '')
     if (run?.reviewFirst) notice += '[task_board] 先审核。仅在核实通过后用 step(index:0,reviewPassed:true,outcome) 记录，再核对执行条件。未通过不运行后续步骤。\n'
     if (run?.timing) notice += '[task_board] 已将用户补充的等待条件放在第 2 步。先用 get 核对后用 block 记录原 releaseWhen、复核时间与等待范围，不得因时间到自动开始。\n'
@@ -2199,24 +2252,44 @@ export function install(rt) {
       + '. Save progress and confirm via task_board checkpoint(id,controlId,reason) only once the named work is safely stopped. Leave all other tasks and queues alone. Use list for more.\n'
     if (!run?.cards.size) return notice
     notice += orderNotice(run,agent)
+    const pending = run.pendingDelivery
+    if (!notice && pending && rt.selfOf(agent.id) === pending.botId && !boardIsolated(rt,pending.botId) &&
+        (!pending.roomId || rt.roomOf(pending.roomId)?.members?.includes(pending.botId)) &&
+        pending.provider === run.provider && pending.version === store.sequence() &&
+        run.cards.size === 1 && run.cards.has(pending.id) && run.agent === agent &&
+        run.binding.get(pending.id)?.messageId === run.fresh && generations.get(agent.session) === run.id) {
+      const item = conclusions.get(keyOf(principal(agent),agent.id))?.get(pending.id)
+      if (item?.proposal?.id === pending.ref && item.recipient === run.recipient && !item.recipient?.changed &&
+          canUseReply(run,agent,pending)) {
+        return '[task_board] ' + pending.id + ' already awaits this reply. Do not resubmit or rerun. ' +
+          'Verify the pending summary via get(id) if needed. Include it verbatim only in the matching final answer.'
+      }
+    }
+    const current = !notice && visibleRead(run,agent,messages)
+    if (current) return '[task_board] Read ' + current + '. Use this id. Rate importance/urgency 0-100 with first update. ' +
+      'Plan missing steps. Track step(id,index,outcome) from 0 or progress(id,outcome). Follow nextTask.id after safe steps. ' +
+      'If stuck block(id,reason). Resume only when cleared (external: verified outcome, user/approval: user release). Before claiming completion submit(id,summary,evidence) per submitRule, directly for one result without steps. ' +
+      'Verify each array entry: workspace file:<path>, https URL or message:<id>. For this reply only ["message:next"] requires exact summary. ' + reportLimits +
+      'Do not mix tasks or repeat work.'
     if (first && !notice && run.cards.size === 1 && run.cards.has(first)) {
       return '[DS Bot task_board] Already read and registered ' + first + '. No checklist or extra criteria. ' +
-        'For a single reply, call task_board submit(id, summary, evidence) directly with id ' + first +
-        ' and ["message:next"]. Include importance and urgency (0-100) in that call. Put the short summary first in your answer. No extra get, plan or step needed. ' +
-        'For multiple steps or changed scope use get(id), then plan and record progress. If blocked use block(id,reason). ' +
-        reportLimits + 'For verified user tasks include complete:true in submit. Only the issuer can accept.'
+        'Single reply: submit(id, summary, evidence) with ["message:next"], importance and urgency (0-100). Start reply with exact summary. No extra get, plan or step needed. ' +
+        'Multiple steps or changed scope: get(id), plan and track progress. Stuck: block(id,reason). ' +
+        reportLimits + 'Verified user work: complete:true. Peer work: issuer accepts.'
     }
     // 每张卡给出可直接调用的真实参数，避免执行席把控制编号当作卡号，或只在聊天里提交。
     const selected = run.focus && run.cards.has(run.focus) ? [run.focus,...[...run.cards].filter(id => id !== run.focus)] : [...run.cards]
     const reads = selected.map(id => JSON.stringify({ action:'get', id }))
-    return notice + '[DS Bot task_board] Your Bot registered these tasks. ' +
-      'If task_board is hidden, use tool_search to find it. Rate work with score(id,importance,urgency) 0-100 before choosing among tasks. For one task include both numbers in your first plan, step, progress, block or submit. Use nextTask.id after a saved step, or query nextTask() without an id. Read criteria and additions before working with ' + reads.join(' and ') + '. ' +
-      'Keep that id in each call. For one result with no checklist, submit directly. For multi-step work use plan(id, steps) for missing steps and step(id, index, outcome) as each finishes (index starts at 0). ' +
-      'If progress is outside the checklist use progress(id, outcome). If blocked, use block(id, reason), then resume(id) on recovery. ' +
-      'Before reporting completion, call submit(id, summary, evidence) with an array of file:<path>, https URL or message:<id> references. ' +
-      'Use paths inside your workspace, e.g. file:reports/result.md. Every entry must support this result. ' +
-      reportLimits + 'For a text answer use ["message:next"] only for the task addressed by this reply and include its exact short summary. Keep other tasks and their results out of this reply. ' +
-      'On verified user orders include complete:true in submit. Only the original issuer accepts peer orders. Do not repeat completed work.'
+    return notice + '[DS Bot task_board] Registered. If hidden use tool_search. Check criteria and additions: ' +
+      reads.join(', ') + '. Add scope:"work" for compact details. Keep each id. ' +
+      'Rate 0-100: ' + (selected.length > 1
+        ? 'score(id,importance,urgency) before selecting. '
+        : 'include importance and urgency in first plan/step/progress/block/submit. ') +
+      'After saving a step follow nextTask.id or nextTask(). Multi-step: plan(id,steps) if missing, then step(id, index, outcome) per item from 0. ' +
+      'Off-list: progress(id,outcome). Blocked: block(id, reason), then resume(id) only when cleared (external: verified outcome, user/approval: user release). ' +
+      'Before claiming completion: submit(id, summary, evidence), directly for one result without steps. Each array entry must prove it: workspace file:<path>, https URL, message:<id>. ' +
+      'Only for this reply and task: ["message:next"] and repeat exact summary. ' + reportLimits +
+      'Verified user work: complete:true. Peer work: original issuer accepts. Never mix replies or redo finished work.'
   }
   // 回执本身不建卡。只根据本轮实际入场的私聊回执，在原派单方这次已有的请求里给出读卡入口。
   function privateReply(message) {
@@ -2340,7 +2413,7 @@ export function install(rt) {
       'Only if verified, use complete(id,deliveryId) for your finished user orders. ' +
       'Keep uncertain work open. Do not resend, rerun or quote unrelated results.\n'
   }
-  function allowed(run, provider, agent, last, first) {
+  function allowed(run, provider, agent, last, first, messages) {
     run.unsupported = run.cards.size > 0 && !canEnforce(provider)
     if (run.unsupported) hold('接入端尚未通过登记验证。')
     const reason = barrier(run)
@@ -2349,7 +2422,7 @@ export function install(rt) {
     let backlog = ''
     try { backlog = reviewBacklog(run,agent,last) } catch (e) { warn('review:' + agent.id,rt.selfOf(agent.id),e) }
     try { backlog += completionHint(run, agent, last) } catch (e) { warn('completions:' + agent.id,rt.selfOf(agent.id),e) }
-    return reviewContext(run,agent,last) + context(run,agent,first) + backlog
+    return reviewContext(run,agent,last) + context(run,agent,first,messages) + backlog
   }
   async function beforeModel(agent, options) {
     const id = options.sessionId
@@ -2415,7 +2488,7 @@ export function install(rt) {
           }
         }
       }
-      return allowed(run, options.provider, agent, last) + prior
+      return allowed(run, options.provider, agent, last, undefined, messages) + prior
     }
     if (run.preparing) return run.preparing
     run.preparing = (async () => {

@@ -5892,3 +5892,99 @@ for (const attempt of ['first','notice','duplicate-clock','repeat','earlier','wi
     assert.equal((await readFile(path,'utf8')),JSON.stringify(db))
   })
 }
+
+// 工作视图省去执行审计元数据。原始内容、交付限制和历史始终可检索。
+test('work scope keeps business facts and get without scope keeps every event', async t => {
+  const { rt, ctx, agent, begin, admit } = await team(t)
+  const input = msg('调查上传失败原因，给出复现步骤并提交修复建议')
+  begin(input)
+  await admit('direct-api', input)
+  const [card] = await rt.board.store.list({user:true})
+  const tool = ctx.registeredTools.get('task_board')
+  const id = card.id
+  const call = args => tool.execute({id,...args}, {agent})
+  await call({action:'plan',steps:['检查输入','检查传输'],importance:93,urgency:64})
+  await call({action:'step',index:0,outcome:'输入有效'})
+  for (let i=0;i<16;i++) await call({action:'progress',outcome:'样例 ' + i + ' 仍待复核'})
+  const full = JSON.parse(await call({action:'get'}))
+  const work = JSON.parse(await call({action:'get',scope:'work'}))
+  assert.ok(JSON.stringify(work).length < JSON.stringify(full).length)
+  const { events, runs, ...facts } = full
+  const { timeline, audit, ...compact } = work
+  assert.deepEqual(compact, facts)
+  assert.equal(audit.events, events.length)
+  assert.equal(audit.runs, runs.length)
+  const omitted = events.filter(e=>!e.detail && ['offer','register','start'].includes(e.action))
+  assert.deepEqual(omitted.map(e=>e.action), ['offer','register','start'])
+  assert.deepEqual(timeline.columns,['at','by','action','status','detail'])
+  assert.deepEqual(timeline.rows,events.filter(e=>!omitted.includes(e)).map(e=>timeline.columns.map(key=>e[key])))
+  assert.deepEqual(JSON.parse(await call({action:'get'})), full)
+  const requested = await rt.board.store.act({user:true},{id,action:'pause'})
+  const pending = JSON.parse(await call({action:'get',scope:'work'}))
+  assert.equal(pending.control.id, requested.control.id)
+  assert.deepEqual(pending, JSON.parse(await call({action:'get'})))
+})
+
+test('short repeat requires the exact successful board read still in this request',async t => {
+  const {rt, ctx, agent, begin, admit} = await team(t)
+  const input = msg('调查图片上传问题，修复后提供测试报告')
+  begin(input)
+  await admit('direct-api',input)
+  const [card] = await rt.board.store.list({user:true})
+  const tool = ctx.registeredTools.get('task_board')
+  const id=card.id, callId='read-one'
+  const text=await tool.execute({action:'get',id,scope:'work'},{agent,callId})
+  const result={role:'tool',toolCallId:callId,isError:false,source:{kind:'tool',callId},content:[{type:'text',text}]}
+  const query = (extra,provider='direct-api') => rt.board.beforeModel(agent,{sessionId:agent.id,provider,messages:[input,...extra]})
+  const initial=await query([])
+  const shorter=await query([result])
+  assert.ok(shorter.length<initial.length)
+  assert.ok(shorter.includes(id) && shorter.includes('submitRule') && shorter.includes('message:next'))
+  for (const extra of [
+    [],[{...result,isError:true}],[{...result,toolCallId:'another'}],[{...result,source:{kind:'user'}}],
+    [{...result,content:[{type:'text',text:text.slice(0,-2)}]}],
+    [{...result,content:[{type:'text',text:text.replace('doing','ready')}]}],
+    [result,...Array(12).fill({role:'assistant'})],
+  ]) assert.equal(await query(extra),initial)
+  assert.equal(await query([result],'local-codex-cli'),initial)
+  await rt.board.store.act({user:true},{id,action:'edit',importance:98,urgency:81})
+  assert.equal(await query([result]),initial)
+  const row=await rt.board.store.act({user:true},{id,action:'cancel'})
+  await assert.rejects(query([result]), error => error.message.includes(id) && error.message.includes('checkpoint'))
+  const held=JSON.parse(await tool.execute({action:'get',id,scope:'work'},{agent}))
+  assert.equal(held.control.id,row.control.id)
+  assert.deepEqual(held,JSON.parse(await tool.execute({action:'get',id},{agent})))
+})
+
+test('a pending conclusion gets one final answer without scoring or resubmitting',async t=>{
+  const {rt,ctx,agent,begin,admit,emit}=await team(t)
+  const input=msg('调查图片上传问题，修复后提供测试报告')
+  begin(input)
+  await admit('direct-api',input)
+  const [card]=await rt.board.store.list({user:true})
+  const tool=ctx.registeredTools.get('task_board')
+  const id=card.id, callId='read-pending', summary='Verified sample and attached a report.'
+  const submit=()=>tool.execute({action:'submit',id,summary,evidence:['message:next']},{agent})
+  await assert.rejects(submit(),/Checklist incomplete/)
+  const current=await rt.board.store.get({user:true},id)
+  assert.equal(current.steps.length,2)
+  for (const [index,step] of current.steps.entries()) {
+    await tool.execute({action:'step',id,index,outcome:'Verified: '+step.text},{agent})
+  }
+  await submit()
+  const full=await tool.execute({action:'get',id},{agent})
+  const text=await tool.execute({action:'get',id,scope:'work'},{agent,callId})
+  assert.equal(text,full)
+  const result={role:'tool',toolCallId:callId,isError:false,source:{kind:'tool',callId},content:[{type:'text',text}]}
+  const prompt=await rt.board.beforeModel(agent,{sessionId:agent.id,provider:'direct-api',messages:[input,result]})
+  assert.match(prompt,/Do not resubmit/)
+  assert.doesNotMatch(prompt,/Rate |importance|submit\(/)
+  assert.ok(!prompt.includes(summary))
+  emit('assistant/message',{turn:1,message:{role:'assistant',id:'conclusion',content:[{type:'text',text:summary}]}})
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const after=await rt.board.store.get({user:true},id)
+  assert.equal(after.status,'review')
+  assert.equal(after.deliveries.length,1)
+  assert.deepEqual(after.deliveries[0].evidence,['message:conclusion'])
+})

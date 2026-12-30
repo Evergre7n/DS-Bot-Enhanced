@@ -4,6 +4,15 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.101 - Lighter task board, cleaner background replies and compact work steps
+
+- Suppress malformed background acknowledgments in work notes. Check them before routing a response to a colleague, replaying a saved response or using a message as delivery evidence. A withheld acknowledgment cannot certify completion.
+- Remove leftover line spacing below a collapsed block of work steps. Expanding the block still reveals the individual rows. Restart the board refresh clock after a change or a return to the window so a periodic poll does not immediately repeat the same read.
+
+- A Bot can request `get` with `scope: "work"` for a compact view of its own active assignment. The timeline keeps the original order and text of updates. Omit the scope to read the full history. Review, control and recovery paths keep the full record.
+- Shorten repeated guidance only while the same turn still contains the exact, successful read of an unchanged card. Restore full instructions after a context change. Keep the task ID, completion rules and evidence requirements visible.
+- When the board is waiting for the current reply as evidence, remind the Bot to finish that reply without submitting a second time. Keep the existing evidence, issuer and dependency checks.
+
 ## v18.45.100 - Keep queued messages and handoffs in their original conversations
 
 - Recheck ownership when restoring the queue and just before admission. Background work follows its task across session changes. Reports return to the conversation that requested them. An ambiguous destination leaves the original queued item available for review.

@@ -24,7 +24,7 @@ import { compactDeliveryFragments } from './native-delivery-fragments.js'
 import { independentPublicRecovery, publicRecoveryContext } from './opencode-public-recovery.js'
 import { publicApiFailure, failedPublicContext, openCodePublicFailurePreset } from './opencode-failed-public.js'
 import { contentReviewCode } from '../../shared/content-review.js'
-import { createRunawayRoleGuard, stripRunawayRoleBoundary } from '../../shared/runaway-turn-guard.js'
+import { backgroundReceiptGuard, invalidBackgroundReceipt, projectBackgroundReceipts, stripRunawayRoleBoundary } from '../../shared/runaway-turn-guard.js'
 import { bindConversationScope } from './native-conversation-scope.js'
 import { agyQuestionFailure, armAgyQuestion, bindAgyCard, claimAgyAnswer, commitAgyCard, ownsAgyAnswer, rejectAgyCard, rejectsPostCardCall } from './agy-question-handoff.js'
 import { bindCodexProject, isolatedCodexHomeFor } from './codex-project-binding.js'
@@ -161,6 +161,7 @@ function digestChunks(messages) {
   let used = 0
   for (const message of messages ?? []) {
     const rawText = textOf(message.content)
+    if (message.role === 'assistant' && invalidBackgroundReceipt(rawText)) continue
     const cleaned = message.role === 'assistant' ? stripRunawayRoleBoundary(rawText) : rawText
     const text = cleaned.replace(/\s+/g, ' ').trim()
     if (text === '') continue
@@ -1883,6 +1884,8 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   // ---------------------------------------------------------------------------
   async *stream(options) {
+    const projected = projectBackgroundReceipts(options.messages)
+    if (projected !== options.messages) options = { ...options, messages: projected }
     if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
     if (typeof this.deps.rt?.load === 'function' && Object.keys(this.deps.rt?.state?.bots ?? {}).length === 0) {
       await this.deps.rt.load().catch(() => {})
@@ -4324,7 +4327,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     let thinkBuf = ''
     let thinkIndex = -1
     let usage
-    let runawayGuard = createRunawayRoleGuard()
+    let runawayGuard = backgroundReceiptGuard(live, options)
     const markRunawayPoisoned = () => {
       if (!runawayGuard.truncated || live.poisonedByRunaway) return
       live.poisonedByRunaway = true
@@ -4478,7 +4481,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (event.type === 'text') {
           if (event.miniMaxCompletionTrace === true && textIndex !== -1 && textMessageId !== event.miniMaxMessageId) {
             yield* flushRunawayText()
-            runawayGuard = createRunawayRoleGuard()
+            runawayGuard = backgroundReceiptGuard(live, options)
           }
           const filteredText = runawayGuard.push(event.text)
           markRunawayPoisoned()
@@ -4514,7 +4517,8 @@ export class LocalAgentAdapter extends LlmAdapter {
           }
           case 'thought':
           case 'activity': {
-            yield* flushRunawayText()
+            // 思考和状态事件可穿插在标记中间，不能提前放出未判定的正文。
+            if (!runawayGuard.bufferingReceipt) yield* flushRunawayText()
             report(event)
             if (typeof event.text === 'string') attemptThoughtChars += event.text.trim().length
             const text = event.type === 'activity' ? `${thinkBuf === '' || thinkBuf.endsWith('\n') ? '' : '\n'}${event.text}\n` : event.text
@@ -5320,6 +5324,7 @@ export function renderReplayText(messages, system, selected, replayInputIds, { b
   for (const message of [...body].reverse()) {
     const whole = wholeReplayInput(message, latest, replayInputIds)
     const rawText = textOf(message.content)
+    if (message.role === 'assistant' && invalidBackgroundReceipt(rawText)) continue
     const text = message.role === 'assistant' ? stripRunawayRoleBoundary(rawText) : rawText
     const line = `${message.role === 'assistant' ? 'You' : message.role === 'tool' ? `Tool result (${message.toolCallId ?? 'call'})` : 'User'}: ${whole ? text : text.slice(0, bridged ? 3_000 : 2_000)}`
     if (whole) { picked.unshift(line); selected?.unshift(message); used += line.length; continue }

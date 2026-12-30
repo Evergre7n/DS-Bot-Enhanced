@@ -1,4 +1,5 @@
 // 证据引用只在当前聊天和工作区内核验。既不代用户访问网址，也不把文件内容带出工作区。
+import { invalidBackgroundReceipt } from '../shared/runaway-turn-guard.js'
 import { writesToolCall } from './text.js'
 import { fileURLToPath } from 'node:url'
 import { boardFile } from './board-files.js'
@@ -51,7 +52,7 @@ export async function submission(rt, store, who, agent, args) {
       const id = ref.slice(8)
       if (!id || !/^\S{1,512}$/u.test(id) || card.roomId !== who.roomId) invalid()
       const source = await message(rt, card, id, false, { sessionId })
-      if (!source.available || !source.text) invalid()
+      if (!source.available || !source.text || invalidBackgroundReceipt(source.text)) invalid()
       if (bareReceipt(card,source.text)) receipts++
     } else if (ref.startsWith('file:')) {
       const file = card.roomId === who.roomId && await boardFile(rt, who, agent.session, ref.slice(5))
@@ -210,7 +211,7 @@ function labelledResult(pending, text, id) {
 }
 
 export function matchesConclusion(pending, text, peerId) {
-  if (typeof pending?.summary !== 'string' || typeof text !== 'string' || writesToolCall(text)) return false
+  if (typeof pending?.summary !== 'string' || typeof text !== 'string' || invalidBackgroundReceipt(text) || writesToolCall(text)) return false
   const original = pending.summary.trim().replace(/\r\n/gu,'\n')
   const actual = text.trim().replace(/\r\n/gu,'\n')
   return Boolean(original && (actual === original || (original.length >= 8 && actual.startsWith(original + '\n')) ||

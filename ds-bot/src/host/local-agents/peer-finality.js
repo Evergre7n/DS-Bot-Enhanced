@@ -1,4 +1,5 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
+import { invalidBackgroundReceipt } from '../../shared/runaway-turn-guard.js'
 import { privateReplyAttachmentTarget, privateReplyCanceled, stagedPrivateReplyAttachments, substantivePeerReply } from '../peer-audience.js'
 import { stripLegacyUserReportFooter } from '../text.js'
 import { createHash } from 'node:crypto'
@@ -90,6 +91,11 @@ export function installNativePeerFinality(rt, ctx, store, absoluteLinks, writesT
         ? `${name} was stopped before it completed your message. Its partial output was retained and was not delivered as an answer.`
         : `${name} could not answer your message: its model call failed (${code}). Tell the user if it matters; do not retry right away.`
     } else if (options.retry === true || row.retryExpected === true) disposition = 'retry-deferred'
+    else if (invalidBackgroundReceipt(text)) {
+      // 已核对原始凭据。异常回执不能交付正文、附带文件或充当静默成功。
+      disposition = 'failed'
+      text = name + ' returned an invalid acknowledgment. No answer was delivered. The original work remains unfinished.'
+    }
     else if (row.info.peerRequest === true && row.info.replyOptional === true && text.trim() === '[PASS]') disposition = 'optional-pass'
     else if (row.info.peerRequest === true && row.info.replyOptional !== true && (text.trim() === '' || text.trim() === '[PASS]')) {
       text = `${name} ended without answering your question. No substantive answer was produced; the original work remains unfinished.`
@@ -109,6 +115,21 @@ export function installNativePeerFinality(rt, ctx, store, absoluteLinks, writesT
       await rt.save({ required: true }); return
     }
     const workId = rt.workOf?.(source)
+    if (reason?.kind === 'completed' && invalidBackgroundReceipt(row.text) && !canceled() &&
+        !durableEnvelope() && rt.ownsWork?.(self, workId) && rt.waitsWork(workId)) {
+      // 物理回合已结束，派单仍未交付。只保存复核状态，不能用诊断通知覆盖子项关系。
+      rt.retainInterruptedReply?.(workId)
+      held.state = 'settled'
+      held.disposition = 'invalid-awaiting-delegated-work'
+      held.terminalSeq = terminal.seq
+      try { await rt.save({ required: true }) } catch (error) {
+        held.state = 'pending'
+        delete held.disposition
+        delete held.terminalSeq
+        throw error
+      }
+      return
+    }
     const substantive = disposition === 'completed' && !wroteCall && substantivePeerReply(row.text)
     if (disposition === 'completed' && rt.ownsWork?.(self, workId)) {
       if (rt.waitsWork(workId)) {

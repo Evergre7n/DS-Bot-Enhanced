@@ -78,13 +78,24 @@ export function observeBoard({ every, request, receive, fail, env = window }) {
       follow()
     })
   }
-  const refresh = () => update(true)
-  const visibility = () => {
-    if (doc.visibilityState === 'hidden') { queued = false; cancel() }
-    else update()
+  let timer
+  // 主动读取后从新时刻安排下一次轮询，避免恰逢旧周期时紧接着再请求一次。
+  function restart(force) {
+    if (disposed || doc.visibilityState === 'hidden') return
+    if (timer !== undefined) env.clearInterval(timer)
+    timer = env.setInterval(() => update(), every)
+    update(force)
   }
-  update()
-  const timer = env.setInterval(() => update(), every)
+  const refresh = () => restart(true)
+  const visibility = () => {
+    if (doc.visibilityState === 'hidden') {
+      queued = false
+      cancel()
+      env.clearInterval(timer)
+      timer = undefined
+    } else restart(false)
+  }
+  restart(false)
   env.addEventListener(event, refresh)
   doc.addEventListener('visibilitychange', visibility)
   return () => {

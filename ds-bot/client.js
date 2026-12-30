@@ -19074,6 +19074,77 @@ function stripRunawayRoleBoundary(text) {
   if (envMatch) return text.slice(0, envMatch.index);
   return text;
 }
+var INVALID_BACKGROUND_RECEIPT = "[DSBOT_INVALID_BACKGROUND_RECEIPT]";
+function invalidBackgroundReceipt(text) {
+  if (typeof text !== "string") return false;
+  const s = text.trim();
+  return s === INVALID_BACKGROUND_RECEIPT || /^\[PASS\]qc(?=\s)/iu.test(s) && s.endsWith("[PASS]") && s.slice(8, -6).trim().length > 0;
+}
+function backgroundReceiptGuard(live, options) {
+  const base = createRunawayRoleGuard();
+  if (!live.spec?.nativeAntigravity || !Array.isArray(options?.messages)) return base;
+  const input = options.messages.findLast((m) => m.role === "user" && ["user", "user-question-reply", "bot", "schedule", "dsbot-continuation"].includes(m.source?.kind));
+  const source = input?.source;
+  if (!input?.id || input.id !== live.handed || source.audience === "user" || !(source.kind === "schedule" || source.kind === "bot" && ["request", "reply", "stopped", "report", "update"].includes(source.role))) return base;
+  let prefix = "", start = true, overflow = false;
+  return {
+    get bufferingReceipt() {
+      return prefix !== "" || overflow;
+    },
+    get truncated() {
+      return base.truncated;
+    },
+    sawOutput: () => base.sawOutput(),
+    push(chunk) {
+      if (typeof chunk !== "string" || !chunk || overflow) return "";
+      if (!start) return base.push(chunk);
+      const text = prefix + chunk;
+      const stripped = text.trimStart();
+      const lead = stripped.slice(0, 9).toLowerCase();
+      if ("[pass]qc".startsWith(lead) || /^\[pass\]qc\s/u.test(lead)) {
+        if (text.length <= 4096) {
+          prefix = text;
+          return "";
+        }
+        if (stripped.length > 4096) {
+          prefix = "";
+          overflow = true;
+          return "";
+        }
+        prefix = stripped;
+        return base.push(text.slice(0, text.length - stripped.length));
+      }
+      prefix = "";
+      start = false;
+      return base.push(text);
+    },
+    flush() {
+      const text = overflow || invalidBackgroundReceipt(prefix) ? INVALID_BACKGROUND_RECEIPT : prefix;
+      prefix = "";
+      overflow = false;
+      start = true;
+      return base.push(text) + base.flush();
+    }
+  };
+}
+function projectBackgroundReceipts(messages) {
+  if (!Array.isArray(messages)) return messages;
+  let output;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i], source = m.source;
+    if (m.role !== "user" || source?.kind !== "bot" || source.role !== "reply" || source.autoRoutedNote !== true || source.audience === "user" || !Array.isArray(m.content)) continue;
+    const index = m.content.findIndex((item3) => item3.type === "text" && typeof item3.text === "string");
+    if (index < 0) continue;
+    const item2 = m.content[index], start = item2.text.indexOf("\n") + 1;
+    const from = invalidBackgroundReceipt(item2.text) ? 0 : start;
+    if (!invalidBackgroundReceipt(item2.text.slice(from))) continue;
+    const content = m.content.slice();
+    content[index] = { ...item2, text: item2.text.slice(0, from) + "[Host notice: Invalid automatic acknowledgment withheld. No work or delivery was confirmed.]" };
+    output ??= messages.slice();
+    output[i] = { ...m, content };
+  }
+  return output ?? messages;
+}
 function findBoundaryIndex(buffer) {
   if (!buffer.includes("<USER_REQUEST>")) return -1;
   const passMatch = PASS_DIRECT_USER_REQUEST_RE.exec(buffer);
@@ -19868,7 +19939,7 @@ function quietPeerPass(inputs, data, roster, sessionId) {
   return passMarker(text, data.status);
 }
 function passMarker(text, status) {
-  return isStandalonePassText(text) || status === "running" && "[PASS]".startsWith(text.trim());
+  return isStandalonePassText(text) || invalidBackgroundReceipt(text) || status === "running" && "[PASS]".startsWith(text.trim());
 }
 function visibleOutline(entry, resolved) {
   if (resolved) return resolved;
@@ -19957,6 +20028,7 @@ function splitPreToolStepTexts(blocks, {
   inputs = void 0
 } = {}) {
   const list = Array.isArray(blocks) ? blocks : [];
+  if (suppressNonUserPass && list.length > 1 && list.every((b) => b?.kind === "text") && invalidBackgroundReceipt(list.map((b) => b.text).join(""))) return { preToolBgTexts: [], tailTexts: [] };
   const canImplicitPromote = allowImplicitReport && !isPeerRequestInputs(inputs);
   const preToolBgTexts = [];
   const tailTexts = [];
@@ -19965,7 +20037,7 @@ function splitPreToolStepTexts(blocks, {
     if (!b || b.kind !== "text") continue;
     const cleaned = stripTags(b.text);
     const trimmed2 = cleaned.trim();
-    if (trimmed2 === "" || trimmed2 === handoffAck || suppressNonUserPass && trimmed2 === "[PASS]") continue;
+    if (trimmed2 === "" || trimmed2 === handoffAck || suppressNonUserPass && (trimmed2 === "[PASS]" || invalidBackgroundReceipt(trimmed2))) continue;
     let followedByTool = hasLaterStepWork;
     let sawInterveningReasoning = false;
     let followedBySeparatedText = false;
@@ -19981,7 +20053,7 @@ function splitPreToolStepTexts(blocks, {
           sawInterveningReasoning = true;
         } else if (nb.kind === "text" && sawInterveningReasoning) {
           const nt = stripTags(nb.text).trim();
-          if (nt !== "" && nt !== handoffAck && !(suppressNonUserPass && nt === "[PASS]")) {
+          if (nt !== "" && nt !== handoffAck && !(suppressNonUserPass && (nt === "[PASS]" || invalidBackgroundReceipt(nt)))) {
             followedBySeparatedText = true;
             break;
           }
@@ -20016,7 +20088,7 @@ function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, s
     return { visibleTexts: visibleTexts2, bgTexts: bgTexts2 };
   }
   if (!ownBotChat) return { visibleTexts: [], bgTexts: rawTexts };
-  const nonPass = (rawTexts ?? []).filter((text) => text.trim() !== "[PASS]");
+  const nonPass = (rawTexts ?? []).filter((text) => text.trim() !== "[PASS]" && !invalidBackgroundReceipt(text));
   if (isPeerRequestReply) return { visibleTexts: [], bgTexts: nonPass };
   const peerReq = isPeerRequestInputs(inputs);
   const isGroupReport = !onlyExplicit && !peerReq && isOwnGroupReportInputs(inputs, sessionId);
@@ -22444,6 +22516,8 @@ div:has(> nav [class*="_marks"]){display:none!important}
 .bt-steps-fold{margin:3px 0 5px;max-width:100%;font-size:12.5px;line-height:18px;color:var(--bt-ink-2)}
 .bt-steps-fold[data-step-follower-open]>.bt-steps-summary{display:none!important}
 [data-step-coalesced-hidden]{display:none!important}
+/* 折叠节点仍占宿主包装行的上边距。仅收回空白，保留同格正文及操作。 */
+[data-chat-flow] [class*="_flowItem"]:has(> [data-slot="conversation.chat.node"] > :is([data-step-coalesced-hidden],[data-own-chat-step-anchor][hidden])):not(:has(> [data-slot="conversation.chat.node"] > :not([hidden],[data-step-coalesced-hidden]))){margin-top:0!important}
 [data-chat-flow] [data-chat-group-key]:not(:has(.bt-astack,.bt-ububble,.bt-urow,.bt-fail,.bt-q-inline,.bt-btw,.bt-new-sep,.bt-time-sep:not([data-step-coalesced-hidden]),[data-steps-fold]:not([data-step-coalesced-hidden]),.bt-think:not([data-step-coalesced-hidden]),.bt-event:not([data-step-coalesced-hidden]))){margin-top:0!important;margin-bottom:0!important;padding-top:0!important;padding-bottom:0!important;min-height:0!important}
 [data-chat-flow] [data-chat-group-key]:has([data-step-coalesced-hidden]):not(:has(.bt-astack,.bt-ububble,.bt-urow,[data-chat-flow-kind=user],[data-chat-flow-kind=command-input],.bt-fail,.bt-q-inline,.bt-btw,.bt-new-sep,.bt-part-line,.bt-view,.bt-typing,.bt-time-sep:not([data-step-coalesced-hidden]),[data-steps-fold]:not([data-step-coalesced-hidden]),.bt-think:not([data-step-coalesced-hidden]),.bt-event:not([data-step-coalesced-hidden]))){display:none!important}
 .bt-steps-summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:22px;padding:1px 8px 1px 6px;border-radius:6px;user-select:none;transition:background-color .12s ease}
@@ -38882,15 +38956,23 @@ function observeBoard({ every, request, receive, fail: fail2, env = window }) {
       follow();
     });
   }
-  const refresh = () => update(true);
+  let timer;
+  function restart(force) {
+    if (disposed || doc.visibilityState === "hidden") return;
+    if (timer !== void 0) env.clearInterval(timer);
+    timer = env.setInterval(() => update(), every);
+    update(force);
+  }
+  const refresh = () => restart(true);
   const visibility = () => {
     if (doc.visibilityState === "hidden") {
       queued = false;
       cancel();
-    } else update();
+      env.clearInterval(timer);
+      timer = void 0;
+    } else restart(false);
   };
-  update();
-  const timer = env.setInterval(() => update(), every);
+  restart(false);
   env.addEventListener(event, refresh);
   doc.addEventListener("visibilitychange", visibility);
   return () => {

@@ -1,4 +1,5 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
+import { invalidBackgroundReceipt } from '../shared/runaway-turn-guard.js'
 import { createHash } from 'node:crypto'
 import { scheduleDirectRecoveryIndex } from './dsh-compat.js'
 import { canceledSources } from './canceled-direct-work.js'
@@ -235,7 +236,7 @@ export const privateReplyActorFromStage = stage => ({ kind: 'bot', role: 'reques
   ...(stage.senderChatSessionId ? { senderChatSessionId: stage.senderChatSessionId } : {}) })
 
 export const substantivePeerReply = body => typeof body === 'string' && body.trim() !== '' && body.trim() !== '[PASS]'
-  && !body.includes(INCOMPLETE_CALL) && writtenInvocation(body) < 0
+  && !invalidBackgroundReceipt(body) && !body.includes(INCOMPLETE_CALL) && writtenInvocation(body) < 0
 
 function privateWorkForSession(rt, sessionId, workId) {
   const work = rt.state?.works?.[workId]

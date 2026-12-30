@@ -1,4 +1,5 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
+import { invalidBackgroundReceipt } from '../shared/runaway-turn-guard.js'
 import { replaceFileSync } from './files.js'
 // Hand-offs: the work Bots give each other, and what each Bot is doing right now.
 //
@@ -326,8 +327,13 @@ export function install(rt) {
 
   function hold(workId, text, source) {
     const work = works()[workId]
-    if (work === undefined || text === '') return
+    if (work === undefined || text === '' || invalidBackgroundReceipt(text)) return
     if (source?.role === 'reply' && work.from && !work.fromRoom && !work.room) recordProgress(workId, text)
+    if (work.progress?.length) {
+      const key = 'progress-' + createHash('sha256').update(workId).update('\0').update(text.trim()).digest('hex')
+      work.heldProgressId = work.progress.find(item => item.id === key)?.id
+    }
+    delete work.needsFreshReply
     work.held = headOf(text, TEXT_KEPT)
     save()
   }
@@ -353,7 +359,21 @@ export function install(rt) {
       return work === works()[id] && board === rt.board?.store && replyState(id) !== 'unavailable'
     })().finally(() => checkingReplies.delete(id))
   }
+  // 暂存原稿只作恢复依据。异常回执不得结束父任务或释放旧稿。
+  function retainInterruptedReply(id) {
+    const work = works()[id]
+    if (work && !work.needsFreshReply) {
+      work.needsFreshReply = true
+      // 同一份旧稿有时也作为进度保存，保留审计记录，禁止将副本拼入新的终答。
+      for (const item of work.progress ?? []) {
+        if (work.heldProgressId ? item.id === work.heldProgressId :
+            item.length === undefined && item.text && item.text === work.held?.trim()) item.withheld = true
+      }
+      save()
+    }
+  }
   function holdPeerReply(id, fresh) {
+    if (!fresh && (works()[id]?.needsFreshReply || invalidBackgroundReceipt(works()[id]?.held))) return true
     const status = replyState(id)
     if (status === 'cancelled' || status === 'unavailable' || status === 'restricted') return true
     return !fresh && (status === 'open' || status === 'partial' || hasCancelledChild(works()[id]))
@@ -369,16 +389,19 @@ export function install(rt) {
     }
     if (status === 'submitted' && !reply.trim()) return 'The result was submitted on the task board.'
     const said = reply !== '' ? reply : work?.held ?? ''
+    if (invalidBackgroundReceipt(said)) return 'Invalid acknowledgment withheld. A new answer is required.'
     const results = (work?.results ?? []).map(result => {
       const { text, whole } = resultText(result)
+      if (invalidBackgroundReceipt(text)) return result.name + ': Invalid acknowledgment withheld.'
       const cut = whole ? '' : `\n[cut; ${result.length} characters in all, the rest was not kept]`
       if (result.failed === true) return `${result.name} could not send its reply to you; what it had answered:\n${text}${cut}`
       return `${result.name}:\n${text}${cut}`
     })
     const progress = (hasCancelledChild(work) ? [] : work?.progress ?? []).map(item => {
       const { text, whole } = resultText(item)
+      if (item.withheld || invalidBackgroundReceipt(text)) return ''
       return whole ? text : text + ' [cut; full progress unavailable]'
-    }).filter(text => text !== said.trim())
+    }).filter(text => text && text !== said.trim())
     if (progress.length) results.push(['[Progress]', ...progress].join('\n\n'))
     const body = results.length === 0 ? said || `${botName} finished without a reply.`
       : [said || `${botName} finished and wrote nothing more.`, `[Handed back to ${botName} for this work]`, ...results].join('\n\n')
@@ -817,7 +840,7 @@ export function install(rt) {
           if (work === undefined) continue
           const openLen = Array.isArray(work.open) ? work.open.length : 0
           const hasHeld = typeof work.held === 'string' && work.held.trim() !== ''
-          if (openLen !== 0 || !hasHeld || liveWorkIds.has(id)) continue
+          if (openLen !== 0 || !hasHeld || work.needsFreshReply || invalidBackgroundReceipt(work.held) || liveWorkIds.has(id)) continue
           // If the recipient still has a queued/inbox message for this work (e.g. a normal reply
           // not yet consumed), wait for that turn unless we just pruned its last orphan child.
           if (inflightIds.has(id) && !parentsWithPrunedChild.has(id)) continue
@@ -978,5 +1001,5 @@ export function install(rt) {
     return lines.join('; ')
   }
 
-  Object.assign(rt, { recoverBoardNotices, cancelledPeerWork: id => replyState(id) === 'cancelled', preparePeerReply, holdPeerReply, workOf, openWork, closeWork, dropWork, expireWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, pendingPeersOf, alertWork, recordProgress, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned, reconcileLostWorks })
+  Object.assign(rt, { recoverBoardNotices, cancelledPeerWork: id => replyState(id) === 'cancelled', preparePeerReply, retainInterruptedReply, holdPeerReply, workOf, openWork, closeWork, dropWork, expireWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, pendingPeersOf, alertWork, recordProgress, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned, reconcileLostWorks })
 }
