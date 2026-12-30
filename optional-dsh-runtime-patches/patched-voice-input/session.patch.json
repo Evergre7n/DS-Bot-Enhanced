@@ -1,0 +1,22 @@
+{
+  "target": "node_modules/@deepseek-ai/dsh-experimental-client-ui-voice-input/lib/client.js",
+  "package": "@deepseek-ai/dsh-experimental-client-ui-voice-input",
+  "version": "0.2.2-rc.1",
+  "baseSHA256": "9bded950a75517924aca8daa36097c859dcebcb2e16246f7f4d6e0dbf52c0f26",
+  "baseBytes": 175704,
+  "patchedSHA256": "5ef01bb8f7cf9f277792bb4eb708bcdc49d2f7cbc1ffaf20cd917471f6b6861e",
+  "patchedBytes": 176365,
+  "reason": "Stop pending native voice capture and transcription when leaving the selected conversation. Reject a stale recording click after the selection changes.",
+  "replacements": [
+    {
+      "label": "leave-session",
+      "old": "\t\t\t\t\t\tcancel();\n\t\t\t\t\t}\n\t\t\t\t};\n\t\t\t\twindow.addEventListener(\"blur\", blur);\n\t\t\t\tdocument.addEventListener(\"visibilitychange\", visibility);\n\t\t\t\tdocument.addEventListener(\"keydown\", escape);\n\t\t\t\treturn () => {\n\t\t\t\t\twindow.removeEventListener(\"blur\", blur);\n\t\t\t\t\tdocument.removeEventListener(\"visibilitychange\", visibility);\n\t\t\t\t\tdocument.removeEventListener(\"keydown\", escape);\n",
+      "new": "\t\t\t\t\t\tcancel();\n\t\t\t\t\t}\n\t\t\t\t};\n\t\t\t\tconst switched = event => {\n\t\t\t\t\tif (event.detail?.phase === \"sync\" && event.detail.sessionId !== sessionId && current.current) cancel();\n\t\t\t\t};\n\t\t\t\twindow.addEventListener(\"dsbot-deck-switch\", switched);\n\t\t\t\twindow.addEventListener(\"blur\", blur);\n\t\t\t\tdocument.addEventListener(\"visibilitychange\", visibility);\n\t\t\t\tdocument.addEventListener(\"keydown\", escape);\n\t\t\t\treturn () => {\n\t\t\t\t\twindow.removeEventListener(\"dsbot-deck-switch\", switched);\n\t\t\t\t\twindow.removeEventListener(\"blur\", blur);\n\t\t\t\t\tdocument.removeEventListener(\"visibilitychange\", visibility);\n\t\t\t\t\tdocument.removeEventListener(\"keydown\", escape);\n"
+    },
+    {
+      "label": "selection-before-start",
+      "old": "\t\t\t};\n\t\t\tconst start = async () => {\n\t\t\t\tif (!catalog || !usable || locked || current.current) return;\n\t\t\t\tconst run = ++generation.current;\n\t\t\t\tconst active = {\n\t\t\t\t\tcapture: createRecording(),\n",
+      "new": "\t\t\t};\n\t\t\tconst start = async () => {\n\t\t\t\tif (!catalog || !usable || locked || current.current) return;\n\t\t\t\t// 同次点击可能在捕获阶段已经切走，此时切换通知早于录音请求。\n\t\t\t\tconst deck = globalThis.__DS_BOT_RAM_DECK__?.getSnapshot?.();\n\t\t\t\tif (deck?.botMode) {\n\t\t\t\t\tconst selected = globalThis.__DS_BOT_ACTIVE_MAIN_SOURCE__?.getSnapshot?.()?.key;\n\t\t\t\t\tif (!sessionId || deck.activeMainId !== sessionId || selected != null && selected !== sessionId) return;\n\t\t\t\t}\n\t\t\t\tconst run = ++generation.current;\n\t\t\t\tconst active = {\n\t\t\t\t\tcapture: createRecording(),\n"
+    }
+  ]
+}

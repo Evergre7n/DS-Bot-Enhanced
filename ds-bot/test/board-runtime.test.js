@@ -6031,3 +6031,59 @@ test('late recovery: no old progress claim for a simple restart', async t => {
   const { accept } = await interruptedCard(t, 'peer', disposal)
   assert.doesNotMatch(await accept(), /late recovery/)
 })
+
+test('a resumed assignment can submit with a score in the same turn while an independent card is active', async t => {
+  const h = await team(t)
+  const user = { user: true }
+  const original = oldRequest(Date.now() + 60000)
+  h.begin(original, 240)
+  await h.admit('direct-api', original)
+  const [before] = await h.rt.board.store.list(user)
+  const id = before.id
+  const evidence = Array.from({ length: 14 }, (_, i) => 'file:report-' + i + '.txt')
+  await Promise.all(evidence.map((ref, i) => writeFile(join(h.home, ref.slice(5)), 'Result ' + i)))
+  h.emit('turn/end', { turn: 240, reason: { kind: 'aborted', reason: { kind: 'disposed' } } })
+  await h.rt.board.settled()
+  await h.ctx.dispose()
+
+  const next = await team(t, h.home)
+  const { agent, ctx, rt } = next
+  t.after(() => ctx.dispose())
+  const { store } = rt.board
+  const get = () => store.get(user, id)
+  const blocked = await get()
+  assert.equal(blocked.status, 'blocked')
+  const record = { botId: 'lead', turn: 240, startSeq: 2, since: before.runs[0].at,
+    trigger: { role: 'request', senderSessionId: 'peer', exchangeId: original.source.exchangeId } }
+  store.noteInterrupted([{ sessionId: agent.id, record }])
+  const input = { ...msg('[peer] Next request\n请复核另一项独立测试并提交结论', 'second'),
+    source: { ...original.source, exchangeId: 'independent' } }
+  next.begin(input, 241)
+  await next.admit('direct-api', input)
+  const cards = await store.list(user)
+  assert.equal(cards.length, 2)
+  const other = await store.get(user, cards.find(card => card.id !== id).id)
+  assert.equal(other.runs[0].turn, 241)
+  agent.session.header = { cwd: h.home }
+  rt.allowedBoardFile = async () => true
+  const tool = ctx.registeredTools.get('task_board')
+  const call = (action, args = {}) => tool.execute({ id, action, ...args }, { agent }).then(JSON.parse)
+  const result = { summary: 'All fourteen reports verified.', evidence, importance: 82, urgency: 61 }
+  await assert.rejects(call('submit', result), /Task blocked\./)
+  assert.equal((await call('get')).status, 'blocked')
+  assert.equal((await call('resume')).status, 'doing')
+  const active = await get()
+  assert.equal(active.recoveryPending, undefined)
+  await assert.rejects(call('submit', { ...result, urgency: 101 }), /Use whole numbers/)
+  assert.deepEqual(await get(), active)
+  assert.equal((await call('submit', result)).status, 'review')
+  const done = await get()
+  assert.equal(done.events.filter(e => e.action === 'score').length, 1)
+  assert.equal(done.rating.importance, 82)
+  assert.equal(done.rating.urgency, 61)
+  assert.equal(done.deliveries.length, 1)
+  assert.equal(done.deliveries[0].files.length, evidence.length)
+  assert.deepEqual(done.deliveries[0].evidence, evidence)
+  assert.deepEqual(done.runs, blocked.runs)
+  assert.deepEqual(await store.get(user, other.id), other)
+})

@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.108] - 2026-12-31
+
+### Fixed
+
+- Cancel pending microphone access, recording and transcription in the native voice input when switching conversations. A click from a hidden composer can no longer start a recording.
+- Let the owner of an interrupted assignment resume it and submit the result with its scores in the same turn. Unrelated tasks keep their original owner and progress.
+
 ## [18.45.107] - 2026-12-31
 
 ### Fixed

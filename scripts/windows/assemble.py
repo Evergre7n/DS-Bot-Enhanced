@@ -44,9 +44,11 @@ RUNTIME_FILES = {
 }
 # Pinned text patches for third-party files that ship inside the upstream app.asar.
 # Each JSON carries the exact base hash, the exact result hash and exact-once replacements.
-TEXT_PATCHES = (
-    'optional-dsh-runtime-patches/patched-playwright-core/coreBundle.host-guard.patch.json',
-)
+TEXT_PATCHES = {
+    'optional-dsh-runtime-patches/patched-playwright-core/coreBundle.host-guard.patch.json': 'node_modules/playwright-core/lib/coreBundle.js',
+    'optional-dsh-runtime-patches/patched-voice-input/session.patch.json':
+        MODULES + 'experimental-client-ui-voice-input/lib/client.js',
+}
 
 def apply_text_patch(raw, doc):
     if sha(raw) != doc['baseSHA256'] or len(raw) != doc['baseBytes']:
@@ -223,7 +225,7 @@ def overlay(source, revision, target, listing):
     for name in TEXT_PATCHES:
         doc = json.loads(source[name])
         key = doc['target']
-        if key in changes or not key.startswith('node_modules/playwright-core/'):
+        if key in changes or key != TEXT_PATCHES[name]:
             raise ValueError('Unexpected text patch target: ' + key)
         changes[key] = apply_text_patch(before(key), doc)
     if json.loads(changes[PLUGIN+'package.json'])['version'] != version:

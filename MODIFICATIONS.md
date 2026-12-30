@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.108 - Voice input isolation and scoring after resumption
+
+- Pin the native voice input change to the packaged component and its exact source and result hashes. Cancel a pending capture on a synchronous conversation switch. Check the active conversation again before requesting a microphone.
+- Check the resumed task against the original card version when validating scores. Require a live turn with matching session and ownership. Keep the original acceptance, recovery and evidence checks.
+- Cover a resumed assignment with fourteen evidence files and a separate active task. Reject an invalid score without changing either task.
+
 ## v18.45.107 - Draft ownership and stopped schedules
 
 - Defer draft recovery until the native composer resolves its saved files. Ignore upload retries after the original attachment has moved to a different session.

@@ -941,10 +941,13 @@ export function install(rt) {
       const guardReply = draft ? card => canUseReply(run, exec.agent, card) : undefined
       // 手动恢复不新建接单收据，也不把原卡的交付绑定到本轮回复。
       let continuation
+      const scoredUpdate = ['block','submit'].includes(action.action) && (action.importance !== undefined || action.urgency !== undefined)
       if (!exec[internal] && run?.fresh && Number.isSafeInteger(run.turn) && canEnforce(run.provider) &&
           generations.get(exec.agent.session) === run.id && !rt.taskOwners?.has(exec.agent.id) &&
-          (action.action === 'resume' || (run.continuation && ['plan','step','progress'].includes(action.action)))) {
-        continuation = run.continuation ??= { runId:run.id, turn:run.turn, sessionId:exec.agent.id, ids:new Set() }
+          (action.action === 'resume' || run.continuation && (scoredUpdate || ['plan','step','progress','score'].includes(action.action)))) {
+        const { id, session } = exec.agent
+        continuation = run.continuation ??= { runId:run.id, turn:run.turn, sessionId:id, ids:new Set(),
+          current:() => runs.get(id) === run && generations.get(session) === run.id }
       }
       const ticket = !exec[internal] ? run?.dispatch?.ticket : undefined
       const saving = store.act(who, action, guardReply, continuation, ticket)

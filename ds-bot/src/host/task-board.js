@@ -1194,10 +1194,13 @@ export function createTaskBoard({
       const withRating = !args.pendingId && (args.importance !== undefined || args.urgency !== undefined) &&
         ['plan','progress','step','block','submit'].includes(args.action)
       if (ratingOnly || withRating) {
+        // mutable 的副本没有原卡的弱引用。只认本轮本席已恢复且期间未被其他写入替换的版本。
+        const resumed = continuation?.runId && continuation.sessionId === who.sessionId &&
+          continuation.ids.has(card.id) && resumedBy.get(priorVersion) === continuation.runId && continuation.current?.()
         check(owner && card.roomId === who.roomId && !card.isolatedOrder && !isolated(card.botId) &&
           (!who.sessionId || who.sessionId === card.sessionId) && card.registeredAt !== undefined &&
           ['ready','doing'].includes(card.status) && !card.proposal && !card.command && !card.reportDue &&
-          !recoveryPending(card) && !needsCloseout(card,bootAt) && !noticeReview(db,card), 'Score only your own active task in its original chat')
+          !recoveryPending(resumed ? priorVersion : card) && !needsCloseout(card,bootAt) && !noticeReview(db,card), 'Score only your own active task in its original chat')
         check(validScore(args.importance) && validScore(args.urgency), 'Use whole numbers from 0 to 100 for importance and urgency')
         const changed = !card.rating || card.rating.automatic || card.rating.importance !== args.importance ||
           card.rating.urgency !== args.urgency
@@ -1207,7 +1210,10 @@ export function createTaskBoard({
           record(card, 'score', by, at, args.importance + ' / ' + args.urgency, false)
         }
         if (args.action !== 'step') saveRating?.()
-        if (ratingOnly) return view(db,card,who)
+        if (ratingOnly) {
+          if (resumed) resumedBy.set(card,continuation.runId)
+          return view(db,card,who)
+        }
       }
       switch (args.action) {
         case 'edit':

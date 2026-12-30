@@ -151,7 +151,12 @@ class StageTest(unittest.TestCase):
         self.assertEqual(found, sorted(TEXT_PATCHES))
         for rel in TEXT_PATCHES:
             doc = json.loads((root / rel).read_text(encoding='utf-8'))
-            self.assertTrue(doc['target'].startswith('node_modules/playwright-core/'))
+            self.assertEqual(doc['target'], TEXT_PATCHES[rel])
+            self.assertEqual(doc['target'], {
+                'playwright-core': 'node_modules/playwright-core/lib/coreBundle.js',
+                '@deepseek-ai/dsh-experimental-client-ui-voice-input':
+                    'node_modules/@deepseek-ai/dsh-experimental-client-ui-voice-input/lib/client.js',
+            }[doc['package']])
             self.assertEqual(len(doc['baseSHA256']), 64)
             self.assertGreaterEqual(len(doc['replacements']), 1)
             with self.assertRaisesRegex(ValueError, 'base drift'):
