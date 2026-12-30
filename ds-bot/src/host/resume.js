@@ -770,7 +770,7 @@ export function install(rt) {
 
   // 同一续办只能在原席、原会话、原发送人和原请求相符时计入未读。
   const sameResume = (args, source) => args.resumed === true && source?.kind === SOURCE_KIND
-    && source.resumed === true && source.exchangeId === args.exchangeId && args.fromId
+    && source.resumed === true && source.resumeAfter === args.resumeAfter && source.exchangeId === args.exchangeId && args.fromId
     && source.senderSessionId === args.fromId && source.role === args.role
     && source.roomId === args.roomId && source.senderRoomId === args.fromRoomId
 
@@ -1694,7 +1694,27 @@ export function install(rt) {
         ...(unified ? { unifiedBrain: true } : {}), text, ...(askedBy ? { askedBy } : {}) })
       return true
     }
-    if (record.resumed) return false
+    let resumeAfter
+    if (record.resumed) {
+      const source = record.trigger
+      if (source?.role !== 'request' || !source.senderSessionId || !source.exchangeId || source.peerRequest ||
+          source.senderRoomId || source.abandoned || source.work || source.audience || source.retried ||
+          record.approval !== undefined || record.scheduleInputId || !rt.board?.restartReceipt) return false
+      // 原输入仍由恢复记录持有，直到同一会话实际读走。不能借早先的续接编号再次放行。
+      const board = rt.board
+      const clear = () => !stopped && rt.readOnly() === undefined && rt.board === board &&
+        agent.status !== 'running' && !turns[sessionId] && !queued[sessionId]?.length &&
+        ![...inProgressDeliveries.values()].includes(sessionId) && !recoveryApprovalSessions.has(sessionId) &&
+        (!agent.inbox.hasPending || onlyRetainedGates(agent.inbox)) &&
+        recordsOf(sessionId).filter(([,r]) => r.record.trigger?.exchangeId === source.exchangeId).length === 1
+      if (!clear()) return false
+      const receipt = await board.restartReceipt(agent,record)
+      if (!receipt || !clear() || !await ctx.get('sessions').flush(agent.session) || !clear()) return false
+      const check = await board.restartReceipt(agent,record)
+      if (!clear() || !check || check.id !== receipt.id || check.previousRun !== receipt.previousRun ||
+          check.previousEvents !== receipt.previousEvents || check.resumeAfter !== record.turn) return false
+      resumeAfter = record.turn
+    }
     const ownPart = rt.selfOf(sessionId) === bot.id && rt.isBotSession(sessionId) ? { sessionId } : {}
     let trigger = record.trigger
     if (trigger?.role === 'reply' && trigger.replyTo === undefined && trigger.exchangeId) {
@@ -1774,6 +1794,7 @@ export function install(rt) {
         ...(trigger.senderPart ? { fromPart: trigger.senderPart } : {}),
         ...(trigger.peerRequest === true ? { fromSessionId: trigger.senderChatSessionId, peerRequest: true, replyOptional: trigger.replyOptional === true } : {}),
         role: trigger.role,
+        ...(resumeAfter !== undefined ? { resumeAfter } : {}),
         ...(trigger.exchangeId ? { exchangeId: trigger.exchangeId } : {}),
         ...(trigger.senderRoomId ? { fromRoomId: trigger.senderRoomId } : {}),
         resumed: true,
@@ -1867,13 +1888,14 @@ export function install(rt) {
     const agent = await rt.resolveAgent(target)
     const received = new Set()
     const resumedRead = new Set()
+    const resumeKey = src => JSON.stringify([src.exchangeId,src.resumeAfter])
     const noteReceived = (session) => {
       for (const ev of session.snapshotEvents()) {
         if (ev.type !== 'user/message') continue
         const source = ev.data?.source
         if (source?.kind !== SOURCE_KIND || !source.exchangeId) continue
         received.add(source.exchangeId)
-        if (source.resumed === true) resumedRead.add(source.exchangeId)
+        if (source.resumed === true) resumedRead.add(resumeKey(source))
       }
     }
     noteReceived(agent.session)
@@ -1906,7 +1928,7 @@ export function install(rt) {
         const pending = resumedHere.get(args.exchangeId)
         if (dest === target && target === sessionId && rt.selfOf(target) === args.toId
             && sameResume(args, pending)
-            && !resumedRead.has(args.exchangeId) && !taken?.has(args.exchangeId)) {
+            && !resumedRead.has(resumeKey(args)) && !taken?.has(args.exchangeId)) {
           active.add(target)
           continue
         }

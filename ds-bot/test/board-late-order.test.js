@@ -1044,3 +1044,470 @@ test('rework recovery: a new user message beside the delayed receipt cannot be h
   assert.ok(refused || !result?.clarification)
   assert.deepEqual(await h.read(),h.current)
 })
+
+async function interruptedAgain(t,{steps=0,firstOnly=false,expiresAt}={}) {
+  const h = await host(t)
+  const {rt,ctx,events,agent,agents,outgoing} = h
+  const {store} = rt.board
+  const id = 'forecast-summary'
+  rt.botOf('b').model = 'direct-api/test'
+  agents.get('chat-a').session.snapshotEvents=()=>[]
+  const emit=(type,data)=>{
+    const event={type,data,time:Date.now(),seq:events.length}
+    events.push(event)
+    for (const fn of ctx.listeners.get('session/event')) fn(agent.session,event)
+    return event
+  }
+  const parent=await store.offer({source:'user',botId:'a',sessionId:'chat-a',inputId:'monthly',title:'Summary'})
+  await store.act({botId:'a'},{action:'register',id:parent.id})
+  const route={role:'request',exchangeId:id,fromId:'a',toId:'b',fromPart:'chat-a'}
+  const text='请核对本月报表并提交结果'
+  rt.openWork(id,{from:'a',to:'b',fromPart:'chat-a'})
+  await rt.deliver({...route,fromSessionId:'chat-a',text,independentRequest:true,expiresAt,
+    boardAssignment:{assignment:true,text,parentId:parent.id,senderSessionId:'chat-a'}})
+  function take() {
+    const msg=structuredClone(agent.inbox.nextTurn.shift())
+    msg.source.dsbotAdmission={version:1,cursor:0,burst:1,humanUsed:false,scheduleResume:false,scheduleRun:0}
+    return msg
+  }
+  const first=take()
+  const start=(turn,message)=>{
+    const start=emit('turn/start',{turn})
+    const messages=[message,{role:'user',id:'time-'+turn,source:{kind:'time-context',form:'snapshot',sections:[]},content:[{type:'text',text:'Today'}]}]
+    for (const msg of messages) emit('user/message',msg)
+    h.record={botId:'b',turn,startSeq:start.seq,since:start.time,...(turn>12?{resumed:true}:{}),
+      trigger:{role:'request',exchangeId:id,senderSessionId:'a',senderPart:'chat-a'}}
+    return messages
+  }
+  const invoke=messages=>rt.board.beforeModel(agent,{sessionId:agent.id,provider:'direct-api',messages})
+  const exit=async turn=>{
+    emit('turn/end',{turn,reason:{kind:'aborted',reason:{kind:'disposed'}}})
+    await rt.board.settled()
+  }
+  await invoke(start(12,first))
+  const [card]=await store.list({user:true},{ownerId:'b'})
+  const read=()=>store.get({user:true},card.id)
+  const change=args=>store.act({botId:'b'},{id:card.id,...args})
+  if (steps) await change({action:'plan',steps:Array.from({length:steps},(_,i)=>'line '+i)})
+  await exit(12)
+  if(!firstOnly) {
+    await rt.deliver({...route,resumed:true,text:resumeText({})})
+    await invoke(start(13,take()))
+    for(let index=0;index<steps;index++) await change({action:'step',index,outcome:'line verified'})
+    await exit(13)
+  }
+  outgoing.length=0
+  const prior=await read()
+  assert.equal(prior.status,'blocked')
+  assert.equal(prior.runs.length,1)
+  assert.equal(prior.runs[0].recovery?.turn,firstOnly?undefined:13)
+  return Object.assign(h,{prior,read,change,take,start,exit,invoke,emit,first})
+}
+
+test('successive exits: control restores the original interrupted private request',async t=>{
+  const h=await interruptedAgain(t,{firstOnly:true})
+  const {delivered,saved}=await restartRework(h)
+  assert.equal(delivered.length,1)
+  assert.equal(delivered[0].exchangeId,h.record.trigger.exchangeId)
+  assert.equal(saved.recoveryTurns.length,1)
+})
+
+for (const steps of [0,5]) test('successive exits: retain one assignment with '+steps+' checked items through three restarts',async t=>{
+  const h=await interruptedAgain(t,{steps})
+  for(const next of [14,15]) {
+    const before=await h.read()
+    const {delivered,saved}=await restartRework(h)
+    assert.equal(delivered.length,1)
+    assert.equal(saved.recoveryTurns.length,1)
+    const [args]=delivered
+    assert.equal(args.exchangeId,before.inputId)
+    assert.equal(args.resumed,true)
+    assert.equal(args.fromId,before.issuerId)
+    assert.equal(args.toId,before.botId)
+    assert.equal(args.sessionId,before.sessionId)
+    await h.rt.deliver(args)
+    const message=h.take()
+    const result=await h.invoke(h.start(next,message))
+    assert.ok(!result?.clarification)
+    const current=await h.read()
+    assert.equal(current.status,'doing')
+    assert.equal(current.id,before.id)
+    assert.equal(current.issuerId,before.issuerId)
+    assert.equal(current.parentId,before.parentId)
+    assert.deepEqual(current.steps,before.steps)
+    assert.equal(current.runs.length,1)
+    const run=current.runs[0]
+    assert.equal(run.turn,12)
+    assert.equal(run.recovery.turn,next)
+    assert.equal(run.recovery.messageId,message.id)
+    assert.deepEqual(run.previousRecoveries,[...(before.runs[0].previousRecoveries??[]),before.runs[0].recovery])
+    assert.equal((await h.rt.board.store.list({user:true},{ownerId:'b'})).length,1)
+    if(next===14) await h.exit(next)
+  }
+  const submitted=await h.change({action:'submit',sessionId:h.agent.id,summary:'Report ready',evidence:['https://example.test/report']})
+  assert.equal(submitted.status,'review')
+  const done=await h.rt.board.store.act({botId:'a'},{id:submitted.id,action:'accept',deliveryId:submitted.deliveries[0].id})
+  assert.equal(done.status,'done')
+  assert.equal(done.steps.filter(step=>step.done).length,steps)
+})
+
+for (const firstOnly of [true,false]) test('successive exits: a human continues a disposed '+(firstOnly?'original':'recovered')+' assignment with other open cards',async t=>{
+  const h=await interruptedAgain(t,{firstOnly})
+  const other=await h.rt.board.store.offer({botId:'b',sessionId:h.agent.id,source:'user',inputId:'another',title:'Other active assignment'})
+  await h.rt.board.store.act({botId:'b'},{id:other.id,action:'register'})
+  const input={id:'resume-manually',role:'user',source:{kind:'user',rpcId:'manual-next'},
+    content:[{type:'text',text:firstOnly?'继续':'请继续'}]}
+  const result=await h.invoke(h.start(h.record.turn+1,input))
+  assert.equal(typeof result,'string')
+  assert.ok(result.includes('Continue exactly the prior work on '+h.prior.id))
+  assert.ok(!result.includes('prior work on '+other.id))
+  assert.deepEqual(await h.read(),h.prior)
+  assert.equal((await h.rt.board.store.list({user:true},{ownerId:'b'})).length,2)
+})
+
+for(const [name,change] of [
+  ['missing work',h=>{delete h.rt.state.works[h.prior.inputId]}],
+  ['frozen issuer',h=>{h.rt.botOf('a').frozen=true}],
+  ['disabled owner',h=>{h.rt.botOf('b').disabled=true}],
+  ['unsupported model',h=>{h.rt.botOf('b').model='local-unknown/one'}],
+  ['foreign issuer',h=>{h.record.trigger.senderSessionId='another'}],
+  ['wrong start',h=>{h.record.startSeq++}],
+  ['unknown tool result',h=>{h.events.splice(-1,0,{type:'tool/call',seq:h.events.length-1,data:{turn:13,callId:'unfinished'}}); h.events.at(-1).seq++}],
+  ['later instruction',h=>{h.events.push({type:'user/message',seq:h.events.length,data:{id:'later',role:'user',source:{kind:'user',rpcId:'new'},content:[]}})}],
+  ['pending decision',h=>{h.rt.state.questions[h.agent.id]={id:'unresolved'}}],
+  ['submitted before restart',async h=>{
+    await h.change({action:'resume'})
+    await h.change({action:'submit',sessionId:h.agent.id,summary:'Report ready',evidence:['https://example.test/file']})
+  }],
+]) test('successive exits: no reissue for '+name,async t=>{
+  const h=await interruptedAgain(t)
+  await change(h)
+  const before=await h.read()
+  const {delivered}=await restartRework(h)
+  assert.deepEqual(delivered,[])
+  assert.deepEqual(await h.read(),before)
+})
+
+test('successive exits: a manual stop sends one stop receipt to the issuer and never resumes the owner',async t=>{
+  const h=await interruptedAgain(t)
+  h.events.at(-1).data.reason.reason.kind='user'
+  const before=await h.read()
+  const {delivered}=await restartRework(h)
+  assert.equal(delivered.length,1)
+  const [receipt]=delivered
+  assert.equal(receipt.role,'reply')
+  assert.equal(receipt.replyTo,before.inputId)
+  assert.equal(receipt.fromId,before.botId)
+  assert.equal(receipt.toId,before.issuerId)
+  assert.equal(receipt.sessionId,'chat-a')
+  assert.equal(receipt.text,'Owner was stopped before it could answer your message.')
+  assert.equal(receipt.resumed,undefined)
+  assert.deepEqual(await h.read(),before)
+})
+
+test('successive exits: no second request on a failed session flush',async t=>{
+  const h=await interruptedAgain(t)
+  let count=0
+  const {delivered,saved}=await restartRework(h,async()=>{count++;return false})
+  assert.ok(count>0)
+  assert.deepEqual(delivered,[])
+  assert.deepEqual(saved.recoveryTurns.map(v=>v.record.turn),[13])
+})
+
+test('successive exits: changing authorization before delivery closes admission',async t=>{
+  const h=await interruptedAgain(t)
+  const {delivered}=await restartRework(h)
+  await h.rt.deliver(delivered[0])
+  h.rt.botOf('a').frozen=true
+  await assert.rejects(h.invoke(h.start(14,h.take())),/Task board/)
+  assert.deepEqual(await h.read(),h.prior)
+})
+
+test('successive exits: a delayed duplicate cannot consume a later recovery',async t=>{
+  const h=await interruptedAgain(t)
+  const {delivered}=await restartRework(h)
+  await h.rt.deliver(delivered[0])
+  await h.invoke(h.start(14,h.take()))
+  await h.exit(14)
+  const before=await h.read()
+  await h.rt.deliver(delivered[0])
+  await assert.rejects(h.invoke(h.start(15,h.take())),/Task board/)
+  assert.deepEqual(await h.read(),before)
+})
+
+test('successive exits: a gap before a manual continue must not claim the prior assignment',async t=>{
+  const h=await interruptedAgain(t,{firstOnly:true})
+  const input={id:'after-gap',role:'user',source:{kind:'user',rpcId:'continue-after-gap'},
+    content:[{type:'text',text:'请继续'}]}
+  const result=await h.invoke(h.start(14,input))
+  assert.match(result.clarification[1].text,/无法核实上一轮的边界/)
+  assert.deepEqual(await h.read(),h.prior)
+})
+
+for(const action of ['pause','cancel']) test('successive exits: '+action+' wins before the next restart',async t=>{
+  const h=await interruptedAgain(t)
+  const pending=await h.rt.board.store.act({user:true},{id:h.prior.id,action})
+  await h.change({action:'checkpoint',controlId:pending.control.id,reason:'Saved checkpoint'})
+  const before=await h.read()
+  assert.equal(before.status,action==='pause'?'paused':'cancelled')
+  const {delivered}=await restartRework(h)
+  assert.deepEqual(delivered,[])
+  assert.deepEqual(await h.read(),before)
+})
+
+test('successive exits: invalidated while flushing cannot be queued',async t=>{
+  const h=await interruptedAgain(t)
+  const {delivered}=await restartRework(h,async()=>{
+    await h.rt.board.store.act({user:true},{id:h.prior.id,action:'pause'})
+    return true
+  })
+  assert.deepEqual(delivered,[])
+  assert.equal((await h.read()).control.type,'pause')
+})
+
+test('successive exits: a repeated startup with the same unread recovery never enqueues a second copy',async t=>{
+  const h=await interruptedAgain(t)
+  const {delivered}=await restartRework(h)
+  await h.rt.deliver(delivered[0])
+  const again=await restartRework(h)
+  assert.deepEqual(again.delivered,[])
+  assert.equal(h.agent.inbox.nextTurn.length,1)
+  assert.equal(h.agent.inbox.nextTurn[0].source.resumeAfter,13)
+  assert.deepEqual(await h.read(),h.prior)
+})
+
+test('successive exits: do not wake the owner with a missing result for a previous operation',async t=>{
+  const h=await interruptedAgain(t)
+  const call={type:'tool/call',data:{callId:'ongoing',turn:13,name:'write'}}
+  const result={type:'tool/result',data:{turn:13,error:{code:'TOOL_OUTCOME_UNKNOWN'},message:{toolCallId:'ongoing',isError:true}}}
+  h.events.splice(-1,0,call,result)
+  h.events.forEach((e,i)=>e.seq=i)
+  const {delivered}=await restartRework(h)
+  assert.deepEqual(delivered,[])
+  assert.deepEqual(await h.read(),h.prior)
+})
+
+test('successive exits: inbox expiry cannot stop work the owner already received',async t=>{
+  const real=Date.now
+  let now=real()
+  Date.now=()=>now
+  try {
+    const h=await interruptedAgain(t,{expiresAt:now+60000})
+    assert.equal(h.prior.expiresAt,now+60000)
+    now+=120000
+    const {delivered}=await restartRework(h)
+    assert.equal(delivered.length,1)
+    await h.rt.deliver(delivered[0])
+    await h.invoke(h.start(14,h.take()))
+    assert.equal((await h.read()).status,'doing')
+  } finally {Date.now=real}
+})
+
+test('successive exits: an edited continuation cannot carry a different instruction',async t=>{
+  const h=await interruptedAgain(t)
+  const {delivered}=await restartRework(h)
+  await h.rt.deliver(delivered[0])
+  const input=h.take()
+  input.content[0].text+=' New request unrelated to the report.'
+  await assert.rejects(h.invoke(h.start(14,input)),/Task board/)
+  assert.deepEqual(await h.read(),h.prior)
+})
+
+test('successive exits: an extra claim before the first turn prevents automatic delivery',async t=>{
+  const h=await interruptedAgain(t)
+  const claim=structuredClone(h.first)
+  claim.id='extra-old'
+  h.events.unshift({type:'user/message',seq:0,time:h.events[0].time,data:claim})
+  h.events.forEach((e,i)=>e.seq=i)
+  h.record.startSeq++
+  const {delivered}=await restartRework(h)
+  assert.deepEqual(delivered,[])
+})
+
+test('successive exits: a request with a missing turn between consumptions is held',async t=>{
+  const h=await interruptedAgain(t)
+  const {delivered}=await restartRework(h)
+  await h.rt.deliver(delivered[0])
+  await assert.rejects(h.invoke(h.start(15,h.take())),/Task board/)
+  assert.deepEqual(await h.read(),h.prior)
+})
+
+test('successive exits: DSH runs the unfinished step once and returns one result to the original issuer',{timeout:18000},async t=>{
+  const h=await host(t)
+  const {rt,ctx,agents,pending,ledger}=h
+  const root=new Context()
+  t.after(()=>root.fiber.dispose())
+  await mountAgentLoopTestDependencies(root)
+  let called=0, cardId
+  const receipts=[],reply='The verified summary is ready.'
+  const actor={botId:'b'}
+  const store=rt.board.store
+  const provider='restart-check'
+  rt.botOf('b').model=provider+'/offline'
+  class Local extends LlmAdapter {
+    async resolveModel(provider,id) {
+      return {provider,id,name:id,inputModalities:['text'],context:{contextWindow:100000}}
+    }
+    async *stream({messages}) {
+      const [card]=await store.list(actor,{ownerId:'b'})
+      assert.equal(card.status,'doing')
+      assert.ok(JSON.stringify(messages).includes(card.id))
+      called++
+      cardId??=card.id
+      assert.equal(cardId,card.id)
+      assert.equal(card.issuerId,'a')
+      const tool=rt.teamTools.find(row=>row.name==='task_board')
+      const action=args=>tool.execute({id:card.id,...args},{agent})
+      if(called===1) {
+        await action({action:'plan',steps:['Collect','Verify']})
+        await action({action:'step',index:0,outcome:'Saved totals'})
+      } else {
+        assert.deepEqual(card.steps.map(s=>s.done),[true,false])
+      }
+      if(called<=2) {
+        agent.cancel({kind:'disposed'},{keepInbox:true})
+        return
+      }
+      assert.equal(called,3)
+      await action({action:'step',index:1,outcome:'Checked totals'})
+      await action({action:'submit',summary:reply,evidence:['https://example.test/verified']})
+      yield {type:'block-start',index:0,blockType:'text'}
+      yield {type:'text-delta',index:0,text:reply}
+      yield {type:'block-end',index:0,block:{type:'text',text:reply}}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }
+  }
+  root.on('session/flush',async session=>{
+    await writeFile(join(rt.home,'exit-events.json'),JSON.stringify(session.snapshotEvents()),{flush:true})
+  })
+  root.llm.registerAdapter([provider],new Local())
+  await mountAgentLoopTestHarness(root)
+  const agent=await root.agentLoop.create(SessionId('chat-b'),{provider,model:'offline'})
+  agents.set(agent.id,agent)
+  agents.get('chat-a').session.snapshotEvents=()=>[]
+  for(const tool of rt.teamTools)root.tools.register(tool)
+  const configPath=join(rt.home,'offline-policy.json')
+  await writeFile(configPath,JSON.stringify({version:1,limitBytes:10000,boundBotIds:[],
+    repositoryRoot:rt.home,contractPath:join(rt.home,'fixture-contract')}))
+  ctx.llm=root.llm
+  installDSBotGate(rt,{configPath,isAgentLoopRequest:()=>true,
+    createSystemMessage:text=>({role:'system',content:[{type:'text',text}]})})
+  let completed=Promise.withResolvers()
+  root.on('session/event',(session,event)=>{
+    try {
+      for(const fn of ctx.listeners.get('session/event')) fn(session,event)
+      if(event.type==='turn/end') completed.resolve(event.data.reason)
+    } catch(error) {completed.reject(error); throw error}
+  })
+  const key='work-amounts'
+  const text='请核对本月报表并提交结果'
+  const opts={fromId:'a',toId:'b',fromPart:'chat-a',exchangeId:key,role:'request'}
+  rt.openWork(key,{from:'a',to:'b',fromPart:'chat-a'})
+  let args={...opts,fromSessionId:'chat-a',text,independentRequest:true,
+    boardAssignment:{assignment:true,text,senderSessionId:'chat-a'}}
+  for(let attempt=1;attempt<=3;attempt++) {
+    completed=Promise.withResolvers()
+    await rt.deliver(args)
+    const end=await completed.promise
+    await agent.whenIdle()
+    await Promise.all(pending)
+    await rt.board.settled()
+    assert.equal(end.kind,attempt===3?'completed':'aborted',JSON.stringify(end))
+    assert.equal(called,attempt)
+    const card=await store.get(actor,cardId)
+    receipts.push(card.runs.at(-1).recovery?.turn??card.runs.at(-1).turn)
+    if(attempt===3)break
+    assert.equal(end.reason?.kind,'disposed')
+    assert.equal(card.status,'blocked')
+    assert.equal(agent.inbox.nextTurn.length,0)
+    const start=agent.session.snapshotEvents().findLast(e=>e.type==='turn/start')
+    const record={botId:'b',since:start.time,turn:start.data.turn,startSeq:start.seq,
+      ...(attempt===2?{resumed:true}:{}),trigger:{role:'request',senderSessionId:'a',senderPart:'chat-a',exchangeId:key}}
+    // 写入检查点只需要会话编号。恢复处理必须从注册表取得 DSH 自己的实例。
+    assert.equal(agent.status,'idle')
+    assert.equal(agents.get(agent.id),agent)
+    const boot=await restartRework({...h,record},s=>root.sessions.flush(s))
+    assert.equal(boot.delivered.length,1)
+    args=boot.delivered[0]
+  }
+  assert.equal(new Set(receipts).size,3)
+  assert.equal(ledger.filter(row=>row.id===key&&row.role==='request').length,1)
+  assert.equal(ledger.filter(row=>row.replyTo===key&&row.role==='reply').length,1)
+  assert.ok(rt.deliveredReplyOf('b','a',key))
+  const review=await store.get(actor,cardId)
+  assert.equal(review.status,'review')
+  assert.equal(review.deliveries.length,1)
+  assert.deepEqual(review.steps.map(item=>item.outcome),['Saved totals','Checked totals'])
+  assert.equal(review.runs.length,1)
+  const accepted=await store.act({botId:'a'},{action:'accept',id:cardId,deliveryId:review.deliveries[0].id})
+  assert.equal(accepted.status,'done')
+})
+
+test('successive exits: a queued continuation survives a restart after its predecessor was read',{timeout:12000},async t=>{
+  const {install}=await import('../src/host/resume.js')
+  const {readFile}=await import('node:fs/promises')
+  const h=await interruptedAgain(t,{steps:2})
+  const {rt,agent,agents,record}=h
+  const {delivered}=await restartRework(h)
+  assert.equal(delivered.length,1)
+  await rt.deliver(delivered[0])
+  const input=agent.inbox.nextTurn[0]
+  const file=join(rt.home,'inflight.json')
+  const queued={[agent.id]:[{at:Date.now(),args:delivered[0]}]}
+  const recoveryTurns=[{sessionId:agent.id,record}]
+  await writeFile(file,JSON.stringify({turns:{},queued,recoveryTurns,scheduleRecoveries:{}}))
+  const sessions={flush:async()=>true,get:id=>agents.get(id)?.session}
+  const ctx=fakeContext({services:{agents,sessions,sessionQuery:{}}})
+  ctx.sessions=sessions
+  const done=Promise.withResolvers()
+  const errors=[],repeated=[]
+  let wakes=0
+  agent.status='idle'
+  agent.phase={kind:'idle'}
+  agent.inbox.hasPending=true
+  agent.wakeDriver=()=>{wakes++}
+  const started={...rt,ctx,load:async()=>{},save:async()=>{},resolveAgent:async id=>agents.get(id),
+    warn:(...args)=>errors.push(args.map(String)),noteFailure:evt=>errors.push(evt.code),
+    deliver:async args=>{repeated.push(args);return args.exchangeId},
+    isMain:()=>false,isLegacyGroupContext:()=>false,
+    reconcileTasksAfterRestart:async()=>{},settleRoomBatches:async()=>{},
+    reconcileCanceledDirectWorks:async()=>{},recoverStagedPrivateReplies:async()=>{},reconcileLostWorks:()=>done.resolve()}
+  const timer=setTimeout(()=>done.reject(Error('missing startup signal')),6000)
+  try {
+    install(started)
+    await done.promise
+    assert.deepEqual(errors,[])
+    assert.deepEqual(repeated,[])
+    assert.equal(wakes,1)
+    assert.deepEqual(agent.inbox.nextTurn.map(e=>e.id),[input.id])
+    const snapshot=JSON.parse(await readFile(file,'utf8'))
+    assert.deepEqual(snapshot.queued,queued)
+    assert.deepEqual(snapshot.recoveryTurns,recoveryTurns)
+    assert.deepEqual(started.unreadOf(agent.id),delivered)
+    assert.deepEqual(await h.read(),h.prior)
+  } finally {
+    clearTimeout(timer)
+    await ctx.dispose()
+  }
+})
+
+test('successive exits: a pending check cannot overwrite a newer user pause',async t=>{
+  const h=await interruptedAgain(t)
+  const {delivered}=await restartRework(h)
+  await h.rt.deliver(delivered[0])
+  const store=h.rt.board.store
+  const original=store.admit
+  let raced=false
+  store.admit=async(who,batch)=>{
+    raced=true
+    await store.act({user:true},{action:'pause',id:h.prior.id})
+    return original(who,batch)
+  }
+  try {
+    await assert.rejects(h.invoke(h.start(14,h.take())),/Task board/)
+  } finally { store.admit=original }
+  assert.ok(raced)
+  const held=await h.read()
+  assert.equal(held.control.type,'pause')
+  assert.deepEqual(held.runs,h.prior.runs)
+})

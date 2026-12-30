@@ -283,7 +283,7 @@ export function install(rt) {
   // result that came back goes on with. `merged`: a request that takes in an earlier
   // one its recipient had not read, under that one's exchange. `fromPart`: the Session
   // of the sending Bot, which a reply comes back to when that is a background part.
-  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, peerNotice = false, workAlert = false, unifiedBrain, deferred = false, resumed = false, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, boardAssignment, boardRefs, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply, admitQuotaRetry }) {
+  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, peerNotice = false, workAlert = false, unifiedBrain, deferred = false, resumed = false, resumeAfter, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, boardAssignment, boardRefs, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply, admitQuotaRetry }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw new Error(`Unknown Bot ${toId}`)
@@ -341,6 +341,7 @@ export function install(rt) {
       ...(audience === 'user' ? { audience } : {}),
       ...(deferred ? { deferred: true } : {}),
       ...(resumed ? { resumed: true } : {}),
+      ...(resumed && role === 'request' && Number.isSafeInteger(resumeAfter) ? { resumeAfter } : {}),
       ...(retried ? { retried: true } : {}),
       ...(retried && retryReason === 'peer-routing' ? { retryReason } : {}),
       ...(askedBy ? { askedBy } : {}),

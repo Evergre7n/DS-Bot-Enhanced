@@ -1292,6 +1292,111 @@ export function install(rt) {
       tail[accept].by === card.issuerId && tail[accept].at === proof.acceptedAt && tail[accept].detail === proof.id
   }
 
+  // 防重以最近一次确证中断的回合为单位。只读原会话中对应的片段，不用标题或别的卡推断来源。
+  function restartTrail(agent, card, saved, incoming) {
+    const { botId, issuerId, sessionId, inputId } = card
+    const bot = rt.botOf(botId), issuer = rt.botOf(issuerId)
+    const work = rt.state.works?.[inputId]
+    const target = bot?.appliedModel ?? bot?.model
+    const owner = rt.chatOf(issuerId)
+    if (closing || agent.id !== sessionId || agent.session?.id !== sessionId ||
+        rt.readOnly() !== undefined || rt.chatOf(botId) !== sessionId ||
+        rt.taskOwners?.has(sessionId) || rt.groupOwners?.has(sessionId) || rt.pastOwners?.has(sessionId) ||
+        !canResumeSeat(bot) || !canResumeSeat(issuer) ||
+        bot.blocked !== undefined || bot.kickoff || bot.upstreamRetry || rt.isSwitchingPart?.(sessionId) ||
+        rt.state.questions?.[sessionId] || rt.state.views?.[sessionId] ||
+        !canEnforce(typeof target === 'string' ? target.split('/')[0] : target?.provider) ||
+        bot.appliedModel && typeof bot.model === 'string' && bot.appliedModel !== bot.model ||
+        rt.state.canceledDirectReplies?.[inputId] || !rt.ownsWork?.(botId,inputId) ||
+        !work || work.from !== issuerId || work.to !== botId || work.room || work.fromRoom || work.child ||
+        work.open?.length || work.results?.length || !owner || work.fromPart && work.fromPart !== owner ||
+        rt.wasReplyDelivered?.(botId,issuerId,inputId)) return false
+    const sent = rt.exchangeOf?.(inputId,issuerId,botId)
+    if (sent?.id !== inputId || sent.from !== issuerId || sent.to !== botId || sent.role !== 'request' ||
+        sent.audience || sent.roomId || sent.fromRoomId || sent.replyTo || sent.parentExchangeId) return false
+    const first = card.runs[0], last = first.recovery
+    const history = [first,...(first.previousRecoveries ?? []),last]
+    const events = agent.session.snapshotEvents()
+    const matches = message => {
+      const src = message?.source
+      if (!privateOrder(src) || src.senderSessionId !== issuerId || src.senderPart !== work.fromPart ||
+          src.exchangeId !== inputId || src.senderChatSessionId && src.senderChatSessionId !== owner ||
+          src.dsbotAdmission && src.dsbotAdmission.version !== 1 || src.parentExchangeId || src.peerNotice ||
+          src.taskId || src.replyTo) return false
+      const text = message.content?.[0]?.text
+      if (!src.resumed) return typeof text === 'string' && text.indexOf('\n') > 0 &&
+        (sent.files?.length || sent.length !== undefined || text.slice(text.indexOf('\n')+1) === sent.text)
+      return src.senderName === issuer.name && message.content.length === 1 && message.content[0].type === 'text' &&
+        text === '[Message from ' + issuer.name + ' · DeepSeek Harness restarted while you were working on it]\n' + resumeText({})
+    }
+    if (saved && (saved.turn !== last.turn || saved.botId !== botId || saved.trigger.senderSessionId !== issuerId ||
+        saved.trigger.senderPart !== work.fromPart || !saved.resumed)) return false
+    if (incoming && (!matches(incoming) || incoming.source.resumed !== true ||
+        incoming.source.resumeAfter !== last.turn || !incoming.id)) return false
+
+    let next = 0, current, arrived, received = false, endAt = -1
+    const pending = new Set(), messages = new Set(), runs = new Set()
+    const start = events.findLastIndex(e => e.type === 'turn/start' && e.data.turn === first.turn)
+    if (start < 0 || events.findIndex(e => (e.type === 'turn/start' && e.data.turn >= first.turn) ||
+        (e.type === 'user/message' && e.data.source?.exchangeId === inputId)) !== start) return false
+    for (let i = start; i < events.length; i++) {
+      const {type,data,seq,time} = events[i]
+      if (type === 'turn/start') {
+        if (current || arrived || !Number.isSafeInteger(time) || time < endAt) return false
+        if (next === history.length) {
+          if (!incoming || data.turn !== last.turn+1) return false
+          arrived = true
+          continue
+        }
+        current = history[next]
+        const event = card.events[current.eventIndex - (next ? 1 : 0)]
+        if (data.turn !== current.turn || !Number.isSafeInteger(current.turn) ||
+            !current.messageId || messages.has(current.messageId) || !current.runId || runs.has(current.runId) ||
+            !Number.isSafeInteger(current.at) || !Number.isSafeInteger(current.checkedAt) ||
+            current.checkedAt < time || current.at < current.checkedAt || current.closeout ||
+            event?.action !== (next ? 'resume' : 'start') || event.by !== botId || event.at !== current.at ||
+            next && current.turn !== history[next-1].turn+1 ||
+            current === last && saved && (seq !== saved.startSeq || time !== saved.since)) return false
+        runs.add(current.runId)
+        messages.add(current.messageId)
+        received = false
+      } else if (type === 'user/message') {
+        const src = data.source
+        if (boardContext(src) || modelNotice(src)) continue
+        if (received || !data.id || data.role !== 'user' || !matches(data)) return false
+        if (arrived) {
+          if (data.id !== incoming.id || messages.has(data.id) || src.resumeAfter !== last.turn || src.resumed !== true) return false
+        } else if (!current || data.id !== current.messageId || src.resumed !== (next ? true : undefined) ||
+            src.resumeAfter !== (next > 1 ? history[next-1].turn : undefined)) return false
+        received = true
+      } else if (type === 'tool/call') {
+        if (!current || !received || !data.callId || pending.has(data.callId)) return false
+        pending.add(data.callId)
+      } else if (type === 'tool/result') {
+        if (data.error || !pending.delete(data.message?.toolCallId ?? data.callId)) return false
+      } else if (type === 'turn/end') {
+        if (!current || !received || pending.size || data.turn !== current.turn ||
+            data.reason?.kind !== 'aborted' || data.reason.reason?.kind !== 'disposed' ||
+            !Number.isSafeInteger(time) || time < current.at) return false
+        endAt = time
+        next++
+        current = undefined
+        received = false
+      }
+    }
+    return next === history.length && !current && (incoming ? arrived && received : !arrived)
+  }
+
+  async function restartReceipt(agent, saved, incoming) {
+    const input = saved?.trigger?.exchangeId ?? incoming?.source?.exchangeId
+    const card = await store.restartAssignment(scoped(agent),agent.id,input)
+    if (card && restartTrail(agent,card,saved,incoming)) {
+      const run = card.runs[0]
+      return { id:card.id, recoveryOf:run.runId, resumeAfter:run.recovery.turn,
+        previousRun:run.recovery.runId, previousEvents:card.events.length }
+    }
+  }
+
   async function completedRework(agent,saved) {
     const src = saved?.trigger
     if (src?.peerRequest !== true || src.replyOptional !== true || !src.exchangeId || !src.senderSessionId ||
@@ -1528,7 +1633,9 @@ export function install(rt) {
         !Number.isSafeInteger(row.turn) || !Number.isSafeInteger(row.checkedAt) ||
         !Number.isSafeInteger(run.turn) || row.turn >= run.turn ||
         rt.state.canceledDirectReplies?.[card.inputId]) return false
-    const disposed = rework && exit?.data.reason?.kind === 'aborted' && exit.data.reason.reason?.kind === 'disposed'
+    const disposed = exit?.data.reason?.kind === 'aborted' && exit.data.reason.reason?.kind === 'disposed'
+    if (disposed && !rework && (row.turn !== exit.data.turn ||
+        !rt.ownsWork?.(card.botId,card.inputId) || rt.wasReplyDelivered?.(card.botId,card.issuerId,card.inputId))) return false
     if (!saved && (!disposed && !['error','interrupted','disposed'].includes(exit?.data.reason?.kind) ||
         exit.data.turn < row.turn || !Number.isFinite(exit.time) || exit.time > block.at)) return false
     let original = false, resumed = false
@@ -1582,6 +1689,14 @@ export function install(rt) {
     let text = source.kind === 'bot' && source.form === 'relay' && source.role === 'request'
       ? raw.slice(raw.indexOf('\n') + 1).trim() : raw
     const origin = { botId, sessionId: agent.id, inputId, messageId: message.id, source: source.kind, roomId, issuerId }
+    if (source.resumeAfter !== undefined) {
+      if (!single || !diagnostic.only() || !canEnforce(provider) || roomId || !privateOrder(source) ||
+          source.resumed !== true || run.fresh !== message.id || run.pending.size !== 1 ||
+          run.cards.size || run.binding.size) hold('请核对原会话的中断记录。')
+      const receipt = await restartReceipt(agent,undefined,message)
+      if (!receipt) hold('原任务或中断记录已变化，请核对原卡。')
+      return [{...origin,...receipt,runId:run.id,turn:run.turn}]
+    }
     const bind = (card, key) => ({
       ...origin, id:card.id, messageId:message.id, inputId:key, runId:run.id, turn:run.turn, recoveryOf:recoveryRun(rt, agent, run, message, card, key),
     })
@@ -2453,7 +2568,7 @@ export function install(rt) {
   const change = writing(api.handle)
   rt.board = { store, beforeModel, beforeLocal, warnings, canNotifyParent, transmit:writing(transmit), stopped:writing(stopped), withdrawn,
     roomInputs:writing(roomInputs), stopRoomOffers:writing(stopRoomOffers), roomLine, settled, shutdown, sequence, attach:writing(attach),
-    reconcileExit:writing(reconcileExit), completedRework, startDrive:pump.start, pollDrive:pump.poll,
+    reconcileExit:writing(reconcileExit), completedRework, restartReceipt, startDrive:pump.start, pollDrive:pump.poll,
     ownsRoomContinuation(id,info) {
       const dispatch=runs.get(id)?.dispatch
       const ticket=dispatch?.ticket

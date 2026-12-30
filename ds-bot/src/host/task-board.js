@@ -847,6 +847,44 @@ export function createTaskBoard({
       return view(db, card, who)
     })
   }
+  // 延续的是当前私聊的同一个请求。只有宿主确认中断的最后一次接单才有资格再次接续。
+  function interruptedAssignment(db, who, sessionId, inputId) {
+    const id = who.botId
+    if (!id || who.roomId || !inputId || !sessionId || routing?.session(id) !== sessionId) return
+    let card
+    for (const i of index(db).byOwner.get(id) ?? []) {
+      const row = db.cards[i]
+      if (row.inputId !== inputId && !row.runs.some(r => r.inputId === inputId) &&
+          !row.additions.some(a => a.inputId === inputId)) continue
+      if (card) return
+      card = row
+    }
+    if (!card || card.source !== 'bot' || !card.issuerId || card.issuerId === id || card.flowVersion !== 1 ||
+        card.sessionId !== sessionId || card.inputId !== inputId || card.roomId || card.isolatedOrder ||
+        !visible(card, who) || !isOwner(card, who) || !routing.session(card.issuerId) ||
+        card.status !== 'blocked' || card.delivery !== 'delivered' || card.runs.length !== 1 ||
+        card.control || card.command || card.lastCommand || card.blockage || card.additions.length ||
+        card.links.length || card.proposal || card.deliveries.length || card.drive || card.waiver ||
+        !['执行回合中断，请核对已完成的步骤。','宿主退出时执行回合中断。请核对已完成的步骤和续办状态。'].includes(card.reason)) return
+    if (card.parentId) {
+      const parent = find(db, card.parentId)
+      if (parent?.botId !== card.issuerId || !['ready','doing'].includes(parent.status) || parent.control || parent.command || parent.blockage) return
+    }
+    if (deps(db, card).some(child => child.required && child.status !== 'done')) return
+    const [run] = card.runs
+    const block = card.events.at(-1)
+    if (!run.recovery || run.closeout || run.recovery.closeout || run.sessionId !== sessionId ||
+        run.messageId !== card.messageId || run.inputId !== inputId || !Number.isSafeInteger(card.registeredAt) ||
+        block?.action !== 'block' || block.by !== 'host' || block.status !== 'blocked' ||
+        block.detail !== card.reason || block.at !== card.updatedAt || block.at < run.recovery.at) return
+    return card
+  }
+  async function restartAssignment(who, sessionId, inputId) {
+    await tail
+    const card = interruptedAssignment(await load(), who, sessionId, inputId)
+    if (card) return structuredClone(card)
+  }
+
   // 一个入口可能同时领取多条消息。整批绑定同一执行轮次，避免其中一条失败却消耗其余授权。
   function admit(who, args) {
     return command(db => {
@@ -860,6 +898,7 @@ export function createTaskBoard({
         check(card.inputId === inputId || card.additions.some(item => item.inputId === inputId)
           || card.deliveries.some(item => item.inputId === inputId) || card.lastCommand?.inputId === inputId, 'Wrong task input')
         const prior = card.runs.find(item => item.inputId === inputId)
+        if (row.resumeAfter !== undefined) check(prior?.recovery && prior.runId !== runId, 'Task replay prevented')
         if (prior && prior.runId !== runId) {
           // 恢复只接续原消息最近的一次执行。事务内重验，避免抢先到达的重投、暂停或返工被覆盖。
           const last = card.runs.at(-1)
@@ -867,9 +906,18 @@ export function createTaskBoard({
             prior.sessionId === row.sessionId && Number.isSafeInteger(prior.turn) &&
             Number.isSafeInteger(row.turn) && row.turn > prior.turn, 'Task replay prevented')
           if (last.recovery) {
-            check(last.recovery.runId === runId, 'Task replay prevented')
-            return view(db, card, who)
-          }
+            if (last.recovery.runId === runId) return view(db, card, who)
+            const prev = last.recovery
+            check(row.resumeAfter === prev.turn && row.turn > prev.turn &&
+              row.previousRun === prev.runId && row.previousEvents === card.events.length &&
+              Number.isSafeInteger(row.checkedAt) && row.checkedAt >= card.updatedAt &&
+              row.messageId && row.messageId !== prev.messageId && row.messageId !== prior.messageId &&
+              !(last.previousRecoveries ?? []).some(r => r.runId === runId || r.messageId === row.messageId) &&
+              interruptedAssignment(db, who, row.sessionId, inputId) === card,
+              'Task replay prevented')
+            last.previousRecoveries ??= []
+            last.previousRecoveries.push(prev)
+          } else check(row.resumeAfter === undefined, 'Task replay prevented')
           const block = card.events.findLast(event => event.action === 'block')
           check(card.status === 'doing' || (card.status === 'blocked' && block?.by === 'host' &&
             block.detail === card.reason && block.at >= last.at), 'Task replay prevented')
@@ -1680,6 +1728,6 @@ export function createTaskBoard({
       noticeReview(db,card) && 'notice' || related(db,card,{user:true})?.foldedInto && 'linked' ||
       reminderOnly(db,card,{botId:card.botId,roomId:card.roomId}) && 'linked',
   })
-  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, offer, delivery, extend, admit, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
+  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, offer, delivery, extend, admit, restartAssignment, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

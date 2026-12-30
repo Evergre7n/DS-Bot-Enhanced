@@ -34,6 +34,12 @@ For peer work, the assignee verifies the saved steps and checks for side effects
 
 A retry that failed before it produced output or called a tool can be traced back to the interrupted turn. The host verifies who sent the retry and checks the intervening events. A stop, a separate message or an executed action prevents this shortcut. For an interrupted scheduled conversation, resume in the same session without creating another schedule or choosing an unrelated task.
 
+### Continuing after successive shutdowns
+
+A host shutdown can interrupt the same private assignment more than once. For an open assignment on the current part of the conversation, verify the issuer, original request, outstanding work and each interrupted turn. Check that the board has the corresponding admission and the most recent block came from the host. User controls, external holds, unresolved tool outcomes, missing authorization and another claim on the same input prevent automatic continuation.
+
+Persist the session before scheduling. A continuation refers to the same assignment and the last interrupted turn. An older continuation already read for this assignment cannot consume the current one. At intake, check the owner, receipt and card state again before model execution. Preserve the earlier receipts, checked items and review rights on the same card. Only the original issuer can accept the result. If the record cannot be verified, retain the checkpoint for review.
+
 ### Returning to an interrupted revision
 
 A return request has its own message ID on the same card. When a person asks to continue, match the last run with the return command, the rejected version and the original message in that private chat. Keep the checklist, issuer and review rights. A pause, cancellation, pending recovery or unresolved external condition still applies.

@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.94 - Keep an assignment moving through successive restarts
+
+- A private assignment can resume after a second or later normal shutdown. The host checks the original work, issuer, incoming message, receipt and interrupted turns before queuing one continuation. The same checks run again before work starts.
+- The card keeps previous recovery receipts and completed steps. An earlier read of the same assignment no longer hides a different pending continuation. An expired inbox delivery window does not cancel work already received.
+- In the working Bot's private chat, a short request to continue can pick up the interrupted assignment after a normal shutdown. An explicit stop, unresolved tool outcome or conflicting task record still needs review.
+
 ## v18.45.93 - Resume interrupted revisions and preserve accepted work
 
 - A short continuation request in a private conversation can pick up a revision requested by another Bot. The original issuer, card, submitted versions and review history stay together.

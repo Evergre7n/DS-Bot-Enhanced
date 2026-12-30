@@ -4,7 +4,7 @@
 
 **面向 20+ 长驻智能体、跨多渠道模型 API 与原生本地 CLI 后端的 7×24 生产级多智能体协作桌面平台。**
 
-[**Windows x64 · 下载 v18.45.93**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.93/DS-Bot-Enhanced-18.45.93-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.93/SHA256SUMS.txt) · [安装包被 Defender ASR 拦截时的免安装升级](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
+[**Windows x64 · 下载 v18.45.94**](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.94/DS-Bot-Enhanced-18.45.94-win-x64-Setup.exe) · [SHA-256](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.94/SHA256SUMS.txt) · [安装包被 Defender ASR 拦截时的免安装升级](docs/windows-release.md#upgrade-without-running-a-new-installer-strict-defender-asr)
 
 [English](README.md) | 中文 · [修改台账](MODIFICATIONS.md) · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md)
 
@@ -53,7 +53,7 @@
 
 ## 中断任务与简短交办
 
-工作刚被打断时，回到同一个私聊发「继续」「请继续」「接着做」或「继续工作」。平台会根据上一轮记录找到被打断的工作，保留原派单方和进度。多张卡同时打开时无需先找卡号。若系统自动重试时还未执行操作就失败了，平台会沿原会话查找中断位置。同事打回的任务也能在原卡继续，保留之前的交付和验收人。已暂停、已撤销或仍需批准的操作会保留原状态。
+工作刚被打断时，回到同一个私聊发「继续」「请继续」「接着做」或「继续工作」。平台会根据上一轮记录找到被打断的工作，保留原派单方和进度。多张卡同时打开时无需先找卡号。若系统自动重试时还未执行操作就失败了，平台会沿原会话查找中断位置。同事打回的任务也能在原卡继续，保留之前的交付和验收人。同一项私聊派单多次被重启打断时，系统会核对原始要求和每次接单记录，在原卡上继续未完成的步骤。已暂停、已撤销或仍需批准的操作会保留原状态。
 
 私聊派单后需要补充证据时，派单 Bot 可用「【并案补充｜原卡编号】请将补充证据并入本次报告」这样的格式。把原卡编号换成详情里的完整编号。核对双方身份、原始派单和当前会话后，补充内容会记在原卡上。需要分别验收的工作请另行明确派发。
 
@@ -96,7 +96,7 @@
 - [Direct API](ds-bot/src/host/dsh-compat/job-audience.js) 按统一标记选择模型可见的历史。[本地接入](ds-bot/src/host/local-agents/adapter.js)在同一活动会话段复用原生线程。需要配套运行时的功能已包含在 Windows 增强版中。
 - [八路回归测试](ds-bot/test/v18-43-true-single-brain-and-audit-index.test.js)覆盖 Direct API、MiniMax Code、Codex、Antigravity、ZCode、DSH、Grok Build / Cursor 和 OpenCode，专项测试集同步覆盖[卡死自愈与降噪](ds-bot/test/v18-45-stall-and-debloat.test.js)、[Grok Build 通道集成](ds-bot/test/v18-45-3-grok-build.test.js)、[前端零卡顿与防白屏](ds-bot/test/v18-45-4-frontend-freeze.test.js)、[臃肿会话自动轮转与 Windows EPERM 持久化加固](ds-bot/test/v18-45-5-consolidated-fixes.test.js)、[会话级 MCP 身份严格隔离](ds-bot/test/v18-45-15-mcp-session-isolation.test.js)、[工作步骤智能合并折叠与多席驻留](ds-bot/test/v18-45-16-agy-stability-and-smart-step-fold.test.js)、[权威 ACP 存活心跳、工具熔断器与五槽位抗失忆压缩](ds-bot/test/v18-45-17-host-5items-and-acp-keepalive.test.js)、[后台告警队列自动合并与 ZCode 忙锁退避](ds-bot/test/v18-45-18-alert-coalesce-and-zcode-busy.test.js)、[冷启动秒开与持久化头缓存](ds-bot/test/v18-45-20-cold-start-instant-open.test.js)、[单飞 ACP 抢占隔离](ds-bot/test/v18-45-22-acp-preempt-settle-and-busy-guard.test.js)以及[熔断代际隔离、交互交回前台与顶栏 TDZ 守卫](ds-bot/test/v18-45-23-breaker-epoch-liveness-pulse-and-usage.test.js)。
 
-[完整工程修改台账](MODIFICATIONS.md) · [Windows 发行与安全退出指南](docs/windows-release.md) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.45.93)
+[完整工程修改台账](MODIFICATIONS.md) · [Windows 发行与安全退出指南](docs/windows-release.md) · [发行说明与校验值](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/tag/v18.45.94)
 
 ![和 Chief 说一句话，它就把 bot 和群聊建好](docs/images/team.zh.png)
 
