@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.89 - Preserve final replies and stop work cleanly
+
+- Read the final response before settling an exited native process. Keep a verified turn result when the process closes. A process that exits without a result still reports a failure.
+- Let the ACP engine handle cancellation acknowledgements once. Keep a late response from the stopped turn separate from the next input.
+- Share one local tool listener across concurrent opens. Release unused listeners on startup and unload failures. Preserve the saved session and protect pending approvals.
+- A standalone stop notice now receives a platform acknowledgement. An authorized new assignment still starts separately. After a resumed assignment fails, the original issuer can verify the interruption without replaying the work.
+
 ## v18.45.88 - Keep eligible work moving after a restart
 
 - Keep an in-progress review valid when the worker records its final receipt for the same submission. Continue to reject changes to evidence, instructions or ownership. Tell reviewers to inspect only the assigned card.

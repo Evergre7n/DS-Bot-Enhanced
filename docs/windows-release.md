@@ -1,6 +1,6 @@
-# DS Bot Enhanced 18.45.88 for Windows x64
+# DS Bot Enhanced 18.45.89 for Windows x64
 
-[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.88/DS-Bot-Enhanced-18.45.88-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.88/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
+[Download the installer](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.89/DS-Bot-Enhanced-18.45.89-win-x64-Setup.exe) · [SHA-256 file](https://github.com/Evergre7n/DS-Bot-Enhanced/releases/download/v18.45.89/SHA256SUMS.txt) · [中文说明](../README.zh.md#安装)
 
 ## After updating
 
@@ -9,6 +9,10 @@ Keep your existing profile. Wait for startup recovery to finish before checking 
 After a restart, an incomplete recipient history leaves the handoff pending. Check the original request and delivery before resending anything. If you retry a failed connection, the host retries only the selected connection.
 
 If a Bot appears idle after a restart, check for a pending approval, an explicit pause or an unresolved interruption in the original session. A retained startup note alone no longer prevents an eligible review when the engine confirms it has no work waiting.
+
+After a native process closes, the host checks for a final response before reporting a failure. If an interrupted assignment remains blocked, review its original input and last recorded step before deciding whether to continue.
+
+The optional [ACP launcher bridge](../optional-bridges/zcode-native-bridge/acp-effort.mjs) has a matching fix for buffered replies. The installer leaves separately managed launcher paths and account settings in place.
 
 ## Following a queued assignment
 
@@ -130,7 +134,7 @@ Check that both the desktop and host have exited before restarting the computer.
 
 This is an unsigned, per-user Windows x64 installer. Download both files from the release and use Windows PowerShell to check the file before opening it.
 
-    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.88-win-x64-Setup.exe
+    Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.89-win-x64-Setup.exe
 
 Check the result against the installer entry in the SHA256SUMS.txt file from the same release. Stop if it differs. The installed files require about 1.24 GB plus space for user data. Launch **DS Bot Enhanced** from the Start menu and configure a model under Settings.
 
@@ -152,13 +156,13 @@ Some devices enforce the Defender attack surface reduction rule *Block executabl
 1. This path requires DS Bot Enhanced to be installed already. A first installation still needs the Setup.exe.
 2. Check the archive against `SHA256SUMS.txt` from the same release:
 
-       Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.88-win-x64-overlay.zip
+       Get-FileHash -Algorithm SHA256 -LiteralPath .\DS-Bot-Enhanced-18.45.89-win-x64-overlay.zip
 
 3. Choose **Quit after current turns** in the tray and wait until the desktop and host processes have exited.
 4. Extract over the installation and remove the archive manifest so a later uninstall leaves an empty folder:
 
        $app = "$env:LOCALAPPDATA\Programs\DS Bot Enhanced"
-       Expand-Archive -LiteralPath .\DS-Bot-Enhanced-18.45.88-win-x64-overlay.zip -DestinationPath $app -Force
+       Expand-Archive -LiteralPath .\DS-Bot-Enhanced-18.45.89-win-x64-overlay.zip -DestinationPath $app -Force
        Remove-Item -LiteralPath "$app\Enhanced-overlay.json"
 
 5. Start **DS Bot Enhanced**. `Enhanced.json` in the installation folder shows the new version.

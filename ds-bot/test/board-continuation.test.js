@@ -747,3 +747,74 @@ test('a retained gate and a refused journal write preserve the input without a m
   assert.equal(agent.inbox.nextTurn.length,0)
   assert.equal((await store.drive.audit()).find(v=>v.id===id).state,inert?'scheduled':'ready')
 })
+
+for (const resumed of [false,true]) test('stop-only DSH admission skips the engine and leaves the next user turn available: '+resumed,async t=>{
+  const {rt,agent,events,idle,calls,store}=await setup(t)
+  const notice=createUserMessage({content:[{type:'text',text:'[Stopped by lead]\nKeep private.'}],
+    source:{kind:'bot',form:'relay',role:'stopped',senderSessionId:'issuer',exchangeId:'stop-a',resumed}})
+  agent.followup(notice)
+  await idle()
+  assert.equal(calls.length,0)
+  const reply=events.filter(e=>e.type==='assistant/message')
+  assert.equal(reply.length,1)
+  assert.match(reply[0].data.message.content[0].text,/平台回执.*停止/)
+  assert.equal(events.filter(e=>e.type==='tool/call').length,0)
+  const line='How is the report going?'
+  const next=createUserMessage({content:[{type:'text',text:line}],source:{kind:'user',rpcId:'next'}})
+  agent.followup(next)
+  await agent.whenIdle()
+  await rt.board.settled(true)
+  assert.equal(calls.length,1)
+  assert.ok(calls[0].includes(line))
+  assert.equal(events.filter(e=>e.type==='turn/end').length,2)
+  assert.deepEqual(await store.list({user:true}),[])
+})
+
+for(const mode of ['error','aborted','other-issuer','frozen','paused']) {
+  test('the original issuer alone can verify an interrupted recovery through DSH: '+mode,async t=>{
+    let target
+    const {rt,bot,events,store,idle,calls}=await setup(t,async({rt,agent,prompt})=>{
+      assert.ok(prompt.includes(target) && prompt.includes('原执行回合异常结束'))
+      assert.doesNotMatch(prompt,/Private records/)
+      const action=args=>rt.teamTools[0].execute(args,{agent})
+      const current=JSON.parse(await action({id:target,action:'get'}))
+      assert.equal(current.status,'blocked')
+      await assert.rejects(action({id:target,action:'resume'}))
+      await assert.rejects(action({id:target,action:'accept',deliveryId:'invented'}))
+      await assert.rejects(action({action:'intervene',decision:'retry',waitKind:'capacity'}))
+      const decision=JSON.parse(await action({action:'intervene',decision:'defer',waitKind:'external',reviewInMinutes:10}))
+      assert.equal(decision.decision,'defer')
+    })
+    const worker={id:'member',sessionId:'other',name:'Worker',model:bot.model}
+    rt.state.bots.member=worker
+    rt.botOf=id=>rt.state.bots[id]
+    rt.chatOf=id=>rt.botOf(id)?.sessionId
+    rt.selfOf=sid=>sid==='other'?worker.id:sid==='seat'?bot.id:undefined
+    const local={botId:worker.id,sessionId:worker.sessionId}
+    const {id}=await store.offer({...local,source:'bot',issuerId:bot.id,inputId:'original',messageId:'a',
+      title:'Private records',steps:['Check record']})
+    target=id
+    await store.act(local,{action:'register',id})
+    const first={id,inputId:'original',messageId:'a',runId:'worker',turn:3,sessionId:'other',checkedAt:Date.now()}
+    await store.admit(local,first)
+    await store.interrupted(first.runId,[id],'aborted')
+    const second={...first,messageId:'b',turn:4,runId:'recovered',recoveryOf:first.runId,checkedAt:Date.now()}
+    await store.admit(local,second)
+    await store.interrupted(second.runId,[id],mode==='aborted'?'aborted':'error')
+    if(mode==='other-issuer') rt.chatOf=key=>key===bot.id?'elsewhere':rt.botOf(key)?.sessionId
+    if(mode==='frozen') worker.frozen=true
+    if(mode==='paused') await store.act({user:true},{id,action:'pause'})
+    await Promise.all([rt.board.pollDrive(),rt.board.pollDrive()])
+    if(mode==='error') await idle()
+    await rt.board.pollDrive()
+    const count=mode==='error'?1:0
+    assert.equal(calls.length,count)
+    assert.equal(events.filter(e=>e.type==='turn/start').length,count)
+    const c=await store.get({user:true},id)
+    assert.equal(c.events.filter(e=>e.action==='intervene').length,count)
+    assert.equal(c.runs.length,1)
+    assert.equal(c.runs[0].recovery.runId,second.runId)
+    assert.equal(c.deliveries.length,0)
+    if(mode!=='paused') assert.equal(c.status,'blocked')
+  })
+}

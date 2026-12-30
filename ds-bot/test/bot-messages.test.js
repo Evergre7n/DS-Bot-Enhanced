@@ -2084,3 +2084,96 @@ test('delegated progress with 17 intermediate reviews wakes the assigning Bot on
   const body = textOf(deliveries[0][1].content)
   for (const note of updates) assert.equal(body.split(note).length - 1, 1)
 })
+
+test('stop-only roundtrip records a private platform receipt with no duplicate business turn', { timeout: 7000 }, async t => {
+  const { rt, agentOf, emit, tool, stop, exchanges } = await start(team({ group:true }))
+  t.after(stop)
+  const sender=agentOf('a'), worker=agentOf('b')
+  emit('b','turn/start',{turn:1})
+  const original='Private stop reason. Keep it in this notice only.'
+  await tool('stop_bot',{bot:'Writer',reason:original},'a')
+  assert.deepEqual(worker.calls.map(([name])=>name),['cancel','followup'])
+  emit('b','turn/end',{turn:1,reason:{kind:'aborted',reason:{kind:'hook',reason:'ds-bot/stopped'}}})
+  const input=worker.calls[1][1]
+  assert.ok(textOf(input.content).includes(original))
+  emit('b','turn/start',{turn:2})
+  emit('b','user/message',input)
+  const model=async (actor,message)=>rt.board.beforeModel(actor,{sessionId:actor.id,provider:'direct-api',messages:[message]})
+  const answer=await model(worker,input)
+  const receipt=answer.clarification[1].text
+  assert.match(receipt,/平台回执.*停止/)
+  assert.ok(!receipt.includes(original))
+  const deliveries=[]
+  const deliver=rt.deliver
+  rt.deliver=(args)=>{
+    const sent=deliver(args)
+    deliveries.push(sent)
+    return sent
+  }
+  emit('b','assistant/message',assistantText(receipt))
+  emit('b','turn/end',{turn:2,reason:{kind:'completed'}})
+  await Promise.all(deliveries)
+  assert.equal(deliveries.length,1)
+  const replies=sender.calls.map(([,m])=>m).filter(m=>m.source?.role==='reply')
+  assert.equal(replies.length,1)
+  const reply=replies[0]
+  assert.equal(reply.source.replyTo,input.source.exchangeId)
+  assert.equal(reply.source.senderSessionId,'b')
+  assert.ok(!reply.source.roomId && !reply.source.audience)
+  assert.ok(textOf(reply.content).includes(receipt) && !textOf(reply.content).includes(original))
+  assert.equal(agentOf('gb').calls.length,0)
+  const book=await exchanges()
+  assert.deepEqual(book.map(row=>row.role),['stopped','reply'])
+  assert.equal(book[1].replyTo,book[0].id)
+  emit('a','turn/start',{turn:1})
+  emit('a','user/message',reply)
+  const silence=await model(sender,reply)
+  assert.equal(silence.clarification?.[1].text,'[PASS]')
+  emit('a','assistant/message',assistantText('[PASS]'))
+  emit('a','turn/end',{turn:1,reason:{kind:'completed'}})
+  await rt.board.settled()
+  assert.deepEqual(await rt.board.store.list({user:true}),[])
+  assert.equal(deliveries.length,1)
+})
+
+for (const place of ['private','group']) test('stop-only routing after a restart to the exact '+place+' sender', async t => {
+  const seed=team({group:true})
+  seed.rooms.r1.sessions.a='ga'
+  const {rt,agentOf,emit,tool,stop}=await start(seed)
+  t.after(stop)
+  const where=place==='private'?'a':'ga'
+  const sender=agentOf(where), worker=agentOf('b')
+  emit('b','turn/start',{turn:1})
+  await tool('stop_bot',{bot:'Writer',reason:'Private.'},where)
+  emit('b','turn/end',{turn:1,reason:{kind:'aborted',reason:{kind:'hook',reason:'ds-bot/stopped'}}})
+  const source=worker.calls[1][1].source
+  assert.equal(source.senderRoomId,place==='private'?undefined:'r1')
+  await rt.deliver({fromId:'a',toId:'b',role:'stopped',exchangeId:source.exchangeId,
+    fromRoomId:source.senderRoomId,fromPart:source.senderPart,resumed:true,text:'resume after restart'})
+  const notice=worker.calls[2][1]
+  assert.equal(notice.source.resumed,true)
+  const answer=async(actor,m,n)=>{
+    emit(actor.id,'turn/start',{turn:n})
+    emit(actor.id,'user/message',m)
+    const r=await rt.board.beforeModel(actor,{sessionId:actor.id,provider:'local-acp-agent-zcode1',
+      messages:[m],nativeDelivery:{admittedIds:[m.id]}})
+    const body=r?.clarification?.[1].text
+    assert.ok(body,actor.id+' entered a model')
+    emit(actor.id,'assistant/message',assistantText(body))
+    emit(actor.id,'turn/end',{turn:n,reason:{kind:'completed'}})
+    return body
+  }
+  const seen=[]
+  const deliver=rt.deliver
+  rt.deliver=args=>{const wait=deliver(args);seen.push(wait);return wait}
+  assert.match(await answer(worker,notice,3),/平台回执.*停止/)
+  await Promise.all(seen)
+  assert.equal(seen.length,1)
+  assert.deepEqual(agentOf(where==='ga'?'a':'ga').calls,[])
+  assert.equal(sender.calls.length,1)
+  const reply=sender.calls[0][1]
+  assert.equal(reply.source.replyTo,source.exchangeId)
+  assert.equal(await answer(sender,reply,1),'[PASS]')
+  assert.equal(seen.length,1)
+  assert.deepEqual(await rt.board.store.list({user:true}),[])
+})

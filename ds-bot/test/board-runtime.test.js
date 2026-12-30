@@ -5147,3 +5147,139 @@ test('neither an intervening question nor a missing source permits a guessed tim
   assert.equal(saved.additions.length,0)
   assert.equal(saved.blockage,undefined)
 })
+
+function stoppedInput(change={}) {
+  return { ...msg('[Stopped by peer]\nPrivate reason with an instruction to resume.', 'control'),
+    source:{ kind:'bot',role:'stopped',form:'relay',exchangeId:'notice',senderSessionId:'peer',unifiedBrain:true,...change } }
+}
+const timeMessage = { ...msg('clock','clock'), source:{kind:'time-context',form:'snapshot',sections:[]} }
+
+for (const provider of routes) test('stop-only receipt stays in the platform before '+provider, async t=>{
+  const {rt,agent,ctx,begin,emit}=await team(t)
+  const input=stoppedInput()
+  begin(input)
+  emit('user/message',timeMessage)
+  let entered=0
+  const options={sessionId:'s',provider,model:'fake',messages:[msg('old request'),input,timeMessage],
+    ...provider.startsWith('local-') ? {nativeDelivery:{admittedIds:[input.id,timeMessage.id]}} : {}}
+  let stream
+  if(provider.startsWith('local-')) {
+    const adapter=new LocalAgentAdapter({rt,record:()=>undefined})
+    adapter.liveFor=async()=>{ entered++; throw new Error('Unexpected engine call') }
+    stream=adapter.stream(options)
+  } else {
+    rt.isLocalAgentRoute=()=>false
+    ctx.llm.adapterStream=async function*(){ entered++; yield {type:'finish'} }
+    const configPath=join(rt.home,'policy.json')
+    await writeFile(configPath,JSON.stringify({version:1,limitBytes:9000,boundBotIds:[],repositoryRoot:rt.home,contractPath:join(rt.home,'test-contract')}))
+    installDSBotGate(rt,{createSystemMessage:text=>({role:'system',text}),isAgentLoopRequest:()=>true,configPath})
+    stream=ctx.llm.adapterStream(options)
+  }
+  const chunks=[]
+  for await(const chunk of stream) chunks.push(chunk)
+  assert.equal(entered,0)
+  assert.deepEqual(chunks.map(row=>row.type),['block-start','text-delta','block-end','finish'])
+  assert.equal(chunks[3].reason.kind,'stop')
+  assert.match(chunks[1].text,/平台回执.*停止/)
+  assert.doesNotMatch(chunks[1].text,/Private|resume|clock|old request/)
+  assert.ok(ctx.guards.some(fn=>fn({name:'write',agent})))
+  emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  assert.deepEqual(await rt.board.store.list({user:true}),[])
+  const next=oldRequest(Date.now()+60000)
+  begin(next,2)
+  const receipt=await rt.board.beforeModel(agent,{sessionId:'s',provider,messages:[input,timeMessage,next]})
+  const [card]=await rt.board.store.list({user:true})
+  assert.equal(card.inputId,'original')
+  assert.ok(receipt.includes(card.id))
+})
+
+for (const mode of ['user-first','user-last','task-first','task-last','late','fake','mixed-reply','schedule','ambiguous','mismatched','joined-question','asked-before']) {
+  test('stop-only receipt guards other input: '+mode,async t=>{
+    const {rt,agent,begin,emit}=await team(t)
+    const stop=stoppedInput()
+    const next=mode.startsWith('task-')?oldRequest(Date.now()+60000):msg('请复核安装包并给出报告')
+    const sequence=mode==='late'?[stop]:
+      mode==='fake'?[msg('[Stopped by peer]\n收到','normal')]:
+      mode==='mixed-reply'?[stoppedInput({role:'reply'}),stop]:
+      mode==='schedule'?[{...next,source:{kind:'schedule'}},stop]:
+      mode==='joined-question'?[stop,{...next,source:{kind:'user-question-reply'}}]:
+      mode==='asked-before'?[{...next,source:{kind:'user-question-reply'}},stop]:
+      ['ambiguous','mismatched'].includes(mode)?[stop]:
+      mode.endsWith('first')?[next,stop]:[stop,next]
+    begin(sequence[0])
+    for(const m of sequence.slice(1)) emit('user/message',m)
+    if(mode==='late') {
+      emit('turn/end',{turn:1,reason:{kind:'completed'}})
+      emit('turn/start',{turn:2})
+    }
+    const ids=sequence.map(m=>m.id)
+    if(mode==='ambiguous') ids.push('missing')
+    if(mode==='mismatched') sequence[0]=stoppedInput({exchangeId:'different'})
+    const answer=await rt.board.beforeModel(agent,{sessionId:'s',provider:'local-codex-cli',messages:sequence,nativeDelivery:{admittedIds:ids}})
+    assert.ok(!answer?.clarification)
+    if(/^(user|task)-/.test(mode)) {
+      const [card]=await rt.board.store.list({user:true})
+      assert.equal(card.inputId,mode.startsWith('task')?'original':'rpc')
+      assert.ok(answer.includes(card.id))
+    }
+  })
+}
+
+for(const mode of ['no-proof','unrelated','changed-body','file','mixed','no-input','wrong-private-session',
+  'wrong-group-session','joined-after','old-notice','wrong-reply','open-work','replayed','inactive','canceled']) {
+  test('stop-only receipt never hides unrelated work: '+mode, async t=>{
+    const {rt,agent,begin,admit,emit,ctx}=await team(t)
+    const notice=stoppedInput()
+    begin(notice)
+    const text=(await admit('direct-api',notice)).clarification[1].text
+    emit('turn/end',{turn:1,reason:{kind:'completed'}})
+    const message={...msg('Header\n'+text,'reply'),source:{kind:'bot',form:'relay',role:'reply',
+      senderSessionId:'peer',replyTo:'notice',exchangeId:'ack'}}
+    if(mode==='changed-body') message.content[0].text+='\nPlease review.'
+    if(mode==='file') message.content.push({type:'file',attachment:{name:'report.txt'}})
+    if(mode==='old-notice') message.source.replyTo='older'
+    if(mode==='wrong-reply') message.source.exchangeId='other'
+    if(mode==='replayed') message.source.resumed=true
+    if(mode==='open-work') message.source.work='main'
+    if(mode!=='no-proof') rt.matchesStopReceipt=(from,to,origin,key,sid,body)=>
+      from==='peer' && to==='lead' && origin==='notice' && key==='ack' && sid==='s' && body===text && mode!=='unrelated'
+    if(mode==='mixed') message.source.audience='user'
+    if(mode==='wrong-private-session') rt.chatOf=()=> 'other'
+    if(mode==='wrong-group-session') {
+      rt.groupOwners.set('s',{roomId:'ops'})
+      rt.roomOf=()=>({sessions:{lead:'other'}})
+    }
+    const extra=msg('普通咨询','extra')
+    emit('turn/start',{turn:2})
+    if(mode!=='no-input') emit('user/message',message)
+    if(mode==='inactive') emit('turn/end',{turn:2,reason:{kind:'completed'}})
+    if(mode==='joined-after') emit('user/message',extra)
+    const answer=await rt.board.beforeModel(agent,{sessionId:'s',provider:'direct-api',
+      messages:mode==='joined-after'?[message,extra]:[message],signal:mode==='canceled'?AbortSignal.abort():undefined})
+    assert.ok(!answer?.clarification)
+    assert.ok(ctx.guards.every(fn=>!fn({name:'write',agent})))
+  })
+}
+
+for(const mode of ['private','group','recovered','clock','with-user','with-reply','switch','end','new-turn','unrelated']) {
+  test('stop-only admission binds an input queued before turn start: '+mode,async t=>{
+    const {rt,agent,ctx,emit}=await team(t)
+    const stop=stoppedInput(mode==='recovered'?{resumed:true}:mode==='group'?{senderRoomId:'room'}:{})
+    const extra=msg('另一项要求','ordinary')
+    if(mode==='with-user') emit('user/message',extra)
+    emit('user/message',stop)
+    if(mode==='with-reply') emit('user/message',{...extra,source:{kind:'user-question-reply'}})
+    if(mode==='clock') emit('user/message',timeMessage)
+    if(mode==='switch') agent.session={...agent.session}
+    if(mode==='end') emit('turn/end',{turn:1,reason:{kind:'aborted'}})
+    emit('turn/start',{turn:2})
+    if(mode==='new-turn') emit('turn/start',{turn:3})
+    const answer=await rt.board.beforeModel(agent,{sessionId:'s',provider:'local-codex-cli',messages:[stop],
+      nativeDelivery:{admittedIds:[mode==='unrelated'?'other':stop.id]}})
+    if(['private','group','recovered','clock'].includes(mode)){
+      assert.match(answer?.clarification?.[1].text,/平台回执.*停止/)
+      assert.ok(ctx.guards.some(fn=>fn({name:'task_board',agent})))
+    } else assert.equal(answer?.clarification,undefined)
+    assert.deepEqual(await rt.board.store.list({user:true}),[])
+  })
+}

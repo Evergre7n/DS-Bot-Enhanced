@@ -596,6 +596,18 @@ export function install(rt) {
     return { text, whole: true }
   }
 
+  // 原通知必须已经投递。回执可先进入本轮会话再落投递标记，核对已写入的同一笔回信，不据此宣布送达。
+  function matchesStopReceipt(from, to, noticeId, replyId, sessionId, text) {
+    if (!from || !to || from === to) return false
+    const pair = pairRecords(from,to)
+    if (pair.marks.some(mark => mark.id === replyId && mark.sessionId !== sessionId)) return false
+    const notice = pair.shown.get(noticeId)
+    const reply = pair.written.get(replyId)
+    return notice?.role === 'stopped' && notice.from === to && notice.to === from && !notice.roomId &&
+      reply?.role === 'reply' && reply.replyTo === noticeId && reply.from === from && reply.to === to &&
+      reply.text === text && !reply.roomId && !reply.audience && !reply.images?.length && !reply.files?.length
+  }
+
   const exchangesOf = (a, b) => pairMessages(a, b).map((record) => {
     const kept = headOf(record.text ?? '', TEXT_KEPT)
     const { delivered: _delivered, ...rest } = record
@@ -898,7 +910,7 @@ export function install(rt) {
     }
   }
   Object.assign(rt, {
-    resolveAgent, deliver, confirmWorkReview, exchangeText, attachLong, fileText, exchangesOf, exchangeOf,
+    resolveAgent, deliver, confirmWorkReview, exchangeText, attachLong, fileText, exchangesOf, exchangeOf, matchesStopReceipt,
     deliveredReplyOf, wasReplyDelivered, deliveredFailuresOf, wasFailureRequestDelivered,
     replacedStopReceipt: (session,record) => replacedStopReceipt(rt,session,record,
       rt.ledger.records(pairBook(record.botId,record.trigger.senderSessionId))),

@@ -2,7 +2,7 @@
 // stdin takes user/control JSON messages; stdout streams the assistant's
 // events until a `result` ends the turn.
 import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
-import { lineSplitter } from './lines.js'
+import { lineSplitter, afterProcessOutput } from './lines.js'
 
 // Claude Code tools that only read; the rest may change files or run something.
 const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead'])
@@ -112,7 +112,7 @@ class ClaudeSession {
     }
     this.resumeId = resumeId
     const child = this.child = spawnAgent(bin, args, {
-      env: cleanEnv(this.engine.env ?? {}),
+      env: cleanEnv(this.engine.engine.env ?? {}),
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -148,12 +148,13 @@ class ClaudeSession {
       this.rejectStart = undefined
       this.emit({ type: 'error', error: failure })
     })
-    child.on('exit', (code, signal) => {
+    afterProcessOutput(child, (code, signal) => {
       this.dead = true
       // Claude Code deletes old conversations; resuming one that is gone exits
       // before init with this line on stderr.
       if (this.resumeId !== undefined && this.cliSessionId === undefined && /no conversation found/i.test(stderr)) this.resumeMissing = true
       for (const resolve of this.idWaiters.splice(0)) resolve(undefined)
+      if (this.running === false) return
       this.emit({ type: 'error', error: fail(`${this.engine.engine.name} exited ${signal === null ? `with code ${code}` : `on ${signal}`}`) })
     })
     // The CLI sends `system/init` only once the first message arrives on stdin,

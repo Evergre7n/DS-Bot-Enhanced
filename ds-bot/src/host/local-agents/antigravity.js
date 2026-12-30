@@ -9,6 +9,7 @@ import { dirname, join, resolve, relative, isAbsolute, sep } from 'node:path'
 import { spawn } from 'node:child_process'
 import { setTimeout as wait } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { afterProcessOutput } from './lines.js'
 import { JsonRpcPeer, wireProcess, EventQueue, writeJsonRpcMessage } from './jsonrpc.js'
 import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
 import { acpInputOf } from './acp.js'
@@ -419,12 +420,12 @@ export class AntigravityEngine {
         // peer.close settles the owned prompt exactly once; no duplicate error event.
       }
     }
-    child.on('exit', (code, signal) => gone(new Error(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`)))
+    afterProcessOutput(child, (code, signal) => gone(new Error(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`)))
     // A CLI that cannot start at all (a broken install, a missing interpreter)
     // raises 'error', never 'exit'; unheard it takes the host down.
     child.on('error', error => gone(Object.assign(new Error(`${this.engine.name} could not start: ${error.message}`), { code: 'LOCAL_AGENT_EXIT' })))
-    peer.notificationHandler = (method, params) => this.onNotice(method, params)
-    peer.requestHandler = (method, params) => this.onRequest(method, params)
+    peer.notificationHandler = (method, params) => this.child === child && this.onNotice(method, params)
+    peer.requestHandler = (method, params) => this.child === child && this.onRequest(method, params)
     try {
       const reply = await peer.request('initialize', {
         protocolVersion: 1,

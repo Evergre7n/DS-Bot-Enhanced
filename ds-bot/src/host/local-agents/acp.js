@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from '
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { afterProcessOutput } from './lines.js'
 import { JsonRpcPeer, wireProcess, EventQueue, writeJsonRpcMessage } from './jsonrpc.js'
 import { parseContextWindow } from '../../shared/context-window.js'
 import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
@@ -675,15 +676,15 @@ export class AcpEngine {
         session.dead = true
         session.miniMaxPrompt?.pending?.controller.abort()
         for (const pending of session.nativePermissions?.values() ?? []) pending.cancel()
-        if (!this.isStrictManagedRoute() && !session.promptTurn) {
+        if (!this.isStrictManagedRoute() && !session.promptTurn && session.running !== false) {
           session.push({ type: 'error', error })
         }
       }
     }
-    child.on('exit', (code, signal) => gone(new Error(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`)))
+    afterProcessOutput(child, (code, signal) => gone(new Error(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`)))
     child.on('error', error => gone(Object.assign(new Error(`${this.engine.name} could not start: ${error.message}`), { code: 'LOCAL_AGENT_EXIT' })))
-    peer.notificationHandler = (method, params) => this.onNotice(method, params, peer)
-    peer.requestHandler = (method, params, message) => this.onRequest(method, params, message, peer)
+    peer.notificationHandler = (method, params) => this.child === child && this.onNotice(method, params, peer)
+    peer.requestHandler = (method, params, message) => this.child === child && this.onRequest(method, params, message, peer)
     try {
       const reply = await peer.request('initialize', {
         protocolVersion: 1,

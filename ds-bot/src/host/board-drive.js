@@ -28,11 +28,27 @@ export function taskVersion(card,children,key=milestone(card,children)) {
     children.map(c=>[c.id,c.status,c.required,c.deliveries.at(-1)?.id])])
 }
 
+// 续接消息有自己的编号。核对原始交办、登记和同一会话内的续接收据，保留派单方的复核入口。
+function boundAssignment(card,last,run) {
+  if (!card.messageId || last?.messageId!==card.messageId || last.inputId!==card.inputId) return false
+  if (!last.recovery) return true
+  if (last.sessionId!==card.sessionId || last.closeout || run.runId===last.runId ||
+      ![last.runId,run.runId,run.messageId].every(v=>typeof v==='string' && v.length>0) ||
+      ![last.turn,run.turn,last.at,run.at,last.checkedAt,run.checkedAt,last.eventIndex,run.eventIndex,
+        card.createdAt,card.registeredAt].every(Number.isSafeInteger) ||
+      last.turn<0 || run.turn<=last.turn || last.checkedAt<card.createdAt || last.checkedAt>last.at ||
+      last.at<card.registeredAt || run.checkedAt<last.at || run.checkedAt>run.at ||
+      last.eventIndex<1 || run.eventIndex<=last.eventIndex) return false
+  const resumed=card.events[run.eventIndex-1]
+  return resumed?.action==='resume' && resumed.status==='doing' && resumed.by===card.botId && resumed.at===run.at &&
+    card.events.some((e,i)=>i<last.eventIndex && e.action==='register' && e.by===card.botId && e.at===card.registeredAt)
+}
+
 // 仅核对宿主写下的异常结束。主动停止、暂停和外部等待都不能由这条路径解除。
 function unclosedFailure(card,last,run) {
   if(card.status!=='blocked' || card.blockage || card.source!=='bot' || !card.issuerId ||
      card.botId===card.issuerId || card.roomId || card.reason!==FAILED_RUN_REASON ||
-     !card.messageId || last.inputId!==card.inputId || card.messageId!==run?.messageId ||
+     !boundAssignment(card,last,run) ||
      !Number.isSafeInteger(run.at) || run.at<card.registeredAt || run.closeout ||
      card.deliveries.length || card.additions.length) return false
   const status=card.events.findLast(e=>!['score','edit','intervene'].includes(e.action))
@@ -42,7 +58,7 @@ function unclosedFailure(card,last,run) {
 // 允许原派单席核对已交付的这一版。不切回旧会话，不给执行席恢复业务的权限。
 function submittedByOwner(card,last,run) {
   if(card.status!=='review' || card.source!=='bot' || !card.issuerId || card.botId===card.issuerId ||
-     card.roomId || !card.messageId || card.messageId!==run?.messageId || last.inputId!==card.inputId ||
+     card.roomId || !boundAssignment(card,last,run) ||
      !Number.isSafeInteger(run.at) || run.at<card.registeredAt) return false
   const proof=card.deliveries.at(-1)
   if(!proof?.id || proof.sessionId!==card.sessionId || !Number.isSafeInteger(proof.at) || proof.at<run.at ||

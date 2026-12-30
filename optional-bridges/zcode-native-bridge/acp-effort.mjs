@@ -242,6 +242,28 @@ function releaseChildIfIdle(child) {
   closeGrace.unref?.();
 }
 
+// 启动器可先于原生进程留下的输出管道退出。等最后一行解析后，再拒绝尚无响应的请求。
+// 继承管道的其他进程可能长期不退出。启动器退出且连续五秒没有输出才结束收尾。
+function afterOutput(child, reader, finish) {
+  let drained = false;
+  reader.once('close', () => { drained = true; });
+  child.once('exit', (code) => {
+    if (drained) return finish(code);
+    const expiry = setTimeout(() => {
+      reader.close();
+      child.stdout.destroy();
+    }, 5000);
+    expiry.unref?.();
+    const activity = () => expiry.refresh();
+    child.stdout.on('data', activity);
+    reader.once('close', () => {
+      clearTimeout(expiry);
+      child.stdout.off('data', activity);
+      finish(code);
+    });
+  });
+}
+
 const startChild = (prime = true) => {
   const child = spawn(process.execPath, [LAUNCHER, HARNESS], {
     env: process.env,
@@ -252,7 +274,8 @@ const startChild = (prime = true) => {
   child.stdin.on('error', () => {});
   child.stderr.pipe(process.stderr);
   child.on('error', () => { abandonOpening(child); children.delete(child); if (primary === child) primary = undefined; process.stderr.write(`${HARNESS} ACP failed to start.\n`); });
-  child.on('exit', (code) => {
+  const reader = createInterface({ input: child.stdout });
+  afterOutput(child, reader, (code) => {
     children.delete(child);
     abandonOpening(child);
     const exitErr = {
@@ -286,7 +309,7 @@ const startChild = (prime = true) => {
     touchBridgeActivity();
   });
 
-  createInterface({ input: child.stdout }).on('line', (line) => {
+  reader.on('line', (line) => {
     if (activePrompts.size > 0 || opening.size > 0 || childRequests.size > 0) touchBridgeActivity();
     trace('>', line);
     let message;

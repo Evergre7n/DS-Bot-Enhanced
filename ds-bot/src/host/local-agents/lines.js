@@ -23,3 +23,31 @@ export function lineSplitter(onLine) {
   }
   return split
 }
+
+// 进程可先于输出管道结束。行解析器已先订阅 end/close，最后一帧必须先结算。
+// 继承管道的后代若长期空闲，只等待退出后连续五秒的静默。主动取消仍由调用处立即处理。
+export function afterProcessOutput(child, finish) {
+  const { stdout } = child
+  let drained = false, settle
+  const done = () => {
+    drained = true
+    stdout.off('end', done)
+    stdout.off('close', done)
+    settle?.()
+  }
+  stdout.once('end', done)
+  stdout.once('close', done)
+  child.once('exit', (code, signal) => {
+    if (drained) return finish(code, signal)
+    const timer = setTimeout(() => stdout.destroy(), 5000)
+    timer.unref?.()
+    const activity = () => timer.refresh()
+    settle = () => {
+      clearTimeout(timer)
+      stdout.off('data', activity)
+      finish(code, signal)
+    }
+    stdout.on('data', activity)
+    stdout.resume()
+  })
+}

@@ -2365,3 +2365,41 @@ test('codex app-server ignores non-tool items and unwraps shell -lc wrappers', (
     { type: 'text', text: 'done', turnId: 'u1' },
   ])
 })
+
+for (const next of ['text','permission']) for(const late of [false,true]) {
+  test('live stream after an unacknowledged stop keeps first '+next+' / late='+late,{timeout:12000},async t=>{
+    const adapter=makeAdapter({acpArgs:['--no-cancel-ack',...(late?['--late-cancel-reply']:[])],cancelAckTimeoutMs:20})
+    t.after(()=>adapter.dispose())
+    const messages=[user('u0','first')]
+    await collect(adapter.stream(options('seat',messages)))
+    const engine=adapter.engine('local-acp-fake'), peer=engine.peer
+    const old=peer.request.bind(peer)
+    const sent=[]
+    let notify
+    const received=new Promise(resolve=>{notify=resolve})
+    peer.request=(method,params,...rest)=>{
+      const response=old(method,params,...rest)
+      if(method==='session/prompt') {sent.push(peer.nextId);notify()}
+      return response
+    }
+    const control=new AbortController()
+    messages.push(user('u1','hang'))
+    const pending=collect(adapter.stream(options('seat',messages,{signal:control.signal})))
+    await received
+    control.abort()
+    assert.equal((await pending).finish.kind,'aborted')
+    messages.push(user('u2',next==='text'?'next reply':'ask-permission'))
+    const response=await collect(adapter.stream(options('seat',messages,{signal:AbortSignal.timeout(1100)})))
+    assert.equal(sent.length,2)
+    assert.ok(!peer.pending.has(sent[0]))
+    if(next==='text') {
+      assert.equal(response.text,'ok: next reply')
+      assert.equal(response.finish.kind,'stop')
+    } else {
+      assert.equal(response.finish.kind,'tool-calls')
+      assert.equal(response.calls.length,1)
+      assert.equal(response.calls[0].name,'approve_agent_action')
+    }
+    assert.equal(adapter.live.get('seat').waiters.length,0)
+  })
+}

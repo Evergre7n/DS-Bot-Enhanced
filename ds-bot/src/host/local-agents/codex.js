@@ -8,6 +8,7 @@ import { readFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { afterProcessOutput } from './lines.js'
 import { JsonRpcPeer, wireProcess, EventQueue, writeJsonRpcMessage } from './jsonrpc.js'
 import { cleanEnv, findEngineExecutable, isStoreCodex, spawnAgent } from './discover.js'
 
@@ -434,6 +435,9 @@ export class CodexEngine {
         thread.manualCompaction?.finish({ status: 'unconfirmed', nativeTurnId: thread.manualCompaction.turnId })
         thread.manualCompaction = undefined
         thread.dead = true
+        // 关闭连接不能把同一编号的原生终态改成失败，也不能给已结束的回合再塞一条错误。
+        if (thread.completedTurnId && thread.completedTurnId === thread.turnId &&
+            ['completed','interrupted','failed'].includes(thread.turnStatus)) continue
         thread.turnStatus = 'failed'
         thread.push({ type: 'error', error })
       }
@@ -495,8 +499,8 @@ export class CodexEngine {
     child.stdin.once('error', error => stop(error))
     child.stdout.once('error', error => stop(error))
     child.once('error', error => finish(Object.assign(new Error(`${this.engine.name} could not start: ${error.message}`), { code: 'LOCAL_AGENT_EXIT' })))
-    child.once('exit', (code, signal) => {
-      clearTimeout(killTimer)
+    child.once('exit', () => clearTimeout(killTimer))
+    afterProcessOutput(child, (code, signal) => {
       finish(new Error(`${this.engine.name} exited (${signal ?? code})`))
     })
     child.once('close', () => {

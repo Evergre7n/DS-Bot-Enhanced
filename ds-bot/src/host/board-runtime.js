@@ -288,6 +288,21 @@ function reminder(run, card, waiting) {
   if (!isOpen(card)) throw new Clarify('原任务已结束，无需再次执行。')
   run.cards.add(card.id)
 }
+const STOP_RECEIPT = '【平台回执】已记录停止通知。本回合不执行任务。如需接续，请另行明确派单。'
+function stopEnvelope(message) {
+  const src = message?.source
+  if (src?.kind !== 'bot' || src.form !== 'relay' || src.audience || src.work || src.workAlert || src.taskId ||
+      ![message.id,src.senderSessionId,src.exchangeId].every(value => typeof value === 'string' && value.length && value.length <= 512)) return
+  if (src.role === 'stopped' && !src.replyTo) return { id:message.id, exchange:src.exchangeId, sender:src.senderSessionId }
+  if (src.role !== 'reply' || !src.replyTo || src.replyTo === src.exchangeId || src.roomId || src.senderRoomId ||
+      src.peerNotice || src.resumed || src.retried || src.abandoned || src.deferred || src.parentExchangeId ||
+      message.content?.length !== 1 || message.content[0]?.type !== 'text') return
+  const text = message.content[0].text
+  if (typeof text === 'string' && text.includes('\n') && text.slice(text.indexOf('\n')+1) === STOP_RECEIPT) {
+    return { id:message.id, exchange:src.exchangeId, sender:src.senderSessionId, reply:src.replyTo }
+  }
+}
+
 // 只把固定的澄清问题交回原会话。不给原生引擎发起业务请求，也不把普通问答登记成任务。
 function question(text) {
   return { clarification: [
@@ -612,6 +627,7 @@ export function install(rt) {
     async execute(args, exec) {
       const who = exec[internal] ? scoped(exec.agent, exec[internal].roomId) : principal(exec.agent)
       const run = runs.get(exec.agent.id)
+      if (run?.stopReceipt) hold('停止通知仅回执，不执行任务。')
       if (!exec[internal] && (run?.dispatch || args.action === 'intervene')) {
         const dispatch = run?.dispatch
         if (!dispatch || generations.get(exec.agent.session) !== run.id ||
@@ -979,10 +995,14 @@ export function install(rt) {
   }
   function newRun(id, turn, session) {
     // 旧分段可能在 turn/end 以前就卸载。只归还其本次续办资格，不重发原任务。
-    finishDispatch(runs.get(id),undefined,true)
+    const previous = runs.get(id)
+    finishDispatch(previous,undefined,true)
     // 上次群回复可能晚于 turn/end，但绝不能被下一轮的同文误认。
     forget(id)
     const run = { turn, id: randomUUID(), pending: new Map(), consumed: new Set(), cards: new Set(), binding: new Map(), reads: new Map(), closed: true }
+    // 宿主也可能先交付消息再开启回合。仅把同一会话中尚未进入任何回合的来源判断交给紧接的首次启动。
+    if (session && previous && previous.turn == null && generations.get(session) === previous.id &&
+        Number.isSafeInteger(turn) && !previous.preparing && !previous.consumed.size) run.soleStop = previous.soleStop
     if (session) generations.set(session,run.id)
     runs.set(id, run)
     return run
@@ -1034,6 +1054,10 @@ export function install(rt) {
     }
     if (event.type === 'user/message' && !boardContext(event.data?.source)) {
       const run = runs.get(id) ?? newRun(id,undefined,session)
+      // 停止原因仅供留档。只在本轮唯一实际输入是停止通知时用平台回执，时钟快照等已在上方排除。
+      run.soleStop = run.soleStop === undefined && generations.get(session) === run.id
+        ? stopEnvelope(event.data) ?? null : null
+      run.stopReceipt = false
       run.fresh = event.data?.id
       const peer = privateReply(event.data)
       run.reply = peer && Number.isSafeInteger(run.turn) && generations.get(session) === run.id
@@ -1079,6 +1103,7 @@ export function install(rt) {
   })
   const dispose = ctx.tools.guard(exec => {
     const run = runs.get(exec.agent?.id)
+    if (run?.stopReceipt) return '停止通知仅回执，不执行任务。'
     if (!run || exec.name === 'task_board') return
     if (run.closed && run.pending.size) return 'Task intake pending · 任务尚未登记，执行已拦截。'
     if (run.unsupported) return '接入端尚未通过登记验证。'
@@ -1776,8 +1801,22 @@ export function install(rt) {
       for (let n = messages.length - 1; n >= 0 && admitted.size; n--) {
         if (admitted.delete(messages[n].id)) found.push(messages[n])
       }
+      if (run.soleStop && (admitted.size || found.some(m => m.id !== run.soleStop.id && !boardContext(m.source)))) run.soleStop = null
       for (const item of found.reverse()) track(run, item)
     } else if (!run.pending.size && !run.consumed.size && business(last)) track(run, last)
+    const stop = run.soleStop
+    const current = stop && Number.isSafeInteger(run.turn) && stopEnvelope(last)
+    if (current && current.id === stop.id && current.exchange === stop.exchange && current.sender === stop.sender &&
+        current.reply === stop.reply && generations.get(agent.session) === run.id && !task && !run.dispatch &&
+        !options.signal?.aborted && !run.pending.size && !run.consumed.size && !run.cards.size && !run.binding.size) {
+      const self = rt.selfOf(id)
+      const group = rt.groupOwners?.get(id)
+      const recipient = group ? rt.roomOf(group.roomId)?.sessions?.[self] === id : rt.chatOf(self) === id
+      if (!stop.reply || (recipient && rt.matchesStopReceipt?.(stop.sender,self,stop.reply,stop.exchange,id,STOP_RECEIPT))) {
+        run.stopReceipt = true
+        return question(stop.reply ? '[PASS]' : STOP_RECEIPT)
+      }
+    }
     if (last?.source?.kind === 'dsbot-continuation' && last.source.version === 1 &&
         Number.isSafeInteger(last.source.originTurn) && !run.consumed.has(last.id)) {
       const who = principal(agent)

@@ -579,3 +579,97 @@ for(const mode of ['peer','own','reserved','edited-before','edited-after','diffe
     }
   })
 }
+
+// 中断后的续接输入有独立消息编号。只有核对原输入、恢复事件和本次收尾才能移交。
+for (const stage of ['failed','submitted']) {
+  for (const mode of ['linked','legacy','legacy-revoked','prior-id','prior-input','no-receipt',
+    'other-owner','other-session','old-event','missing-event','stale-turn','same-run','missing-id',
+    'time-reversed','event-after','missing-read','stopped','frozen','wrong-authority',
+    'start-index-lost','start-index-crossed','created-late','wrong-registration','early-read','opposite-receipt','bad-run']) {
+    test('recovered assignment keeps its original scope: '+stage+' / '+mode,async t=>{
+      const {store,open,home,policy,add,roster,advance}=await setup(t)
+      const id=await add({source:'bot',issuerId:'issuer',messageId:'message1'},false)
+      await store.interrupted('run1',[id],'aborted')
+      const at=(await store.get(user,id)).runs.at(-1).at+100
+      const receipt={id,inputId:'input-1',sessionId:'worker',messageId:'resumption',runId:'resumption-run',turn:3,recoveryOf:'run1',checkedAt:at}
+      await store.admit(owner,receipt)
+      advance(50)
+      if(stage==='failed') {
+        await store.interrupted(receipt.runId,[id],mode==='stopped'?'aborted':'error')
+      } else {
+        await store.act(owner,{action:'step',id,index:1,outcome:'Confirmed both records'})
+        await store.act(owner,{action:'submit',id,sessionId:'worker',summary:'Records verified.',evidence:['message:report']})
+        await store.closeout(owner,[receipt])
+        policy.session=actor=>actor==='worker'?'active':actor
+        policy.ownsEarlierPart=(actor,sid)=>actor==='worker' && sid==='worker' && mode!=='wrong-authority'
+      }
+      await store.settled(true)
+      const file=join(home,'task-board-v1.json')
+      const data=JSON.parse(await readFile(file,'utf8'))
+      const c=data.cards[0], original=c.runs[0], next=original.recovery
+      assert.equal(c.messageId,original.messageId)
+      assert.notEqual(next.messageId,c.messageId)
+      const event=c.events[next.eventIndex-1]
+      assert.equal(event.action,'resume')
+      if(mode.startsWith('legacy'))delete c.flowVersion
+      if(mode==='prior-id')original.messageId='foreign'
+      if(mode==='prior-input')original.inputId='foreign'
+      if(mode==='no-receipt')delete original.checkedAt
+      if(mode==='other-owner')event.by='issuer'
+      if(mode==='other-session')original.sessionId='foreign'
+      if(mode==='old-event')next.eventIndex=original.eventIndex
+      if(mode==='missing-event')delete next.eventIndex
+      if(mode==='stale-turn')next.turn=original.turn
+      if(mode==='same-run')next.runId=original.runId
+      if(mode==='missing-id')delete next.messageId
+      if(mode==='time-reversed')next.at=original.at-1
+      if(mode==='event-after')event.at=next.at+1
+      if(mode==='missing-read')delete next.checkedAt
+      if(mode==='start-index-lost')delete original.eventIndex
+      if(mode==='start-index-crossed')original.eventIndex=next.eventIndex
+      if(mode==='created-late')c.createdAt=original.at+1
+      if(mode==='wrong-registration')c.events[original.eventIndex-1].by='peer'
+      if(mode==='early-read')original.checkedAt=c.createdAt-1
+      if(mode==='opposite-receipt')next.checkedAt=original.at-1
+      if(mode==='bad-run')next.runId=11
+      if(mode==='stopped' && stage==='submitted')c.control={type:'cancel'}
+      if(mode==='frozen')roster.get('worker').frozen=true
+      if(mode==='wrong-authority' && stage==='failed')policy.session=actor=>actor==='issuer'?undefined:actor
+      await writeFile(file,JSON.stringify(data))
+      const copy=open(), {drive}=copy
+      if(mode.startsWith('legacy')) {
+        assert.deepEqual(await drive.scan(),[])
+        const [audit]=await drive.audit()
+        assert.equal(audit.state,'verify')
+        policy.approvals.set(id,audit.version)
+      }
+      const todo=await drive.scan()
+      if(!['linked','legacy','legacy-revoked'].includes(mode)) {
+        assert.deepEqual(todo,[])
+        return
+      }
+      assert.equal(todo.length,1)
+      assert.equal(todo[0].actor,'issuer')
+      assert.equal(todo[0].kind,stage==='failed'?'resolve':'review')
+      const ticket=await drive.reserve(todo[0])
+      if(mode==='legacy-revoked')policy.approvals.delete(id)
+      const result=await drive.begin(ticket,'issuer','issuer')
+      if(mode==='legacy-revoked'){assert.equal(result,undefined);return}
+      if(stage==='failed') {
+        assert.equal(result.reason,'failed-run')
+        await assert.rejects(drive.intervene(ticket,'issuer','issuer',{decision:'retry',waitKind:'capacity'}))
+        await drive.intervene(ticket,'issuer','issuer',{decision:'defer',waitKind:'external',reviewInMinutes:10})
+        assert.equal((await copy.get(user,id)).status,'blocked')
+      } else {
+        assert.equal(result.deliveryId,c.deliveries[0].id)
+        const decision={id,action:'accept',deliveryId:result.deliveryId}
+        await assert.rejects(copy.act(owner,decision))
+        await copy.act({botId:'issuer',sessionId:'issuer'},decision,undefined,undefined,ticket)
+        assert.equal((await copy.get(user,id)).status,'done')
+      }
+      await drive.finish(ticket,'ok')
+      assert.deepEqual(await drive.scan(),[])
+      assert.equal((await copy.get(user,id)).runs.length,1)
+    })
+  }
+}

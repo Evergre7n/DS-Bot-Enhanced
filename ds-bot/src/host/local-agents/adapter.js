@@ -216,6 +216,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.zcodeExactClosures = new Set()
     this.codexContexts = new Map()
     this.loginRenewals = new Map()
+    this.closingLives = new Map()
     this.mcpSecret = typeof deps?.mcpSecret === 'string' && deps.mcpSecret.length >= 32
       ? deps.mcpSecret
       : randomBytes(32).toString('hex')
@@ -1229,7 +1230,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     if (!aside) this.activeContext.set(sessionId, contextKey)
     // 同一会话并发到达的维护和业务请求共用一次换号。等待后重取当前连接与持久化收据。
-    const renewal = this.loginRenewals.get(contextKey)
+    const renewal = this.loginRenewals.get(contextKey) ?? this.closingLives.get(contextKey)
     if (renewal) {
       await renewal
       if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
@@ -1270,6 +1271,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     const currentAgyAccountId = specPreview?.nativeAntigravity === true
       ? (await this.deps.ensureAgyAccountId?.().catch(() => undefined) ?? this.deps.agyAccountId?.() ?? undefined)
       : undefined
+    // 选账号可能跨过另一次开关会话。重新按当前归属核对，不能覆盖已经创建的连接。
+    if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
+    if (live !== this.live.get(contextKey) || this.closingLives.has(contextKey)) return this.liveFor(options, explicitPreset)
     let forceResetFromLive = false
     if (live !== undefined && !live.dead && live.route === route) {
       if (live.engineSession?.dead === true) {
@@ -1280,12 +1284,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (live.spec.kind === 'codex' || live.route === 'local-cursor-cli' || live.spec.nativeAntigravity === true) live.state = 'idle'
       }
       if (live.drainingCancelled && live.state === 'idle') {
-        if (live.spec.kind === 'acp' && live.engineSession?.promptTurn) {
-          const drainDeadline = Date.now() + 3_500
-          while (live.engineSession?.promptTurn && Date.now() < drainDeadline && !options.signal?.aborted) {
-            await new Promise(resolve => setTimeout(resolve, 40))
-          }
-        }
+        // ACP 在 waitForPrompt 内等本次取消收据并隔离迟到通知。入口再轮询会耗尽下一条输入的时限。
         live.events.length = 0
         live.drainingCancelled = false
       }
@@ -1369,6 +1368,8 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
       } else await this.closeLive(live, { idle: true })
     } else if (live !== undefined) await this.closeLive(live)
+    if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
+    if (this.live.has(contextKey) && this.live.get(contextKey) !== live) return this.liveFor(options, explicitPreset)
     const spec = specPreview
     if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
     const engine = this.engine(route)
@@ -1578,10 +1579,25 @@ export class LocalAgentAdapter extends LlmAdapter {
     const recheckMs = Number.isFinite(this.idleRecheckMs) && this.idleRecheckMs > 0 ? this.idleRecheckMs : IDLE_RECHECK_MS
     live.idle = setTimeout(() => {
       if (!live || live.dead || this.disposed) return
-      if (!this.canDetachEngine(live)) {
-        if (live.engineSession !== undefined && !live.engineSession.dead) {
-          this.armIdleClose(live, recheckMs)
-        }
+      if (live.closing) return
+      const session = live.engineSession
+      if (!session || session.dead) {
+        // 进程已退出或未开成时，保留原生收据、未读位置和本地会话，仅释放空闲工具服务。
+        if (!live.mcp) return
+        if (live.state === 'idle' && !live.openStreams && !live.mcpOpening && !live.parked &&
+            !live.manualCompactionAbort && !live.waiters.length && !live.queue.length &&
+            !live.pending.size && !live.mcp.calls.size && !session?.starting && !session?.startUncertain &&
+            !session?.manualCompaction && !session?.running && !session?.promptPending &&
+            !session?.acpPromptWatch && session?.turnStatus !== 'inProgress' &&
+            ![...this.approvalParking.values()].some(hold => hold.owner.contextKey === live.contextKey)) {
+          live.mcp.close()
+          live.mcp = undefined
+          live.tools = undefined
+        } else this.armIdleClose(live, recheckMs)
+        return
+      }
+      if (live.openStreams || !this.canDetachEngine(live)) {
+        this.armIdleClose(live, recheckMs)
         return
       }
       void this.closeLive(live, { idle: true }).catch(() => {})
@@ -1648,8 +1664,18 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   async closeLive(live, options) {
+    if (live.closing) return live.closing
     if (live.dead) return
-    return this.trackNativeWork(() => this.closeTracked(live, options))
+    // 同席的换号、清退和宿主退出可能同时到达。直到卸载完成前不能让同名新连接接管。
+    const closing = this.trackNativeWork(() => this.closeTracked(live, options))
+    const key = live.contextKey ?? live.sessionId
+    live.closing = closing
+    this.closingLives.set(key, closing)
+    try { await closing }
+    finally {
+      if (this.closingLives.get(key) === closing) this.closingLives.delete(key)
+      if (live.closing === closing) live.closing = undefined
+    }
   }
 
   async closeTracked(live, { idle = false } = {}) {
@@ -1659,21 +1685,26 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.dead = true
     live.codexProject?.close()
     clearTimeout(live.idle)
-    this.live.delete(live.contextKey ?? live.sessionId)
-    await live.engine.forget?.(live.contextKey ?? live.sessionId, { unload: !this.disposed })
-    live.mcp?.close()
-    if (live.spec.kind === 'codex') {
-      for (const pending of live.pending.values()) pending.resolve({ text: 'The Codex session closed.', isError: true })
-      live.pending.clear()
+    const key = live.contextKey ?? live.sessionId
+    if (this.live.get(key) === live) this.live.delete(key)
+    try {
+      await live.engine.forget?.(live.contextKey ?? live.sessionId, { unload: !this.disposed })
+    } finally {
+      if (live.mcpOpening) await live.mcpOpening.catch(() => {})
+      live.mcp?.close()
+      if (live.spec.kind === 'codex') {
+        for (const pending of live.pending.values()) pending.resolve({ text: 'The Codex session closed.', isError: true })
+        live.pending.clear()
+      }
+      if (idle) {
+        live.events.length = 0
+        live.engineSession = undefined
+        live.started = false
+      }
+      for (const waiter of live.waiters.splice(0)) waiter({ type: 'done', reason: 'stop' })
+      const stillUsed = this.engineInUse(live.engine)
+      if (!stillUsed) await live.engine.close?.().catch(() => {})
     }
-    if (idle) {
-      live.events.length = 0
-      live.engineSession = undefined
-      live.started = false
-    }
-    for (const waiter of live.waiters.splice(0)) waiter({ type: 'done', reason: 'stop' })
-    const stillUsed = this.engineInUse(live.engine)
-    if (!stillUsed) await live.engine.close?.().catch(() => {})
   }
 
   stopTurn(live, reason) {
@@ -1733,8 +1764,17 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   async ensureMcp(live, tools) {
+    if (live.dead || live.closing || this.disposed) throw new LlmError('The MCP session is closed.', 'MCP_SESSION_CLOSED')
     live.tools = tools
     if (live.mcp !== undefined) return live.mcp
+    if (live.mcpOpening) return live.mcpOpening
+    const opening = this.openMcp(live)
+    live.mcpOpening = opening
+    try { return await opening }
+    finally { if (live.mcpOpening === opening) live.mcpOpening = undefined }
+  }
+
+  async openMcp(live) {
     const codex = live.spec.kind === 'codex'
     const mcp = new LoopbackMcp(() => live.tools(), ({ name, arguments: args, callId }) => {
       if (rejectsPostCardCall(live)) {
@@ -1782,9 +1822,15 @@ export class LocalAgentAdapter extends LlmAdapter {
         deterministicKey: live.contextKey ?? `${live.sessionId}:${live.schedulerAudience ?? 'public'}`,
       } : {}),
     })
-    await mcp.listen()
-    live.mcp = mcp
-    return mcp
+    try {
+      await mcp.listen()
+      if (live.dead || live.closing || this.disposed) throw new LlmError('The MCP session is closed.', 'MCP_SESSION_CLOSED')
+      live.mcp = mcp
+      return mcp
+    } catch (error) {
+      mcp.close()
+      throw error
+    }
   }
 
   deferredPeerReceipt(options) {
@@ -1895,6 +1941,17 @@ export class LocalAgentAdapter extends LlmAdapter {
     const taskReceipt = await this.deps.rt?.board?.beforeLocal(options)
     if (taskReceipt?.clarification) return yield* taskReceipt.clarification
     const live = await this.liveFor(options)
+    live.openStreams = (live.openStreams ?? 0) + 1
+    try {
+      return yield* this.streamOnLive(live, options, { aside, deferred, control, patrol, schedulerResume, taskReceipt })
+    } finally {
+      live.openStreams--
+      if (!live.openStreams && live.mcp && !live.closing && (!live.engineSession || live.engineSession.dead)) this.armIdleClose(live)
+    }
+  }
+
+  async *streamOnLive(live, options, { aside, deferred, control, patrol, schedulerResume, taskReceipt }) {
+    const sessionId = options.sessionId
     if (!aside && live.route === 'local-codex-cli' && live.spec.kind === 'codex') this.deps.trackCodexAttempt?.(sessionId, live.engine)
     if (!schedulerResume) {
       live.isMainBotPriorityTurn = control?.source?.mainBotPriority === true
@@ -5152,7 +5209,7 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   async dispose() {
     this.disposed = true
-    await Promise.allSettled(this.loginRenewals.values())
+    await Promise.allSettled([...this.loginRenewals.values(), ...this.closingLives.values()])
     const requests = [...this.sideRequests]
     for (const request of requests) request.controller.abort(new LlmError('the local agents adapter is disposed', 'NO_ADAPTER'))
     await Promise.all([...new Set(requests.map(request => request.engine))].map(engine => engine.close?.().catch(() => {})))

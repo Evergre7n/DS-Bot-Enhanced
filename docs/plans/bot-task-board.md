@@ -26,6 +26,12 @@ A worker may record a final receipt after a review starts. For new assignments t
 
 An interrupted turn without a confirmed input stays in recovery. Check the original conversation and its delivery history before requesting a retry. Reading the board does not wake a Bot.
 
+### Stop notifications and interrupted requests
+
+A stop notice records why the previous turn was interrupted. When it arrives alone, the platform returns a receipt without asking the model to act. Send a separate assignment to request new work. Independent user messages keep their own intake and approval checks.
+
+A resumed request can have a new message ID. The board verifies its original registration, session, read receipts and resume event before routing a later failure to the original issuer. The issuer can schedule a review or refer the blocker. A failed handoff does not grant permission to repeat the work. An older assignment still needs approval for its current version.
+
 ## Choosing the next task
 
 Each Bot records an initial rating at registration. Both axes are whole numbers between 0 and 100. The low, normal, high and urgent presets start at 20/15, 50/40, 80/70 and 95/95. An explicit user prefix such as `[urgent]` or `【紧急】` selects an initial preset. Other text keeps the ordinary preset. The owner can refine the two numbers with `task_board score(id, importance, urgency)`. A user override takes precedence on its own axis until the user clears it. The priority menu applies both numbers together. A rating change leaves progress and the delivery history intact.
