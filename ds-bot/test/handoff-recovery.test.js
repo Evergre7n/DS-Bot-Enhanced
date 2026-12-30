@@ -244,3 +244,69 @@ test('a dangling child with no stored result is still collected',t=>{
   rt.reconcileLostWorks()
   assert.deepEqual(state.works,{})
 })
+
+// 子派单停止后，旧暂存答复不能作为终答，父级也不能无限等待取消的子项。
+for (const action of ['block', 'pause', 'cancel']) {
+  test('held work retains its original draft through ' + action + ' and reload', async t => {
+    const { rt, state, create, store, card, sent } = await openPeer(t)
+    rt.holdWork('pending', 'unfinished draft')
+    if (action !== 'block') {
+      const row = await store.act({ user: true }, { id: card, action })
+      await store.act({ botId: 'worker' }, {
+        id: card, action: 'checkpoint', controlId: row.control.id, reason: 'Checkpoint saved',
+      })
+    }
+    rt.board.store = create()
+    assert.equal(rt.reconcileLostWorks(), 0)
+    await rt.board.store.preparePeerWork()
+    rt.reconcileLostWorks()
+    rt.reconcileLostWorks()
+    assert.deepEqual(sent, [])
+    assert.equal(state.works.pending.held, 'unfinished draft')
+  })
+}
+
+for (const kind of ['draft', 'progress', 'result', 'sibling', 'queued']) {
+  test('cancel settles its parent once and preserves local ' + kind, async t => {
+    const { rt, state, store, create, card, sent } = await openPeer(t)
+    const work = state.works.pending
+    work.parent = 'parent'
+    state.works.parent = { from: 'other', to: 'issuer', open: ['pending'], results: [], at: work.at }
+    const refs = new Set(['parent'])
+    if (kind === 'sibling') {
+      rt.openWork('sibling', { from: 'issuer', to: 'other', fromPart: 'chat-a', parent: 'parent' })
+      refs.add('sibling')
+    }
+    rt.referencedInflightWorkIds = () => refs
+    rt.holdWork('pending', 'private draft', kind === 'progress' ? { role: 'reply' } : undefined)
+    if (kind === 'result') work.results.push({ id: 'old', name: 'Other', text: 'private excerpt' })
+    const before = JSON.stringify([work.held, work.progress, work.results])
+    const pending = await store.act({ user: true }, { id: card, action: 'cancel' })
+    await store.act({ botId: 'worker' }, {
+      id: card, action: 'checkpoint', controlId: pending.control.id, reason: 'Stopped',
+    })
+    if (kind === 'queued') {
+      refs.add('pending')
+      rt.reconcileLostWorks()
+      assert.deepEqual(sent, [])
+      assert.deepEqual(state.works.parent.open, ['pending'])
+      refs.delete('pending')
+    }
+    rt.reconcileLostWorks()
+    rt.board.store = create()
+    await rt.board.store.preparePeerWork()
+    rt.reconcileLostWorks()
+    assert.deepEqual(state.works.parent.open, kind === 'sibling' ? ['sibling'] : [])
+    assert.equal(state.works.parent.results.length, 1)
+    assert.equal(state.works.parent.results[0].abandonedReason, 'board-cancelled')
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].abandoned, true)
+    assert.equal(sent[0].toId, 'issuer')
+    assert.equal(sent[0].work, 'parent')
+    assert.equal(sent[0].replyTo, 'pending')
+    assert.match(sent[0].text, /cancel/i)
+    assert.doesNotMatch(JSON.stringify([sent, state.works.parent.results]), /private draft|private excerpt/)
+    assert.equal(state.works.pending, work)
+    assert.equal(JSON.stringify([work.held, work.progress, work.results]), before)
+  })
+}

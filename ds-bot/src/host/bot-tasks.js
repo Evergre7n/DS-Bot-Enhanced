@@ -153,8 +153,8 @@ export function install(rt) {
   // this task's thread is still open and waiting for a reply.
   const hasOpenOutgoingWorks = (bot, task) => {
     const works = state.works ?? {}
-    for (const work of Object.values(works)) {
-      if (work?.from !== bot.id || work.fromPart === undefined) continue
+    for (const [id, work] of Object.entries(works)) {
+      if (work?.from !== bot.id || work.fromPart === undefined || rt.cancelledPeerWork?.(id)) continue
       const thread = threadOfPart(bot, work.fromPart)
       if (thread?.thread === 'task' && thread.taskId === task.id) return true
     }

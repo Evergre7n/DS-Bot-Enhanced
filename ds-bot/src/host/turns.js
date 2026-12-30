@@ -454,6 +454,7 @@ export function answerSender(rt, id, source, text, long, optionsOrTerminalSeq = 
   }
   const attachmentTerminal = text?.includes(INCOMPLETE_CALL) ? undefined : options.attachmentTerminal
   const replyTo = source.exchangeId, caller = rt.selfOf(id)
+  if (rt.cancelledPeerWork?.(replyTo)) return false
   const stage = rt.state?.works?.[replyTo]?.privateReplyAttachments
   const pending = rt.state?.stagedPrivateReplySettlements?.[replyTo]
   const canceledImages = rt.state?.abandonedWorks?.[replyTo]?.stagedPrivateReply === true
@@ -565,6 +566,7 @@ export function answerSender(rt, id, source, text, long, optionsOrTerminalSeq = 
     ...(failureRequestId === undefined ? {} : { failureRequestId }),
   }).catch((error) => {
     rt.warn('ds-bot: reply delivery failed: %s', error)
+    if (error?.code === 'QUEUED_RECIPIENT_UNVERIFIED') return
     rt.forgetDelivery?.(exchangeId)
     const fallbackExchangeId = `${exchangeId}:fallback`
     const said = `${name} could not send its reply to you (${failureLine(turnFailure(error))}); what it had answered:\n`
@@ -2402,7 +2404,7 @@ export function install(rt) {
           stoppedSubagentParents.delete(id)
         }
         // A result that came back counts as taken once a turn reads it.
-        if (source?.kind === SOURCE_KIND && source.work !== undefined && source.replyTo !== undefined) rt.takenWork?.(source.work, source.replyTo)
+        if (source?.kind === SOURCE_KIND && source.work !== undefined && source.replyTo !== undefined) rt.takenWork?.(source.work, source.replyTo, source.exchangeId)
         // A message that shares a step with a bare handoff package is what the turn
         // answers, so the turn is not a hidden acknowledgement.
         const bare = info => info?.handoff === true && info.resume !== true
@@ -3035,15 +3037,26 @@ export function install(rt) {
             return
           }
           // With what came back, the answer may pass what one message carries.
-          const text = rt.answerText(work, reply, name)
-          const terminalSeq = reason?.kind === 'completed' && substantivePeerReply(reply) ? event.seq : undefined
-          const opts = terminalSeq !== undefined ? { attachmentTerminal: terminalSeq } : undefined
-          if (text.length <= MESSAGE_INLINE_MAX) return tellSender(id, asker, text, undefined, opts)
-          void rt.attachLong(text, `Answer from ${name}.txt`)
-            .then(long => {
-              if (!deferToReceipt()) tellSender(id, asker, text, long, opts)
-            })
-            .catch(error => rt.warn('ds-bot: answer from %s not sent: %s', name, error))
+          const original = state.works?.[work]
+          const send = () => {
+            const fresh = reason?.kind === 'completed' && substantivePeerReply(reply)
+            const defer = () => state.works?.[work] !== original || deferToReceipt() || rt.holdPeerReply?.(work, fresh)
+            if (defer()) return
+            const text = rt.answerText(work, reply, name)
+            const opts = fresh ? { attachmentTerminal: event.seq } : undefined
+            if (text.length <= MESSAGE_INLINE_MAX) return tellSender(id, asker, text, undefined, opts)
+            void rt.attachLong(text, 'Answer from ' + name + '.txt')
+              .then(long => {
+                if (!defer()) tellSender(id, asker, text, long, opts)
+              })
+              .catch(error => rt.warn('ds-bot: answer from %s not sent: %s', name, error))
+          }
+          const loading = rt.preparePeerReply?.(work)
+          if (!loading) return send()
+          void loading.then(ready => {
+            if (ready) return send()
+            rt.warn('ds-bot: reply retained because its assignment could not be verified')
+          }).catch(error => rt.warn('ds-bot: reply verification failed: %s', error))
         }
         // A retried turn answers the same waiter or sender, so this one passes nothing on.
         if (!retry && info?.role === 'room') {

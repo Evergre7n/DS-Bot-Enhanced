@@ -207,8 +207,13 @@ export function install(rt) {
     retireResults(records(work).map(result => result.file))
   }
 
-  function taken(workId, id) {
+  function taken(workId, id, exchangeId) {
     const work = works()[workId]
+    const result = exchangeId && work?.results?.find(r => r.id === id && r.boardNotice?.exchangeId === exchangeId)
+    if (result) {
+      delete result.boardNotice
+      save()
+    }
     if (work === undefined || !work.open.includes(id)) return
     work.open = work.open.filter(other => other !== id)
     save()
@@ -238,7 +243,9 @@ export function install(rt) {
   }
 
   const owns = (botId, workId) => workId !== undefined && works()[workId]?.to === botId
-  const waits = workId => (works()[workId]?.open.length ?? 0) > 0
+  const hasCancelledChild = work => work?.results?.some(result => result?.abandonedReason === 'board-cancelled')
+  const pendingNotice = work => work?.results?.some(result => !!result?.boardNotice)
+  const waits = workId => (works()[workId]?.open.length ?? 0) > 0 || !!pendingNotice(works()[workId])
   function pendingPeersOf(workId, excludeChildId) {
     const work = workId === undefined ? undefined : works()[workId]
     if (!work || !Array.isArray(work.open) || work.open.length === 0) return []
@@ -313,7 +320,8 @@ export function install(rt) {
     const progress = (work.progress ??= [])
     if (progress.some(item => item.id === id)) return
     progress.push(storedResult(id, body))
-    if (/^\[(?:BLOCKED|DECISION_REQUIRED|FAILED)\](?:\s|$)/u.test(body)) alertWork(workId, headOf(body, TEXT_KEPT))
+    if (/^\[(?:BLOCKED|DECISION_REQUIRED|FAILED)\](?:\s|$)/u.test(body)
+      && !holdPeerReply(workId, true)) alertWork(workId, headOf(body, TEXT_KEPT))
   }
 
   function hold(workId, text, source) {
@@ -328,9 +336,38 @@ export function install(rt) {
     const work = works()[workId]
     return work === undefined ? undefined : { kind: 'bot', role: 'request', exchangeId: workId, senderSessionId: work.from, ...(work.fromPart ? { senderPart: work.fromPart } : {}), ...(work.fromRoom ? { senderRoomId: work.fromRoom } : {}) }
   }
+  // 子项结算不能把暂存答复当作本人新提交的答复。只按原请求、原收件席与派单席核对。
+  const checkingReplies = new Set()
+  function replyState(id) {
+    const work = works()[id]
+    if (!work?.from || !work.to || work.fromRoom || work.room || work.child) return
+    return rt.board?.store?.peerReplyState?.(id, work.from, work.to)
+  }
+  function preparePeerReply(id) {
+    if (replyState(id) !== 'unavailable') return
+    const work = works()[id], board = rt.board.store
+    checkingReplies.add(id)
+    return (async () => {
+      await board.preparePeerWork()
+      await board.settled()
+      return work === works()[id] && board === rt.board?.store && replyState(id) !== 'unavailable'
+    })().finally(() => checkingReplies.delete(id))
+  }
+  function holdPeerReply(id, fresh) {
+    const status = replyState(id)
+    if (status === 'cancelled' || status === 'unavailable' || status === 'restricted') return true
+    return !fresh && (status === 'open' || status === 'partial' || hasCancelledChild(works()[id]))
+  }
   // The answer that goes up: what the Bot said last for this work, then what came back.
   function answerText(workId, reply, botName) {
     const work = works()[workId]
+    const status = replyState(workId)
+    // 上级只能收到本次有效答复或已确认的交付提示。拆单时不拼接已取消分支的历史。
+    if (hasCancelledChild(work) && !reply.trim()) return 'A delegated task was cancelled. The parent task needs a new answer.'
+    if (status === 'mixed' || status === 'partial') {
+      return reply.trim() || 'Part of this assignment was cancelled. Check the submitted task on the board.'
+    }
+    if (status === 'submitted' && !reply.trim()) return 'The result was submitted on the task board.'
     const said = reply !== '' ? reply : work?.held ?? ''
     const results = (work?.results ?? []).map(result => {
       const { text, whole } = resultText(result)
@@ -338,7 +375,7 @@ export function install(rt) {
       if (result.failed === true) return `${result.name} could not send its reply to you; what it had answered:\n${text}${cut}`
       return `${result.name}:\n${text}${cut}`
     })
-    const progress = (work?.progress ?? []).map(item => {
+    const progress = (hasCancelledChild(work) ? [] : work?.progress ?? []).map(item => {
       const { text, whole } = resultText(item)
       return whole ? text : text + ' [cut; full progress unavailable]'
     }).filter(text => text !== said.trim())
@@ -454,6 +491,63 @@ export function install(rt) {
     return true
   }
 
+  // 通知与父项结果一同保存。若在队列落盘前退出，只能在原会话证明尚未收件后补交同一编号。
+  const notifying = new Set()
+  function boardNotice(workId, result, recovering) {
+    const note = result?.boardNotice
+    const parent = works()[workId]
+    if (!note || !parent || notifying.has(note.exchangeId)) return
+    const { fromId, toId, sessionId, exchangeId } = note
+    const valid = () => works()[workId] === parent && parent.to === toId && parent.results.includes(result)
+      && result.boardNotice === note && result.abandonedReason === 'board-cancelled'
+      && rt.readOnly?.() === undefined && rt.botOf(fromId) && rt.botOf(toId)
+      && (!rt.selfOf || rt.selfOf(sessionId) === toId) && !rt.groupOwners?.has(sessionId)
+      && !state.canceledDirectReplies?.[workId] && !state.abandonedWorks?.[workId]
+    if (!valid()) return
+    notifying.add(exchangeId)
+    const send = async () => {
+      if (recovering) {
+        const waiting = () => rt.referencedInflightWorkIds?.()?.has(exchangeId) !== false
+        if (waiting()) return
+        const log = await recovering(sessionId, { exchangeId })
+        if (!valid() || !log || waiting()) return
+        const receipt = log.find(e => e.type === 'user/message' && e.data?.source?.exchangeId === exchangeId)
+        if (receipt) {
+          const s = receipt.data.source
+          if (s.role === 'reply' && s.abandoned && s.senderSessionId === fromId
+              && s.work === workId && s.replyTo === result.id) taken(workId, result.id, exchangeId)
+          return
+        }
+        if (log.historyOutcome !== 'exhausted') return
+      }
+      await rt.save({ required:true })
+      if (!valid() || rt.referencedInflightWorkIds?.()?.has(exchangeId)) return
+      await rt.deliver({ fromId, toId, sessionId, exchangeId, role:'reply', replyTo:result.id,
+        work:workId, abandoned:true, recordExchange:false, text:result.text })
+    }
+    return send().catch(error => rt.warn('ds-bot: task cancellation notice retained: %s', error))
+      .finally(() => notifying.delete(exchangeId))
+  }
+  function recoverBoardNotices(logOf) {
+    for (const [id, work] of Object.entries(works())) {
+      for (const result of work.results ?? []) if (result?.boardNotice) boardNotice(id, result, logOf)
+    }
+  }
+  function cancelPeerWait(id, work, parent) {
+    const bot = rt.botOf(work.from)
+    if (!bot || !rt.botOf(work.to)) return false
+    const target = work.fromPart ? threadCurrentOfPart(bot, work.fromPart) : rt.chatOf(work.from)
+    if (!target || rt.selfOf && rt.selfOf(target) !== work.from || rt.groupOwners?.has(target)) return false
+    const text = 'The task assigned to ' + labelOfWork(work) + ' was cancelled.'
+    const result = { ...storedResult(id, text), name: nameOf(work.to), abandoned:true,
+      abandonedAt: Date.now(), abandonedReason:'board-cancelled',
+      boardNotice: { exchangeId:randomUUID(), sessionId:target, fromId:work.to, toId:work.from } }
+    parent.results.push(result)
+    parent.open = parent.open.filter(other => other !== id)
+    boardNotice(work.parent, result)
+    return true
+  }
+
   function expireWork(id) {
     const work = works()[id]
     if (work === undefined) return false
@@ -478,7 +572,7 @@ export function install(rt) {
     if (rt.readOnly?.() !== undefined) return 0
     // 看板刚重启、换写锁或尚未读完时，缺一份引用清单不能当作没人等待。
     const board = rt.board?.store
-    const assigned = board?.pendingPeerWork?.()
+    const assigned = board?.pendingPeerWork?.({ includeCancelled: true })
     if (board?.pendingPeerWork && !assigned) return 0
     let dirty = false
     let pruned = 0
@@ -514,9 +608,10 @@ export function install(rt) {
       : new Set()
     if (inflightIds !== null) {
       const now = Date.now()
-      const protectedIds = new Set(inflightIds)
+      const protectedIds = new Set([...inflightIds, ...checkingReplies])
       const liveSessionIds = new Set()
-      const liveWorkIds = new Set()
+      const liveWorkIds = new Set(checkingReplies)
+      const cancelledOrders = new Set()
       const protectInput = source => {
         if (!source) return
         const work = workOf(source)
@@ -563,7 +658,14 @@ export function install(rt) {
       for (const { id, from, to } of assigned ?? []) {
         const work = works()[id]
         if (work && work.from === from && work.to === to && !work.fromRoom && !work.room && !work.child
-          && !state.canceledDirectReplies?.[id] && !state.abandonedWorks?.[id]) protectedIds.add(id)
+          && !state.canceledDirectReplies?.[id] && !state.abandonedWorks?.[id]) {
+          // 已取消的卡不保活空记录。未结或已取消的原派单都不能自动回传暂存答复。
+          const status = replyState(id)
+          if (status === 'submitted' || status === 'mixed') continue
+          if (status === 'cancelled') cancelledOrders.add(id)
+          else protectedIds.add(id)
+          liveWorkIds.add(id)
+        }
       }
       const taskWaitingSenderBots = new Set()
       for (const bot of Object.values(state.bots ?? {})) {
@@ -585,7 +687,7 @@ export function install(rt) {
       }
       // Protect works directly originated from an active waiting_work background task thread
       for (const [id, work] of Object.entries(works())) {
-        if (work?.from && work.fromPart && taskWaitingSenderBots.has(work.from)) {
+        if (!cancelledOrders.has(id) && work?.from && work.fromPart && taskWaitingSenderBots.has(work.from)) {
           const bot = rt.botOf(work.from)
           const thread = bot ? threadOfPart(bot, work.fromPart) : undefined
           if (thread?.thread === 'task' && bot.tasks?.[thread.index]?.status === 'waiting_work') {
@@ -618,6 +720,27 @@ export function install(rt) {
         return false
       }
 
+      // 仅处理当前仍在等待的已核实父子关系。已有运行、回执或附件时不抢结算。
+      for (const id of cancelledOrders) {
+        const work = works()[id]
+        const parent = works()[work?.parent]
+        if (!work || !parent || parent.to !== work.from || !parent.open?.includes(id)
+          || work.held !== undefined && typeof work.held !== 'string'
+          || protectedIds.has(id) || work.open?.length
+          || work.privateReplyAttachments || parent.results?.some(r => r.id === id)
+          || typeof work.at !== 'number' || now - work.at < graceMs) continue
+        if (!cancelPeerWait(id, work, parent)) protectedIds.add(id)
+      }
+      for (const [id, work] of Object.entries(works())) {
+        // 已读只证明收到了子项取消通知，不能把上级的旧稿放行。
+        if (!hasCancelledChild(work)) continue
+        protectedIds.add(id)
+        liveWorkIds.add(id)
+      }
+      for (const id of cancelledOrders) {
+        const held = works()[id]
+        if (held?.progress?.length || held?.results?.length || held?.privateReplyAttachments) protectedIds.add(id)
+      }
       const parentsWithPrunedChild = new Set()
       for (let pass = 0; pass < 16; pass += 1) {
         let passChanged = false
@@ -836,7 +959,7 @@ export function install(rt) {
     }
     // Surface direct inbound open works owed to colleagues (e.g. OpsBot5 waiting on OpsBot2 after restart/model switch)
     for (const [workId, work] of Object.entries(works())) {
-      if (work.to !== botId || (work.open?.length ?? 0) > 0 || activeBusy.has(workId)) continue
+      if (work.to !== botId || (work.open?.length ?? 0) > 0 || activeBusy.has(workId) || replyState(workId) === 'cancelled') continue
       const askerName = nameOf(work.from)
       if (!askerName) continue
       const brief = work.summary ? `: "${work.summary.slice(0, 120)}"` : ''
@@ -855,5 +978,5 @@ export function install(rt) {
     return lines.join('; ')
   }
 
-  Object.assign(rt, { workOf, openWork, closeWork, dropWork, expireWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, pendingPeersOf, alertWork, recordProgress, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned, reconcileLostWorks })
+  Object.assign(rt, { recoverBoardNotices, cancelledPeerWork: id => replyState(id) === 'cancelled', preparePeerReply, holdPeerReply, workOf, openWork, closeWork, dropWork, expireWork, takenWork: taken, lateWork, answerMissed, ownsWork: owns, waitsWork: waits, pendingPeersOf, alertWork, recordProgress, holdWork: hold, workAsker: askedBy, answerText, upstreamOf, sameWork, forgetBotWork: forgetBot, statusOf, waitingView, settleSubWork, subWorkRun, nameSubWork, abandonWork, abandonedWork: takeAbandoned, reconcileLostWorks })
 }

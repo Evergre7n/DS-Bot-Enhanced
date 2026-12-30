@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.100 - Keep queued messages and handoffs in their original conversations
+
+- Recheck ownership when restoring the queue and just before admission. Background work follows its task across session changes. Reports return to the conversation that requested them. An ambiguous destination leaves the original queued item available for review.
+- Check saved inbox entries before waking a Bot during startup. A copy in the wrong conversation cannot trigger a recovery wake.
+- Keep held drafts and child results from paused, blocked or cancelled assignments out of automatic replies. Recheck pending controls and wait for a cold board to load before deciding whether to send a new answer.
+- Persist cancellation notices with the parent result, check the original receipt before recovery, and keep the parent draft local until a fresh answer arrives. Reconcile all registered goals from one dispatch before treating the entire request as cancelled.
+
 ## v18.45.99 - Verify the original session before retrying
 
 - ZCode and MiniMax recheck the native session, current turn and active tools when a transport retry wakes up. If another session owns the connection or new activity makes a repeat unsafe, the retry stops.

@@ -20,7 +20,7 @@ import { readFileSync, statSync } from 'node:fs'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, STEER_CUT } from './constants.js'
-import { expireUnread, isSyntheticPeerFailure, pruneExpiredUnreadRequests, requestExpired } from './delivery.js'
+import { deliveryTarget, expireUnread, isSyntheticPeerFailure, pruneExpiredUnreadRequests, requestExpired } from './delivery.js'
 import { answerSender, cutOffText, failureLine, standalonePeerReceiptSource, turnFailure } from './turns.js'
 import { relayToolText, textOf } from './text.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
@@ -694,6 +694,9 @@ export function install(rt) {
   rt.deliver = async (args) => {
     const noted = { ...args, exchangeId: args.exchangeId ?? randomUUID() }
     const sessionId = noted.sessionId ?? rt.chatOf(noted.toId)
+    // 只在宿主恢复队列保存线程归属，私聊正文和模型输入均不需要这份元数据。
+    const destination = deliveryTarget(rt, sessionId, noted)
+    if (destination) noted.recipientThread = destination.key
     // 配额重试由原阻塞记录驱动。不能把临时触发器另存为重启后可无条件执行的普通消息。
     // 跟踪至写入返回，保证退出和其他派单仍能看见这次在途操作。
     if (typeof noted.admitQuotaRetry === 'function' && noted.role === 'continue' && !noted.fromId) {
@@ -1806,6 +1809,33 @@ export function install(rt) {
   }
 
   const recoveredQueueWakes = new Set()
+  const recoveryTargets = new Map()
+  const warnedInboxes = new WeakSet()
+  // DSH 可能也已保存了旧会话中的副本。启动时既核对待重发队列，也核对会被唤醒的收件箱。
+  function inboxMatches(sessionId, agent) {
+    if (!agent?.inbox) return true
+    for (const list of [agent.inbox.nextStep, agent.inbox.nextTurn]) {
+      for (const message of list ?? []) {
+        const source = message?.source
+        if (source?.kind !== SOURCE_KIND) continue
+        const saved = recoveryTargets.get(source.exchangeId)
+        if (saved) {
+          if (sessionFor(saved.sessionId, saved.args) === sessionId) continue
+        } else {
+          if (!source.taskId && !(source.role === 'room' && source.roomId)) continue
+          const toId = rt.selfOf(sessionId)
+          if (deliveryTarget(rt, sessionId, { ...source, toId })?.sessionId === sessionId) continue
+        }
+        if (!warnedInboxes.has(message)) {
+          warnedInboxes.add(message)
+          rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'INBOX_RECIPIENT_UNVERIFIED',
+            text: 'A saved inbox item requires recipient verification before recovery.', sessionId })
+        }
+        return false
+      }
+    }
+    return true
+  }
   const recoveryStoppedSessions = new Set()
   // 先让启动恢复、在途投递、旧队列及人工问题完成。后台续办只接空闲席位。
   // 启动核对后可能还有历史回合留待人工核实。保留旧记录，只拦截它所指的原消息、补充或回合。
@@ -1828,7 +1858,7 @@ export function install(rt) {
   rt.boardQueueClear = (id, checking) => {
     if (!startupResumeSettled || stopped || rt.readOnly() !== undefined) return false
     if (!id) return true
-    return !turns[id] && !queued[id]?.length &&
+    return !turns[id] && !queued[id]?.length && inboxMatches(id, ctx.get('agents')?.get(id)) &&
       ![...inProgressDeliveries].some(([key, sid]) => sid === id && key !== checking) && !recoveryApprovalSessions.has(id) &&
       !state.questions?.[id] && !state.views?.[id]
   }
@@ -1844,7 +1874,7 @@ export function install(rt) {
     const ready = () => !stopped && rt.readOnly() === undefined && !recoveredQueueWakes.has(sessionId)
       && !recoveryStoppedSessions.has(sessionId) && !recoveryApprovalSessions.has(sessionId)
       && agent?.status === 'idle' && agent.phase?.kind === 'idle' && typeof agent.wakeDriver === 'function'
-      && agent.inbox?.hasPending === true
+      && agent.inbox?.hasPending === true && inboxMatches(sessionId, agent)
       && [...(agent.inbox.nextStep ?? []), ...(agent.inbox.nextTurn ?? [])]
         .some(message => message.source?.kind === SOURCE_KIND && exchanges.has(message.source.exchangeId))
       && rt.state?.questions?.[sessionId] === undefined && rt.state?.views?.[sessionId] === undefined
@@ -1868,10 +1898,16 @@ export function install(rt) {
     agent.wakeDriver()
   }
 
-  // Where a queued note goes now: its Session if it still is one, else the
-  // current Session of its Bot, or of its group when the message went to one.
-  const sessionFor = (sessionId, args) => (rt.isBotSession(sessionId) ? sessionId
-    : args?.roomId === undefined ? rt.chatOf(args?.toId) : rt.roomOf(args.roomId)?.sessions?.[args.toId])
+  function sessionFor(sessionId, args) {
+    const destination = deliveryTarget(rt, sessionId, args)
+    if (!destination) return
+    // 老版本会把队列移到前台或错误的群。核对原件与现存队列两端，无法证明同一线程则留审。
+    if (args.sessionId && args.sessionId !== sessionId) {
+      const original = deliveryTarget(rt, args.sessionId, args)
+      if (original?.key !== destination.key || original.sessionId !== destination.sessionId) return
+    }
+    return destination.sessionId
+  }
 
   async function resendQueued(sessionId, list) {
     const active = new Set()
@@ -1923,6 +1959,7 @@ export function install(rt) {
     for (const item of fresh) {
       const { args } = item
       const dest = sessionFor(sessionId, args)
+      if (dest === undefined || dest !== target) continue
       if (received.has(args.exchangeId)) {
         // 中断的旧回合和续办共用编号。只保留本会话收件箱中同一发件人的未读续办，绝不另行重投。
         const pending = resumedHere.get(args.exchangeId)
@@ -1937,7 +1974,7 @@ export function install(rt) {
       }
       const primary = args?.roomId === undefined ? rt.chatOf(args?.toId) : undefined
       const retiredHistoricalSegment = args?.resumed === true
-        && primary !== undefined && args?.sessionId !== undefined && args.sessionId !== primary
+        && dest === primary && primary !== undefined && args?.sessionId !== undefined && args.sessionId !== primary
         && rt.selfOf(args.sessionId) === args.toId && !rt.groupOwners.has(args.sessionId) && !(rt.taskOwners?.has(args.sessionId))
         && recordsOf(args.sessionId).length === 0
       if (retiredHistoricalSegment) {
@@ -2412,10 +2449,11 @@ export function install(rt) {
       const answer = cutOff ? cutOffText(said) : said
       if (reason.kind === 'completed' && privateWorkReceiptStillPending(rt, sessionId, workId, events)) return true
       if (rt.waitsWork(workId)) rt.holdWork(workId, answer, reason.kind === 'completed' ? trigger : undefined)
-      else {
+      else if (await rt.preparePeerReply?.(workId) === false) return false
+      else if (!rt.holdPeerReply?.(workId, substantivePeerReply(said))) {
         const text = rt.answerText(workId, answer, name)
         const long = text.length > MESSAGE_INLINE_MAX ? await rt.attachLong(text, `Answer from ${name}.txt`) : undefined
-        await answerSender(rt, sessionId, primaryAsker, text, long,
+        if (!rt.holdPeerReply?.(workId, substantivePeerReply(said))) await answerSender(rt, sessionId, primaryAsker, text, long,
           reason.kind === 'completed' && substantivePeerReply(said) ? turn.terminalSeq : undefined)
       }
     }
@@ -2718,7 +2756,7 @@ export function install(rt) {
         const newInput = journal.findLast(ev => ev.type === 'agent/inbox/spliced' && ev.data.inserted.some(msg => msg.source?.kind === 'user'))
         if ((newInput?.seq ?? -1) <= end.seq) return
       }
-      if (!stopped && !recoveredQueueWakes.has(id) && agent.inbox.hasPending &&
+      if (!stopped && !recoveredQueueWakes.has(id) && agent.inbox.hasPending && inboxMatches(id, agent) &&
           !onlyRetainedGates(agent.inbox) && agent.phase.kind === 'idle') {
         rt.balancePriority(agent)
         recoveredQueueWakes.add(id)
@@ -2781,12 +2819,24 @@ export function install(rt) {
     try { upgrade = JSON.parse(readFileSync(join(home, 'queue-cutover-v1.json'), 'utf8')).sessions ?? {} }
     catch (error) { if (error.code !== 'ENOENT') rt.warn('ds-bot: invalid queue upgrade record: %s', error.message) }
     const deliveries = new Map()
+    const keepTaskSessions = new Set()
     const seenDroppedExchanges = new Set()
     for (const [oldId, list] of Object.entries(dropped)) for (const item of Array.isArray(list) ? list : []) {
       const exId = item?.args?.exchangeId
       if (!exId || seenDroppedExchanges.has(exId) || taken?.has(exId) || rt.botOf(item.args.toId) === undefined) continue
       seenDroppedExchanges.add(exId)
-      const target = sessionFor(oldId, item.args) ?? oldId
+      recoveryTargets.set(exId, { sessionId:oldId, args:item.args })
+      const target = sessionFor(oldId, item.args)
+      if (target === undefined) {
+        const { toId, taskId, role } = item.args
+        if (taskId && role !== 'task-report') {
+          const task = rt.botOf(toId)?.tasks?.find(t => t.id === taskId)
+          if (task && rt.taskOwners?.get(task.sessionId)?.taskId === taskId) keepTaskSessions.add(task.sessionId)
+        }
+        rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'QUEUED_RECIPIENT_UNVERIFIED',
+          text: 'Cannot verify the original recipient. Delivery remains queued for review.' })
+        continue
+      }
       const group = deliveries.get(target) ?? []
       group.push(item); deliveries.set(target, group)
     }
@@ -2847,7 +2897,6 @@ export function install(rt) {
     const tier2 = ids.filter(id => !isHot(id))
     tier2.sort((a, b) => Number(rt.isLegacyGroupContext(a)) - Number(rt.isLegacyGroupContext(b)))
     const firstObserved = firstTurn
-    const keepTaskSessions = new Set()
     const processOne = async (sessionId) => {
       try {
         if (rt.isLegacyGroupContext(sessionId)) {
@@ -2955,6 +3004,7 @@ export function install(rt) {
     }
     await runTier(tier1, isProdBoot ? 2 : 4)
     await runTier(tier2, isProdBoot ? 1 : 2)
+    recoveryTargets.clear()
     firstTurn = undefined
     taken = undefined
     if (!stopped && rt.readOnly() === undefined) {
@@ -2972,6 +3022,7 @@ export function install(rt) {
         .finally(() => {
           if (stopped || rt.readOnly() !== undefined) return
           startupResumeSettled = true
+          rt.recoverBoardNotices?.(logOf)
           rt.board?.startDrive?.()
           try { rt.reconcileLostWorks?.() } catch (error) { rt.warn('ds-bot: post-resume work reconcile failed: %s', error) }
         })

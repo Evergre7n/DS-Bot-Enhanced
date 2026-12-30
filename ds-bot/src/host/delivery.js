@@ -8,7 +8,49 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { HISTORY_TIMEOUT_MS, LONG_HEAD, MESSAGE_INLINE_MAX, READ_LINE_MAX, SOURCE_KIND, TEXT_KEPT, TEXT_SHOW_MAX } from './constants.js'
 import { headOf, stripLegacyUserReportFooter, textOf } from './text.js'
-import { sameConversation, threadCurrentOfPart } from './threads.js'
+import { sameConversation, threadCurrentOfPart, threadOfPart } from './threads.js'
+
+// 收件席与收件线程分别核对。群报告的 roomId 标识被讨论的群，不能据此改变回信目的地。
+export function deliveryTarget(rt, sid, { toId, role, roomId, taskId, recipientThread }) {
+  const bot = rt.botOf(toId)
+  if (!sid || !bot || rt.selfOf?.(sid) !== toId) return
+  const main = rt.chatOf(toId)
+  const direct = rt.groupOwners?.get(sid)
+  const task = rt.taskOwners?.get(sid)
+  const past = rt.pastOwners?.get(sid)
+  let target, key
+  const thread = direct || task || sid === main ? undefined : threadOfPart(bot, sid)
+  if (direct || (!thread && !task && past?.roomId)) {
+    const id = direct?.roomId ?? past.roomId
+    const room = rt.roomOf(id)
+    target = room?.sessions?.[toId]
+    if (!target || !room.members?.includes(toId) || rt.groupOwners?.get(target)?.roomId !== id) return
+    key = 'room:' + id
+  } else if (task || thread?.thread === 'task') {
+    const id = task?.taskId ?? thread.taskId
+    const item = bot.tasks?.find(row => row.id === id)
+    target = item?.sessionId
+    if (!target || rt.taskOwners?.get(target)?.taskId !== id) return
+    if (item.roomId && !rt.roomOf(item.roomId)?.members?.includes(toId)) return
+    key = 'task:' + id
+  } else if (sid === main || thread?.thread === 'current') {
+    target = main
+    key = 'chat'
+  }
+  if (!target || !rt.isBotSession(target) || rt.selfOf(target) !== toId
+    || (recipientThread !== undefined && key !== recipientThread)) return
+  if ((role === 'task' || taskId && role !== 'task-report') && key !== 'task:' + taskId) return
+  if (roomId && (role === 'room' || role === 'task-report' || role === 'board' || role === 'report')) {
+    const room = rt.roomOf(roomId)
+    if (!room?.members?.includes(toId)) return
+    if (role !== 'report' && key !== 'room:' + roomId) {
+      if (key !== 'chat') return
+      const allowed = role === 'task-report' ? rt.canUnifyRoomReport?.(room, bot, taskId) : rt.canUnifyGroupSession?.(room, bot)
+      if (allowed !== true) return
+    }
+  }
+  return { sessionId: target, key }
+}
 
 const RECEIPT_RESTART = 'Resume handling this same private receipt below. Use the verified assignment and existing tool receipts to identify any unfinished action. Do not resend or redo the closed assignment, replay successful steps, or repeat a user reply already given.'
 const RECEIPT_CLOSED = 'This exchange is closed. End this receipt with exactly [PASS].'
@@ -283,7 +325,7 @@ export function install(rt) {
   // result that came back goes on with. `merged`: a request that takes in an earlier
   // one its recipient had not read, under that one's exchange. `fromPart`: the Session
   // of the sending Bot, which a reply comes back to when that is a background part.
-  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, peerNotice = false, workAlert = false, unifiedBrain, deferred = false, resumed = false, resumeAfter, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, boardAssignment, boardRefs, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply, admitQuotaRetry }) {
+  async function deliver({ fromId, fromName: senderName, toId, sessionId, text, role, replyTo, roomId, audience, note, exchangeId = randomUUID(), steer = false, priority = false, expiresAt, autoRoutedNote = false, peerNotice = false, workAlert = false, unifiedBrain, deferred = false, resumed = false, resumeAfter, retried = false, parentExchangeId, retryReason, resent = false, merged = false, independentRequest = false, abandoned = false, recordExchange = true, receiptOnly = false, boardAssignment, boardRefs, askedBy, fromRoomId, fromPart, fromSessionId, peerRequest = false, replyOptional = false, images = [], files = [], length, work, taskId, imOrigin, failureRequestId, peerOrigin, verifiedPeerReply, admitQuotaRetry, recipientThread }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
     if (to === undefined) throw new Error(`Unknown Bot ${toId}`)
@@ -299,6 +341,18 @@ export function install(rt) {
       && priorityCaller !== undefined && priorityCaller !== toId && rt.isMain?.(priorityCaller) === true
       && !deferred && !resumed && !retried && !abandoned && (role !== 'reply' || notice)
     const targetSessionId = sessionId ?? rt.chatOf(toId)
+    const spec = { toId, role, roomId, taskId, recipientThread }
+    const verifyOwner = agent => {
+      if (rt.isBotSession && rt.selfOf) {
+        const current = deliveryTarget(rt, targetSessionId, spec)
+        if (current?.sessionId === targetSessionId && (!agent || agent.session.id === targetSessionId)) {
+          spec.recipientThread = current.key
+          return
+        }
+        throw Object.assign(new Error('Delivery recipient changed'), { code:'QUEUED_RECIPIENT_UNVERIFIED' })
+      }
+    }
+    verifyOwner()
     // v18.43：凡向单大脑主 Session 投递内部非隔离回合（含内部群、同事请求/回执/任务汇报，及 deferred/resumed/retried 重投），
     // 只要未显式指定 unifiedBrain=false 且通过对应隔离闸（严格排除 IsolatedBot6 / 含 IsolatedBot6 外群 / isPrivate Bot），
     // 一律自动补打 unifiedBrain: true，确保同 Bot 全 8 种 Harness 共享唯一连续主大脑，零左右脑分叉失忆。
@@ -391,6 +445,7 @@ export function install(rt) {
     if (openingHandoff) await openingHandoff
     await rt.ensureCapabilities(targetSessionId)
     const agent = await resolveAgent(targetSessionId)
+    verifyOwner(agent)
     const routingCorrection = retried && retryReason === 'peer-routing'
     const replayRequested = role === 'reply' && !recordExchange && work === undefined && (resumed || routingCorrection)
     if (replayRequested && !internalReceipt) throw Object.assign(new Error('The original reply does not belong to this private receipt route.'), {
@@ -478,6 +533,7 @@ export function install(rt) {
     }
     const humanUrgentFollowup = audience === 'user' && (resumed === true || role === 'continue')
     const enqueue = () => {
+      verifyOwner(agent)
       if (steer) agent.steer(message)
       else if (mainBotPriority && !humanUrgentFollowup && rt.holdMainPriority?.(agent)) {
         agent.followup({ ...message, source: { ...message.source, mainBotPriority:false } })
@@ -787,7 +843,10 @@ export function install(rt) {
         return terminal && terminal.finalSeq === row.finalSeq && terminal.fingerprint === row.finalFingerprint
       }
       if (!matchesTerminal()) throw new Error('Prepared private reply lost its durable original terminal')
-      const verify = agent => agent === recipient && !!replyAuthority(row)
+      if (await rt.preparePeerReply?.(row.requestId) === false || rt.holdPeerReply?.(row.requestId, true)) {
+        throw new Error('Private reply retained pending task board verification')
+      }
+      const verify = agent => agent === recipient && !!replyAuthority(row) && !rt.holdPeerReply?.(row.requestId, true)
         && !stagedReplyCanceled(rt, source, row.stage, row.native) && matchesTerminal()
       await deliver({ fromId: row.owner, toId: row.sender, sessionId: row.destination,
         text: row.text, role: 'reply', replyTo: row.requestId, exchangeId: row.exchangeId,
@@ -916,8 +975,10 @@ export function install(rt) {
         const source = privateReplyActorFromStage(stage)
         if (!terminal || stagedReplyCanceled(rt, session, stage)) continue
         const name = rt.botOf(stage.owner)?.name ?? 'The other Bot'
+        if (await rt.preparePeerReply?.(id) === false || rt.holdPeerReply?.(id, !!terminal.text?.trim())) continue
         const text = rt.answerText(id, absoluteLinks(terminal.text, rt.sessionFolder?.(session)), name)
         const long = text.length > MESSAGE_INLINE_MAX ? await attachLong(text, 'Answer from ' + name + '.txt') : undefined
+        if (rt.holdPeerReply?.(id, !!terminal.text?.trim())) continue
         await finishStagedPrivateReply({ sessionId: stage.sessionId, source, text, long, terminalSeq: terminal.seq })
       } catch (error) { heldReplyError(id, error) }
     }

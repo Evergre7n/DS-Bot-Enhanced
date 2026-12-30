@@ -1167,8 +1167,12 @@ export function createTaskBoard({
       }
     })
   }
+  const changing = new Map()
   function act(who, args, guardReply, continuation, ticket) {
-    return command(db => {
+    // 控制请求进入写队列即暂缓本卡交接，待写入成功或失败后再以实际状态为准。
+    const control = ['cancel','pause','block','checkpoint'].includes(args.action)
+    const id = args.id
+    const result = command(db => {
       const priorVersion = continuation && find(db,args.id)
       const card = mutable(db, args.id)
       check(visible(card, who), 'Task unavailable')
@@ -1510,6 +1514,12 @@ export function createTaskBoard({
       }
       return view(db, card, who)
     }, ticket ? { ticket,who } : undefined)
+    if (control) {
+      changing.set(id, result)
+      const done = () => { if (changing.get(id) === result) changing.delete(id) }
+      result.then(done, done)
+    }
+    return result
   }
   // 只在传输层确认排队后改变返工状态。进程中断留下操作编号，以便核对；不会自动重发。
   function complete(id, op, result) {
@@ -1726,17 +1736,39 @@ export function createTaskBoard({
   async function preparePeerWork() {
     if (!stopping && writable() && owns()) await load()
   }
-  function pendingPeerWork() {
+  function pendingPeerWork({ includeCancelled = false } = {}) {
     if (stopping || !committed || loadedAt !== generation() || !writable() || !owns()) return undefined
-    return openPeerWork(committed.cards)
+    return openPeerWork(committed.cards, includeCancelled)
   }
-  function *openPeerWork(cards) {
+  // 同一个输入可拆成多张卡。部分取消不能冲掉另一项交付，清理器也不能代交旧答复。
+  function peerReplyState(id, from, to) {
+    if (stopping || !committed || loadedAt !== generation() || !writable() || !owns()) return 'unavailable'
+    const rows = index(committed).byIssuer.get(from) ?? []
+    let open = false, stopped = false, submitted = false, cancelled = false
+    for (const i of rows) {
+      const c = committed.cards[i]
+      if (c.inputId !== id || c.botId !== to || c.issuerId !== from || !verifiedPeer(c)) continue
+      if (changing.has(c.id)) return 'unavailable'
+      if (c.control || ['paused','blocked'].includes(c.status)) stopped = true
+      else if (c.status === 'cancelled') cancelled = true
+      else if (active(c)) open = true
+      else if (['review','done'].includes(c.status) && c.deliveries?.length) submitted = true
+      else stopped = true
+    }
+    if (stopped) return 'restricted'
+    if (open) return cancelled ? 'partial' : 'open'
+    if (submitted) return cancelled ? 'mixed' : 'submitted'
+    if (cancelled) return 'cancelled'
+  }
+  function verifiedPeer(card) {
+    return card.source === 'bot' && card.issuerId && !card.roomId && !card.isolatedOrder &&
+      card.delivery === 'delivered' && Number.isSafeInteger(card.registeredAt) &&
+      card.runs.some(r => r.inputId === card.inputId && Number.isSafeInteger(r.checkedAt)
+        && r.sessionId === card.sessionId && Number.isSafeInteger(r.turn))
+  }
+  function *openPeerWork(cards, includeCancelled) {
     for (const card of cards) {
-      if (card.source !== 'bot' || !card.issuerId || card.roomId || card.isolatedOrder
-        || !(active(card) || card.status === 'paused') || card.delivery !== 'delivered'
-        || !Number.isSafeInteger(card.registeredAt)) continue
-      if (card.runs.some(r => r.inputId === card.inputId && Number.isSafeInteger(r.checkedAt)
-        && r.sessionId === card.sessionId && Number.isSafeInteger(r.turn))) {
+      if ((active(card) || card.status === 'paused' || includeCancelled) && verifiedPeer(card)) {
         yield { id:card.inputId, from:card.issuerId, to:card.botId }
       }
     }
@@ -1777,6 +1809,6 @@ export function createTaskBoard({
       noticeReview(db,card) && 'notice' || related(db,card,{user:true})?.foldedInto && 'linked' ||
       reminderOnly(db,card,{botId:card.botId,roomId:card.roomId}) && 'linked',
   })
-  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, retainedRequestKeys, offer, delivery, extend, admit, restartAssignment, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
+  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, peerReplyState, retainedRequestKeys, offer, delivery, extend, admit, restartAssignment, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }
