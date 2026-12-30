@@ -3,6 +3,7 @@ import { peerReplyIntent } from './dsh-compat/peer-reply-intent.js'
 import { createRosterDelta } from '../shared/roster-delta.js'
 // Client channel: the team view the browser renders, and the POST /api/bot endpoints.
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -456,6 +457,71 @@ export function createMiniMaxQuestionCards(rt) {
   return { visible, open, respond, has: sessionId => cards.has(sessionId) }
 }
 
+// 只读核对本席的原始请求。通用历史接口只传输已声明的分页字段，不可用来确认落盘。
+export async function promptReceipts(rt, body, signal, userChannel) {
+  const refused = () => Object.assign(new Error('Cannot verify this conversation receipt.'), { code: 'bot/refused' })
+  const { sessionId, requestIds } = body ?? {}
+  if (!userChannel || typeof sessionId !== 'string' || !sessionId ||
+      !Array.isArray(requestIds) || !requestIds.length || requestIds.length > 64 ||
+      !requestIds.every(id => typeof id === 'string' && id.length > 0 && id.length <= 256)) throw refused()
+  const managed = () => rt.chatOwners.has(sessionId) || rt.roomOwners.has(sessionId) ||
+    rt.taskOwners?.has(sessionId) || rt.groupOwners.has(sessionId) || rt.pastOwners.has(sessionId)
+  if (!managed()) throw refused()
+  const { ctx } = rt
+  const watch = AbortSignal.timeout(10000)
+  const stop = signal ? AbortSignal.any([signal, watch]) : watch
+  const expected = ctx.sessions.get(sessionId)
+  const current = () => {
+    stop.throwIfAborted()
+    if (!managed() || ctx.sessions.get(sessionId) !== expected) throw refused()
+  }
+  current()
+  const snapshot = await ctx.get('sessionQuery').observeSession(sessionId, { signal: stop, projectionMode: 'none' })
+  try {
+    current()
+    if (snapshot.header.id !== sessionId || snapshot.header.origin === 'subagent' ||
+        (snapshot.source === 'live') !== (expected !== undefined)) throw refused()
+    const wanted = new Set(requestIds)
+    const hits = new Map()
+    const messageIds = new Map()
+    for (const event of snapshot.events) {
+      const { type, data, seq } = event
+      if (type !== 'user/message' && type !== 'agent/inbox/spliced') continue
+      for (const message of type === 'user/message' ? [data] : data.inserted) {
+        const source = message?.source
+        if (source?.kind !== 'user' || !wanted.has(source.rpcId)) continue
+        const requestId = source.rpcId
+        if (typeof message.id !== 'string' || !message.id || !Number.isSafeInteger(seq) ||
+            seq < 0 || seq > snapshot.cursor || snapshot.events[seq] !== event ||
+            messageIds.has(requestId) && messageIds.get(requestId) !== message.id) throw refused()
+        messageIds.set(requestId, message.id)
+        if (type === 'user/message' || !hits.has(requestId)) hits.set(requestId, { requestId, type, seq })
+      }
+    }
+    const matches = [...hits.values()]
+    if (!matches.length) return { sessionId, matches, throughSeq: -1 }
+    if (expected !== undefined && await ctx.sessions.flush(expected) !== true) throw refused()
+    current()
+    const first = Math.min(...matches.map(row => row.seq))
+    const last = Math.max(...matches.map(row => row.seq))
+    const handle = await ctx.get('sessionPersistence').open(sessionId, 'read', { signal: stop })
+    try {
+      const { events } = await handle.read(first, last - first + 1, { signal: stop })
+      current()
+      // 日志将未设置的根会话深度写为 0。只按持久化约定处理这一字段。
+      const header = value => ({ ...value, delegationDepth: value.delegationDepth ?? 0 })
+      if (!isDeepStrictEqual(header(handle.header), header(snapshot.header)) ||
+          matches.some(row => !isDeepStrictEqual(events[row.seq - first], snapshot.events[row.seq]))) throw refused()
+    } finally {
+      await handle.close()
+    }
+    current()
+    return { sessionId, matches, throughSeq: last }
+  } finally {
+    snapshot[Symbol.dispose]()
+  }
+}
+
 export function install(rt) {
   const bootNow = Date.now()
   globalThis.__dsbotBootAt ??= bootNow
@@ -616,7 +682,7 @@ export function install(rt) {
   }
   // What a host that only reads the team may still answer.
   // Updates change the dsh profile, not the team, so a reading host may run them too.
-  const READS = new Set(['board-list', 'board-detail', 'board-evidence', 'secret-store', 'secret-unlock', 'state', 'constitution-status', 'interrupted-approval', 'direct-empty-reply-notice', 'schedule-history', 'local-agent-minimax-readback', 'models', 'refresh-all-models', 'efforts', 'providers', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize'])
+  const READS = new Set(['prompt-receipts', 'board-list', 'board-detail', 'board-evidence', 'secret-store', 'secret-unlock', 'state', 'constitution-status', 'interrupted-approval', 'direct-empty-reply-notice', 'schedule-history', 'local-agent-minimax-readback', 'models', 'refresh-all-models', 'efforts', 'providers', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize'])
 
   async function setPrefs(body) {
     if (body.theme !== undefined) {
@@ -699,7 +765,7 @@ export function install(rt) {
 
   const handle = async (endpoint, payload, signal, localSettings = false, userChannel = false) => {
     try {
-      if (endpoint !== 'board-list' && (endpoint !== 'state' || !payload?.since)) {
+      if (endpoint !== 'prompt-receipts' && endpoint !== 'board-list' && (endpoint !== 'state' || !payload?.since)) {
         const now = Date.now()
         rt.lastInteractiveClientAt = now
         globalThis.__dsbotLastInteractiveAt = now
@@ -710,6 +776,11 @@ export function install(rt) {
       const readOnly = rt.readOnly()
       if (readOnly !== undefined && !READS.has(endpoint)) return fail(readOnly, 'bot/read-only')
       switch (endpoint) {
+        case 'prompt-receipts':
+          if (!userChannel) return fail('Prompt receipts require the authenticated user channel.', 'bot/refused')
+          await rt.load()
+          try { return ok(await promptReceipts(rt, body, signal, userChannel)) }
+          catch { return fail('Cannot verify this conversation receipt.', 'bot/refused') }
         case 'board-list':
         case 'board-detail':
         case 'board-evidence':

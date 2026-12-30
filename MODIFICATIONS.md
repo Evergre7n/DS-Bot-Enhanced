@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.95 - Restore drafts without waiting for chat history
+
+- The Enhanced desktop composer restores the local draft and releases the editor before checking for a delayed receipt. An explicit retry keeps the original request ID. Opening the conversation never submits that request.
+- The authenticated Bot channel checks only the requested conversation. It compares matching messages with stored journal entries and returns their positions without sending the transcript to the composer.
+- A late receipt can clear the original draft only while the conversation, text, files, reply audience and retry attempt are unchanged. A newer local draft takes precedence.
+
 ## v18.45.94 - Keep an assignment moving through successive restarts
 
 - A private assignment can resume after a second or later normal shutdown. The host checks the original work, issuer, incoming message, receipt and interrupted turns before queuing one continuation. The same checks run again before work starts.

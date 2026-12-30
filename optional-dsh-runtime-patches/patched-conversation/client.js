@@ -4839,22 +4839,54 @@ window.__ModuleLoader__.load({
             return JSON.stringify(normalize(saved)) === JSON.stringify(normalize(current));
         }
 		// 已受理只能由同会话、同 RPC ID 的正式领取或入队事件证明。
-		async function nativeSendObserved(session, requestId, claimOnly = false) {
-			let before;
-			for (let page = 0; page < 100; page++) {
-				const result = await session.remote.session.events({ address: { kind: "session", sessionId: session.sessionId }, maxMessages: 1000, durableOnly: true, ...(before === void 0 ? {} : { beforeSeq: before }) });
-				if (!result.ok) return false;
-				const value = result.value;
-                if (!Number.isSafeInteger(value.durableThroughSeq) || value.cursor > value.durableThroughSeq) return false;
-                const rows = value.records.filter(r => r.type === "event").map(r => r.event);
-				const source = m => m?.source?.kind === "user" && m.source.rpcId === requestId;
-				if (rows.some(e => e.type === "user/message" ? source(e.data) : !claimOnly && e.type === "agent/inbox/spliced" && e.data.inserted?.some(source))) return true;
-				if (!value.hasMore) return false;
-				const next = Math.min(...rows.map(e => e.seq));
-				if (!rows.length || !(before === void 0 || next < before)) return false;
-				before = next;
+		// 本地存储或通信挂起时保留未确认请求。网络核对不占用编辑器，也不会自动提交。
+		async function nativeReceiptWait(read, ms, signal) {
+			const controller = new AbortController();
+			let timer;
+			const cancel = () => controller.abort();
+			if (signal?.aborted) cancel();
+			else signal?.addEventListener("abort", cancel, { once: true });
+			try {
+				const stop = new Promise((_, reject) => {
+					const expired = () => reject(new Error("核对上次发送时超时。原记录已保留，请重新打开会话后再试。"));
+					if (controller.signal.aborted) expired();
+					else controller.signal.addEventListener("abort", expired, { once: true });
+					timer = setTimeout(cancel, ms);
+				});
+				return await Promise.race([stop, Promise.resolve().then(() => {
+					controller.signal.throwIfAborted();
+					return read(controller.signal);
+				})]);
+			} finally {
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", cancel);
 			}
-			return false;
+		}
+		// 用同源的 DS Bot 用户接口读取准确的落盘位置。历史页、超时和普通应答均不能清稿。
+		async function nativeReceiptBatch(session, entries, signal) {
+			const sid = session.sessionId;
+			const ids = new Set(entries.map(item => item.requestId));
+			const seen = new Map();
+			const result = await nativeReceiptWait(async stop => {
+				const response = await fetch("api/bot", {
+					method: "POST", credentials: "same-origin", mode: "same-origin", redirect: "error",
+					headers: { "content-type": "application/json" }, signal: stop,
+					body: JSON.stringify({ endpoint: "prompt-receipts", payload: { sessionId: sid, requestIds: [...ids] } })
+				});
+				return response.ok ? await response.json() : null;
+			}, 10000, signal);
+			const value = result?.value;
+			if (result?.ok !== true || value?.sessionId !== sid || !Array.isArray(value.matches) || !Number.isSafeInteger(value.throughSeq)) return seen;
+			for (const row of value.matches) {
+				if (!ids.has(row?.requestId) || !Number.isSafeInteger(row.seq) || row.seq < 0 || row.seq > value.throughSeq) continue;
+				if (row.type === "user/message") seen.set(row.requestId, "claimed");
+				else if (row.type === "agent/inbox/spliced" && !seen.has(row.requestId)) seen.set(row.requestId, "queued");
+			}
+			return seen;
+		}
+		async function nativeSendObserved(session, requestId, claimOnly = false, signal) {
+			const seen = await nativeReceiptBatch(session, [{ requestId }], signal);
+			return claimOnly ? seen.get(requestId) === "claimed" : seen.has(requestId);
 		}
 
 		/** Scope-addressed conversation service (root singleton, provided as `conversation`). */
@@ -5041,6 +5073,7 @@ window.__ModuleLoader__.load({
 			}
 			releaseComposerDraft(session, shell, ids) {
 				const sid = session.sessionId;
+				shell.nativeReceiptWatch?.abort();
 				const owned = shell.composerOwnedAttachments;
 				if (this.activeComposerShells.get(sid) === shell) {
 					this.activeComposerShells.delete(sid);
@@ -5098,6 +5131,7 @@ window.__ModuleLoader__.load({
 				let previousComposerRevision = null;
 				let recoverableDraft;
 				let recoveredUncommitted = false;
+				let checkReceipts;
 				const restoreScoped = draft => {
 					// 旧版未记录实际接收输入的会话。保留原文件，用户逐项选取之前不能创建预览、上传或进入发送列表。
 					const parts = composerFileSets(sid, draft, shell.snapshot.attachmentIds.length > 0);
@@ -5107,7 +5141,9 @@ window.__ModuleLoader__.load({
 				shell.nativeRestorePending = true; shell.publish();
 				const task = (async () => {
 					await nextPaint();
-					const working = await this.readComposerDraft(sid);
+					const [working, entries] = await nativeReceiptWait(() => Promise.all([
+						this.readComposerDraft(sid), subagent == null ? nativeSendList(sid) : []
+					]), 2500);
 					if (!live()) return;
 					let { draft } = working;
 					validateComposerDraft(sid, draft);
@@ -5115,67 +5151,27 @@ window.__ModuleLoader__.load({
 					previousComposerRevision = working.memory ? void 0 : draft?.revision ?? null;
 					if (!working.memory) shell.composerDraftSignature = composerDraftSignature(draft?.attachments.map(a => a.id) ?? [], draft?.peerReplyIntent ?? null, draft?.heldAttachments);
 					recoveredUncommitted = working.memory?.failed === true;
-					let attachments = draft?.attachments ?? [];
-					let intent = composerDraftAudience(draft?.peerReplyIntent);
-					const entries = subagent == null ? await nativeSendList(sid) : [], token = nativeDraftMark(sid)?.token;
-					if (!live()) return;
-					const validCurrentIntent = entries.some(entry => nativeSendValid(entry, sid) && entry.draftToken === token);
+					const intent = composerDraftAudience(draft?.peerReplyIntent);
+					const token = nativeDraftMark(sid)?.token;
+					const scoped = entries.filter(item => item?.sessionId === sid && typeof item.requestId === "string" &&
+						item.requestId.length > 0 && item.requestId.length <= 256 && item.id === sid + ":" + item.requestId);
+					const current = scoped.filter(item => item.draftToken === token && nativeSendValid(item, sid));
+					const ambiguous = current.length > 1 || (!current.length && entries.some(item =>
+						!nativeSendValid(item, sid) && (typeof item?.draft?.text !== "string" || readConversationDraft(sid).text === item.draft.text)));
+					const entry = current.length === 1 ? current[0] : void 0;
+					// 进程可能在写入文本与更新请求标记之间退出。保留较新的内容。
+					const newerText = entry && shell.snapshot.draft !== "" && shell.snapshot.draft !== entry.draft.text &&
+						shell.snapshot.draft !== entry.text;
+					changedDuringRestore = Boolean(newerText || shell.snapshot.draftRev !== revision || shell.snapshot.attachmentIds.length > 0);
 					let recovery;
-					for (const entry of entries.sort((a, b) => b.at - a.at)) {
-						if (!nativeSendValid(entry, sid)) {
-							// 原席位、存储主键和 requestId 仍可证时，先查正式历史；不以正文相同推断受理。
-							const scoped = entry?.sessionId === sid && typeof entry.requestId === "string" && entry.id === sid + ":" + entry.requestId;
-							let observed = false;
-							if (scoped) { try { observed = await nativeSendObserved(session, entry.requestId, true); } catch {} }
-							if (!live()) return;
-							if (scoped) await nativeSendPut({ ...entry, ...(observed ? { state: "accepted" } : {}), integrityReview: { version: 1, at: Date.now(), admissionObserved: observed, requestId: entry.requestId, sessionId: sid, automaticReplay: false } });
-							if (!live()) return;
-							// 不能证明旧行属于当前草稿时不清稿。已改写的新稿、明确绑定的独立意图保持可发。
-							const ambiguous = !validCurrentIntent && (typeof entry?.draft?.text !== "string" || readConversationDraft(sid).text === entry.draft.text);
-							if (ambiguous) this.nativeBadSends.set(sid, { signature: JSON.stringify([shell.snapshot.draft, shell.snapshot.attachmentIds]), requestId: scoped ? entry.requestId : null, admissionObserved: observed });
-							if (ambiguous || !observed) shell.notify("error", observed ? "已按原请求核实受理。此份草稿归属待核，原文保留；清空后重写可发送明确的新意图。" : "此份原发送记录损坏且回执待核；原草稿保留，没有另建请求。明确的新稿及其他会话可继续。");
-							continue;
-						}
-						let observed = false;
-						try { observed = await nativeSendObserved(session, entry.requestId, entry.version !== 2 || entry.state !== "accepted"); } catch {}
-						if (!live()) return;
-						if (observed) {
-							entry.state = "accepted"; await nativeSendPut(entry);
-							if (!live()) return;
-							const ownsDraft = () => live() && entry.draftToken === token &&
-								nativeDraftMark(sid)?.token === entry.draftToken && shell.snapshot.draftRev === revision && shell.snapshot.attachmentIds.length === 0;
-							if (ownsDraft()) {
-								const pruned = await this.pruneAcceptedComposerDraft(sid, entry, draft?.revision ?? null, ownsDraft);
-								if (pruned && ownsDraft()) {
-									recoverableDraft = draft = pruned.draft;
-									attachments = draft?.attachments ?? [];
-									intent = composerDraftAudience(draft?.peerReplyIntent);
-									previousComposerRevision = draft?.revision ?? null;
-									shell.composerDraftSignature = composerDraftSignature(attachments.map(a => a.id), intent, draft?.heldAttachments);
-									this.nativeRestoring.add(sid); try { shell.setDraft(""); } finally { this.nativeRestoring.delete(sid); }
-									nativeDraftMarkSave(sid); // Only retire the original identity after attachment cleanup commits.
-								}
-							}
-							if (nativeDraftMark(sid)?.token !== entry.draftToken) await nativeSendDelete(entry.id);
-							continue;
-						}
-						// 旧版 accepted 可能只来自内存广播；以持久化回执重新核实，重试沿用原 ID。
-                        if (entry.state !== "pending") { entry.state = "pending"; await nativeSendPut(entry); }
-                        if (!live()) return;
-                        if (entry.version === 1) {
-                            if (entry.draftToken === token) this.nativeBadSends.set(sid, {
-                                signature: JSON.stringify([shell.snapshot.draft, shell.snapshot.attachmentIds]),
-                                requestId: entry.requestId,
-                                admissionObserved: false
-                            });
-                            shell.notify("error", "旧发送记录未保存收件范围，原文和附件保留。确认原收件人后编辑为新稿，或先核对原消息回执。");
-                            continue;
-                        }
-                        if (entry.draftToken === token && recovery === void 0) recovery = entry;
+					if (!changedDuringRestore && (ambiguous || entry?.version === 1)) {
+						this.nativeBadSends.set(sid, { signature: JSON.stringify([shell.snapshot.draft, shell.snapshot.attachmentIds]) });
+						shell.notify("error", entry?.version === 1
+							? "旧发送记录未保存收件范围，原文和附件保留。确认原收件人后编辑为新稿，或先核对原消息回执。"
+							: "此份原发送记录损坏且回执待核；原草稿保留，没有另建请求。明确的新稿及其他会话可继续。");
+					} else if (entry && !changedDuringRestore) {
+						recovery = { ...entry, state: "pending" };
 					}
-					if (!live()) return;
-					changedDuringRestore = shell.snapshot.draftRev !== revision && nativeDraftMark(sid)?.token === token ||
-						shell.snapshot.attachmentIds.length > 0;
 					if (recovery && !changedDuringRestore && nativeDraftMark(sid)?.token === recovery.draftToken) {
 						this.nativeRestoring.add(sid);
 						try {
@@ -5188,9 +5184,49 @@ window.__ModuleLoader__.load({
 							this.nativeSendDrafts.set(sid, recovery);
 							shell.notify("error", "已恢复未确认发送及原附件；发送将沿原请求重试。");
 						} finally { this.nativeRestoring.delete(sid); }
+					} else if (entry && changedDuringRestore) {
+						shell.heldComposerFiles = composerFileSets(sid, draft, true).held;
 					} else {
 						if (intent !== null) restoreAudience(intent);
 						restoreScoped(draft);
+					}
+					if (scoped.length) {
+						const edited = shell.snapshot.draftRev;
+						const version = session.peerReplyIntentRevision;
+						const attempts = recovery?.attempts;
+						const canClear = () => live() && recovery && !changedDuringRestore &&
+							shell.snapshot.draftRev === edited && !frozen(shell.snapshot.phase) &&
+							nativeDraftMark(sid)?.token === token &&
+							this.nativeSendDrafts.get(sid) === recovery && recovery.attempts === attempts &&
+							session.peerReplyIntentRevision === version &&
+							nativeSendAudienceMatches(composerDraftAudience(session.peerReplyIntent), composerDraftAudience(recovery.peerReplyIntent)) &&
+							JSON.stringify(shell.snapshot.attachmentIds) === JSON.stringify(recovery.attachmentIds);
+						const retire = async item => {
+							if (item !== entry || !canClear()) return;
+							const pruned = await this.pruneAcceptedComposerDraft(sid, recovery, draft?.revision ?? null, canClear);
+							if (!pruned || !canClear()) return;
+							const kept = pruned.draft;
+							this.nativeSendDrafts.delete(sid);
+							shell.hydratingComposerAudience = true;
+							this.nativeRestoring.add(sid);
+							try {
+								shell.pruneAttachments([]);
+								if (shell.composerOwnedAttachments) this.releaseDraftAttachments(shell.composerOwnedAttachments);
+								shell.composerOwnedAttachments = [];
+								shell.setDraft("");
+								session.setPeerReplyIntent(kept?.peerReplyIntent ?? void 0);
+								shell.composerAudienceRevision = session.peerReplyIntentRevision;
+								restoreScoped(kept);
+								nativeDraftMarkSave(sid);
+								this.nativeDraftFingerprints.set(sid, JSON.stringify([shell.snapshot.draft, shell.snapshot.attachmentIds]));
+							} finally {
+								this.nativeRestoring.delete(sid);
+								shell.hydratingComposerAudience = false;
+								shell.publish();
+							}
+						};
+						const ordered = [...scoped].sort((a, b) => Number(b === entry) - Number(a === entry) || b.at - a.at);
+						checkReceipts = () => this.verifyNativeReceipts(session, shell, ordered, live, retire);
 					}
 				})().catch(error => {
 					if (!live()) return;
@@ -5208,9 +5244,38 @@ window.__ModuleLoader__.load({
 					shell.nativeRestorePending = false;
 					this.persistComposerDraft(session, shell, previousComposerRevision, true);
 					shell.publish();
+					void checkReceipts?.();
 					if (recoveredUncommitted) shell.notify("error", "已恢复先前未能写入存储的草稿附件或回复受众。");
 				});
 				this.nativeRestorePromises.set(sid, task); return task;
+			}
+			// 本地内容恢复后即可编辑。回执过期时不可清除新文本或其他会话的内容。
+			async verifyNativeReceipts(session, shell, entries, live, retire) {
+				const sid = session.sessionId;
+				const watch = shell.nativeReceiptWatch = new AbortController();
+				try {
+					for (let i = 0; i < entries.length && live(); i += 64) {
+						const batch = entries.slice(i, i + 64);
+						const seen = await nativeReceiptBatch(session, batch, watch.signal);
+						for (const item of batch) {
+							if (!live()) return;
+							const accepted = seen.get(item.requestId) === "claimed" ||
+								item.version === 2 && item.state === "accepted" && seen.get(item.requestId) === "queued";
+							if (!nativeSendValid(item, sid)) {
+								await nativeSendPut({ ...item, ...(accepted ? { state: "accepted" } : {}),
+									integrityReview: { version: 1, at: Date.now(), admissionObserved: accepted, requestId: item.requestId } });
+								continue;
+							}
+							if (!accepted) continue;
+							if (nativeDraftMark(sid)?.token === item.draftToken) await retire(item);
+							if (live() && nativeDraftMark(sid)?.token !== item.draftToken) await nativeSendDelete(item.id);
+						}
+					}
+				} catch {
+					// 核对未完成时，保留本地原稿和重试标记。恢复时已提醒，避免再次弹出。
+				} finally {
+					if (shell.nativeReceiptWatch === watch) shell.nativeReceiptWatch = void 0;
+				}
 			}
 			hasNativePending(sessionId) {
 				return this.activeComposerShells.get(sessionId)?.nativeRestorePending === true ||
@@ -5339,7 +5404,7 @@ window.__ModuleLoader__.load({
 					result = await promptWithTimeout(content);
 					if (result?.ok === false && !accepted && result.error?.code === "session/attachment-invalid" && result.error.details?.reason === "FILE_NOT_STAGED" && attachments.length) {
 						// 宿主冷启会失去临时上传回执。仅重存原 Blob，业务仍使用同一原 ID；宿主的幂等判定先于附件校验。
-						if (await nativeSendObserved(session, entry.requestId)) {
+						if (await nativeSendObserved(session, entry.requestId, false, signal)) {
                             // 回读落盘不启动任务；同 ID 的正式重提负责解除精确的写盘失败保留状态。
                             submission = begin();
                             result = await promptWithTimeout(content);
