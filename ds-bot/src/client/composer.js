@@ -7,8 +7,8 @@ import { stepMenuFocus, useLinger, useViewport, viewBottom } from './motion.js'
 import { t } from './i18n.js'
 import { insertComposerNewline, sendsOnEnter } from './enter-key.js'
 import { enterSteers, steerable } from './enter-steer.js'
-import { chatOfSession, keepDraft, takeDraft } from './draft-keep.js'
-import { queryActiveDeck, whenDeckActive } from './ram-deck.js'
+import { chatOfSession, isCurrentInput, isDraftLocked, keepDraft, takeDraft } from './draft-keep.js'
+import { onDeckDeparture, queryActiveDeck, whenDeckActive } from './ram-deck.js'
 
 // -------------------------------------------------------------------------
 // Composer: dictation mic and the voice-chat button. The shell's send
@@ -18,45 +18,70 @@ import { queryActiveDeck, whenDeckActive } from './ram-deck.js'
 export const speechApi = () => window.SpeechRecognition ?? window.webkitSpeechRecognition
 const keepComposerFocus = event => event.preventDefault()
 
-export function useDictation(onText) {
+export function useDictation(onText, sessionId) {
   const [listening, setListening] = useState(false)
   const [note, setNote] = useState('')
   const recognition = useRef(null)
-  const latest = useRef(onText)
-  latest.current = onText
-  useEffect(() => () => recognition.current?.abort(), [])
+  const latest = useRef(null)
+  latest.current = { onText, sessionId }
+  // 切走或关闭时先撤销回调归属。手动停止听写仍允许浏览器交付最后一句。
+  const cancel = () => {
+    const engine = recognition.current
+    if (!engine) return
+    recognition.current = null
+    setListening(false)
+    try { engine.abort() } catch {
+      try { engine.stop() } catch { /* 回调已撤销 */ }
+    }
+  }
+  useEffect(() => () => cancel(), [sessionId])
   useEffect(() => {
     if (!note) return undefined
     const timer = setTimeout(() => setNote(''), 2600)
     return () => clearTimeout(timer)
   }, [note])
   const start = ({ continuous = true, onEnd, onError } = {}) => {
+    if (recognition.current || !isCurrentInput(sessionId)) return false
     const Api = speechApi()
     if (!Api) { setNote(t('Dictation is not available in this browser')); return false }
     const engine = new Api()
     engine.lang = navigator.language || 'zh-CN'
     engine.interimResults = true
     engine.continuous = continuous
+    const current = () => recognition.current === engine && latest.current.sessionId === sessionId
     engine.onresult = (event) => {
       let interim = ''
       for (let index = event.resultIndex; index < event.results.length; index += 1) {
+        if (!current() || !isCurrentInput(sessionId)) return
         const result = event.results[index]
         const text = result[0]?.transcript ?? ''
-        if (result.isFinal) { if (text.trim()) latest.current(text, true) } else interim += text
+        if (result.isFinal) { if (text.trim()) latest.current.onText(text, true) } else interim += text
       }
-      if (interim) latest.current(interim, false)
+      if (interim && current()) latest.current.onText(interim, false)
     }
     engine.onerror = (event) => {
-      if (event.error === 'aborted' || event.error === 'no-speech') return
+      if (!current() || event.error === 'aborted' || event.error === 'no-speech') return
       setNote(event.error === 'not-allowed' || event.error === 'service-not-allowed' ? t('Microphone access is blocked') : t("Couldn't hear that"))
       onError?.(event.error)
     }
-    engine.onend = () => { setListening(false); recognition.current = null; onEnd?.() }
+    engine.onend = () => {
+      if (!current()) return
+      recognition.current = null
+      setListening(false)
+      onEnd?.()
+    }
     recognition.current = engine
-    try { engine.start(); setListening(true); return true } catch { setNote(t("Couldn't start dictation")); return false }
+    try { engine.start() } catch {
+      if (current()) recognition.current = null
+      setNote(t("Couldn't start dictation"))
+      return false
+    }
+    if (!current()) return false
+    setListening(true)
+    return true
   }
   const stop = () => recognition.current?.stop()
-  return { listening, note, start, stop }
+  return { listening, note, start, stop, cancel }
 }
 
 export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster }) {
@@ -71,7 +96,8 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
   }, [enterToSend, inputActions])
   const dictation = useDictation((text, final) => {
     if (final && inputActions) inputActions.insertText(text, inputActions.captureInsertion())
-  })
+  }, sessionId)
+  useEffect(() => onDeckDeparture(() => { if (!isCurrentInput(sessionId)) dictation.cancel() }), [sessionId])
   // Reply from a message's hover toolbar quotes it into this composer.
   const quote = useUi(state => (state.quote?.sessionId === sessionId ? state.quote : null))
   useEffect(() => {
@@ -271,7 +297,6 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, use
 }
 
 const NO_IDS = []
-const FROZEN_PHASES = new Set(['adjudicating', 'submitting', 'sending'])
 
 // An unsent draft stays with its chat (draft-keep.js). Sits in the composer of every Bot
 // and group Session and renders nothing.
@@ -280,8 +305,8 @@ export function DraftKeeper({ sessionId, inputActions, useInput, useRoster, acti
   const current = useRoster(roster => chatOfSession(roster, sessionId)?.part === sessionId)
   const draft = useInput?.(state => state.draft) ?? ''
   const ids = useInput?.(state => state.attachmentIds) ?? NO_IDS
-  const phase = useInput?.(state => state.phase) ?? 'plain'
-  const frozen = FROZEN_PHASES.has(phase)
+  const frozen = useInput?.(isDraftLocked) === true
+  const restoring = useInput?.(state => state.nativeRestorePending) === true
   const inputBusy = frozen || draft.length > 0 || ids.length > 0
   useEffect(() => {
     const deck = globalThis.__DS_BOT_RAM_DECK__
@@ -332,7 +357,7 @@ export function DraftKeeper({ sessionId, inputActions, useInput, useRoster, acti
     if (!ok && back.files.length > 0) actions.notice?.(t('The files attached to this draft could not be put back.'))
   }, [current, frozen, chatId, sessionId, inputActions])
   useEffect(() => {
-    if (!current || restored.current !== `${chatId}:${sessionId}`) return
+    if (!current || restoring || restored.current !== `${chatId}:${sessionId}`) return
     // A draft on its way out is no longer kept: should the composer close before the
     // Host takes it, the sent images must not come back as a draft. A send that fails
     // returns to the plain phase with its draft, which is then kept again.
@@ -346,6 +371,6 @@ export function DraftKeeper({ sessionId, inputActions, useInput, useRoster, acti
     if (pending.current.files && ids.length === 0) return
     pending.current = { text: false, files: false }
     keepDraft({ chatId, part: sessionId, text: draft, files: actions.draftFiles(ids) })
-  }, [current, frozen, chatId, sessionId, draft, ids])
+  }, [current, frozen, restoring, chatId, sessionId, draft, ids])
   return null
 }

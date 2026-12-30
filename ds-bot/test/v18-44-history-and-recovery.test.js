@@ -56,3 +56,41 @@ test('a completed continuation settles both inputs but a live checkpoint prevent
     assert.equal(held.failed.size, 0)
   }
 })
+
+test('retained stopped schedule: exact platform stop holds its own continuation only', () => {
+  const stop = {kind:'aborted', reason:{kind:'hook',reason:'ds-bot/stopped'}}
+  const verdict = history(stop)
+  assert.deepEqual(verdict.failed.get('original'), {originTurn:1,turn:2,inputId:'retry',code:'SCHEDULE_STOPPED'})
+  assert.equal(verdict.settled.size,0)
+  for (const reason of ['ds-bot/steer','ds-bot/stopped-other','unknown',undefined]) {
+    const other=history({kind:'aborted',reason:{kind:'hook',reason}})
+    assert.equal(other.failed.size,0)
+    assert.equal(other.settled.size,0)
+  }
+  const checkpoint=new Map([['write',{state:'attempting',originalInputIds:['retry']}]])
+  const pending=[{id:'later',source:{kind:'dsbot-continuation',sourceClass:'schedule',sessionId:'example',
+    version:1,previousTurn:2,originTurn:1}}]
+  for (const index of [{checkpoints:checkpoint},{pending}]) {
+    const held=history(stop,index)
+    assert.equal(held.failed.size,0)
+    assert.equal(held.settled.size,0)
+  }
+  for (const kind of ['user','parent']) assert.deepEqual([...history({kind:'aborted',reason:{kind}}).settled],['original','retry'])
+  assert.equal(history({kind:'aborted',reason:{kind:'disposed'}}).failed.size,0)
+})
+
+test('retained stopped schedule: independent roots survive another stopped input and unverified identities stay pending', () => {
+  const rows=[
+    {type:'turn/start',data:{turn:1}},
+    {type:'user/message',data:{id:'first',source:{kind:'schedule'}}},
+    {type:'turn/end',data:{turn:1,reason:{kind:'interrupted'}}},
+    {type:'turn/start',data:{turn:2}},
+    {type:'user/message',data:{id:'second',source:{kind:'schedule'}}},
+    {type:'turn/end',data:{turn:2,reason:{kind:'aborted',reason:{kind:'hook',reason:'ds-bot/stopped'}}}},
+  ]
+  const review = events => inspectScheduleHistory(events,'example',{pending:[],checkpoints:new Map()})
+  const result=review(rows)
+  assert.deepEqual([...result.failed.keys()],['second'])
+  assert.equal(result.settled.size,0)
+  assert.equal(review([...rows,...rows.slice(3)]).failed.size,0)
+})

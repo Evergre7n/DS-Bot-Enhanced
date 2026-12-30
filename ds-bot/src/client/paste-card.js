@@ -1,5 +1,7 @@
 import { createElement as h, useEffect, useRef } from 'react'
 import { TextIcon } from './icons.js'
+import { isCurrentInput, isDraftLocked } from './draft-keep.js'
+import { isInsideInactiveDeck } from './ram-deck.js'
 import { t } from './i18n.js'
 
 // -------------------------------------------------------------------------
@@ -89,15 +91,15 @@ export function handOffPaste({ event, card, sessionId, actions }) {
 }
 
 // One pasted text: how long it is, and the two things the user can do with it.
-export function PasteCard({ text, onPutBack, onRemove }) {
+export function PasteCard({ text, onPutBack, onRemove, disabled }) {
   return h('div', { className: 'bt-paste-card' },
     h('span', { className: 'bt-paste-icon', 'aria-hidden': true }, h(TextIcon)),
     h('span', { className: 'bt-paste-label' }, t('Pasted text · {count} characters', { count: text.length.toLocaleString() })),
     onPutBack === undefined ? null : h('button', {
-      type: 'button', className: 'bt-paste-put', title: t('Put back into the box'), onClick: onPutBack,
+      type: 'button', className: 'bt-paste-put', disabled, title: t('Put back into the box'), onClick: onPutBack,
     }, t('Put back')),
     h('button', {
-      type: 'button', className: 'bt-paste-x', 'aria-label': t('Remove pasted text'), title: t('Remove pasted text'), onClick: onRemove,
+      type: 'button', className: 'bt-paste-x', disabled, 'aria-label': t('Remove pasted text'), title: t('Remove pasted text'), onClick: onRemove,
     }, '×'))
 }
 
@@ -105,13 +107,14 @@ export function PasteCard({ text, onPutBack, onRemove }) {
 export function PasteDock({ sessionId, inputActions, useUi, useInput, actions }) {
   const blocks = useUi(state => state.paste?.[sessionId]) ?? NO_BLOCKS
   const draft = useInput?.(state => state.draft) ?? ''
+  const locked = useInput?.(isDraftLocked) === true
   if (blocks.length === 0) return null
   const drop = (block) => {
     if (block.attachmentId && typeof inputActions?.removeAttachment === 'function') inputActions.removeAttachment(block.attachmentId)
     actions.removePaste(sessionId, [block.id])
   }
   return h('div', { className: 'bt-paste-dock' }, blocks.map(block => h(PasteCard, {
-    key: block.id, text: block.text,
+    key: block.id, text: block.text, disabled: locked,
     onPutBack: () => { if (putBackText({ block, inputActions, draft })) actions.removePaste(sessionId, [block.id]) },
     onRemove: () => drop(block),
   })))
@@ -124,8 +127,9 @@ export function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }
   const blocks = useUi(state => state.paste?.[sessionId]) ?? NO_BLOCKS
   const ids = useInput?.(state => state.attachmentIds) ?? NO_IDS
   const draft = useInput?.(state => state.draft) ?? ''
-  const latest = useRef({ blocks, ids, draft })
-  latest.current = { blocks, ids, draft }
+  const locked = useInput?.(isDraftLocked) === true
+  const latest = useRef(null)
+  latest.current = { blocks, ids, draft, sessionId, locked }
   // Bind a waiting card only when its own file shows up in the rail. A file the user
   // attaches while the card waits keeps its id, so dismissing the card cannot delete it.
   // The rail draws after the id lands, and again while the file uploads.
@@ -164,9 +168,11 @@ export function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }
   // A refused upload leaves a card with no attachment; its text goes back into the box
   // so a send never loses it.
   useEffect(() => {
+    if (locked) return undefined
     const waiting = blocks.filter(block => block.attachmentId === null)
     if (waiting.length === 0) return undefined
     const timer = setTimeout(() => {
+      if (latest.current.locked || latest.current.sessionId !== sessionId) return
       let currentDraft = latest.current.draft
       for (const block of waiting) {
         const now = latest.current.blocks.find(item => item.id === block.id)
@@ -176,7 +182,7 @@ export function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }
       }
     }, ORPHAN_MS)
     return () => clearTimeout(timer)
-  }, [blocks])
+  }, [blocks, locked, sessionId, inputActions])
   // The shell draws its own file card for the pasted attachment; the card above the box
   // is the same paste, so the shell's copy is hidden rather than drawn twice.
   useEffect(() => {
@@ -200,7 +206,14 @@ export function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }
   useEffect(() => {
     const card = anchor.current?.closest('[data-composer-card]')
     if (card === null || card === undefined) return undefined
-    const onPaste = (event) => { handOffPaste({ event, card, sessionId, actions }) }
+    const onPaste = (event) => {
+      if (latest.current.locked || latest.current.sessionId !== sessionId || !isCurrentInput(sessionId) || isInsideInactiveDeck(card)) {
+        event.preventDefault()
+        event.stopPropagation()
+        return
+      }
+      handOffPaste({ event, card, sessionId, actions })
+    }
     card.addEventListener('paste', onPaste, true)
     return () => card.removeEventListener('paste', onPaste, true)
   }, [sessionId])

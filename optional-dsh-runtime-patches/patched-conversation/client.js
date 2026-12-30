@@ -5551,7 +5551,7 @@ window.__ModuleLoader__.load({
 			*/
 			retryFileUpload(sessionId, id) {
 				const attachment = this.draftAttachments.get(id);
-				if (attachment === void 0) return;
+				if (typeof sessionId !== "string" || !sessionId.trim() || attachment?.intakeSessionId !== sessionId) return;
 				if (this.fileUploads.getSnapshot()[id]?.status !== "error") return;
 				this.beginFileUpload(sessionId, attachment);
 			}

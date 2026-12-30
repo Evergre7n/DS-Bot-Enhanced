@@ -2,6 +2,15 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.107] - 2026-12-31
+
+### Fixed
+
+- Prevent the draft cache and native restore from attaching two copies of the same file.
+- Ignore late dictation results from another conversation and keep voice mode paused if a previously submitted message fails.
+- Keep delayed paste recovery out of a locked composer. Reject stale retries for files that were rebound to another session.
+- Record an explicitly stopped schedule for review once, without replaying the work at the next startup.
+
 ## [18.45.106] - 2026-12-31
 
 ### Fixed

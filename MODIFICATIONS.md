@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.107 - Draft ownership and stopped schedules
+
+- Defer draft recovery until the native composer resolves its saved files. Ignore upload retries after the original attachment has moved to a different session.
+- Tie speech callbacks to the recording session and respect a pause after a failed send. Defer long paste recovery while the composer is locked.
+- Retain an explicit platform stop for review and preserve the distinction between a stop, a steer, a pending continuation and a normal shutdown.
+- Test group delivery while sharing is allowed, then remove that permission before reconciliation. Assert that a new main-session delivery is refused after isolation.
+
 ## v18.45.106 - Task board follow-up instructions
 
 - Keep an overdue check focused on its assigned card. Mention the dependency waiver only when the current turn includes eligible child tasks. This changes the instructions in `board-runtime.js` and preserves the access checks in the tool and store.

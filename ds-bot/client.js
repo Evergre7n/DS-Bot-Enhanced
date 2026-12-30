@@ -52955,6 +52955,13 @@ var steerQueued = async (session) => {
 
 // src/client/draft-keep.js
 var NO_FILES = [];
+var FROZEN_PHASES = /* @__PURE__ */ new Set(["adjudicating", "submitting", "sending"]);
+var isDraftLocked = (state) => state.nativeRestorePending === true || FROZEN_PHASES.has(state.phase);
+function isCurrentInput(sessionId) {
+  const deck = globalThis.__DS_BOT_RAM_DECK__?.getSnapshot?.();
+  const selected = globalThis.__DS_BOT_ACTIVE_MAIN_SOURCE__?.getSnapshot?.()?.key;
+  return (selected == null || selected === sessionId) && (!deck?.botMode || deck.activeMainId === sessionId);
+}
 var keptFiles = /* @__PURE__ */ new Map();
 var memoryTextsCache = /* @__PURE__ */ new WeakMap();
 var flushTimers = /* @__PURE__ */ new WeakMap();
@@ -53069,19 +53076,34 @@ var import_react67 = require("react");
 var import_react_dom11 = require("react-dom");
 var speechApi = () => window.SpeechRecognition ?? window.webkitSpeechRecognition;
 var keepComposerFocus = (event) => event.preventDefault();
-function useDictation(onText) {
+function useDictation(onText, sessionId) {
   const [listening, setListening] = (0, import_react67.useState)(false);
   const [note, setNote] = (0, import_react67.useState)("");
   const recognition = (0, import_react67.useRef)(null);
-  const latest = (0, import_react67.useRef)(onText);
-  latest.current = onText;
-  (0, import_react67.useEffect)(() => () => recognition.current?.abort(), []);
+  const latest = (0, import_react67.useRef)(null);
+  latest.current = { onText, sessionId };
+  const cancel = () => {
+    const engine = recognition.current;
+    if (!engine) return;
+    recognition.current = null;
+    setListening(false);
+    try {
+      engine.abort();
+    } catch {
+      try {
+        engine.stop();
+      } catch {
+      }
+    }
+  };
+  (0, import_react67.useEffect)(() => () => cancel(), [sessionId]);
   (0, import_react67.useEffect)(() => {
     if (!note) return void 0;
     const timer = setTimeout(() => setNote(""), 2600);
     return () => clearTimeout(timer);
   }, [note]);
   const start = ({ continuous = true, onEnd, onError } = {}) => {
+    if (recognition.current || !isCurrentInput(sessionId)) return false;
     const Api = speechApi();
     if (!Api) {
       setNote(t("Dictation is not available in this browser"));
@@ -53091,39 +53113,44 @@ function useDictation(onText) {
     engine.lang = navigator.language || "zh-CN";
     engine.interimResults = true;
     engine.continuous = continuous;
+    const current2 = () => recognition.current === engine && latest.current.sessionId === sessionId;
     engine.onresult = (event) => {
       let interim = "";
       for (let index = event.resultIndex; index < event.results.length; index += 1) {
+        if (!current2() || !isCurrentInput(sessionId)) return;
         const result = event.results[index];
         const text = result[0]?.transcript ?? "";
         if (result.isFinal) {
-          if (text.trim()) latest.current(text, true);
+          if (text.trim()) latest.current.onText(text, true);
         } else interim += text;
       }
-      if (interim) latest.current(interim, false);
+      if (interim && current2()) latest.current.onText(interim, false);
     };
     engine.onerror = (event) => {
-      if (event.error === "aborted" || event.error === "no-speech") return;
+      if (!current2() || event.error === "aborted" || event.error === "no-speech") return;
       setNote(event.error === "not-allowed" || event.error === "service-not-allowed" ? t("Microphone access is blocked") : t("Couldn't hear that"));
       onError?.(event.error);
     };
     engine.onend = () => {
-      setListening(false);
+      if (!current2()) return;
       recognition.current = null;
+      setListening(false);
       onEnd?.();
     };
     recognition.current = engine;
     try {
       engine.start();
-      setListening(true);
-      return true;
     } catch {
+      if (current2()) recognition.current = null;
       setNote(t("Couldn't start dictation"));
       return false;
     }
+    if (!current2()) return false;
+    setListening(true);
+    return true;
   };
   const stop = () => recognition.current?.stop();
-  return { listening, note, start, stop };
+  return { listening, note, start, stop, cancel };
 }
 function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster }) {
   const enterToSend = useRoster((state) => sendsOnEnter(state.prefs));
@@ -53137,7 +53164,10 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster }) {
   }, [enterToSend, inputActions]);
   const dictation = useDictation((text, final) => {
     if (final && inputActions) inputActions.insertText(text, inputActions.captureInsertion());
-  });
+  }, sessionId);
+  (0, import_react67.useEffect)(() => onDeckDeparture(() => {
+    if (!isCurrentInput(sessionId)) dictation.cancel();
+  }), [sessionId]);
   const quote = useUi((state) => state.quote?.sessionId === sessionId ? state.quote : null);
   (0, import_react67.useEffect)(() => {
     if (!quote || !inputActions) return;
@@ -53357,14 +53387,13 @@ function ComposerPlus({ sessionId, inputActions, useInput, useRoster, useWork, a
   );
 }
 var NO_IDS = [];
-var FROZEN_PHASES = /* @__PURE__ */ new Set(["adjudicating", "submitting", "sending"]);
 function DraftKeeper({ sessionId, inputActions, useInput, useRoster, actions }) {
   const chatId = useRoster((roster) => chatOfSession(roster, sessionId)?.id);
   const current2 = useRoster((roster) => chatOfSession(roster, sessionId)?.part === sessionId);
   const draft = useInput?.((state) => state.draft) ?? "";
   const ids = useInput?.((state) => state.attachmentIds) ?? NO_IDS;
-  const phase2 = useInput?.((state) => state.phase) ?? "plain";
-  const frozen = FROZEN_PHASES.has(phase2);
+  const frozen = useInput?.(isDraftLocked) === true;
+  const restoring = useInput?.((state) => state.nativeRestorePending) === true;
   const inputBusy = frozen || draft.length > 0 || ids.length > 0;
   (0, import_react67.useEffect)(() => {
     const deck = globalThis.__DS_BOT_RAM_DECK__;
@@ -53409,7 +53438,7 @@ function DraftKeeper({ sessionId, inputActions, useInput, useRoster, actions }) 
     if (!ok && back.files.length > 0) actions.notice?.(t("The files attached to this draft could not be put back."));
   }, [current2, frozen, chatId, sessionId, inputActions]);
   (0, import_react67.useEffect)(() => {
-    if (!current2 || restored.current !== `${chatId}:${sessionId}`) return;
+    if (!current2 || restoring || restored.current !== `${chatId}:${sessionId}`) return;
     if (frozen) {
       keepDraft({ chatId, part: sessionId, text: "", files: [] });
       return;
@@ -53418,7 +53447,7 @@ function DraftKeeper({ sessionId, inputActions, useInput, useRoster, actions }) 
     if (pending2.current.files && ids.length === 0) return;
     pending2.current = { text: false, files: false };
     keepDraft({ chatId, part: sessionId, text: draft, files: actions.draftFiles(ids) });
-  }, [current2, frozen, chatId, sessionId, draft, ids]);
+  }, [current2, frozen, restoring, chatId, sessionId, draft, ids]);
   return null;
 }
 
@@ -55277,7 +55306,7 @@ function handOffPaste({ event, card, sessionId, actions }) {
   actions.addPaste(sessionId, kept, file.name);
   return file.name;
 }
-function PasteCard({ text, onPutBack, onRemove }) {
+function PasteCard({ text, onPutBack, onRemove, disabled }) {
   return (0, import_react73.createElement)(
     "div",
     { className: "bt-paste-card" },
@@ -55286,12 +55315,14 @@ function PasteCard({ text, onPutBack, onRemove }) {
     onPutBack === void 0 ? null : (0, import_react73.createElement)("button", {
       type: "button",
       className: "bt-paste-put",
+      disabled,
       title: t("Put back into the box"),
       onClick: onPutBack
     }, t("Put back")),
     (0, import_react73.createElement)("button", {
       type: "button",
       className: "bt-paste-x",
+      disabled,
       "aria-label": t("Remove pasted text"),
       title: t("Remove pasted text"),
       onClick: onRemove
@@ -55301,6 +55332,7 @@ function PasteCard({ text, onPutBack, onRemove }) {
 function PasteDock({ sessionId, inputActions, useUi, useInput, actions }) {
   const blocks = useUi((state) => state.paste?.[sessionId]) ?? NO_BLOCKS;
   const draft = useInput?.((state) => state.draft) ?? "";
+  const locked = useInput?.(isDraftLocked) === true;
   if (blocks.length === 0) return null;
   const drop = (block) => {
     if (block.attachmentId && typeof inputActions?.removeAttachment === "function") inputActions.removeAttachment(block.attachmentId);
@@ -55309,6 +55341,7 @@ function PasteDock({ sessionId, inputActions, useUi, useInput, actions }) {
   return (0, import_react73.createElement)("div", { className: "bt-paste-dock" }, blocks.map((block) => (0, import_react73.createElement)(PasteCard, {
     key: block.id,
     text: block.text,
+    disabled: locked,
     onPutBack: () => {
       if (putBackText({ block, inputActions, draft })) actions.removePaste(sessionId, [block.id]);
     },
@@ -55320,8 +55353,9 @@ function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }) {
   const blocks = useUi((state) => state.paste?.[sessionId]) ?? NO_BLOCKS;
   const ids = useInput?.((state) => state.attachmentIds) ?? NO_IDS2;
   const draft = useInput?.((state) => state.draft) ?? "";
-  const latest = (0, import_react73.useRef)({ blocks, ids, draft });
-  latest.current = { blocks, ids, draft };
+  const locked = useInput?.(isDraftLocked) === true;
+  const latest = (0, import_react73.useRef)(null);
+  latest.current = { blocks, ids, draft, sessionId, locked };
   (0, import_react73.useEffect)(() => {
     if (!blocks.some((block) => block.attachmentId === null)) return void 0;
     const card = anchor.current?.closest("[data-composer-card]");
@@ -55348,9 +55382,11 @@ function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }) {
     if (gone.length > 0) actions.removePaste(sessionId, gone.map((block) => block.id));
   }, [ids]);
   (0, import_react73.useEffect)(() => {
+    if (locked) return void 0;
     const waiting = blocks.filter((block) => block.attachmentId === null);
     if (waiting.length === 0) return void 0;
     const timer = setTimeout(() => {
+      if (latest.current.locked || latest.current.sessionId !== sessionId) return;
       let currentDraft = latest.current.draft;
       for (const block of waiting) {
         const now = latest.current.blocks.find((item2) => item2.id === block.id);
@@ -55360,7 +55396,7 @@ function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }) {
       }
     }, ORPHAN_MS);
     return () => clearTimeout(timer);
-  }, [blocks]);
+  }, [blocks, locked, sessionId, inputActions]);
   (0, import_react73.useEffect)(() => {
     if (!blocks.some((block) => block.attachmentId !== null)) return void 0;
     const card = anchor.current?.closest("[data-composer-card]");
@@ -55382,6 +55418,11 @@ function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }) {
     const card = anchor.current?.closest("[data-composer-card]");
     if (card === null || card === void 0) return void 0;
     const onPaste = (event) => {
+      if (latest.current.locked || latest.current.sessionId !== sessionId || !isCurrentInput(sessionId) || isInsideInactiveDeck(card)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       handOffPaste({ event, card, sessionId, actions });
     };
     card.addEventListener("paste", onPaste, true);
@@ -56137,6 +56178,7 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
   };
   const close = () => {
     turn.current += 1;
+    dictation.cancel();
     transcribeCtl.current?.abort();
     stopSpeech();
     actions.closeVoice();
@@ -56146,14 +56188,20 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
     setHeard(text);
     setPhase("thinking");
     waiting.current = reply.current;
-    void actions.send(sessionId, text.trim()).catch(() => setPhase("listening"));
+    const own = turn.current;
+    void actions.send(sessionId, text.trim()).catch(() => {
+      if (turn.current === own) setPhase((current2) => current2 === "thinking" ? "listening" : current2);
+    });
   };
   const dictation = useDictation((text, final) => {
     setHeard(text);
     if (!final) return;
-    dictation.stop();
+    dictation.cancel();
     submit(text);
-  });
+  }, sessionId);
+  (0, import_react76.useEffect)(() => onDeckDeparture(() => {
+    if (!isCurrentInput(sessionId)) close();
+  }), [sessionId]);
   (0, import_react76.useEffect)(() => {
     if (!note) return void 0;
     const timer = setTimeout(() => setNote(""), 2600);
@@ -56188,12 +56236,12 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
           }
         }
       });
-      if (!started) setPhase("paused");
+      if (!started) setPhase((current2) => current2 === "listening" ? "paused" : current2);
     }, 250);
     return () => clearTimeout(timer);
   }, [listen, dictation.listening]);
   (0, import_react76.useEffect)(() => {
-    if (phase2 !== "listening") dictation.stop();
+    if (phase2 !== "listening") dictation.cancel();
   }, [phase2]);
   (0, import_react76.useEffect)(() => {
     if (!speech || !catalog || !listen) return void 0;
@@ -56327,6 +56375,7 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
       setPhase("listening");
       return;
     }
+    dictation.cancel();
     turn.current += 1;
     transcribeCtl.current?.abort();
     stopSpeech();

@@ -11,7 +11,7 @@
 // that waits for it, and an outcome that cannot be read is said to be unknown. The
 // request itself is never sent again there.
 import { privateWorkReceiptStillPending, substantivePeerReply } from './peer-audience.js'
-import { finalScheduleReason, inspectScheduleHistory, isScheduleInput } from './schedule-lineage.js'
+import { finalScheduleReason, inspectScheduleHistory, isScheduleInput, stoppedScheduleReason } from './schedule-lineage.js'
 import { scheduleDirectRecoveryIndex, assessScheduleDirectRecovery, missingDirectReplyRequestId, promptContentIdentity } from './dsh-compat.js'
 import { installPriorityGuard } from './main-priority.js'
 import { onlyRetainedGates } from './board-intake.js'
@@ -1132,7 +1132,8 @@ export function install(rt) {
       return
     }
     const retained = scheduleRecoveries[id]
-    if (retained && event.type === 'turn/end' && finalScheduleReason(event.data?.reason) &&
+    if (retained && event.type === 'turn/end' &&
+        (finalScheduleReason(event.data?.reason) || stoppedScheduleReason(event.data?.reason)) &&
         Object.values(retained).some(row => row.turn === event.data.turn)) {
       const offsets = Object.values(retained).map(row => row.startSeq)
       const from = offsets.every(Number.isSafeInteger) ? offsets.reduce((min, seq) => Math.min(min, seq)) : 0

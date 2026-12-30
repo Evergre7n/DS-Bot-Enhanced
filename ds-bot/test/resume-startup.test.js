@@ -232,3 +232,66 @@ test('startup inbox: a retained gate cannot settle an interrupted turn without a
   }})
   assert.equal(wake,0)
 })
+
+const stoppedByPlatform = {kind:'aborted',reason:{kind:'hook',reason:'ds-bot/stopped'}}
+
+for (const mode of ['live', 'reboot', 'other hook']) test('schedule stop is retained once without replay / '+mode, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'stopped-schedule-'))
+  const file = join(home, 'inflight.json')
+  const expected = mode !== 'other hook'
+  const reason = expected ? stoppedByPlatform : {kind:'aborted',reason:{kind:'hook',reason:'ds-bot/steer'}}
+  const history = [
+    {type:'turn/start',seq:1,time:100,data:{turn:7}},
+    {type:'user/message',seq:2,time:101,data:{id:'order',source:{kind:'schedule',via:'platform-alert-outbox'},content:[{type:'text',text:'Private sample'}]}},
+    {type:'turn/end',seq:3,time:102,data:{turn:7,reason}},
+  ]
+  const prior = {rootMessageId:'order',turn:7,startSeq:1,at:101}
+  await writeFile(file,JSON.stringify({turns:{},queued:{},scheduleRecoveries:mode==='live'?{}:{seat:{order:prior}}}))
+  t.after(()=>rm(home,{recursive:true,force:true}))
+  async function boot(emit) {
+    const records = emit ? [] : [...history]
+    const warnings=[], errors=[], sent=[]
+    const session = {id:'seat',snapshotEvents:()=>records}
+    const agent = {id:'seat',session,status:'idle',phase:{kind:'idle'},
+      inbox:{nextTurn:[],nextStep:[],hasPending:false,locate:()=>false,append:()=>sent.push('appended')},
+      wakeDriver:()=>sent.push('wake')}
+    const agents = new Map([['seat',agent]])
+    const ctx = fakeContext({services:{agents,sessions:{get:()=>session},sessionQuery:{}}})
+    const bot={id:'seat',name:'seat',sessionId:'seat'}
+    const done=Promise.withResolvers()
+    const rt={ctx,home,state:{bots:{seat:bot},rooms:{}},groupOwners:new Map(),chatOwners:new Map([['seat','seat']]),
+      taskOwners:new Map(),live:new Map(),load:async()=>{},save:async()=>{},readOnly:()=>undefined,
+      warn:(...args)=>errors.push(args),noteFailure:issue=>warnings.push(issue),isLegacyGroupContext:()=>false,
+      chatOf:id=>id,selfOf:id=>id,isBotSession:id=>id==='seat',botOf:id=>id==='seat'?bot:undefined,
+      resolveAgent:async()=>agent,deliver:async()=>sent.push('delivery'),reconcileTasksAfterRestart:async()=>{},
+      settleRoomBatches:async()=>{},reconcileCanceledDirectWorks:async()=>{},recoverStagedPrivateReplies:async()=>{},
+      reconcileLostWorks:()=>done.resolve()}
+    const timer=setTimeout(()=>done.reject(new Error('startup did not finish')),8000)
+    try {
+      install(rt)
+      await done.promise
+      if (emit) for (const event of history) {
+        records.push(event)
+        for (const listener of ctx.listeners.get('session/event')??[]) await listener(session,event)
+      }
+    } finally {
+      clearTimeout(timer)
+      await ctx.dispose()
+    }
+    assert.deepEqual(errors,[])
+    assert.deepEqual(sent,[])
+    const saved=JSON.parse(await readFile(file,'utf8'))
+    assert.doesNotMatch(JSON.stringify([saved.scheduleReviews,warnings]),/Private sample/)
+    if (expected) {
+      const row={sessionId:'seat',rootMessageId:'order',originTurn:7,turn:7,inputId:'order',code:'SCHEDULE_STOPPED'}
+      assert.deepEqual(saved.scheduleReviews,{[JSON.stringify(['seat','order'])]:row})
+      assert.deepEqual(saved.scheduleRecoveries,{})
+    } else {
+      assert.deepEqual(saved.scheduleReviews??{},{})
+      assert.deepEqual(saved.scheduleRecoveries,{seat:{order:prior}})
+    }
+    return warnings.map(e=>e.code)
+  }
+  assert.deepEqual(await boot(mode==='live'),[expected?'SCHEDULE_CONTINUATION_REVIEW':'SCHEDULE_RECOVERY_UNKNOWN'])
+  assert.deepEqual(await boot(false),expected?[]:['SCHEDULE_RECOVERY_UNKNOWN'])
+})

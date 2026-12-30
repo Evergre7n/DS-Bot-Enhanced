@@ -5,6 +5,8 @@ import { BotMark, RoomAvatar } from './mark.js'
 import { speechApi, useDictation } from './composer.js'
 import { Shimmer } from './cells.js'
 import { useEscape } from './overlay-hooks.js'
+import { onDeckDeparture } from './ram-deck.js'
+import { isCurrentInput } from './draft-keep.js'
 import { t } from './i18n.js'
 import { openCapture, preparationStep, speechCatalog, transcribeWave, turnDetector } from './speech.js'
 import { createSpeechPlayer, replyVoice, settleSpeech } from './speech-playback.js'
@@ -147,20 +149,24 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
     window.speechSynthesis?.cancel()
     player.current?.stop()
   }
-  const close = () => { turn.current += 1; transcribeCtl.current?.abort(); stopSpeech(); actions.closeVoice() }
+  const close = () => { turn.current += 1; dictation.cancel(); transcribeCtl.current?.abort(); stopSpeech(); actions.closeVoice() }
   useEscape(close)
   const submit = (text) => {
     setHeard(text)
     setPhase('thinking')
     waiting.current = reply.current
-    void actions.send(sessionId, text.trim()).catch(() => setPhase('listening'))
+    const own = turn.current
+    void actions.send(sessionId, text.trim()).catch(() => {
+      if (turn.current === own) setPhase(current => current === 'thinking' ? 'listening' : current)
+    })
   }
   const dictation = useDictation((text, final) => {
     setHeard(text)
     if (!final) return
-    dictation.stop()
+    dictation.cancel()
     submit(text)
-  })
+  }, sessionId)
+  useEffect(() => onDeckDeparture(() => { if (!isCurrentInput(sessionId)) close() }), [sessionId])
   useEffect(() => {
     if (!note) return undefined
     const timer = setTimeout(() => setNote(''), 2600)
@@ -190,13 +196,13 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
           }
         },
       })
-      if (!started) setPhase('paused')
+      if (!started) setPhase(current => current === 'listening' ? 'paused' : current)
     }, 250)
     return () => clearTimeout(timer)
   }, [listen, dictation.listening])
   // Recognition stops on silence; keep listening until the user pauses or ends.
   useEffect(() => {
-    if (phase !== 'listening') dictation.stop()
+    if (phase !== 'listening') dictation.cancel()
   }, [phase])
   // The plugin's recognizer: record one utterance, end it after a pause, transcribe it.
   useEffect(() => {
@@ -316,6 +322,7 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
   const blocked = phase === 'unsupported' || phase === 'setup' || phase === 'starting' || phase === 'preparing'
   const togglePause = () => {
     if (phase === 'paused') { setPhase('listening'); return }
+    dictation.cancel()
     turn.current += 1
     transcribeCtl.current?.abort()
     stopSpeech()

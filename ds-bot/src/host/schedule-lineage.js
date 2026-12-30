@@ -7,6 +7,11 @@ export function isScheduleInput(message, sessionId) {
     (source.sourceClass === 'schedule' || source.routing?.patrolQuiet === true)
 }
 
+// 平台明确叫停的回合保留核查记录。插话切断、引擎退出和其他钩子仍按各自路径恢复。
+export function stoppedScheduleReason(reason) {
+  return reason?.kind === 'aborted' && reason.reason?.kind === 'hook' && reason.reason.reason === 'ds-bot/stopped'
+}
+
 export function finalScheduleReason(reason) {
   return ['completed', 'error', 'blocked'].includes(reason?.kind) ||
     reason?.kind === 'aborted' && ['user', 'parent'].includes(reason.reason?.kind)
@@ -107,6 +112,11 @@ export function inspectScheduleHistory(events, sessionId, index) {
       failed.set(root, { originTurn: group.rows[0].turn, turn: row.turn, inputId: row.id,
         code: error === 'unpaired continuation tool result' ? 'UNPAIRED_TOOL_RESULT'
           : typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'UNKNOWN' })
+      continue
+    }
+    const last = group.rows.at(-1)
+    if (stoppedScheduleReason(ends.get(last.turn))) {
+      failed.set(root, { originTurn: group.rows[0].turn, turn: last.turn, inputId: last.id, code: 'SCHEDULE_STOPPED' })
       continue
     }
     if (group.rows.every(row => finalScheduleReason(ends.get(row.turn)) ||

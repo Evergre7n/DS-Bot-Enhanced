@@ -13,6 +13,17 @@ import { currentPart } from './text.js'
 // text of its own, the text goes too. An earlier part opened to read keeps its own.
 
 const NO_FILES = []
+const FROZEN_PHASES = new Set(['adjudicating', 'submitting', 'sending'])
+
+// 等原生恢复完成后再接管空输入框，发送期间也不回填粘贴内容。
+export const isDraftLocked = state => state.nativeRestorePending === true || FROZEN_PHASES.has(state.phase)
+
+// 切换时主会话可能先变化，旧输入框稍后才隐藏。
+export function isCurrentInput(sessionId) {
+  const deck = globalThis.__DS_BOT_RAM_DECK__?.getSnapshot?.()
+  const selected = globalThis.__DS_BOT_ACTIVE_MAIN_SOURCE__?.getSnapshot?.()?.key
+  return (selected == null || selected === sessionId) && (!deck?.botMode || deck.activeMainId === sessionId)
+}
 
 // Files live only in this page: browser storage cannot hold them, and a reload ends the
 // shell's own images too.

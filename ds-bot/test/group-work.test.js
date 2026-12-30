@@ -83,6 +83,7 @@ async function start(t, room, services, extraRooms, bots, llm, top, files = {}) 
   ctx.connection.fetch.register = (options) => { route = options; return register(options) }
   rt = createRuntime(ctx, { home })
   // 独立群会话用例使用预置的成员会话。共享会话迁移用例单独启用合并。
+  const { canUnifyGroupSession } = rt
   rt.canUnifyGroupSession = () => false
   t.after(async () => {
     await ctx.dispose()
@@ -125,7 +126,7 @@ async function start(t, room, services, extraRooms, bots, llm, top, files = {}) 
     return { content: post.content, source: post.source }
   }
   await tool('list_bots', {}, 'a')
-  return { home, ctx, agentOf, emit, emitScoped, tool, call, begin, finish, round, say, takePost, selected }
+  return { home, ctx, agentOf, emit, emitScoped, tool, call, begin, finish, round, say, takePost, selected, canUnifyGroupSession }
 }
 
 // The save before a group post runs on a timer; waiting with setImmediate starves it.
@@ -3100,11 +3101,21 @@ test('stopping a group while its round finishes starts nothing afterwards', asyn
   assert.equal(host.agentOf('gc').calls.length, 0, 'nothing started after the stop')
 })
 
+// 测试进程只追加合成隔离席，保留原隔离配置。
+function isolateGroupPeer(t) {
+  const prior = process.env.DSBOT_ISOLATED_SEAT_IDS
+  t.after(() => {
+    if (prior === undefined) delete process.env.DSBOT_ISOLATED_SEAT_IDS
+    else process.env.DSBOT_ISOLATED_SEAT_IDS = prior
+  })
+  process.env.DSBOT_ISOLATED_SEAT_IDS = [prior, 'c'].filter(Boolean).join(',')
+}
+
 // 共享会话中，排在私聊后面的群任务仍属于原群。使用真实投递和真实的未读记录。
 for (const route of ['same', 'other', 'private', 'independent']) {
   test('shared queue holds only the correct group batch on restart / ' + route, async (t) => {
     const host = await start(t)
-    rt.canUnifyGroupSession = () => route !== 'independent'
+    rt.canUnifyGroupSession = host.canUnifyGroupSession
     const to = 'b'
     const role = route === 'private' ? 'request' : 'room'
     const roomId = route === 'other' ? 'r2' : 'r1'
@@ -3113,6 +3124,12 @@ for (const route of ['same', 'other', 'private', 'independent']) {
       toId: to, sessionId: to, exchangeId: 'dispatch-1', role, text: '整理文档并提交结果',
       ...(role === 'room' ? { roomId, unifiedBrain: true } : { fromId: 'a' }),
     })
+    if (route === 'independent') {
+      // 原投递时允许共享，恢复结算时该群已改为独立会话。
+      assert.equal(host.agentOf(to).inbox.nextTurn[0].source.unifiedBrain, true)
+      isolateGroupPeer(t)
+      assert.equal(rt.canUnifyGroupSession(rt.roomOf(roomId), rt.botOf(to)), false)
+    }
     const batch = { key: 'b1', roomId: 'r1', by: 'a', pending: ['b'], done: ['Tester'], doneIds: ['c'], results: [], worked: true, answered: false, at: 1 }
     rt.state.roomBatches = { b1: batch }
     assert.equal(host.agentOf('b').inbox.nextTurn.length, 1)
@@ -3123,6 +3140,19 @@ for (const route of ['same', 'other', 'private', 'independent']) {
     assert.equal(host.agentOf('b').inbox.nextTurn.length, 1)
   })
 }
+
+test('shared queue rejects a new main-session room call after isolation and accepts the group session', async t => {
+  const host = await start(t)
+  rt.canUnifyGroupSession = host.canUnifyGroupSession
+  isolateGroupPeer(t)
+  const args = { toId: 'b', role: 'room', roomId: 'r1', text: '整理文档并提交结果' }
+  await assert.rejects(rt.deliver({ ...args, sessionId: 'b', unifiedBrain: true }), { code: 'QUEUED_RECIPIENT_UNVERIFIED' })
+  assert.equal(host.agentOf('b').inbox.nextTurn.length, 0)
+  const sessionId = rt.roomOf('r1').sessions.b
+  await rt.deliver({ ...args, sessionId })
+  assert.equal(host.agentOf(sessionId).inbox.nextTurn.length, 1)
+  assert.equal(host.agentOf(sessionId).inbox.nextTurn[0].source.unifiedBrain, undefined)
+})
 
 test('shared queue keeps a group assignment on one board card up to actual delivery', async t => {
   const host = await start(t)
