@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.115 - Recognize a delivery made while recovery was queued
+
+- Match the original request, conversation, issuer, interruption, successful tool receipts and the pending delivery before returning a status receipt.
+- Leave the original review and rework permissions in place. Keep the existing checks for other messages, changed routes, unrelated work and missing evidence.
+
 ## v18.45.114 - Show valid task review options
 
 - Check the current task and its dependencies before suggesting a retry or a request for user input. Check again when saving the decision.

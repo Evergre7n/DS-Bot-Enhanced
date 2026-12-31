@@ -1678,3 +1678,112 @@ test('a delayed private notice names only the recipient’s newer verified submi
  assert.equal(final.deliveries.length,1)
  assert.equal((await store.list({user:true},{ownerId:'b'})).length,1)
 })
+
+async function pendingPeerAfterExit(t) {
+  const {rt,agent,ctx,events,outgoing,ledger}=await host(t)
+  const store=rt.board.store
+  const route={fromId:'a',fromPart:'chat-a',fromSessionId:'chat-a',toId:'b',
+    role:'request',peerRequest:true,replyOptional:false,exchangeId:'needs-answer'}
+  const text='请复核本次交付并给出报告'
+  const emit=(type,data)=>{
+    const e={type,data,seq:events.length+1,time:Date.now()}
+    events.push(e)
+    for (const fn of ctx.listeners.get('session/event')) fn(agent.session,e)
+    return e
+  }
+  const enter=(turn,m)=>{
+    emit('turn/start',{turn})
+    m.source.dsbotAdmission={version:1,cursor:0,burst:1,humanUsed:false,scheduleResume:false,scheduleRun:0}
+    emit('user/message',m)
+    return m
+  }
+  const invoke=m=>rt.board.beforeModel(agent,{provider:'direct-api',sessionId:agent.id,messages:[m]})
+  const take=()=>structuredClone(agent.inbox.nextTurn.shift())
+  await rt.deliver({...route,text,expiresAt:Date.now()+60000,
+    boardAssignment:{assignment:true,text,senderSessionId:'chat-a'}})
+  const original=enter(5,take())
+  await invoke(original)
+  const [card]=await store.list({user:true})
+  const id=card.id
+  const current=()=>store.get({user:true},id)
+  assert.equal(card.status,'doing')
+  emit('turn/end',{turn:5,reason:{kind:'aborted',reason:{kind:'disposed'}}})
+  await rt.board.settled()
+  assert.equal((await current()).status,'blocked')
+  await rt.deliver({fromId:'a',toId:'b',role:'reply',exchangeId:'different',replyTo:'different-parent',text:'已核实前一步。'})
+  await rt.deliver({...route,text:resumeText({}),resumed:true})
+  const middle=enter(6,take())
+  assert.equal(middle.source.role,'reply')
+  await invoke(middle)
+  const act=async args=>{
+    const callId='call-'+args.action
+    emit('tool/call',{turn:6,name:'task_board',callId,arguments:JSON.stringify({id,...args})})
+    const result=await rt.teamTools.find(x=>x.name==='task_board').execute({id,...args},{agent})
+    return emit('tool/result',{turn:6,message:{role:'tool',source:{kind:'tool',callId},
+      toolCallId:callId,isError:false,content:[{type:'text',text:result}]}})
+  }
+  await act({action:'get'})
+  await act({action:'resume'})
+  const result=await act({action:'submit',summary:'Reviewed the complete output.',evidence:['https://example.test/proof']})
+  emit('turn/end',{turn:6,reason:{kind:'completed'}})
+  await rt.board.settled()
+  const before=await current()
+  assert.equal(before.status,'review')
+  assert.equal(before.deliveries.length,1)
+  const message=enter(7,take())
+  assert.equal(message.source.exchangeId,route.exchangeId)
+  assert.equal(message.source.resumed,true)
+  outgoing.length=0
+  return {rt,agent,events,ledger,original,message,result,before,current,invoke:()=>invoke(message),outgoing}
+}
+
+test('late mandatory reply uses the verified later submission and keeps it pending review',async t=>{
+  const h=await pendingPeerAfterExit(t)
+  const {clarification}=await h.invoke()
+  assert.equal(clarification[1].text,'【任务看板】原任务 '+h.before.id+' 已提交，待原派单方验收。本次恢复未重复执行。')
+  assert.deepEqual(await h.current(),h.before)
+  assert.equal(h.outgoing.length,0)
+})
+
+test('late mandatory reply needs an unchanged assignment, route and submission',async t=>{
+  const cases={
+    'other room in restart':h=>{h.message.source.roomId='other'},
+    'pending receipt during closing':h=>{h.rt.state.abandonedWorks={[h.before.inputId]:{}}},
+    'missing restart admission version':h=>{h.message.source.dsbotAdmission={version:2}},
+    'multiple content blocks':h=>{h.message.content.push({type:'text',text:'another item'})},
+    'changed initial delivery':h=>{h.original.source.replyOptional=true},
+    'different sender part':h=>{h.message.source.senderPart='other'},
+    'different original sender':h=>{h.original.source.senderSessionId='other'},
+    'moved issuer':h=>{h.rt.botOf('a').sessionId='new-part'},
+    'retired issuer':h=>{h.rt.botOf('a').frozen=true},
+    'cancelled at issuer':h=>{h.rt.state.canceledDirectReplies={[h.before.inputId]:true}},
+    'reply already delivered':h=>{h.rt.wasReplyDelivered=()=>true},
+    'private attachments pending':h=>{h.rt.state.stagedPrivateReplySettlements={[h.before.inputId]:{}}},
+    'unsettled work':h=>{h.rt.state.works[h.before.inputId]={from:'a',to:'b'}},
+    'nested work':h=>{h.rt.state.works['parent-work']={open:[h.before.inputId]}},
+    'group source':h=>{h.original.source.senderRoomId='group'},
+    'changed original':h=>{h.original.content[0].text+='new'},
+    'different restart body':h=>{h.message.content[0].text+='new'},
+    'prior turn stopped':h=>{h.events.find(e=>e.type==='turn/end').data.reason.reason.kind='user'},
+    'failed delivery turn':h=>{h.events.findLast(e=>e.type==='turn/end').data.reason={kind:'error'}},
+    'missing submission receipt':h=>{h.result.data.message.isError=true},
+    'different submission':h=>{h.result.data.message.content[0].text=JSON.stringify({id:h.before.id,status:'review',deliveryId:'other'})},
+    'resume belongs to another card':h=>{
+      const call=h.events.find(e=>e.type==='tool/call' && e.data.callId==='call-resume')
+      call.data.arguments=JSON.stringify({id:'other',action:'resume'})
+    },
+  }
+  for (const [name,change] of Object.entries(cases)) await t.test(name,async t=>{
+    const h=await pendingPeerAfterExit(t)
+    change(h)
+    // 改动派单席本身会刷新派生的复查状态。用操作前同一配置下的快照核对零写入。
+    const prior=await h.current()
+    if (name==='moved issuer'||name==='retired issuer') assert.equal(prior.followUp.state,'unassigned')
+    else assert.deepEqual(prior,h.before)
+    // 带群标记的消息由群路由处理。原版和新版都不能套用私聊交付回执。
+    if (name==='other room in restart') assert.equal(await h.invoke(),'')
+    else await assert.rejects(h.invoke(),/registration receipt is required/)
+    assert.deepEqual(await h.current(),prior)
+    assert.equal(h.outgoing.length,0)
+  })
+})

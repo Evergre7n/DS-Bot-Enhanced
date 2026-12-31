@@ -1478,7 +1478,7 @@ export function install(rt) {
 
   // 恢复信在队尾等待时，原席可能已经在另一完整回合解阻并交付。
   // 只核销这封旧信。卡上连续事件与同一回合的两份工具回执必须逐一对应。
-  function deliveredAfterExit(log, end, card, row, proof, replay) {
+  function deliveredAfterExit(log, end, card, row, proof, replay, matches=m=>reworkEnvelope(rt,card,m,true)) {
     const tail = card.events.slice(row.eventIndex)
     const [, block, resume, submit] = tail
     if (!replay || tail.length !== (card.status === 'review' ? 4 : 5) ||
@@ -1509,7 +1509,7 @@ export function install(rt) {
       } else if (type === 'user/message' && (data.id === row.messageId || data.id === replay.id ||
                  data.source?.exchangeId === row.inputId)) {
         return submitted && begin !== undefined && lastTurn === replay.turn && data.id === replay.id &&
-          data.id !== row.messageId && reworkEnvelope(rt,card,data,true)
+          data.id !== row.messageId && matches(data)
       }
     }
     return false
@@ -1668,6 +1668,66 @@ export function install(rt) {
       submittedRework(agent,rows[0],src,agent.session.snapshotEvents(),saved)
   }
 
+  // 同事要求回信的原单在另一个正常回合交付。只核对原始私聊、原发件段和已有交付，
+  // 不把中途回信当作对此原单的答复，也不让恢复件取得执行权限。
+  function answeredDuringRecovery(agent, run, message, card) {
+    const {botId,issuerId,sessionId,inputId}=card
+    const sender=rt.chatOf(issuerId), name=rt.botOf(issuerId)?.name
+    const row=card.runs[0], proof=card.deliveries[0]
+    if (!sender || !name || !issuerId || !inputId || issuerId===botId || card.source!=='bot' ||
+        agent.id!==sessionId || agent.session.id!==sessionId || rt.selfOf(sessionId)!==botId ||
+        rt.chatOwners?.get(sender)!==issuerId || rt.groupOwners?.has(sender) ||
+        rt.taskOwners?.has(sender) || rt.pastOwners?.has(sender) ||
+        !canResumeSeat(rt.botOf(issuerId)) || !canResumeSeat(rt.botOf(botId)) ||
+        boardIsolated(rt,issuerId) || boardIsolated(rt,botId) || card.roomId || card.isolatedOrder ||
+        card.control || card.command || card.lastCommand || card.waiver || card.proposal || card.blockage ||
+        card.reportDue || card.additions.length || card.links.length || card.dependencies.some(d=>d.required && !d.done) ||
+        card.delivery!=='delivered' || card.status!=='review' || card.runs.length!==1 || card.deliveries.length!==1 ||
+        !row.runId || row.recovery || row.closeout || row.sessionId!==agent.id || row.inputId!==inputId ||
+        !row.messageId || row.messageId!==card.messageId || row.messageId===message.id ||
+        !proof.id || proof.sessionId!==agent.id || proof.returnedAt || proof.acceptedAt || proof.inputId ||
+        !proof.evidence?.length || proof.evidence.includes('message:next') ||
+        ![row.eventIndex,row.turn,run.turn,card.registeredAt,row.checkedAt,row.at,proof.at].every(Number.isSafeInteger) ||
+        row.turn>=run.turn || row.eventIndex<0 || row.checkedAt>row.at || card.registeredAt>row.at ||
+        rt.state.works?.[inputId] || rt.state.stagedPrivateReplySettlements?.[inputId] ||
+        rt.state.abandonedWorks?.[inputId] || rt.cancelledPeerWork?.(inputId) ||
+        rt.exchangeOf?.('dsbot-canceled-'+inputId,issuerId,botId) ||
+        Object.values(rt.state.works??{}).some(w=>w.parent===inputId || w.open?.includes(inputId)) ||
+        rt.wasReplyDelivered?.(botId,issuerId,inputId)!==false) return false
+    const sent=rt.exchangeOf?.(inputId,issuerId,botId)
+    if (!sent?.text || sent.id!==inputId || sent.from!==issuerId || sent.to!==botId ||
+        sent.role!=='request' || sent.replyTo || sent.parentExchangeId || sent.roomId || sent.audience ||
+        sent.files?.length || sent.images?.length || sent.length!==undefined) return false
+    const matches=(m,restart)=>{
+      const s=m?.source
+      return m?.role==='user' && m.content?.length===1 && m.content[0]?.type==='text' &&
+        s?.kind==='bot' && s.form==='relay' && s.role==='request' && s.peerRequest===true && s.replyOptional===false &&
+        s.exchangeId===inputId && s.senderSessionId===issuerId && s.senderPart===sender &&
+        s.senderChatSessionId===sender && s.senderName===name && s.resumed===(restart?true:undefined) &&
+        (s.dsbotAdmission===undefined || s.dsbotAdmission?.version===1) &&
+        Object.keys(s).every(k=>['kind','form','role','peerRequest','replyOptional','exchangeId','senderSessionId',
+          'senderPart','senderChatSessionId','senderName','mainBotPriority','unifiedBrain','dsbotAdmission',
+          restart?'resumed':'expiresAt'].includes(k)) &&
+        m.content[0].text==='[Message from '+name+' · your answer is required and returns to the sender; this does not finish the original work]\n'+
+          (restart?resumeText({}):sent.text)
+    }
+    if (!matches(message,true)) return false
+    const log=agent.session.snapshotEvents()
+    const begin=log.findIndex(e=>e.type==='turn/start' && e.data.turn>=row.turn)
+    const end=log.findIndex((e,i)=>i>begin && e.type==='turn/end')
+    if (begin<0 || end<=begin || log[begin].data.turn!==row.turn ||
+        log.slice(0,begin).some(e=>e.type==='user/message' && (e.data.id===row.messageId || e.data.source?.exchangeId===inputId))) return false
+    const segment=log.slice(begin+1,end+1), exit=verifiedExit(log[begin],segment)
+    if (!exit || exit.since>row.at || row.at>exit.at || proof.at<=exit.at ||
+        !exit.ids.has(row.messageId) || segment.some(e=>e.type==='user/message' &&
+          !boardContext(e.data.source) && !modelNotice(e.data.source) &&
+          (e.data.id!==row.messageId || !matches(e.data,false)))) return false
+    const first=card.events[row.eventIndex], last=card.events.at(-1)
+    return first?.action==='start' && first.by===botId && first.at===row.at &&
+      last?.action==='submit' && last.by===botId && last.status==='review' && last.detail===proof.id && last.at===proof.at &&
+      deliveredAfterExit(log,end,card,row,proof,{turn:run.turn,id:message.id},m=>matches(m,true))
+  }
+
   // 原单被重启打断后，执行席可能已在另一个正常回合继续并交付。只对唯一且完整匹配的私聊续办
   // 给出状态回执。保留原派单方验收权，不展开结果，不写新登记，不在队列里删除其他输入。
   async function settledRecovery(agent, run, message, who, card, diagnostic) {
@@ -1678,6 +1738,20 @@ export function install(rt) {
       !rt.state.canceledDirectReplies?.[src.exchangeId] && !run.cards.size && !run.binding.size &&
       run.pending.size === 1 && run.fresh === message.id && runs.get(agent.id) === run &&
       generations.get(agent.session) === run.id && rt.chatOf(who.botId) === agent.id
+    if (src.peerRequest===true && src.replyOptional===false && src.resumed===true &&
+        card.status==='review' && card.botId===who.botId && card.issuerId===src.senderSessionId &&
+        card.inputId===src.exchangeId && diagnostic.only() && !diagnostic.signal?.aborted &&
+        run.recipient?.messageId===message.id && !run.consumed.size && eligible()) {
+      const receipt=await checkIn(agent,run,card.id)
+      const live=await store.get(scoped(agent),card.id)
+      if (receipt.status==='review' && live?.id===card.id && live.botId===who.botId &&
+          card.deliveries.at(-1)?.id===live.deliveries.at(-1)?.id && eligible() &&
+          diagnostic.only() && !diagnostic.signal?.aborted && !run.consumed.size &&
+          answeredDuringRecovery(agent,run,message,live)) {
+        warnings.delete('recovery:'+live.id)
+        throw new Clarify('【任务看板】原任务 '+live.id+' 已提交，待原派单方验收。本次恢复未重复执行。')
+      }
+    }
     if (src.peerRequest === true && src.replyOptional === true && ['done','review'].includes(card.status) &&
         diagnostic.only() && !diagnostic.signal?.aborted && run.fresh === message.id &&
         run.recipient?.messageId === message.id && !run.consumed.size &&
