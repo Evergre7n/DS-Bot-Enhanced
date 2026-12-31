@@ -1154,6 +1154,7 @@ for(const dependency of [false,true]) test('resolve notice matches the actual ch
     assert.doesNotMatch(prompt,/waive/i)
     assert.match(prompt,/不查父卡[、或]其他卡/)
     assert.match(prompt,/task_board intervene/)
+    assert.match(prompt,/action=\\"intervene\\"/)
   }
 })
 
@@ -1588,6 +1589,7 @@ for (const mode of ['external','coordinate','partial','dependency','work','lead-
       assert.equal(after.followUp.at,at+360000)
     }
     assert.match(prompt,/task_board intervene/)
+    assert.match(prompt,/action=\\"intervene\\"/)
     assert.match(prompt,/defer.+refer/)
     assert.equal(prompt.includes('retry（'),retry)
     assert.equal(prompt.includes('可选 user'),mode==='work')

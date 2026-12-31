@@ -20,9 +20,15 @@ const REVIEW_USER_LINE_MAX = 3_000
 const REVIEW_OTHER_LINE_MAX = 800
 const REVIEW_PASSES_MAX = 4
 
+// 诊断会被写入文件和报告，只允许固定错误码，不能传递异常对象或模型原文。
+const reviewFailure = (failure) => {
+  const code = failure?.code
+  return ROUTED.has(code) || ['memory/unreadable', 'EACCES', 'EPERM', 'ENOENT', 'EBUSY', 'EISDIR', 'EIO', 'ENOSPC', 'EROFS', 'ETIMEDOUT', 'ECONNRESET', 'ABORT_ERR'].includes(code) ? code : 'unclassified error'
+}
+
 export function installReview(rt, memory) {
   const { ctx, config } = rt
-  const { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, botShot, languageNow } = memory
+  const { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, today, writeText, settled, loadScope, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, botShot, languageNow } = memory
 
   const cursorsPath = join(root, 'reviewed.json')
   /** @type {Record<string, number> | undefined} */
@@ -134,13 +140,13 @@ export function installReview(rt, memory) {
     if (typeof change.for === 'string' && change.for.trim() !== '') {
       const bot = rt.findBot(change.for)
       if (!rt.isMain(keeper.id)) return { scope: home, error: 'only a Main Bot keeps notes for another Bot' }
-      if (bot === undefined) return { scope: home, error: `there is no Bot named "${clip(change.for, 60)}"` }
+      if (bot === undefined) return { scope: home, error: 'there is no Bot with that name' }
       if (rt.isPrivate(bot.id)) return { scope: home, error: 'a private Bot keeps its own memory' }
       return { scope: ownScope(bot.id) }
     }
     if (typeof change.group === 'string' && change.group.trim() !== '') {
       const room = roomsOf(keeper).find(item => item.name === change.group.trim())
-      return room === undefined ? { scope: home, error: `the keeper is in no group named "${clip(change.group, 60)}"` } : { scope: groupScope(room.id) }
+      return room === undefined ? { scope: home, error: 'the keeper is in no group with that name' } : { scope: groupScope(room.id) }
     }
     return { scope: home }
   }
@@ -178,13 +184,13 @@ export function installReview(rt, memory) {
       const badTopic = op === 'add' && change?.topic !== undefined && String(change.topic).trim() !== '' && topic === undefined
       const problem = op === 'add' || op === 'edit' ? entryProblem(text) : undefined
       const leftOut =
-        op !== 'add' && target === undefined ? `it names entry ${change?.entry}, which is not listed` :
+        op !== 'add' && target === undefined ? 'it names an entry which is not listed' :
         op !== 'add' && isPinned(target) ? 'it changes an entry the user pinned' :
         op !== 'add' && target.scope === 'team' && target.file.topic === undefined ? 'it changes what every Bot always reads, which only the user does' :
         route?.error !== undefined ? route.error :
         scope.kind === 'team' && !team ? 'it is for the team memory, which the review may not write' :
-        badTopic ? `it names the topic "${clip(String(change.topic), 60)}", which cannot be a topic name` :
-        problem !== undefined ? (secretEntry(text) ? 'the entry looks like a key, token, password, or ID number, which memory never keeps' : `the entry "${clip(text, 160)}": ${problem}`) :
+        badTopic ? 'it names an invalid topic' :
+        problem !== undefined ? (secretEntry(text) ? 'the entry looks like a key, token, password, or ID number, which memory never keeps' : problem) :
         undefined
       if (leftOut !== undefined) {
         rt.warn('ds-bot: memory review of %s left out a change: %s', name, leftOut)
@@ -196,11 +202,7 @@ export function installReview(rt, memory) {
         else if (op === 'remove') done.push(await removeEntry({ scope, topic: target.file.topic, match: target.text, actor, label }))
       } catch (failure) {
         if (failure?.code === GONE) return counts()
-        // The change is named by its text and where it was headed, so the
-        // diagnostics say what was not kept, not only why.
-        const held = op === 'remove' ? `the removal of "${clip(target.text, 160)}"` : `the entry "${clip(text, 160)}"`
-        const aimed = `${fileName(op === 'add' ? { topic } : target.file)} of ${label}`
-        rt.warn('ds-bot: memory review of %s left out a change: %s for %s: %s', name, held, aimed, failure?.message ?? failure)
+        rt.warn('ds-bot: memory review of %s left out a change: %s for %s: %s', name, op, scope.kind, reviewFailure(failure))
         if (!ROUTED.has(failure?.code)) failed ??= failure
       }
     }
@@ -247,7 +249,7 @@ export function installReview(rt, memory) {
     const since = cursorsNow()[seen.key]
     await reviewBatch({
       key: seen.key, since, batch: await chatBatch(seen.sessionId, bot, since),
-      keeper: bot, name: bot.name, home: ownScope(bot.id), teamWrites: () => writesTeam(bot.id),
+      keeper: bot, name: 'chat', home: ownScope(bot.id), teamWrites: () => writesTeam(bot.id),
       who: `The Bot: ${bot.name}${bot.role ? `, ${bot.role}` : ''}.`,
       tag: { sessionId: rt.chatOf(bot.id), kind: 'memory' },
       alive: () => rt.botOf(bot.id) !== undefined,
@@ -266,17 +268,17 @@ export function installReview(rt, memory) {
     const since = cursorsNow()[seen.key]
     if (since !== undefined) {
       await rt.backfillGroupLog?.(live.id, since).catch((error) => {
-        rt.warn('ds-bot: the log of group "%s" could not be recovered: %s', live.name, error?.message ?? error)
+        rt.warn('ds-bot: the group log could not be recovered: %s', reviewFailure(error))
       })
     }
     const room = withKeptLines(joinLogs(seen.room, live), await rt.groupLinesAfter(live.id, since).catch((error) => {
-      rt.warn('ds-bot: the log of group "%s" could not be read: %s', live.name, error?.message ?? error)
+      rt.warn('ds-bot: the group log could not be read: %s', reviewFailure(error))
       return []
     }))
     const members = live.members.map(id => rt.botOf(id)).filter(Boolean).map(bot => `${bot.name}${live.admin === bot.id ? ' (admin)' : ''}`)
     await reviewBatch({
       key: seen.key, since, batch: groupBatch(room, since),
-      keeper, name: `group "${live.name}"`, home: groupScope(live.id), teamWrites: () => false, group: true,
+      keeper, name: 'group', home: groupScope(live.id), teamWrites: () => false, group: true,
       who: `The group chat: "${live.name}", with the user and ${members.join(', ')}.`,
       tag: { sessionId: live.id, kind: 'memory' },
       alive: () => rt.botOf(keeper.id) !== undefined && rt.roomOf(live.id)?.members.includes(keeper.id) === true,
@@ -319,12 +321,12 @@ export function installReview(rt, memory) {
       // is said, and the place moves on — the same lines are not read again. A
       // change that is not well formed is set aside and said, one by one.
       if (parsed === undefined) {
-        rt.warn('ds-bot: memory review of %s got no list of changes from the model: %s', name, clip(reply.replace(/\s+/g, ' '), 120))
+        rt.warn('ds-bot: memory review of %s got no list of changes from the model', name)
       } else {
         const { changes, leftOut } = parsed
         for (const change of leftOut) {
           const whole = JSON.stringify(change)
-          rt.warn('ds-bot: memory review of %s left out a change: %s', name, secretEntry(whole) ? 'it looks like a key, token, password, or ID number, which memory never keeps' : `it is not a well-formed change: ${clip(whole, 160)}`)
+          rt.warn('ds-bot: memory review of %s left out a change: %s', name, secretEntry(whole) ? 'it looks like a key, token, password, or ID number, which memory never keeps' : 'it is not a well-formed change')
         }
         // The limit is what one answer may hold, not a cut of the one the model
         // gave: every change in it is kept or set aside, none is dropped.
@@ -378,7 +380,7 @@ export function installReview(rt, memory) {
       try {
         if (rt.readOnly() === undefined) await (waited.roomId === undefined ? reviewChat(waited) : reviewGroup(waited))
       } catch (error) {
-        rt.warn('ds-bot: memory review of %s failed: %s', waited.key, error?.message ?? error)
+        rt.warn('ds-bot: memory review of %s failed: %s', waited.roomId === undefined ? 'chat' : 'group', reviewFailure(error))
       } finally {
         reviewsRunning -= 1
       }

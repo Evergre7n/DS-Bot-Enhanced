@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.118 - Protect memory review diagnostics and clarify task submission
+
+- Limit review warnings to predefined reasons, operation names and selected failure codes. Cover the diagnostic file, recent entries and exported reports with synthetic tests. This change leaves existing logs and memory records intact.
+- Identify the Bot's own final reply as message evidence. Explain the scoring exception on the assignee's card only when a report is due. Show the action field for coordination decisions and distinguish references from permission to open other cards.
+- Preserve existing delivery checks, original review authority, work queues and task scores.
+
 ## v18.45.117 - Capture desktop response errors and native tool failures
 
 - Verify the API success flag and report a fixed error when decoding fails. A canceled read keeps its original cancellation and an outer handler can recognize a reported failure.

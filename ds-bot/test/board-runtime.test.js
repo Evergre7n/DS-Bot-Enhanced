@@ -6285,3 +6285,45 @@ for (const key of ['runId','messageId','turn','sessionId','closeout']) {
     assert.equal((await store.act(who, { id, ...progress })).reportDue, undefined)
   })
 }
+
+test('submission proof: exact evidence instructions survive full and short task hints', async t => {
+  const {rt, ctx, agent, begin, admit} = await team(t)
+  const input = msg('调查图片上传问题，修复后提供测试报告')
+  begin(input)
+  await admit('direct-api', input)
+  const [card] = await rt.board.store.list({user:true})
+  const tool = ctx.registeredTools.get('task_board')
+  const callId = 'get-before-summary', id = card.id
+  const text = await tool.execute({action:'get',id,scope:'work'},{agent,callId})
+  const result = {role:'tool',toolCallId:callId,isError:false,source:{kind:'tool',callId},content:[{type:'text',text}]}
+  const initial = await admit('direct-api',input)
+  const native = await admit('local-codex-cli',input)
+  const brief = await rt.board.beforeModel(agent,{sessionId:agent.id,provider:'direct-api',messages:[input,result]})
+  assert.ok(brief.length < initial.length)
+  for (const hint of [initial, brief, native]) {
+    assert.match(hint, /message:<id> of your own final reply here/u)
+    assert.match(hint, /file:<path>.*https URL/u)
+    assert.match(hint, /message:next.*exact summary/u)
+  }
+  assert.equal(card.steps.length, 2)
+  for (const [index, outcome] of ['定位图片上传配置缺失','补全配置并复测通过'].entries()) {
+    await tool.execute({action:'step',id,index,outcome},{agent})
+  }
+  const get = ctx.get
+  const summary = '结论为图片上传配置缺失，补全后复测已恢复。'
+  const events = [
+    {type:'user/message',data:input},
+    {type:'assistant/message',data:{turn:1,message:{role:'assistant',id:'proof',content:[{type:'text',text:summary}]}}},
+  ]
+  ctx.get = key => key === 'sessionQuery' ? {observeSession:async () => ({events})} : get(key)
+  const submit = evidence => tool.execute({action:'submit',id,summary,evidence},{agent})
+  for (const refs of [[],['message:' + input.id],['message:proof','message:' + input.id]]) {
+    await assert.rejects(submit(refs), /Task evidence unavailable/u)
+  }
+  assert.deepEqual((await rt.board.store.get({user:true},id)).deliveries,[])
+  await submit(['message:proof'])
+  const final = await rt.board.store.get({user:true},id)
+  assert.equal(final.status,'review')
+  assert.equal(final.deliveries.length,1)
+  assert.deepEqual(final.deliveries[0].evidence,['message:proof'])
+})

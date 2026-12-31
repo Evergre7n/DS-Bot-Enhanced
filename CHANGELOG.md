@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.118] - 2026-12-31
+
+### Fixed
+
+- Keep model output, proposed memory text, chat names and raw exceptions out of new memory review diagnostics. Retain the operation and actionable failure reason when available.
+- Tell Bots which messages qualify as delivery evidence, how to report an existing delivery without changing its ratings, and which card they may update in a continuation.
+
 ## [18.45.117] - 2026-12-31
 
 ### Fixed

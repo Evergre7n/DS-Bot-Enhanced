@@ -1605,16 +1605,15 @@ test('a review keeps what it can, sets aside what memory cannot keep, and says e
   ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
   await reviewed(call)
   assert.equal(requests.length, 1)
-  // What memory could keep was saved; the rest was set aside and said — except a
-  // secret, whose text stays out of the log.
+  // 日志逐项保留原因，不回显被拒的正文、主题和编号。
   assert.deepEqual(parseMemory(read('bots', 'b2', 'MEMORY.md')).entries.map(entry => entry.text), ['The user likes tea'])
   assert.deepEqual(JSON.parse(read('reviewed.json')), { 'chat:b2': 11 })
   const dropped = warnings.filter(line => line.includes('left out a change'))
   assert.equal(dropped.length, 5, warnings.join('\n'))
-  assert.ok(dropped.some(line => line.includes('entry 7, which is not listed')))
-  assert.ok(dropped.some(line => line.includes('entry 9, which is not listed')))
-  assert.ok(dropped.some(line => line.includes('at most 500 characters') && line.includes('a long story')))
-  assert.ok(dropped.some(line => line.includes('the topic "C++", which cannot be a topic name')))
+  assert.equal(dropped.filter(line => line.includes('entry which is not listed')).length, 2)
+  assert.ok(dropped.some(line => line.includes('at most 500 characters')))
+  assert.ok(dropped.some(line => line.includes('invalid topic')))
+  assert.doesNotMatch(warnings.join('\n'), /entry [79]|a long story|C\+\+/)
   assert.ok(dropped.some(line => line.includes('looks like a key, token, password, or ID number')))
   assert.ok(!dropped.some(line => line.includes('hunter2')), warnings.join('\n'))
   // The same lines are not read again: nothing was retried.
@@ -1647,7 +1646,8 @@ test('a review saves the well-formed changes of a partly-malformed answer, and s
   // The malformed change did not take the answer down: the well-formed one was
   // saved, the malformed one was said, and the batch is marked read.
   assert.deepEqual(parseMemory(read('bots', 'b2', 'MEMORY.md')).entries.map(entry => entry.text), ['The user likes tea'])
-  assert.ok(warnings.some(line => line.includes('left out a change') && line.includes('not a well-formed change') && line.includes('{"op":"add"}')), warnings.join('\n'))
+  assert.ok(warnings.some(line => line.includes('left out a change') && line.includes('not a well-formed change')), warnings.join('\n'))
+  assert.doesNotMatch(warnings.join('\n'), /"op":"add"/)
   assert.deepEqual(JSON.parse(read('reviewed.json')), { 'chat:b2': 11 })
   ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
   await reviewed(call)
@@ -1747,7 +1747,8 @@ test('a change set aside inside a full answer does not take the ones after it wi
   ])
   const dropped = warnings.filter(line => line.includes('left out a change'))
   assert.equal(dropped.length, 1, warnings.join('\n'))
-  assert.ok(dropped[0].includes('a long story'), warnings.join('\n'))
+  assert.ok(dropped[0].includes('at most 500 characters'), warnings.join('\n'))
+  assert.doesNotMatch(warnings.join('\n'), /a long story/)
   assert.deepEqual(JSON.parse(read('reviewed.json')), { 'chat:b2': 11 })
 })
 
@@ -1990,7 +1991,8 @@ test('the team memory every Bot always reads takes what the user says, and the r
   assert.match(read('team', 'shared.md'), /- Reviews go through Coder \[/)
   assert.doesNotMatch(read('team', 'MEMORY.md'), /Reviews go through Coder/)
   assert.match(read('bots', 'b2', 'MEMORY.md'), /- Writer drafts in plain words \[/)
-  assert.ok(warnings.some(line => line.includes('no Bot named "Nobody"')), warnings.join('\n'))
+  assert.ok(warnings.some(line => line.includes('no Bot with that name')), warnings.join('\n'))
+  assert.doesNotMatch(warnings.join('\n'), /Nobody/)
   // The panel moves one between the two, in one change.
   const up = await call('memory-layer', { botId: 'b2', topic: 'shared', text: 'Coder knows the build', always: true })
   assert.equal(up.value.entries.find(entry => entry.text === 'Coder knows the build').topic, null)

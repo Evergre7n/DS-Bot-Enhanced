@@ -713,6 +713,7 @@ export function install(rt) {
     if (card.reminderOf) return { id:card.id, reminderOf:card.reminderOf, status:card.status,
       next:'Reminder for an accepted task. Inspect the original card. Do not repeat work or report on this reminder.' }
     if (card.botId === who.botId) {
+      if (card.reportDue && card.submitRule) card.submitRule += ' While reportDue is set, omit importance and urgency on submit. Existing ratings are preserved.'
       if (card.stoppedRequired) card.dependencyNote = 'A required child ended or was cancelled. Review dependencies before submission. Only if no longer required, use waive(child id, reason).'
       return resolveLinks(rt, card)
     }
@@ -788,7 +789,7 @@ export function install(rt) {
       id: { type: 'string', description: 'Task ID from list. Omit for list, nextTask, backlog, backfill, intervene.' }, steps: { ...strings, description:'Ordered plain strings, one per step.' }, index: { type: 'number' },
       outcome: { type: 'string', description: 'Match the indexed step or report progress. Max ' + OUTCOME_LIMIT + ' UTF-16 units.' },
       summary: { type: 'string', description: 'Verified result, max ' + SUMMARY_LIMIT + ' UTF-16 units. Details in evidence.' },
-      evidence: { ...strings, description:'Each must prove this delivery: message:<id>, workspace-relative file:<path>, https URL or message:next only for this reply and task. For message:next repeat summary in final answer. No unrelated results.' }, reason: { type: 'string', description:'UTF-16 units: rework non-empty <=' + SUMMARY_LIMIT + ', block <=' + OUTCOME_LIMIT + ', issuer decision user <=1000.' },
+      evidence: { ...strings, description:'Proof array for this task only. Use workspace-relative file:<path>, https URL or message:<id> of your own final reply here. For this reply use message:next and repeat the exact summary.' }, reason: { type: 'string', description:'UTF-16 units: rework non-empty <=' + SUMMARY_LIMIT + ', block <=' + OUTCOME_LIMIT + ', issuer decision user <=1000.' },
       waitKind: { type:'string', enum:['external','approval','user','dependency','capacity'], description:'Match block/intervene. Time never releases external holds.' },
       releaseWhen: { type:'string', description:'block or intervene decision user: verifiable resume condition.' },
       blockedIndexes: { type:'array', items:{ type:'number' }, description:'Non-empty blocked step indexes (zero-based). Omit for allSteps:true or no checklist. Continue others.' },
@@ -2037,7 +2038,7 @@ export function install(rt) {
     const {result:r,ticket}=run.dispatch
     const hint=store.drive.decisionHint(ticket)
     const intro='[task_board] 本轮仅处理已获授权的原卡。没有新授权。不要代发消息、重跑已完成步骤或把本轮回复作为交付证据。'
-    const decide='用 task_board intervene 只记录一次决定，省略 id。'+
+    const decide='task_board intervene 只记一次，传 action="intervene"，省略 id。'+
       (hint?.waitKind?'原等待条件仍在，填 waitKind='+hint.waitKind+'。复查到期不解除等待。':'waitKind 选 capacity、external、dependency、approval 或 user。')+
       'decision 可选 '+
       (hint?.canRetry?'retry（只重排已有权限的独立工作，waitKind 为 capacity）、':'')+
@@ -2048,7 +2049,7 @@ export function install(rt) {
     if(r.kind==='review') return intro+read+'作为原派单方，只用此卡及其证据核实交付和依赖，不查父卡或其他卡。依据充分才对原 deliveryId 验收，需返工则在原卡 rework。reason 简述问题和改正要求，最多 '+SUMMARY_LIMIT+' 个 UTF-16 单位。不得代做。'
     if(r.kind==='finish') return intro+read+'只核对已交付的这一版。确实满足本人交办及交付条件才可 complete(id, deliveryId)。不得重做。'
     if(r.kind==='resolve' && r.reason==='missing-progress') return intro+read+'执行回合已经结束，原卡没有清单，也没有进度或交付凭据。核对原要求、已有回传和待做工作。只有确认仍有获准且可执行的剩余工作才能 retry。已交付或证据不足时不得重做。'+decide
-    if(r.kind==='resolve' && r.reason==='failed-run') return intro+read+'原执行回合异常结束，收尾未确认。核对已做的步骤、回传与解除条件。只用 task_board intervene（不填 id）选择 defer（填 waitKind 和 reviewInMinutes）或 refer（填 waitKind）。不重派、不重试、不代签。'
+    if(r.kind==='resolve' && r.reason==='failed-run') return intro+read+'原执行回合异常结束，收尾未确认。核对已做的步骤、回传与解除条件。只用 task_board intervene（传 action="intervene"，不填 id）选择 defer（填 waitKind 和 reviewInMinutes）或 refer（填 waitKind）。不重派、不重试、不代签。'
     if(r.kind==='resolve') {
       // 只有本轮返回的已终止子卡可以解除依赖。逾期复查不授予父卡或列表访问权。
       const scope=r.children?.length
@@ -2057,11 +2058,11 @@ export function install(rt) {
       return intro+read+scope+decide+
         (hint?.canRequestUser?'原派单方确实需用户决定时才可选 user，waitKind 为 user 或 approval，并填 reason、releaseWhen、reviewInMinutes。':'')
     }
-    return intro+read+'仅推进仍未交付且当前可做的步骤，先核对已完成结果。'+
+    return intro+read+'卡内其他编号仅供参考，不查其他卡或列表。先核对结果，只做未交付且可做的步骤。'+
       (r.reviewFirst?'先核实审核内容。仅通过后用 step(index:0,reviewPassed:true,outcome) 记录，还须核对外部条件。':'')+
       (r.indexes?.length?'可执行清单序号 '+r.indexes.join(',')+'。':'如有交付结果直接核验，禁止按标题重新执行。')+
       '安全步骤结束后用 step 记录。等待时用 block 报 reason、waitKind、releaseWhen、reviewInMinutes、blockedIndexes 或 allSteps。等待必需子卡用 dependency 并传 afterTaskId，等外部条件用 external。'+
-      '交付请用 submit 和可核验的真实文件、消息或链接。已核验的用户任务可传 complete:true。'
+      'submit 证据数组用工作区文件、网址或本席结论消息编号。核验用户任务后可传 complete:true。'
   }
 
   // 只接同一私聊的原单，不把用户改成派单方，不把用户回复当作同事收件凭证。
@@ -2513,7 +2514,7 @@ export function install(rt) {
     if (current) return '[task_board] Read ' + current + '. Use this id. Rate importance/urgency 0-100 with first update. ' +
       'Plan missing steps. Track step(id,index,outcome) from 0 or progress(id,outcome). Follow nextTask.id after safe steps. ' +
       'If stuck block(id,reason). Resume only when cleared (external: verified outcome, user/approval: user release). Before claiming completion submit(id,summary,evidence) per submitRule, directly for one result without steps. ' +
-      'Verify each array entry: workspace file:<path>, https URL or message:<id>. For this reply only ["message:next"] requires exact summary. ' + reportLimits +
+      'Proof array of workspace file:<path>, https URL or message:<id> of your own final reply here. ["message:next"] needs exact summary. ' + reportLimits +
       'Do not mix tasks or repeat work.'
     if (first && !notice && run.cards.size === 1 && run.cards.has(first)) {
       return '[DS Bot task_board] Already read and registered ' + first + '. No checklist or extra criteria. ' +
@@ -2531,7 +2532,7 @@ export function install(rt) {
         : 'include importance and urgency in first plan/step/progress/block/submit. ') +
       'After saving a step follow nextTask.id or nextTask(). Multi-step: plan(id,steps) if missing, then step(id, index, outcome) per item from 0. ' +
       'Off-list: progress(id,outcome). Blocked: block(id, reason), then resume(id) only when cleared (external: verified outcome, user/approval: user release). ' +
-      'Before claiming completion: submit(id, summary, evidence), directly for one result without steps. Each array entry must prove it: workspace file:<path>, https URL, message:<id>. ' +
+      'Before claiming completion submit(id, summary, evidence), directly for one result. Proof array of workspace file:<path>, https URL or message:<id> of your own final reply here. ' +
       'Only for this reply and task: ["message:next"] and repeat exact summary. ' + reportLimits +
       'Verified user work: complete:true. Peer work: original issuer accepts. Never mix replies or redo finished work.'
   }
