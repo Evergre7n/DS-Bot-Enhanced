@@ -273,3 +273,85 @@ test('v18.45.18 [ZCode Busy Retry]: AcpEngine retries zero-progress ZCode sessio
   assert.equal(unsafeAttempts, 1, 'Must NOT replay prompt once tool/text progress occurred')
   assert.equal(events.some(e => e.type === 'error'), true)
 })
+
+test('single alerts keep the exact body across the old text limit, including unmerged deliveries', () => {
+  const agent = createMockAgentInbox()
+  for (const n of [2399, 2400, 2401, 2448, 2743, 2763, 16384]) {
+    const text = 'a'.repeat(n - 4) + '\u{1f4cc}结尾'
+    const r = coalesceOrEnqueuePatrolWake(agent, { text, alertId: String(n), noCoalesce: true })
+    const item = agent.inbox.nextTurn.at(-1)
+    assert.equal(item.id, r.messageId)
+    assert.equal(item.source.kind, 'schedule')
+    assert.equal(item.source.noCoalesce, true)
+    assert.equal(item.content[0].text.split('\n\n').slice(1).join('\n\n') === text, true, String(n))
+  }
+  assert.equal(agent.inbox.nextTurn.length, 7)
+})
+
+test('alerts sharing a long prefix keep distinct tails and exact repeats keep their references', () => {
+  const agent = createMockAgentInbox()
+  const prefix = '告警\n' + 'a'.repeat(2759)
+  for (const [i, suffix] of ['甲', '乙', '甲'].entries()) {
+    coalesceOrEnqueuePatrolWake(agent, { text: prefix + suffix, alertId: 'a-' + i })
+    assert.equal(agent.inbox.nextTurn.length, 1)
+    assert.ok(agent.inbox.nextTurn[0].content[0].text.includes(prefix + suffix))
+  }
+  const msg = agent.inbox.nextTurn[0]
+  assert.equal(msg.source.coalescedCount, 3)
+  assert.equal(msg.source.coalescedUniqueCount, 2)
+  assert.ok(msg.content[0].text.includes(prefix + '乙'))
+  assert.deepEqual(msg.source.coalescedEntries.find(e => e.count === 2).alertIds, ['a-0', 'a-2'])
+})
+
+test('overflow keeps earlier queue positions on arrival and restart, and a later short alert still merges', () => {
+  const agent = createMockAgentInbox()
+  const first = '[P0]\n' + 'a'.repeat(9200) + '甲'
+  const second = '[P0]\n' + 'b'.repeat(7200) + '乙'
+  const a = coalesceOrEnqueuePatrolWake(agent, { text: first, alertId: 'alert-A' })
+  const user = { id: 'user', source: { kind: 'user' } }
+  agent.followup(user)
+  const b = coalesceOrEnqueuePatrolWake(agent, { text: second, alertId: 'alert-B' })
+  const c = coalesceOrEnqueuePatrolWake(agent, { text: 'short', alertId: 'alert-C' })
+  assert.equal(b.coalesced, false)
+  assert.equal(c.messageId, b.messageId)
+  const q = agent.inbox.nextTurn
+  assert.deepEqual(q.map(m => m.id), [a.messageId, user.id, b.messageId])
+  assert.ok(q[0].content[0].text.endsWith(first))
+  assert.ok(q[2].content[0].text.includes(second))
+  assert.deepEqual(q[2].source.coalescedAlertIds, ['alert-B', 'alert-C'])
+  const restored = createMockAgentInbox(structuredClone(q))
+  assert.equal(coalesceOrEnqueuePatrolWake(restored, null).mutated, false)
+  assert.deepEqual(restored.inbox.nextTurn, q)
+})
+
+test('storm preserves all alert bodies and identifiers even for folded normals and repeated alerts', () => {
+  for (const same of [true, false]) {
+    const agent = createMockAgentInbox()
+    const body = i => same ? '重复告警' : '异常\n' + 'a'.repeat(60) + '独立结尾-' + i + '。'
+    for (let i = 0; i < 80; i += 1) {
+      coalesceOrEnqueuePatrolWake(agent, { text: body(i), alertId: 'alert-' + i })
+    }
+    const q = agent.inbox.nextTurn
+    const items = q.flatMap(m => m.source.coalescedEntries)
+    const ids = items.flatMap(e => e.alertIds)
+    assert.equal(ids.length, 80)
+    assert.equal(items.reduce((s, e) => s + e.count, 0), 80)
+    for (let i = 0; i < 80; i += 1) {
+      assert.ok(ids.includes('alert-' + i))
+      assert.ok(q.some(m => m.content[0].text.includes(body(i))))
+    }
+    assert.ok(q.every(m => m.content[0].text.length <= 16000))
+  }
+})
+
+test('a failed in-place replacement leaves the original intact and queues the entire incoming body', () => {
+  const agent = createMockAgentInbox()
+  coalesceOrEnqueuePatrolWake(agent, { text: 'first', alertId: 'a' })
+  agent.inbox.replace = () => false
+  const text = 'b'.repeat(2763)
+  coalesceOrEnqueuePatrolWake(agent, { text, alertId: 'b' })
+  const q = agent.inbox.nextTurn
+  assert.equal(q.length, 2)
+  assert.ok(q[0].content[0].text.endsWith('first'))
+  assert.ok(q[1].content[0].text.endsWith(text))
+})

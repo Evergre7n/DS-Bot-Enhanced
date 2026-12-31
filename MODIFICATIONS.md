@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.113 - Preserve background alert bodies
+
+- Keep the full notification when delivering a single alert, including messages excluded from coalescing.
+- Check the combined payload and source records before changing the queue. Keep overflow separate and preserve existing queue positions on recovery.
+
 ## v18.45.112 - Account for submissions made while a notice waits
 
 - Match the original issuer, owner, private conversation, exact notice and a single task reference.

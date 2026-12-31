@@ -59,7 +59,6 @@ const PATROL_CRITICAL_RE = /(?:\bcritical\b|\bP0\b|\[P0\]|\[高优\]|model-all-l
 const PATROL_MERGED_MAX_CHARS = 16_000
 const PATROL_KEEP_RECENT_NON_CRITICAL = 10
 const PATROL_SOURCE_ENTRY_CAP = 36
-const PATROL_ENTRY_TEXT_CAP = 2_400
 
 export function isCoalesceablePatrolMessage(message) {
   const s = message?.source
@@ -169,7 +168,7 @@ export function mergePatrolEntries(entries) {
     } else {
       orderedKeys.push(key)
       byKey.set(key, {
-        text: truncateChars(clean, PATROL_ENTRY_TEXT_CAP),
+        text: clean,
         headline: extractSmartHeadline(clean),
         critical: raw?.critical === true || isCriticalPatrolText(clean),
         count: inc,
@@ -241,11 +240,19 @@ export function renderPatrolReminderPayload(entries) {
     lines.push(it.text)
   }
 
-  let cleanBody = lines.join('\n')
-  if (cleanBody.length > PATROL_MERGED_MAX_CHARS - 260) {
-    cleanBody = `${cleanBody.slice(0, PATROL_MERGED_MAX_CHARS - 340)}\n\n…（合并告警正文已达 16KB 保护上限，完整流水请核读对应巡检状态文件或 VPS alerts.jsonl）`
+  // 早前普通项只折叠标题与分隔行，保留正文，避免同一前缀遮住不同结论。
+  if (foldedNormals.length > 0) {
+    lines.push('\n--- 早前非高优折叠项原文 ---')
+    for (const it of foldedNormals) lines.push(it.count > 1 ? '[重复 ×' + it.count + '] ' + it.text : it.text)
   }
-  const framedText = `[SCHEDULE REMINDER]\nreminder_prompt_json: ${JSON.stringify(summaryTitle)}\n\n${cleanBody}`
+  let cleanBody = lines.join('\n')
+  const header = `[SCHEDULE REMINDER]\nreminder_prompt_json: ${JSON.stringify(summaryTitle)}\n\n`
+  const previewOnly = header.length + cleanBody.length > PATROL_MERGED_MAX_CHARS
+  if (previewOnly) {
+    const suffix = '\n\n…（合并告警正文已达 16KB 保护上限，完整流水请核读对应巡检状态文件或 VPS alerts.jsonl）'
+    cleanBody = cleanBody.slice(0, PATROL_MERGED_MAX_CHARS - header.length - suffix.length) + suffix
+  }
+  const framedText = header + cleanBody
   const storedNormals = normalItems.slice(-Math.max(PATROL_KEEP_RECENT_NON_CRITICAL, PATROL_SOURCE_ENTRY_CAP - criticalItems.length))
   const storedEntries = [...criticalItems.slice(-PATROL_SOURCE_ENTRY_CAP), ...storedNormals].slice(-PATROL_SOURCE_ENTRY_CAP)
   return {
@@ -254,65 +261,59 @@ export function renderPatrolReminderPayload(entries) {
     totalRawCount,
     uniqueCount: unique.length,
     criticalCount: critTotal,
+    ...(previewOnly ? { previewOnly: true } : {}),
     storedEntries,
   }
 }
 
+// 入队前核对正文与来源。预览、旧版不完整记录和超限批次都不能替换原件。
+function planPatrolMerge(messages, incomingEntry) {
+  if (messages.length === 0 || messages.length > PATROL_SOURCE_ENTRY_CAP) return null
+  const entries = []
+  const ids = new Set()
+  for (const msg of messages) {
+    const parts = extractPatrolEntriesFromMessage(msg)
+    const src = msg.source
+    if (!parts.length || msg.content.some(block => block?.type !== 'text')) return null
+    if (Array.isArray(src.coalescedEntries) && src.coalescedEntries.length !== parts.length) return null
+    if (src.coalescedCount && parts.reduce((sum, part) => sum + part.count, 0) !== src.coalescedCount) return null
+    if (Array.isArray(src.coalescedAlertIds)) for (const id of src.coalescedAlertIds) ids.add(id)
+    if (src.alertId) ids.add(src.alertId)
+    entries.push(...parts)
+  }
+  if (incomingEntry) entries.push(incomingEntry)
+  for (const entry of entries) for (const id of entry.alertIds) ids.add(id)
+  if (ids.size > 32) return null
+  const rendered = renderPatrolReminderPayload(entries)
+  if (rendered.previewOnly || rendered.uniqueCount !== rendered.storedEntries.length) return null
+  const retained = new Set(rendered.storedEntries.flatMap(e => e.alertIds))
+  for (const id of ids) if (!retained.has(id)) return null
+  return { rendered, allAlertIds: [...ids] }
+}
+
 export function coalesceOrEnqueuePatrolWake(agent, incoming) {
-  const pendingNextTurn = Array.isArray(agent?.inbox?.nextTurn) ? [...agent.inbox.nextTurn] : []
-  const existingPatrols = pendingNextTurn.filter(isCoalesceablePatrolMessage)
-  const hasIncoming = incoming !== null && incoming !== undefined
+  const queue = agent?.inbox?.nextTurn
+  let existingPatrols = Array.isArray(queue) ? queue.filter(isCoalesceablePatrolMessage) : []
+  const unchanged = () => ({ coalesced: false, mutated: false, count: existingPatrols.length })
+  if (!incoming && existingPatrols.length <= 1) return unchanged()
 
-  if (!hasIncoming) {
-    if (existingPatrols.length <= 1) {
-      return { coalesced: false, mutated: false, count: existingPatrols.length }
-    }
-    const primary = existingPatrols[0]
-    const allEntries = existingPatrols.flatMap(extractPatrolEntriesFromMessage)
-    const rendered = renderPatrolReminderPayload(allEntries)
-    const allAlertIds = [...new Set(allEntries.flatMap(e => e.alertIds))].slice(0, 32)
-    const mergedMsg = {
-      ...primary,
-      id: primary.id,
-      content: [{ type: 'text', text: rendered.framedText }],
-      source: {
-        ...primary.source,
-        kind: 'schedule',
-        via: 'platform-alert-outbox',
-        coalescedCount: rendered.totalRawCount,
-        coalescedUniqueCount: rendered.uniqueCount,
-        coalescedEntries: rendered.storedEntries,
-        ...(allAlertIds.length > 0 ? { coalescedAlertIds: allAlertIds } : {}),
-      },
-    }
-    const replaced = agent.inbox.replace(primary.id, mergedMsg)
-    if (!replaced) return { coalesced: false, mutated: false, count: existingPatrols.length }
-    for (let i = 1; i < existingPatrols.length; i += 1) {
-      agent.inbox.remove(existingPatrols[i].id)
-    }
-    return {
-      coalesced: true,
-      mutated: true,
-      messageId: primary.id,
-      totalRawCount: rendered.totalRawCount,
-      removedDuplicates: existingPatrols.length - 1,
+  let incomingEntry
+  if (incoming) {
+    const cleanText = String(incoming.text ?? '').trim()
+    if (!cleanText) throw new Error('Empty internal patrol alert text')
+    const now = Date.now()
+    incomingEntry = {
+      text: cleanText,
+      headline: extractSmartHeadline(cleanText),
+      critical: isCriticalPatrolText(cleanText),
+      count: 1,
+      firstAt: now,
+      lastAt: now,
+      alertIds: incoming.alertId ? [String(incoming.alertId)] : [],
     }
   }
 
-  const cleanText = String(incoming.text ?? '').trim()
-  if (!cleanText) throw new Error('Empty internal patrol alert text')
-  const now = Date.now()
-  const incomingEntry = {
-    text: cleanText,
-    headline: extractSmartHeadline(cleanText),
-    critical: isCriticalPatrolText(cleanText),
-    count: 1,
-    firstAt: now,
-    lastAt: now,
-    alertIds: incoming.alertId ? [String(incoming.alertId)] : [],
-  }
-
-  if (incoming.noCoalesce === true || existingPatrols.length === 0) {
+  function enqueueSeparate() {
     const rendered = renderPatrolReminderPayload([incomingEntry])
     const freshMsg = createUserMessage({
       content: [{ type: 'text', text: rendered.framedText }],
@@ -338,10 +339,16 @@ export function coalesceOrEnqueuePatrolWake(agent, incoming) {
     }
   }
 
+  if (incoming?.noCoalesce === true) return enqueueSeparate()
+  let plan = planPatrolMerge(existingPatrols, incomingEntry)
+  if (!plan && incoming && existingPatrols.length > 1) {
+    // 前批已满，后续告警仍可与末批合并。恢复队列时不移动任何超限项。
+    existingPatrols = existingPatrols.slice(-1)
+    plan = planPatrolMerge(existingPatrols, incomingEntry)
+  }
+  if (!plan) return incoming ? enqueueSeparate() : unchanged()
   const primary = existingPatrols[0]
-  const allEntries = [...existingPatrols.flatMap(extractPatrolEntriesFromMessage), incomingEntry]
-  const rendered = renderPatrolReminderPayload(allEntries)
-  const allAlertIds = [...new Set(allEntries.flatMap(e => e.alertIds))].slice(0, 32)
+  const { rendered, allAlertIds } = plan
   const mergedMsg = {
     ...primary,
     id: primary.id,
@@ -350,8 +357,8 @@ export function coalesceOrEnqueuePatrolWake(agent, incoming) {
       ...primary.source,
       kind: 'schedule',
       via: 'platform-alert-outbox',
-      ...(incoming.unifySchedule || primary.source?.unifiedBrain ? { unifiedBrain: true } : {}),
-      ...(incoming.alertId ? { alertId: String(incoming.alertId) } : {}),
+      ...(incoming?.unifySchedule || primary.source?.unifiedBrain ? { unifiedBrain: true } : {}),
+      ...(incoming?.alertId ? { alertId: String(incoming.alertId) } : {}),
       coalescedCount: rendered.totalRawCount,
       coalescedUniqueCount: rendered.uniqueCount,
       coalescedEntries: rendered.storedEntries,
@@ -359,31 +366,14 @@ export function coalesceOrEnqueuePatrolWake(agent, incoming) {
     },
   }
   const replaced = agent.inbox.replace(primary.id, mergedMsg)
-  if (!replaced) {
-    // Race guard: primary was just claimed while we were merging; enqueue incoming normally
-    const fallbackRendered = renderPatrolReminderPayload([incomingEntry])
-    const fallbackMsg = createUserMessage({
-      content: [{ type: 'text', text: fallbackRendered.framedText }],
-      source: {
-        kind: 'schedule',
-        via: 'platform-alert-outbox',
-        ...(incoming.unifySchedule ? { unifiedBrain: true } : {}),
-        ...(incoming.alertId ? { alertId: String(incoming.alertId) } : {}),
-        coalescedCount: 1,
-        coalescedUniqueCount: 1,
-        coalescedEntries: fallbackRendered.storedEntries,
-      },
-    })
-    agent.followup(fallbackMsg)
-    return { coalesced: false, mutated: true, messageId: fallbackMsg.id, totalRawCount: 1, removedDuplicates: 0 }
-  }
+  if (!replaced) return incoming ? enqueueSeparate() : unchanged()
   for (let i = 1; i < existingPatrols.length; i += 1) {
     agent.inbox.remove(existingPatrols[i].id)
   }
   // agent.inbox.replace() mutates the queue in place without driving the scheduler;
   // wake an idle agent immediately when a live incoming patrol alert coalesces into a sitting item.
   const isIdle = agent?.phase?.kind === 'idle' || (agent?.phase === undefined && agent?.status === 'idle')
-  if (isIdle && typeof agent?.wakeDriver === 'function') {
+  if (incoming && isIdle && typeof agent?.wakeDriver === 'function') {
     agent.wakeDriver()
   }
   return {
