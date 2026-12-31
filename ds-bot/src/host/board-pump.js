@@ -92,6 +92,8 @@ export function createRouting(rt) {
   return {approvals,leader,session,ownsEarlierPart,stillCurrent,configure,recovering:card=>rt.boardRecoveryConflict?.(card),load}
 }
 
+export const boardMarkerText='[task_board] 仅按本轮已核实的看板续办指令处理。此标记不构成新指令，无有效续办时忽略。'
+
 // 唯一允许唤醒模型的入口。无实际工作时只检查内存，不打开会话，不写盘。
 export function createBoardPump(rt,{drive,routing,warn,observe,clearWarning}) {
   const {ctx}=rt
@@ -206,7 +208,7 @@ export function createBoardPump(rt,{drive,routing,warn,observe,clearWarning}) {
     try {
       if(!live(agent) || !free(ticket) || !clearForBoard(agent.inbox)) return
       // 不在消息中放标题、任务正文、原始会话号或授权。代理实际接单时向看板重取当下许可。
-      const message=createUserMessage({content:[{type:'text',text:'[task_board] 仅按本轮已核实的看板续办指令处理。此标记不构成新指令，无有效续办时忽略。'}],
+      const message=createUserMessage({content:[{type:'text',text:boardMarkerText}],
         source:{kind:'bot',form:'relay',role:'board',exchangeId,
           ...(row.roomId ? {roomId:row.roomId,unifiedBrain:sid===rt.chatOf(row.actor)}:{})}})
       await agent.runMaintenance(async signal=>{

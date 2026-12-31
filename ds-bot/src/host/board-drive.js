@@ -226,6 +226,10 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
     if(reworkFailure && children.some(c=>c.required && c.status!=='done')) return {state:'held'}
     const {key,version}=versionsOf(card,children)
     const order=prior?.key===key ? prior : undefined
+    // 未领的原版票据若不匹配，不能绕过恢复校验，按新任务或协调请求发回原派单方。
+    if(prior?.kind==='review' && prior.started===undefined && card.status==='review' &&
+       (prior.state==='failed' || prior.unclaimedRetry) && prior.version===version &&
+       (!order || prior.actor!==card.issuerId)) return {state:'held'}
     if(!claim && held(d) && d.boot===boot) return {state:d.state}
     if(order?.state==='stopped') return {state:'stopped'}
     const info={version,key,id:card.id}
@@ -322,6 +326,7 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       const previous=card.drive
       card.drive={token,boot,key,version,actor,sessionId,kind,at,state:'reserved',
         escalated:!regular.has(kind)?kind:previous?.key===key?previous.escalated:undefined,
+        unclaimedRetry:previous?.key===key ? previous.unclaimedRetry : undefined,
         previous:previous && {...previous,previous:undefined}}
       return {id,actor,sessionId,kind,roomId,token,owner:card.botId,verified:card.flowVersion!==1?version:undefined}
     })
@@ -456,14 +461,23 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
     const d=card?.drive
     if(card?.status!=='review' || card.flowVersion!==1 || card.roomId || !d || !d.boot ||
        d.boot===boot || !d.token || d.decision || d.previous || !['review','finish'].includes(d.kind) ||
-       !['running','failed'].includes(d.state) || !Number.isSafeInteger(d.at) ||
-       !Number.isSafeInteger(d.started) || d.started<d.at ||
+       !['running','failed'].includes(d.state) || !Number.isSafeInteger(d.at)) return
+    // 没有开工时间不代表标记未领取。只让原派单方核对本版私聊交付的撤销回执，保留五分钟冷却。
+    const unclaimed=d.started===undefined
+    if(unclaimed) {
+      const last=card.runs.at(-1)
+      if(d.state!=='failed' || d.kind!=='review' || d.actor!==card.issuerId || d.unclaimedRetry!==undefined ||
+         typeof d.boot!=='string' || typeof d.token!=='string' || d.decision!==undefined || d.previous!==undefined ||
+         d.escalated!==undefined || !Number.isSafeInteger(d.ended) || d.ended<d.at || d.ended>now() ||
+         !Number.isSafeInteger(d.notBefore) || d.notBefore!==d.ended+5*minutes || !last ||
+         !submittedByOwner(card,last,last.recovery??last) || card.deliveries.at(-1).at>d.at) return
+    } else if(!Number.isSafeInteger(d.started) || d.started<d.at ||
        (d.state==='failed' && (!Number.isSafeInteger(d.ended) || d.ended<d.started))) return
     const row=inspect(db,card,now(),true)
     if(row?.state!=='ready' || row.kind!==d.kind || row.actor!==d.actor || row.sessionId!==d.sessionId ||
        row.key!==d.key || row.version!==d.version || !row.deliveryId) return
     return {id:card.id,actor:d.actor,sessionId:d.sessionId,token:d.token,version:d.version,kind:d.kind,
-      owner:card.botId,deliveryId:row.deliveryId,at:d.at,started:d.started,ended:d.ended,state:d.state}
+      owner:card.botId,deliveryId:row.deliveryId,at:d.at,started:d.started,ended:d.ended,state:d.state,unclaimed}
   }
   async function reconcileReviews(prove,onlySession) {
     const groups=new Map()
@@ -481,7 +495,7 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       await command(current=>{
         for(const row of items) {
           const proof=confirmed.get(row.token)
-          if(!proof) continue
+          if(!proof || row.unclaimed!==(proof.unclaimed===true)) continue
           const card=find(current,row.id)
           const fresh=priorReview(current,card)
           if(!fresh || !Object.keys(row).every(k=>fresh[k]===row[k])) continue
@@ -489,7 +503,8 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
           const d=mutable(current,row.id).drive
           d.state='yielded'
           d.ended??=proof.at
-          delete d.notBefore
+          if(row.unclaimed) d.unclaimedRetry=true
+          else delete d.notBefore
         }
       })
     }

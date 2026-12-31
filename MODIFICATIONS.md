@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.111 - Recover unclaimed task reviews
+
+- Reconcile withdrawn review markers with the original private conversation when the host starts or the reviewer next becomes active.
+- Require matching queue events, the original reviewer and an unchanged delivery. Keep the existing cooldown and remember the retry across restarts.
+- Leave started reviews, completed tasks and unverified histories under their existing checks.
+
 ## v18.45.110 - Progress reports and connector recovery
 
 - Accept a score alongside a valid progress report or completed step on a card awaiting that report. Keep standalone scoring and delivery checks in place.

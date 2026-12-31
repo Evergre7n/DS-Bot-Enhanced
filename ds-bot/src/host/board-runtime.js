@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { pickNext } from '../shared/board-stats.js'
-import { createBoardPump, createRouting } from './board-pump.js'
+import { createBoardPump, createRouting, boardMarkerText } from './board-pump.js'
 import { createTaskBoard, SUMMARY_LIMIT, OUTCOME_LIMIT } from './task-board.js'
 import { resumeText } from './resume.js'
 import { STEER_CUT } from './constants.js'
@@ -1266,6 +1266,26 @@ export function install(rt) {
     }
   }
 
+  // 仅承认相邻的单标记入队和显式撤销。领取、混入其他消息或重复的票据都没有重试资格。
+  function unclaimedReview(events,index,row) {
+    const put=events[index], cancel=events[index+1], a=put?.data, b=cancel?.data
+    if(put?.type!=='agent/inbox/spliced' || cancel?.type!=='agent/inbox/spliced' ||
+       !Number.isSafeInteger(put.seq) || put.seq<0 || cancel.seq!==put.seq+1 ||
+       !Number.isSafeInteger(put.time) || !Number.isSafeInteger(cancel.time) ||
+       put.time<row.at || cancel.time<put.time || cancel.time>row.ended ||
+       a?.target!=='next-turn' || a.start!==0 || a.outcome!==undefined || a.removedCount!==undefined ||
+       !Array.isArray(a.inserted) || a.inserted.length!==1 || b?.target!=='next-turn' || b.start!==0 ||
+       b.removedCount!==1 || b.outcome!=='canceled' || !Array.isArray(b.inserted) || b.inserted.length) return
+    const [m]=a.inserted, src=m?.source
+    if(m?.role!=='user' || typeof m.id!=='string' || !m.id || Object.keys(m).length!==4 ||
+       !Array.isArray(m.content) || m.content.length!==1 ||
+       m.content[0]?.type!=='text' || m.content[0].text!==boardMarkerText || Object.keys(m.content[0]).length!==2 ||
+       src?.kind!=='bot' ||
+       src.form!=='relay' || src.role!=='board' || src.exchangeId!=='board-'+row.token ||
+       Object.keys(src).length!==4) return
+    return {unclaimed:true,at:cancel.time}
+  }
+
   let reviewStarted=false
   function startDrive() {
     pump.start()
@@ -1285,18 +1305,29 @@ export function install(rt) {
         try {
           signal.throwIfAborted()
           if(!current() || snapshot.header?.id!==sessionId || snapshot.header.origin==='subagent') return
-          const found=new Map(), wanted=new Map(rows.map(row=>['board-'+row.token,row]))
+          const found=new Map(), wanted=new Map()
+          for(const row of rows) {
+            const key='board-'+row.token
+            wanted.set(key,wanted.has(key)?null:row)
+          }
           const events=snapshot.events
           if(!Number.isSafeInteger(snapshot.cursor) || snapshot.cursor<0 || events.at(-1)?.seq!==snapshot.cursor) return
           for(let i=0;i<events.length;i++) {
-            if(events[i].type!=='user/message') continue
-            const row=wanted.get(events[i].data?.source?.exchangeId)
-            if(row) found.set(row,found.has(row)?-1:i)
+            const {type,data}=events[i]
+            if(type==='user/message') {
+              const row=wanted.get(data?.source?.exchangeId)
+              if(row) found.set(row,row.unclaimed || found.has(row)?-1:i)
+            } else if(type==='agent/inbox/spliced' && Array.isArray(data?.inserted)) {
+              for(const m of data.inserted) {
+                const row=wanted.get(m?.source?.exchangeId)
+                if(row?.unclaimed) found.set(row,found.has(row)?-1:i)
+              }
+            }
           }
           const confirmed=new Map()
           for(const [row,index] of found) {
             if(index<0) continue
-            const proof=priorReviewExit(events,index,row)
+            const proof=row.unclaimed?unclaimedReview(events,index,row):priorReviewExit(events,index,row)
             if(proof) confirmed.set(row.token,proof)
           }
           return confirmed

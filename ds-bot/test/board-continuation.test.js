@@ -820,7 +820,7 @@ for(const mode of ['error','aborted','other-issuer','frozen','paused']) {
 }
 
 // 只用本地 DSH 模拟处理进入验收轮时随后到达的真人消息。
-async function preparePeerReview(rt, store, bot) {
+async function preparePeerReview(rt, store, bot, suffix='') {
   const member = { id:'member', sessionId:'worker', model:bot.model }
   rt.state.bots.member = member
   rt.botOf = id => rt.state.bots[id]
@@ -830,16 +830,16 @@ async function preparePeerReview(rt, store, bot) {
   rt.sessionFolder = () => rt.home
   rt.allowedBoardFile = async () => true
   const worker = { botId:member.id, sessionId:'worker' }
-  const file = join(rt.home, 'review.txt')
+  const file = join(rt.home, 'review'+suffix+'.txt')
   await writeFile(file, 'Matched two measurements.')
   const { boardFile } = await import('../src/host/board-files.js')
   const proof = await boardFile(rt, worker, { id:'worker' }, file)
   assert.ok(proof)
   const base = { source:'bot', botId:member.id, issuerId:bot.id, title:'Compare measurements', sessionId:'worker',
-    inputId:'review-order', messageId:'original-message', steps:['Compare'] }
+    inputId:'review-order'+suffix, messageId:'original-message'+suffix, steps:['Compare'] }
   const { id } = await store.offer(base)
   await store.act(worker, { id, action:'register' })
-  const receipt = { id, sessionId:'worker', inputId:base.inputId, runId:'comparison', turn:16, messageId:base.messageId, checkedAt:Date.now() }
+  const receipt = { id, sessionId:'worker', inputId:base.inputId, runId:'comparison'+suffix, turn:16, messageId:base.messageId, checkedAt:Date.now() }
   await store.admit(worker, receipt)
   await store.act(worker, { id, action:'step', index:0, outcome:'Matched.' })
   const sent = await store.act(worker, { action:'submit', id, sessionId:'worker', summary:'Measurements match.',
@@ -1155,4 +1155,332 @@ for(const dependency of [false,true]) test('resolve notice matches the actual ch
     assert.match(prompt,/不查父卡[、或]其他卡/)
     assert.match(prompt,/task_board intervene/)
   }
+})
+
+// 原接单、收件箱、落盘与撤销路径。仅抑制前一宿主的唤醒，并用可控时间模拟保存窗口。
+async function unclaimedFixture(t,pair=false) {
+  const { createTaskBoard }=await import('../src/host/task-board.js')
+  const { createRouting,createBoardPump }=await import('../src/host/board-pump.js')
+  const start=Date.now()
+  let clock=start
+  t.mock.method(Date,'now',()=>clock)
+  const env=await setup(t)
+  const {rt,ctx,bot,agent,calls,store}=env
+  const routing=createRouting(rt)
+  const open=()=>createTaskBoard({home:rt.home,bot:id=>rt.botOf(id),routing})
+  const old=open()
+  const tasks=[]
+  for(const suffix of pair?['a','b','c']:['a']) tasks.push(await preparePeerReview(rt,old,bot,suffix))
+  const member=rt.state.bots.member
+  member.sessionId='worker-new'
+  member.segments=[{sessionId:'worker'}]
+  rt.pastOwners=new Map([['worker',{botId:'member'}]])
+  rt.selfOf=sid=>sid==='worker-new'?'member':sid==='seat'?bot.id:undefined
+  const pump=createBoardPump(rt,{drive:old.drive,routing,warn:()=>{},observe:p=>p})
+  const wake=t.mock.method(agent,'wakeDriver',()=>{})
+  const path=join(rt.home,'task-board-v1.json')
+  const read=async()=>JSON.parse(await readFile(path,'utf8'))
+  const first=[]
+  const original=old.drive.reserve
+  old.drive.reserve=async row=>{
+    const result=await original(row)
+    if(result) {
+      clock+=first.length?12:11
+      first.push(result)
+    }
+    return result
+  }
+  await pump.poll()
+  assert.equal(agent.inbox.nextTurn.length,1)
+  assert.equal((await read()).cards.find(c=>c.id===first[0].id).drive.state,'reserved')
+  clock=start+1523
+  await pump.poll()
+  if(pair) {
+    assert.equal(first.length,2)
+    clock+=1518-12
+    rt.boardQueueClear=sid=>!sid
+    await pump.poll()
+    rt.boardQueueClear=()=>true
+  }
+  await pump.stop()
+  const history=JSON.parse(await readFile(join(rt.home,'journal.json'),'utf8'))
+  history.forEach((e,i)=>{e.seq=9541+i})
+  assert.deepEqual(history.map(e=>e.type),Array(first.length*2).fill('agent/inbox/spliced'))
+  assert.equal(agent.inbox.nextTurn.length,0)
+  assert.equal(calls.length,0)
+  const failed=await read()
+  for(const [i,ticket] of first.entries()) {
+    const d=failed.cards.find(c=>c.id===ticket.id).drive
+    assert.equal(d.state,'failed')
+    assert.equal(d.started,undefined)
+    assert.equal(d.notBefore-d.ended,300000)
+    assert.equal(history[i*2].data.inserted[0].source.exchangeId,'board-'+ticket.token)
+    assert.equal(history[i*2+1].data.outcome,'canceled')
+    assert.deepEqual([history[i*2].time-d.at,history[i*2+1].time-d.at],i?[12,1518]:[11,1523])
+  }
+  let third
+  if(pair) {
+    third=await original((await old.drive.scan())[0])
+    const step=await old.drive.begin(third,bot.id,'seat')
+    assert.equal(step.kind,'review')
+    await old.drive.finish(third,'failed')
+    const m=structuredClone(history[0].data.inserted[0])
+    m.source.exchangeId='board-'+third.token
+    for(const type of ['agent/inbox/spliced','user/message','agent/inbox/spliced','user/message']) {
+      history.push({type,seq:9541+history.length,time:clock,data:type==='user/message'?m:{inserted:[m]}})
+    }
+  }
+  await old.settled(true)
+  clock=start+8000
+  await old.shutdown()
+  wake.mock.restore()
+  const snapshot={header:{id:'seat'},events:history,cursor:history.at(-1).seq,[Symbol.dispose](){}}
+  let onRead
+  ctx.provide('sessionQuery',{async observeSession(id){
+    assert.equal(id,'seat')
+    if(onRead) await onRead()
+    return snapshot
+  }})
+  async function recover(hook) {
+    onRead=hook
+    rt.board.startDrive()
+    await rt.board.settled(true)
+    assert.equal(calls.length,0)
+    assert.deepEqual(await store.drive.scan(),[])
+    clock=start+310000
+  }
+  return {...env,member,read,path,first,third,history,snapshot,recover,open,tasks,
+    advance:ms=>{clock+=ms},set:at=>{clock=at}}
+}
+
+test('unclaimed review: two canceled empty markers and a started third use separate proofs',async t=>{
+  const {store,first,third,read,recover,tasks,calls}=await unclaimedFixture(t,true)
+  const before=await read()
+  await recover()
+  const resumed=await read()
+  assert.deepEqual(resumed.cards.find(c=>c.id===third.id),before.cards.find(c=>c.id===third.id))
+  for(const ticket of first) {
+    const [row]=await store.drive.scan()
+    assert.deepEqual([row?.id,row?.actor,row?.kind,row?.sessionId],[ticket.id,'owner','review','seat'])
+    const candidates=await Promise.all([store.drive.reserve(row),store.drive.reserve(row)])
+    assert.equal(candidates.filter(Boolean).length,1)
+    const next=candidates.find(Boolean)
+    assert.notEqual(next.token,ticket.token)
+    assert.equal(await store.drive.begin(ticket,ticket.actor,'seat'),undefined)
+    const result=await store.drive.begin(next,'owner','seat')
+    assert.equal(result.deliveryId,tasks.find(e=>e.id===ticket.id).deliveryId)
+    assert.equal(result.kind,'review')
+    await store.drive.finish(next,'failed')
+    const {drive,...actual}=(await read()).cards.find(c=>c.id===ticket.id)
+    const {drive:prior,...original}=before.cards.find(c=>c.id===ticket.id)
+    assert.deepEqual(actual,original)
+    assert.equal(drive.unclaimedRetry,true)
+  }
+  assert.deepEqual(await store.drive.scan(),[])
+  assert.equal(calls.length,0)
+})
+
+test('unclaimed review: second unclaimed failure remains closed after another reboot',async t=>{
+  const {rt,recover,agent,calls,read,open,advance}=await unclaimedFixture(t)
+  await recover()
+  t.mock.method(agent,'wakeDriver',()=>{})
+  await rt.board.pollDrive()
+  assert.equal(agent.inbox.nextTurn.length,1)
+  advance(1500)
+  await rt.board.pollDrive()
+  await rt.board.settled(true)
+  const d=(await read()).cards[0].drive
+  assert.equal(d.state,'failed')
+  assert.equal(d.started,undefined)
+  assert.equal(d.unclaimedRetry,true)
+  await rt.board.shutdown()
+  advance(310000)
+  const next=open()
+  let checks=0
+  await next.drive.reconcileReviews(async()=>{checks++;return new Map([[d.token,{unclaimed:true}]])})
+  assert.equal(checks,0)
+  assert.deepEqual(await next.drive.scan(),[])
+  assert.equal(calls.length,0)
+})
+
+for(const mode of ['gap','order','late','early','missing-cancel','claimed','interleaved','other-token','duplicate-token',
+  'user-message','not-empty','other-room','other-source','wrong-start','wrong-target','wrong-count','wrong-outcome',
+  'wrong-session','subagent','bad-cursor','stale-owner','past-conflict','disabled','frozen','changed-issuer',
+  'busy-storage','recovery','bad-version','bad-key','legacy','started','bad-start','wrong-actor',
+  'decision','prior','retried','earlier-end','different-cooldown','escalated','old-delivery','pause','cancel',
+  'accepted','edited','during-read','frozen-during-read','new-owner-during-read']) {
+  test('unclaimed review: refuse '+mode,async t=>{
+    const {rt,store,member,bot,history,snapshot,recover,read,path,tasks,calls}=await unclaimedFixture(t)
+    const [put,cancel]=history
+    const [input]=put.data.inserted
+    const {id,deliveryId}=tasks[0]
+    const raw=await read()
+    const card=raw.cards[0],d=card.drive
+    const edit=()=>store.act({user:true},{action:'edit',id,notes:'New criteria.'})
+    if(mode==='gap') cancel.seq++
+    if(mode==='order') cancel.time=put.time-1
+    if(mode==='early') put.time=d.at-1
+    if(mode==='late') cancel.time=d.ended+1
+    if(mode==='missing-cancel') history.pop()
+    if(mode==='claimed') cancel.data.outcome='claimed'
+    if(mode==='interleaved') history.splice(1,0,{type:'turn/start',data:{turn:3},time:put.time})
+    if(mode==='other-token') input.source.exchangeId='board-wrong'
+    if(mode==='duplicate-token') history.push(structuredClone(put))
+    if(mode==='user-message') history.push({type:'user/message',data:input,time:cancel.time})
+    if(mode==='not-empty') input.content[0].text='An actual instruction'
+    if(mode==='other-room') input.source.roomId='other'
+    if(mode==='other-source') input.source.senderSessionId='other'
+    if(mode==='wrong-start') cancel.data.start=1
+    if(mode==='wrong-target') put.data.target='next-step'
+    if(mode==='wrong-count') cancel.data.removedCount=2
+    if(mode==='wrong-outcome') delete cancel.data.outcome
+    if(mode==='wrong-session') snapshot.header.id='other'
+    if(mode==='subagent') snapshot.header.origin='subagent'
+    if(['interleaved','duplicate-token','user-message'].includes(mode)) history.forEach((e,i)=>{e.seq=9541+i})
+    snapshot.cursor=history.at(-1).seq-(mode==='bad-cursor'?1:0)
+    if(mode==='stale-owner') rt.pastOwners.clear()
+    if(mode==='past-conflict') bot.segments=[{sessionId:'worker'}]
+    if(mode==='disabled') bot.disabled=true
+    if(mode==='frozen') member.frozen=true
+    if(mode==='changed-issuer') bot.sessionId='new-issuer'
+    if(mode==='busy-storage') rt.ownsBoardStorage=()=>false
+    if(mode==='recovery') rt.boardRecoveryConflict=()=>true
+    if(mode==='bad-version') d.version='stale'
+    if(mode==='bad-key') d.key='stale'
+    if(mode==='legacy') delete card.flowVersion
+    if(mode==='started') d.started=put.time
+    if(mode==='bad-start') d.started=null
+    if(mode==='wrong-actor') d.actor='member'
+    if(mode==='decision') d.decision={decision:'retry'}
+    if(mode==='prior') d.previous={state:'failed'}
+    if(mode==='retried') d.unclaimedRetry=true
+    if(mode==='earlier-end') d.ended=d.at-1
+    if(mode==='different-cooldown') d.notBefore--
+    if(mode==='escalated') d.escalated='coordinate'
+    if(mode==='old-delivery') card.deliveries[0].id='other'
+    await writeFile(path,JSON.stringify(raw))
+    if(mode==='pause'||mode==='cancel') await store.act({user:true},{action:mode,id})
+    if(mode==='accepted') await store.act({botId:bot.id},{action:'accept',deliveryId,id})
+    if(mode==='edited') await edit()
+    await recover(async()=>{
+      if(mode==='during-read') await edit()
+      if(mode==='frozen-during-read') bot.disabled=true
+      if(mode==='new-owner-during-read') rt.pastOwners.clear()
+    })
+    assert.deepEqual(await store.drive.scan(),[])
+    const result=(await read()).cards[0]
+    assert.notEqual(result.drive?.state,'yielded')
+    assert.equal(calls.length,0)
+  })
+}
+
+test('unclaimed review: one real DSH review wake after the original cooldown, never a worker turn',async t=>{
+  const {rt,store,bot,agent,tasks,calls,events,recover,read,set,advance}=await unclaimedFixture(t)
+  const before=(await read()).cards[0]
+  await recover()
+  set(before.drive.notBefore-1)
+  await rt.board.pollDrive()
+  assert.equal(calls.length,0)
+  assert.equal(agent.inbox.nextTurn.length,0)
+  set(before.drive.notBefore)
+  rt.state.questions={seat:{id:'pending'}}
+  await rt.board.pollDrive()
+  rt.state.questions={}
+  bot.disabled=true
+  await rt.board.pollDrive()
+  bot.disabled=false
+  rt.boardQueueClear=()=>false
+  await rt.board.pollDrive()
+  rt.boardQueueClear=()=>true
+  assert.equal(calls.length,0)
+  assert.equal(agent.inbox.nextTurn.length,0)
+  await rt.board.pollDrive()
+  await agent.whenIdle()
+  await rt.board.settled(true)
+  assert.equal(calls.length,1)
+  assert.ok(calls[0].includes('作为原派单方'))
+  assert.ok(calls[0].includes(tasks[0].id))
+  assert.equal(events.filter(e=>e.type==='turn/start').length,1)
+  const after=(await read()).cards[0]
+  assert.equal(after.drive.actor,bot.id)
+  assert.equal(after.drive.kind,'review')
+  assert.equal(after.status,'review')
+  assert.deepEqual(after.runs,before.runs)
+  assert.deepEqual(after.deliveries,before.deliveries)
+  advance(360000)
+  assert.deepEqual(await store.drive.scan(),[])
+})
+
+test('unclaimed review: ambiguous token shared between two receipts cannot authorize either',async t=>{
+  const {path,first,read,recover,store}=await unclaimedFixture(t,true)
+  const db=await read()
+  db.cards.find(c=>c.id===first[1].id).drive.token=first[0].token
+  await writeFile(path,JSON.stringify(db))
+  await recover()
+  assert.deepEqual(await store.drive.scan(),[])
+})
+
+for(const change of ['edit','moved','disabled','accepted','paused','cancelled']) {
+  test('unclaimed review: recheck at consumption after '+change,async t=>{
+    const {rt,store,recover,bot,tasks,calls}=await unclaimedFixture(t)
+    await recover()
+    const {id,deliveryId}=tasks[0]
+    const current=await store.drive.scan()
+    assert.equal(current.length,1)
+    const ticket=await store.drive.reserve(current[0])
+    if(change==='edit') await store.act({user:true},{id,action:'edit',notes:'New criteria'})
+    if(change==='moved') rt.pastOwners.clear()
+    if(change==='disabled') bot.disabled=true
+    if(change==='accepted') await store.act({botId:bot.id},{id,action:'accept',deliveryId})
+    if(change==='paused') await store.act({user:true},{id,action:'pause'})
+    if(change==='cancelled') await store.act({user:true},{id,action:'cancel'})
+    assert.equal(await store.drive.begin(ticket,bot.id,'seat'),undefined)
+    await store.drive.finish(ticket,'withdrawn')
+    assert.deepEqual(await store.drive.scan(),[])
+    assert.equal(calls.length,0)
+  })
+}
+
+test('unclaimed review: explicit pause and unpause open a fresh mandate, separate from the failed one',async t=>{
+  const {store,tasks,read}=await unclaimedFixture(t)
+  const {id}=tasks[0]
+  const before=(await read()).cards[0].drive
+  await store.act({user:true},{action:'pause',id})
+  await store.act({user:true},{action:'unpause',id})
+  const [fresh]=await store.drive.scan()
+  assert.equal(fresh.kind,'review')
+  assert.notEqual(fresh.key,before.key)
+  assert.notEqual(fresh.version,before.version)
+})
+
+test('unclaimed review: explicit rework and new submission retain their own ordinary review',async t=>{
+  const {store,tasks,read,member,rt,bot,advance}=await unclaimedFixture(t)
+  member.sessionId='worker'
+  rt.selfOf=sid=>sid==='worker'?'member':sid==='seat'?bot.id:undefined
+  const {id,deliveryId}=tasks[0]
+  const before=(await read()).cards[0].drive
+  const issuer={botId:bot.id,sessionId:'seat'}
+  const worker={botId:'member',sessionId:'worker'}
+  const {command}=await store.act(issuer,{action:'rework',id,deliveryId,reason:'Check the second sample.'})
+  await store.complete(id,command.id,{inputId:command.id})
+  advance(100)
+  const receipt={id,inputId:command.id,runId:'new-check',messageId:'new-notice',turn:17,sessionId:'worker',checkedAt:Date.now()}
+  await store.admit(worker,receipt)
+  const sent=await store.act(worker,{action:'submit',id,sessionId:'worker',summary:'The second sample matches.',evidence:['message:second']})
+  await store.closeout(worker,[receipt])
+  const [fresh]=await store.drive.scan()
+  assert.equal(fresh.kind,'review')
+  assert.equal(fresh.deliveryId,sent.deliveries.at(-1).id)
+  assert.notEqual(fresh.deliveryId,deliveryId)
+  assert.notEqual(fresh.key,before.key)
+})
+
+test('unclaimed review: history is not opened when there is no eligible ticket',async t=>{
+  const {rt,ctx,calls}=await setup(t)
+  let opened=0
+  ctx.provide('sessionQuery',{async observeSession(){opened++;throw new Error('unexpected history access')}})
+  rt.board.startDrive()
+  await rt.board.settled(true)
+  assert.equal(opened,0)
+  assert.equal(calls.length,0)
 })
