@@ -20111,20 +20111,64 @@ function splitPreToolStepTexts(blocks, {
   }
   return { preToolBgTexts, tailTexts };
 }
-function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
+function passReceipt(text, running) {
+  const value = text.trim();
+  return isStandalonePassText(value) || running && value.length > 0 && "[PASS]".startsWith(value);
+}
+var progressVerbs = "Checking Monitoring Testing Comparing Reading Confirming Verifying Inspecting Running Reviewing Tracing Updating Retrying Preparing Analyzing Loading Waiting Opening Saving Collecting Validating Rechecking Applying Starting Resuming Unblocking".split(" ");
+var progressStatement = /^(?:is|was|has|can|will|should|means|showed|shows|found|confirmed|detected|returned|revealed|reported|completed|succeeded|failed|passed|produced|requires|indicates)\b/iu;
+var nativeActivity = (b) => b?.kind === "reasoning" && isToolActionBlock(b);
+function nativeProgress(blocks, inputs, running) {
+  if (!Array.isArray(blocks) || blocks.length < 2) return;
+  const user = inputs?.findLast((item2) => item2.source?.kind === "user");
+  if (!Array.isArray(user?.content)) return;
+  const request = contentText(user.content);
+  if (!/[\u3400-\u9fff]/u.test(request) || /英文|英语|英译|翻译|双语|原样|照抄|逐字|引用|例句|文案|改写|English|translate|\bEN\b/iu.test(request)) return;
+  const candidates = /* @__PURE__ */ new Set();
+  const seen = /* @__PURE__ */ new Set();
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (block?.kind !== "text" || typeof block.text !== "string" || block.text.length > 384) continue;
+    if (seen.has(block.text)) {
+      candidates.delete(block.text);
+      continue;
+    }
+    seen.add(block.text);
+    const line = block.text.trim();
+    if (!nativeActivity(blocks[i - 1]) || !line || /[\x60\r\n\u3400-\u9fff*"“”]|https?:\/\/|\]\(|\b\w+\.[a-z]{2,8}\b/iu.test(line)) continue;
+    const next = blocks[i + 1];
+    const pending2 = running && (!next || i + 2 === blocks.length && next.kind === "reasoning" && ["", "▸"].includes(String(next.text ?? "").trim()));
+    const space = line.indexOf(" ");
+    if (space === -1) {
+      if (pending2 && progressVerbs.some((verb) => verb.startsWith(line))) candidates.add(block.text);
+    } else if (progressVerbs.includes(line.slice(0, space)) && !progressStatement.test(line.slice(space + 1).trim()) && (pending2 || nativeActivity(next) && /[.…]$/u.test(line))) candidates.add(block.text);
+  }
+  return candidates.size > 1 || running ? candidates : void 0;
+}
+function promoteOwnTurnTexts({ rawTexts, blocks, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
   if (!isNonUserOwnTurn) {
-    if (!ownBotChat || running) return { visibleTexts: rawTexts, bgTexts: [] };
+    if (!ownBotChat) return { visibleTexts: rawTexts, bgTexts: [] };
+    const progress = nativeProgress(blocks, inputs, running);
+    const moved = [];
     const visibleTexts2 = [];
     const bgTexts2 = [];
     for (const text of rawTexts ?? []) {
+      if (progress?.has(text)) {
+        moved.push(text);
+        continue;
+      }
+      if (running) {
+        if (!passReceipt(text, true)) visibleTexts2.push(text);
+        continue;
+      }
       const trimmed2 = text.trim();
-      if (RAW_EXECUTOR_WARNING_BUBBLE_RE.test(trimmed2) || turnHasUserReport && (trimmed2 === "[PASS]" || TRAILING_REPORT_TO_USER_META_RE.test(trimmed2))) {
+      if (isStandalonePassText(trimmed2) || RAW_EXECUTOR_WARNING_BUBBLE_RE.test(trimmed2) || turnHasUserReport && TRAILING_REPORT_TO_USER_META_RE.test(trimmed2)) {
         bgTexts2.push(text);
       } else {
         visibleTexts2.push(text);
       }
     }
-    return { visibleTexts: visibleTexts2, bgTexts: bgTexts2 };
+    return moved.length ? { visibleTexts: visibleTexts2, bgTexts: bgTexts2, progressTexts: moved } : { visibleTexts: visibleTexts2, bgTexts: bgTexts2 };
   }
   if (!ownBotChat) return { visibleTexts: [], bgTexts: rawTexts };
   const nonPass = (rawTexts ?? []).filter((text) => text.trim() !== "[PASS]" && !invalidBackgroundReceipt(text));
@@ -20187,10 +20231,12 @@ function publicTurnContent(chat, turn, roster, sessionId) {
       preserveLastIfOnlyVisible: false,
       allowImplicitReport: !turnHasUserReport && step.status !== "running",
       inputs
-    }).tailTexts : (step.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text))).filter((piece) => piece.trim() !== "" && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()));
+    }).tailTexts : (step.blocks ?? []).filter((block) => block.kind === "text").map((block) => stripToolCallTags(block.text))).filter((piece) => piece.trim() !== "" && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()) && !(ownBotChat && isPublic && passReceipt(piece, step.status === "running")));
     if (pieces.length === 0) continue;
     if (isPublic) {
-      visible.push({ seq: stepSeq, text: pieces.join("\n\n") });
+      const progress = ownBotChat && nativeProgress(step.blocks, inputs, step.status === "running");
+      const body = progress?.size ? pieces.filter((text) => !progress.has(text)) : pieces;
+      if (body.length) visible.push({ seq: stepSeq, text: body.join("\n\n") });
     } else if (ownBotChat) {
       const { visibleTexts } = promoteOwnTurnTexts({
         rawTexts: pieces,
@@ -34876,7 +34922,7 @@ function useChatRoster(useRoster, sessionId, opts) {
   );
   return useRoster(identityRoster, eq);
 }
-function Bubbles({ texts: texts2, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, fold = FOLD_AT, whole, time, textInteractionSource }) {
+function Bubbles({ texts: texts2, originalTexts, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, fold = FOLD_AT, whole, time, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event);
     if (target === null) return;
@@ -34886,12 +34932,16 @@ function Bubbles({ texts: texts2, roster, selfId, actions, streaming, sessionId,
   };
   const cleaned = texts2.map(stripToolCallTags).filter((text) => text.trim() !== "");
   const useReadUi = useUi ?? useNullUi;
+  let cursor = 0;
   const reactions = useReadUi((state) => msgKey ? state.reactions?.[msgKey] ?? null : null);
   return (0, import_react35.createElement)(
     "div",
     { className: "bt-astack", "data-lead": lead ? "" : void 0, onClickCapture: onClick },
-    cleaned.map((text, index) => {
-      const last = index === cleaned.length - 1;
+    cleaned.map((text, position) => {
+      const last = position === cleaned.length - 1;
+      const original = originalTexts?.indexOf(text, cursor) ?? -1;
+      const index = original < 0 ? position : original;
+      cursor = index + 1;
       return (0, import_react35.createElement)(Bubble, {
         key: index,
         text,
@@ -35550,8 +35600,9 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
     const hasNonPassStepText = rawStepTexts.some((s) => String(s ?? "").trim() !== "" && String(s ?? "").trim() !== "[PASS]");
     const resolvedStepRecipient = isDeliveredFinalReply && peerSrc?.role === "request" ? roster.byId[peerSrc.senderSessionId] ?? { id: peerSrc.senderSessionId, name: peerSrc.senderName ?? t("a Bot"), color: "gray" } : isDeliveredFinalReply && hasNonPassStepText ? extractPeerReplyRecipient(inputs, roster.byId) : void 0;
     const replyBot = resolvedStepRecipient ? { ...resolvedStepRecipient, name: resolvedStepRecipient.name ?? t("a Bot") } : void 0;
-    const { visibleTexts, bgTexts: promotedBgTexts } = promoteOwnTurnTexts({
+    const { visibleTexts, bgTexts: promotedBgTexts, progressTexts = [] } = promoteOwnTurnTexts({
       rawTexts: rawStepTexts,
+      blocks: step?.blocks,
       isNonUserOwnTurn,
       ownBotChat,
       inputs,
@@ -35560,7 +35611,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
       turnHasUserReport,
       running: stepRunning
     });
-    const activeBgTexts = stepRunning ? preToolBgTexts : [...preToolBgTexts, ...promotedBgTexts];
+    const activeBgTexts = stepRunning ? [...preToolBgTexts, ...progressTexts] : [...preToolBgTexts, ...progressTexts, ...promotedBgTexts];
     let bgLines = [];
     let bgNotes = [];
     if ((isNonUserOwnTurn || ownBotChat) && activeBgTexts.length > 0) {
@@ -35573,7 +35624,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
         } else {
           const noteTime = Number.isFinite(step?.time) ? step.time : Number.isFinite(step?.finalNode?.time) ? step.finalNode.time : void 0;
           const roomNote = roomNoteInfoOf(inputs, roster);
-          bgNotes = [{ text: fullText, preview: clipped, time: noteTime, ...roomNote ?? {} }];
+          bgNotes = [{ text: fullText, preview: clipped, time: noteTime, ...progressTexts.length ? { progress: true } : {}, ...roomNote ?? {} }];
         }
       }
     }
@@ -35745,8 +35796,9 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
   const hasNonPassRawText = rawTexts.some((s) => String(s ?? "").trim() !== "" && String(s ?? "").trim() !== "[PASS]");
   const resolvedPeerRecipient = turnClosed2 && !turnFailed && isFinalTextCell && groupPart !== "reasoning" ? peerInputSource?.role === "request" ? roster.byId[peerInputSource.senderSessionId] ?? { id: peerInputSource.senderSessionId, name: peerInputSource.senderName ?? t("a Bot"), color: "gray" } : hasNonPassRawText ? extractPeerReplyRecipient(inputs, roster.byId) : void 0 : void 0;
   const peerReplyBot = resolvedPeerRecipient ? { ...resolvedPeerRecipient, name: resolvedPeerRecipient.name ?? t("a Bot") } : void 0;
-  const { visibleTexts: texts2, bgTexts: promotedBgTexts } = promoteOwnTurnTexts({
+  const { visibleTexts: texts2, bgTexts: promotedBgTexts, progressTexts = [] } = promoteOwnTurnTexts({
     rawTexts,
+    blocks: data.blocks,
     isNonUserOwnTurn,
     ownBotChat,
     inputs,
@@ -35755,7 +35807,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     turnHasUserReport,
     running
   });
-  const allCellBgTexts = running ? preToolBgTexts : [...preToolBgTexts, ...promotedBgTexts];
+  const allCellBgTexts = running ? [...preToolBgTexts, ...progressTexts] : [...preToolBgTexts, ...progressTexts, ...promotedBgTexts];
   const bgSummaryData = (isNonUserOwnTurn || ownBotChat) && allCellBgTexts.length > 0 ? (() => {
     const fullText = allCellBgTexts.join("\n\n").trim();
     const firstLine = fullText.split(/\r?\n/u).find((line) => line.trim() !== "")?.trim() ?? "";
@@ -35766,7 +35818,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     }
     const noteTime = Number.isFinite(data?.time) ? data.time : Number.isFinite(data?.finalNode?.time) ? data.finalNode.time : void 0;
     const roomNote = roomNoteInfoOf(inputs, roster);
-    return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime, ...roomNote ?? {} }] };
+    return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime, ...progressTexts.length ? { progress: true } : {}, ...roomNote ?? {} }] };
   })() : { lines: [], notes: [] };
   const bgSummaryLines = bgSummaryData.lines;
   const rawBgNotes = bgSummaryData.notes;
@@ -35866,7 +35918,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
       // time makes one Elapsed show settled + running.
       ...liveThink ? { at: typeof liveAnchorTime === "number" ? liveAnchorTime - (thinking !== void 0 ? ms ?? 0 : 0) : void 0 } : { ms }
     }) : null,
-    texts2.length ? (0, import_react35.createElement)(Bubbles, { texts: texts2, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ""}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === void 0 ? data.time : void 0, textInteractionSource }) : null,
+    texts2.length ? (0, import_react35.createElement)(Bubbles, { texts: texts2, originalTexts: ownBotChat && !isNonUserOwnTurn && rawTexts.length !== texts2.length ? rawTexts : void 0, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ""}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === void 0 ? data.time : void 0, textInteractionSource }) : null,
     mentionLightbox && import_dsh_client_ui_primitives.ImageLightbox ? (0, import_react35.createElement)(import_dsh_client_ui_primitives.ImageLightbox, {
       src: mentionLightbox.src,
       alt: mentionLightbox.alt,
@@ -36308,7 +36360,7 @@ function StepActivityFold({ lines = [], notes = [], defaultOpen = false, viewKey
   const noteCount2 = safeNotes.length;
   const totalCount = count + noteCount2;
   const latestStep = count > 0 ? String(safeLines.at(-1) ?? "").replace(/`/g, "").trim() : "";
-  const latestNote = noteCount2 > 0 ? String(safeNotes.at(-1)?.preview || safeNotes.at(-1).text.trim().split(/\r?\n/u).find((line) => line.trim() !== "") || "").replace(/`/g, "").trim() : "";
+  const latestNote = noteCount2 > 0 && !safeNotes.at(-1).progress && !isStandalonePassText(safeNotes.at(-1).preview) && !isStandalonePassText(safeNotes.at(-1).text) ? String(safeNotes.at(-1)?.preview || safeNotes.at(-1).text.trim().split(/\r?\n/u).find((line) => line.trim() !== "") || "").replace(/`/g, "").trim() : "";
   const latestPreview = latestNote || latestStep;
   (0, import_react35.useLayoutEffect)(() => {
     const el = ref.current;

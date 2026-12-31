@@ -809,21 +809,66 @@ export function splitPreToolStepTexts(
   return { preToolBgTexts, tailTexts }
 }
 
-export function promoteOwnTurnTexts({ rawTexts, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
+// 真人对话中的独立回执保留在后台小结。流式前缀尚未成形，遇到实际正文立即照常显示。
+function passReceipt(text, running) {
+  const value = text.trim()
+  return isStandalonePassText(value) || (running && value.length > 0 && '[PASS]'.startsWith(value))
+}
+
+// 只处理中文私聊中紧跟原生工具活动的短进度。交付、引文和有明确语言要求的消息保留原貌。
+const progressVerbs = 'Checking Monitoring Testing Comparing Reading Confirming Verifying Inspecting Running Reviewing Tracing Updating Retrying Preparing Analyzing Loading Waiting Opening Saving Collecting Validating Rechecking Applying Starting Resuming Unblocking'.split(' ')
+const progressStatement = /^(?:is|was|has|can|will|should|means|showed|shows|found|confirmed|detected|returned|revealed|reported|completed|succeeded|failed|passed|produced|requires|indicates)\b/iu
+const nativeActivity = b => b?.kind === 'reasoning' && isToolActionBlock(b)
+function nativeProgress(blocks, inputs, running) {
+  if (!Array.isArray(blocks) || blocks.length < 2) return
+  const user = inputs?.findLast(item => item.source?.kind === 'user')
+  if (!Array.isArray(user?.content)) return
+  const request = contentText(user.content)
+  if (!/[\u3400-\u9fff]/u.test(request) || /英文|英语|英译|翻译|双语|原样|照抄|逐字|引用|例句|文案|改写|English|translate|\bEN\b/iu.test(request)) return
+  const candidates = new Set()
+  const seen = new Set()
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i]
+    if (block?.kind !== 'text' || typeof block.text !== 'string' || block.text.length > 384) continue
+    if (seen.has(block.text)) { candidates.delete(block.text); continue }
+    seen.add(block.text)
+    const line = block.text.trim()
+    if (!nativeActivity(blocks[i-1]) || !line ||
+        /[\x60\r\n\u3400-\u9fff*"“”]|https?:\/\/|\]\(|\b\w+\.[a-z]{2,8}\b/iu.test(line)) continue
+    const next = blocks[i+1]
+    const pending = running && (!next || (i + 2 === blocks.length && next.kind === 'reasoning' &&
+      ['', '▸'].includes(String(next.text ?? '').trim())))
+    const space = line.indexOf(' ')
+    if (space === -1) {
+      if (pending && progressVerbs.some(verb => verb.startsWith(line))) candidates.add(block.text)
+    } else if (progressVerbs.includes(line.slice(0,space)) && !progressStatement.test(line.slice(space+1).trim()) &&
+        (pending || (nativeActivity(next) && /[.…]$/u.test(line)))) candidates.add(block.text)
+  }
+  return candidates.size > 1 || running ? candidates : undefined
+}
+
+export function promoteOwnTurnTexts({ rawTexts, blocks, isNonUserOwnTurn, ownBotChat, inputs, sessionId, isPeerRequestReply = false, turnHasUserReport = false, running = false, onlyExplicit = false }) {
   if (!isNonUserOwnTurn) {
-    if (!ownBotChat || running) return { visibleTexts: rawTexts, bgTexts: [] }
+    if (!ownBotChat) return { visibleTexts: rawTexts, bgTexts: [] }
+    const progress = nativeProgress(blocks, inputs, running)
+    const moved = []
     const visibleTexts = []
     const bgTexts = []
     for (const text of rawTexts ?? []) {
+      if (progress?.has(text)) { moved.push(text); continue }
+      if (running) {
+        if (!passReceipt(text, true)) visibleTexts.push(text)
+        continue
+      }
       const trimmed = text.trim()
-      if (RAW_EXECUTOR_WARNING_BUBBLE_RE.test(trimmed)
-          || (turnHasUserReport && (trimmed === '[PASS]' || TRAILING_REPORT_TO_USER_META_RE.test(trimmed)))) {
+      if (isStandalonePassText(trimmed) || RAW_EXECUTOR_WARNING_BUBBLE_RE.test(trimmed)
+          || (turnHasUserReport && TRAILING_REPORT_TO_USER_META_RE.test(trimmed))) {
         bgTexts.push(text)
       } else {
         visibleTexts.push(text)
       }
     }
-    return { visibleTexts, bgTexts }
+    return moved.length ? { visibleTexts, bgTexts, progressTexts:moved } : { visibleTexts, bgTexts }
   }
   if (!ownBotChat) return { visibleTexts: [], bgTexts: rawTexts }
   const nonPass = (rawTexts ?? []).filter(text => text.trim() !== '[PASS]' && !invalidBackgroundReceipt(text))
@@ -893,10 +938,13 @@ export function publicTurnContent(chat, turn, roster, sessionId) {
           inputs,
         }).tailTexts
       : (step.blocks ?? []).filter(block => block.kind === 'text').map(block => stripToolCallTags(block.text))
-    ).filter(piece => piece.trim() !== '' && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim()))
+    ).filter(piece => piece.trim() !== '' && piece.trim() !== HANDOFF_ACK_TEXT && !RAW_EXECUTOR_WARNING_BUBBLE_RE.test(piece.trim())
+      && !(ownBotChat && isPublic && passReceipt(piece, step.status === 'running')))
     if (pieces.length === 0) continue
     if (isPublic) {
-      visible.push({ seq: stepSeq, text: pieces.join('\n\n') })
+      const progress = ownBotChat && nativeProgress(step.blocks, inputs, step.status === 'running')
+      const body = progress?.size ? pieces.filter(text => !progress.has(text)) : pieces
+      if (body.length) visible.push({ seq: stepSeq, text: body.join('\n\n') })
     } else if (ownBotChat) {
       const { visibleTexts } = promoteOwnTurnTexts({
         rawTexts: pieces,

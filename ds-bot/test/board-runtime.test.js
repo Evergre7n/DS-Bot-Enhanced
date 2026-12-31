@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { fakeContext } from './fake-ctx.js'
+import { resumeText } from '../src/host/resume.js'
 import { install } from '../src/host/board-runtime.js'
 import { buildUpstreamContinueText } from '../src/host/turns.js'
 import { LoopbackMcp } from '../src/host/local-agents/mcp.js'
@@ -2844,6 +2845,202 @@ test('delegation: cap earlier suggestions, skip cancelled input and avoid readin
   const note = await rt.board.beforeModel(agent,{sessionId:'s',provider:routes[0],messages:[...prior,last]})
   assert.deepEqual(note.match(/m-old\d/gu),['m-old6','m-old5','m-old4'])
   assert.equal((await rt.board.store.list({user:true})).length,1)
+})
+
+async function queuedRoomRecovery(t, accept=true) {
+  const { rt, ctx, agent, emit, admit } = await team(t)
+  const room = { id:'r', name:'Ops', admin:'peer', members:['lead','peer'] }
+  rt.state.rooms.r = room
+  rt.roomOf = id => id === room.id ? room : undefined
+  rt.activeRoomOf = () => ({ roomId:room.id,botId:'lead' })
+  rt.canUnifyGroupSession = (group,bot) => group === room && bot === rt.botOf('lead') && room.members.includes(bot.id)
+  const record = { seq:17, botId:'peer', text:'@A 请核实离线记录并提交报告。' }
+  const refs = await rt.board.roomInputs(room,'lead',[{record,mentioned:[rt.botOf('lead')]}])
+  assert.equal(refs.length,1)
+  const [id] = refs
+  const source = { kind:'bot', form:'relay', role:'room', roomId:room.id, askedBy:'peer', senderName:'You',
+    boardRefs:refs, unifiedBrain:true, exchangeId:'room-1', dsbotAdmission:{version:1} }
+  const original = { ...msg('Group transcript','first'), source }
+  const log = []
+  agent.session.snapshotEvents = () => log
+  const event = (type,data) => {
+    const time = Date.now()
+    log.push({type,data,time,seq:log.length+1})
+    emit(type,data,time)
+  }
+  event('turn/start',{turn:7})
+  event('user/message',original)
+  await admit(routes[0],original)
+  event('turn/end',{turn:7,reason:disposal})
+  await rt.board.settled()
+  const read = () => rt.board.store.get({user:true},id)
+  assert.equal((await read()).status,'blocked')
+  const text = '[Group chat "' + room.name + '" · picking up after a restart]\n' + resumeText({})
+  const next = { ...msg(text,'later'), source:{...source,boardRefs:[id],resumed:true,exchangeId:'room-2'} }
+  // 恢复包还在队列中，另一个回合通过看板工具完成原任务。
+  const later = { ...msg('Group follow-up','follow'), source:{...source,boardRefs:[],exchangeId:'group-follow'} }
+  event('turn/start',{turn:8})
+  event('user/message',later)
+  await admit(routes[0],later)
+  const call = async (action,params={}) => {
+    const callId = action+'-call', args = {id,action,...params}
+    event('tool/call',{turn:8,name:'task_board',callId,arguments:JSON.stringify(args)})
+    const text = await ctx.registeredTools.get('task_board').execute(args,{agent})
+    event('tool/result',{turn:8,message:{role:'tool',source:{kind:'tool',callId},toolCallId:callId,
+      isError:false,content:[{type:'text',text}]}})
+    return JSON.parse(text)
+  }
+  await call('get')
+  await call('resume')
+  rt.groupLine = async (roomId,seq) => roomId===room.id && seq===18
+    ? {seq,botId:'lead',text:'离线检查已完成，记录中的数量与清单一致。'} : undefined
+  const done = await call('submit',{summary:'Checked',evidence:['message:18']})
+  event('turn/end',{turn:8,reason:{kind:'completed'}})
+  await rt.board.settled()
+  if (accept) await rt.board.store.act({botId:'peer',roomId:room.id},{id,action:'accept',deliveryId:done.deliveryId})
+  const before = await read()
+  assert.equal(before.status,accept ? 'done' : 'review')
+  assert.equal(before.issuerId,'peer')
+  return { room, rt, ctx, agent, read, before, original, next, event, log }
+}
+
+test('settled room recovery: accepted work ends silently before the local engine',async t=>{
+  const { rt, ctx, agent, next, event, read, before } = await queuedRoomRecovery(t)
+  event('turn/start',{turn:9})
+  event('user/message',next)
+  const calls = []
+  const tool = ctx.registeredTools.get('task_board')
+  const execute = tool.execute
+  tool.execute = async (args,exec) => { calls.push([args.action,args.id]); return execute(args,exec) }
+  let entered = 0
+  const adapter = new LocalAgentAdapter({rt,record:()=>undefined})
+  adapter.liveFor = async () => { entered++; throw new Error('Unexpected engine call') }
+  const chunks = []
+  for await (const part of adapter.stream({sessionId:agent.id,provider:'local-codex-cli',model:'fake',
+    messages:[next],nativeDelivery:{admittedIds:[next.id]}})) chunks.push(part)
+  assert.equal(entered,0)
+  assert.deepEqual(calls,[['get',before.id]])
+  assert.deepEqual(chunks.map(row=>row.type),['block-start','text-delta','block-end','finish'])
+  assert.equal(chunks[1].text,'[PASS]')
+  assert.equal(chunks[2].block.text,'[PASS]')
+  assert.equal(chunks[3].reason.kind,'stop')
+  event('turn/end',{turn:9,reason:{kind:'completed'}})
+  await rt.board.settled()
+  assert.deepEqual(await read(),before)
+  assert.equal(rt.board.warnings.size,0)
+  assert.equal((await rt.board.store.list({user:true})).length,1)
+})
+
+for (const change of ['issuer','room','second-ref','duplicate-ref','addition','ordinary','mixed','missing-input',
+  'review','extra-text','private','departed','sender','receipt','late-input']) {
+  test('settled room recovery: no silent pass for '+change,async t=>{
+    const { rt, ctx, room, agent, next, event, read, before } = await queuedRoomRecovery(t,change!=='review')
+    const source = next.source
+    const other = msg('请核实另一份记录','other')
+    if (change==='issuer') source.askedBy = 'lead'
+    if (change==='room') source.roomId = 'elsewhere'
+    if (change==='second-ref') source.boardRefs.push('T-missing')
+    if (change==='duplicate-ref') source.boardRefs.push(before.id)
+    if (change==='addition') source.boardRefs = [{id:before.id,inputId:'room:r:19'}]
+    if (change==='ordinary') delete source.resumed
+    if (change==='extra-text') next.content[0].text += '\nPlease also review the next report.'
+    if (change==='private') rt.canUnifyGroupSession = () => false
+    if (change==='departed') room.members = ['lead']
+    if (change==='sender') source.senderSessionId = 'peer'
+    event('turn/start',{turn:9})
+    event('user/message',next)
+    if (change==='mixed') event('user/message',other)
+    if (change==='receipt' || change==='late-input') {
+      const tool = ctx.registeredTools.get('task_board')
+      const execute = tool.execute
+      tool.execute = async (...args) => {
+        const raw = await execute(...args)
+        if (change==='receipt') return JSON.stringify({...JSON.parse(raw),roomId:'elsewhere'})
+        event('user/message',other)
+        return raw
+      }
+    }
+    const messages = change==='mixed' ? [next,other] : [next]
+    const admittedIds = messages.map(m=>m.id)
+    if (change==='missing-input') admittedIds.push('unresolved')
+    await assert.rejects(rt.board.beforeModel(agent,{sessionId:agent.id,provider:'local-codex-cli',
+      messages,nativeDelivery:{admittedIds}}),/Task board/u)
+    assert.deepEqual(await read(),before)
+  })
+}
+
+for (const change of ['missing-exchange','same-exchange','original-issuer','original-room','original-ref',
+  'wrong-exit','missing-resume','failed-submit','wrong-delivery','wrong-seq']) {
+  test('settled room recovery: reject invalid history for '+change,async t=>{
+    const { rt, agent, original, next, event, read, before, log } = await queuedRoomRecovery(t)
+    if (change==='missing-exchange') delete next.source.exchangeId
+    if (change==='same-exchange') next.source.exchangeId = original.source.exchangeId
+    if (change==='original-issuer') original.source.askedBy = 'lead'
+    if (change==='original-room') original.source.roomId = 'somewhere'
+    if (change==='original-ref') original.source.boardRefs = ['T-missing']
+    if (change==='wrong-exit') log[2].data.reason = {kind:'completed'}
+    if (change==='missing-resume') log.splice(log.findIndex(e=>e.data.callId==='resume-call'),1)
+    if (change==='wrong-seq') log[2].seq = log[1].seq
+    const result = log.find(e=>e.data.message?.toolCallId==='submit-call').data.message
+    if (change==='failed-submit') result.isError = true
+    if (change==='wrong-delivery') result.content[0].text = JSON.stringify({id:before.id,status:'review',deliveryId:'other'})
+    event('turn/start',{turn:9})
+    event('user/message',next)
+    await assert.rejects(rt.board.beforeModel(agent,{sessionId:agent.id,provider:'direct-api',messages:[next]}),/Task board/u)
+    assert.deepEqual(await read(),before)
+  })
+}
+
+for (const change of ['origin-form','origin-unified','origin-admission','origin-sender','origin-retried',
+  'saved-issuer','saved-ref','saved-sender','saved-admission']) {
+  test('settled room recovery: verify both stored envelopes for '+change,async t=>{
+    const { rt, agent, next, event, read, before, log } = await queuedRoomRecovery(t)
+    event('turn/start',{turn:9})
+    event('user/message',next)
+    const saved = structuredClone(log)
+    const original = saved[1].data.source, replay = saved.at(-1).data.source
+    if (change==='origin-form') delete original.form
+    if (change==='origin-unified') original.unifiedBrain = false
+    if (change==='origin-admission') delete original.dsbotAdmission
+    if (change==='origin-sender') original.senderSessionId = 'peer'
+    if (change==='origin-retried') original.retried = true
+    if (change==='saved-issuer') replay.askedBy = 'other'
+    if (change==='saved-ref') replay.boardRefs = ['T-missing']
+    if (change==='saved-sender') replay.senderSessionId = 'peer'
+    if (change==='saved-admission') delete replay.dsbotAdmission
+    agent.session.snapshotEvents = () => saved
+    await assert.rejects(rt.board.beforeModel(agent,{sessionId:agent.id,provider:'direct-api',messages:[next]}),/Task board/u)
+    assert.deepEqual(await read(),before)
+  })
+}
+
+test('settled recovery: later owner blocks do not replace a verified host interruption', async t => {
+  for (const mode of ['retry','accepted','bad-source','no-host','missing-resume']) {
+    const env = await interruptedCard(t,'peer',disposal,{block:mode === 'no-host'})
+    const {rt,card,next,read,accept,log} = env
+    const act = args => rt.board.store.act({botId:'lead'}, {id:card.id,...args})
+    await act({action:'resume'})
+    await act({action:'block',reason:'Check local result'})
+    await act({action:'block',reason:'Check revised local result'})
+    if (mode !== 'missing-resume') {
+      await act({action:'resume'})
+      await act({action:'submit',sessionId:'s',summary:'Verified',evidence:['message:checked']})
+    }
+    if (mode === 'accepted') {
+      const submitted = await read()
+      await rt.board.store.act({botId:'peer'},{id:card.id,action:'accept',deliveryId:submitted.deliveries[0].id})
+    }
+    const before = await read()
+    if (mode === 'bad-source') log[1].data = {...log[1].data,id:'foreign'}
+    if (mode === 'retry' || mode === 'accepted') {
+      const reply = await accept(next)
+      assert.match(reply.clarification[1].text,mode === 'retry' ? /已提交.*未重复执行/u : /已验收.*未重复执行/u)
+      assert.equal(rt.board.warnings.size,0)
+    } else {
+      await assert.rejects(accept(next), /Task board/u, mode)
+    }
+    assert.deepEqual(await read(),before,mode)
+  }
 })
 
 async function laterDelivery(t, options={}) {

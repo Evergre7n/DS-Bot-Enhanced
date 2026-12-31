@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.120 - Separate progress notes from replies and check late recovery
+
+- Update the chat renderer, history display and conversation preview for control receipts. Keep their original records, quoted text and attachments intact.
+- Specify the language for progress updates across normal and compact team instructions. Recognize runs of short English progress messages interleaved with native activity in Chinese chats.
+- Reconcile late group reminders against the original sender, membership, interruption, delivery, and acceptance. Verify the original host interruption separately from subsequent owner reports on private assignments.
+- Rebuild the desktop chat bundle and add isolated checks for presentation, startup instructions, scope boundaries and recovery.
+
 ## v18.45.119 - Recheck peer reply history after a read timeout
 
 - Allow a single fresh read of the same history segment on an explicit timeout. Dispose of the first snapshot before a second read and keep the original sender, sequence and receipt checks.

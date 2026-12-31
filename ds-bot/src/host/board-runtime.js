@@ -1734,6 +1734,58 @@ export function install(rt) {
   // 给出状态回执。保留原派单方验收权，不展开结果，不写新登记，不在队列里删除其他输入。
   async function settledRecovery(agent, run, message, who, card, diagnostic) {
     const src = message.source
+    // 原群卡恢复提示排队期间，执行席可能已在另一回合交付，派单方也已验收。
+    if (src.role === 'room' && card.status === 'done' && who.roomId && card.source === 'room' &&
+        !card.isolatedOrder && !card.control && !card.command && card.runs.length === 1 &&
+        card.deliveries.length === 1 && !card.additions.length && card.botId === who.botId &&
+        card.sessionId === agent.id && card.roomId === who.roomId && Number.isSafeInteger(card.roomSeq) &&
+        card.roomSeq > 0 && card.inputId === 'room:' + who.roomId + ':' + card.roomSeq) {
+      const matches = (m,restart) => {
+        const s = m?.source
+        if (s?.kind !== 'bot' || s.role !== 'room' || s.form !== 'relay' || s.unifiedBrain !== true ||
+            s.roomId !== who.roomId || !s.askedBy || s.askedBy !== card.issuerId || s.dsbotAdmission?.version !== 1 ||
+            !Array.isArray(s.boardRefs) || s.boardRefs.length !== 1 || s.boardRefs[0] !== card.id ||
+            typeof s.exchangeId !== 'string' || !s.exchangeId || s.resumed !== (restart ? true : undefined) ||
+            Object.keys(s).some(k => !['kind','form','role','exchangeId','boardRefs','unifiedBrain','senderName',
+              'roomId','resumed','askedBy','dsbotAdmission'].includes(k))) return false
+        if (!restart) return s.exchangeId !== src.exchangeId
+        const room = rt.roomOf(who.roomId)
+        return room && s.senderName === 'You' && s.exchangeId === src.exchangeId && m.content?.length === 1 &&
+          m.content[0].type === 'text' && m.content[0].text ===
+            '[Group chat "' + room.name + '" · picking up after a restart]\n' + resumeText({})
+      }
+      const current = () => {
+        const room = rt.roomOf(who.roomId)
+        return room?.members?.includes(who.botId) && room.members.includes(src.askedBy) && rt.botOf(src.askedBy) &&
+          rt.chatOf(who.botId) === agent.id && rt.canUnifyGroupSession?.(room,rt.botOf(who.botId)) === true &&
+          !rt.taskOwners?.has(agent.id) && !rt.groupOwners?.has(agent.id) && !rt.pastOwners?.has(agent.id) &&
+          runs.get(agent.id) === run && generations.get(agent.session) === run.id && run.fresh === message.id &&
+          run.pending.size === 1 && !run.cards.size && !run.binding.size && !run.consumed.size &&
+          diagnostic.only() && !diagnostic.signal?.aborted && matches(message,true)
+      }
+      const [proof] = card.deliveries, [prior] = card.runs
+      const accepted = card.events.at(-1), submitted = card.events.at(-2)
+      if (proof.sessionId !== agent.id || !proof.id || !proof.evidence?.length || !Number.isSafeInteger(proof.acceptedAt) ||
+          accepted?.action !== 'accept' || accepted.by !== src.askedBy || accepted.at !== proof.acceptedAt ||
+          accepted.detail !== proof.id || submitted?.action !== 'submit' || submitted.by !== who.botId ||
+          submitted.detail !== proof.id || submitted.at !== proof.at || prior.sessionId !== agent.id ||
+          prior.inputId !== card.inputId || prior.turn >= run.turn || !prior.messageId ||
+          prior.messageId !== card.messageId || prior.recovery || !current()) return
+      const receipt = await checkIn(agent,run,card.id,who.roomId)
+      if (receipt.status !== 'done' || !current()) return
+      const log = agent.session.snapshotEvents()
+      const begin = log.findIndex(e => e.type === 'turn/start' && e.data.turn >= prior.turn)
+      const end = log.findIndex((e,i) => i > begin && e.type === 'turn/end')
+      if (begin < 0 || end <= begin || log[begin].data.turn !== prior.turn) return
+      const segment = log.slice(begin+1,end+1)
+      const exit = verifiedExit(log[begin],segment)
+      const old = segment.find(e => e.type === 'user/message' && e.data.id === prior.messageId)
+      if (exit && exit.since <= prior.at && prior.at <= exit.at && proof.at > exit.at && matches(old?.data,false) &&
+          deliveredAfterExit(log,end,card,prior,proof,{turn:run.turn,id:message.id},m => matches(m,true))) {
+        throw new Clarify('[PASS]')
+      }
+      return
+    }
     const eligible = () => !who.roomId && !src.senderRoomId && !src.audience && !src.work && !src.workAlert &&
       !src.handoff && !src.retried && !src.deferred && !src.abandoned &&
       !rt.taskOwners?.has(agent.id) && !rt.groupOwners?.has(agent.id) && !rt.pastOwners?.has(agent.id) &&
@@ -1782,14 +1834,22 @@ export function install(rt) {
         proof.sessionId !== agent.id || !proof.id || proof.returnedAt || !proof.evidence?.length ||
         !Number.isSafeInteger(proof.at) || (live.status === 'done') !== Boolean(proof.acceptedAt)) return
     const after = live.events.slice(row.eventIndex)
+    // 执行席恢复后可能再次报告、补充并解除阻塞。仍须追溯原始宿主中断。
     const block = after.findLastIndex(e => e.action === 'block')
     const resume = after.findLastIndex(e => e.action === 'resume')
     const submit = after.findLastIndex(e => e.action === 'submit')
+    if (block >= 0 && after[block].by !== 'host') {
+      const host = after.findIndex(e => e.action === 'block')
+      const first = after.findIndex(e => e.action === 'resume')
+      if (host < 0 || after[host].by !== 'host' || first <= host || first >= block ||
+          after.some((e,i) => i > host && (e.action === 'block' || e.action === 'resume') &&
+            (e.by !== who.botId || i > resume)) || live.runs.length !== 1 || live.additions.length) return
+    }
     if (submit < 0 || after[submit].by !== who.botId || after[submit].detail !== proof.id || after[submit].at !== proof.at) return
     if (live.status === 'done' && !after.slice(submit + 1).some(e => e.action === 'accept' &&
         e.by === live.issuerId && e.detail === proof.id && e.at === proof.acceptedAt)) return
     // 未留下阻塞和恢复记录时，核对原生退出时刻。回合结束前已提交还必须有工具成功回执。
-    if (block < 0 ? resume >= 0 : after[block].by !== 'host' || resume <= block ||
+    if (block < 0 ? resume >= 0 : resume <= block ||
         after[resume].by !== who.botId || submit <= resume) return
     if (live.runs.length !== 1 || live.additions.length) {
       // 接单席可能先在并案回合恢复并提交，然后原恢复请求才出队。只认一个已核实的后续回合。

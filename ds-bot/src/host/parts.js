@@ -4040,6 +4040,8 @@ export function install(rt) {
         for (const block of content) {
           if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
             if (restartPass || (showAllOwnChat && !userFacingOwnChat && block.text.trim() === '[PASS]')) continue
+            // 保留原消息供历史、附件和引用使用。完整会话另投影小结，正文已有独立回执过滤。
+            if (showAllOwnChat && userFacingOwnChat && isStandalonePassText(block.text)) bgBlocks.push(block.text.trim())
             if (showAllOwnChat && !userFacingOwnChat) {
               const res = classifyOwnNonUserBlock(evTurn, block.text)
               if (res.promote) {
@@ -4880,6 +4882,7 @@ export function install(rt) {
   // The newest line of a Bot's own-chat part, for the list row's order and
   // preview. Read once per part, then kept by session/event.
   const PREVIEWABLE = new Set(['bot', 'user', 'answer', 'post', 'view'])
+  const previewable = item => PREVIEWABLE.has(item.kind) && !(item.kind === 'bot' && isStandalonePassText(item.text))
   const tails = new Map()
   let tailsVer = 0
   let activeTailReads = 0
@@ -4925,7 +4928,7 @@ export function install(rt) {
         // 读取旧分页期间实时消息可能已经更新预览，冷读不能覆盖更新的一条。
         if (tails.get(sessionId) !== null) return
         const events = page.records.map(record => record.event)
-        const last = displayItems(sessionId, events).findLast(item => PREVIEWABLE.has(item.kind))
+        const last = displayItems(sessionId, events).findLast(item => previewable(item))
         if (last !== undefined) { applyTail(sessionId, last); return }
         if (!page.hasMore || events.length === 0) break
         beforeSeq = events[0]?.seq
@@ -4953,7 +4956,7 @@ export function install(rt) {
   ctx.on('session/event', (session, event) => {
     if (!tails.has(session.id) || !mayPreview(event)) return
     try {
-      for (const item of displayItems(session.id, [event], session)) if (PREVIEWABLE.has(item.kind)) applyTail(session.id, item)
+      for (const item of displayItems(session.id, [event], session)) if (previewable(item)) applyTail(session.id, item)
     } catch { /* a tail miss must never take out the other listeners */ }
   })
 

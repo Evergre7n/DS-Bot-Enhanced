@@ -2,6 +2,14 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.120] - 2026-12-31
+
+### Fixed
+
+- Keep a standalone `[PASS]` receipt in the background notes of a direct chat. Preserve the last visible reply in the conversation list.
+- Ask Bots to match the user's language throughout a task. Group repeated English progress lines between native actions in Chinese conversations. Keep the original text available.
+- Check accepted group deliveries before handling late restart reminders. Preserve evidence of an earlier interruption when a Bot later reports and resolves another blocker.
+
 ## [18.45.119] - 2026-12-31
 
 ### Fixed

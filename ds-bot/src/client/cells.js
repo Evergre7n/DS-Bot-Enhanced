@@ -196,7 +196,7 @@ export function useChatRoster(useRoster, sessionId, opts) {
 // `fold`: past what a bubble folds (fold.js); `whole`: the last text is only the start
 // of its message (see useFold). `time` marks the bubbles' message below them; a caller
 // whose own head already shows one (the flat speaker line, the group name row) leaves it unset.
-export function Bubbles({ texts, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, fold = FOLD_AT, whole, time, textInteractionSource }) {
+export function Bubbles({ texts, originalTexts, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, fold = FOLD_AT, whole, time, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event)
     if (target === null) return
@@ -206,10 +206,15 @@ export function Bubbles({ texts, roster, selfId, actions, streaming, sessionId, 
   }
   const cleaned = texts.map(stripToolCallTags).filter(text => text.trim() !== '')
   const useReadUi = useUi ?? useNullUi
+  let cursor = 0
   const reactions = useReadUi(state => (msgKey ? state.reactions?.[msgKey] ?? null : null))
   return h('div', { className: 'bt-astack', 'data-lead': lead ? '' : undefined, onClickCapture: onClick },
-    cleaned.map((text, index) => {
-      const last = index === cleaned.length - 1
+    cleaned.map((text, position) => {
+      const last = position === cleaned.length - 1
+      // 表情和引用仍按折叠前的气泡位置寻址。
+      const original = originalTexts?.indexOf(text, cursor) ?? -1
+      const index = original < 0 ? position : original
+      cursor = index + 1
       return h(Bubble, {
         key: index, text, index, roster, selfId, actions, sessionId, msgKey, mentions, fold, textInteractionSource,
         picked: msgKey ? reactions?.[index] ?? [] : [],
@@ -838,8 +843,8 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
     const replyBot = resolvedStepRecipient
       ? { ...resolvedStepRecipient, name: resolvedStepRecipient.name ?? t('a Bot') }
       : undefined
-    const { visibleTexts, bgTexts: promotedBgTexts } = promoteOwnTurnTexts({
-      rawTexts: rawStepTexts,
+    const { visibleTexts, bgTexts: promotedBgTexts, progressTexts = [] } = promoteOwnTurnTexts({
+      rawTexts: rawStepTexts, blocks:step?.blocks,
       isNonUserOwnTurn,
       ownBotChat,
       inputs,
@@ -848,7 +853,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
       turnHasUserReport,
       running: stepRunning,
     })
-    const activeBgTexts = stepRunning ? preToolBgTexts : [...preToolBgTexts, ...promotedBgTexts]
+    const activeBgTexts = stepRunning ? [...preToolBgTexts, ...progressTexts] : [...preToolBgTexts, ...progressTexts, ...promotedBgTexts]
     let bgLines = []
     let bgNotes = []
     if ((isNonUserOwnTurn || ownBotChat) && activeBgTexts.length > 0) {
@@ -861,7 +866,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
         } else {
           const noteTime = Number.isFinite(step?.time) ? step.time : (Number.isFinite(step?.finalNode?.time) ? step.finalNode.time : undefined)
           const roomNote = roomNoteInfoOf(inputs, roster)
-          bgNotes = [{ text: fullText, preview: clipped, time: noteTime, ...(roomNote ?? {}) }]
+          bgNotes = [{ text: fullText, preview: clipped, time: noteTime, ...(progressTexts.length ? { progress: true } : {}), ...(roomNote ?? {}) }]
         }
       }
     }
@@ -1077,8 +1082,8 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   const peerReplyBot = resolvedPeerRecipient
     ? { ...resolvedPeerRecipient, name: resolvedPeerRecipient.name ?? t('a Bot') }
     : undefined
-  const { visibleTexts: texts, bgTexts: promotedBgTexts } = promoteOwnTurnTexts({
-    rawTexts,
+  const { visibleTexts: texts, bgTexts: promotedBgTexts, progressTexts = [] } = promoteOwnTurnTexts({
+    rawTexts, blocks:data.blocks,
     isNonUserOwnTurn,
     ownBotChat,
     inputs,
@@ -1087,7 +1092,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
     turnHasUserReport,
     running,
   })
-  const allCellBgTexts = running ? preToolBgTexts : [...preToolBgTexts, ...promotedBgTexts]
+  const allCellBgTexts = running ? [...preToolBgTexts, ...progressTexts] : [...preToolBgTexts, ...progressTexts, ...promotedBgTexts]
   const bgSummaryData = (isNonUserOwnTurn || ownBotChat) && allCellBgTexts.length > 0
     ? (() => {
         const fullText = allCellBgTexts.join('\n\n').trim()
@@ -1099,7 +1104,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
         }
         const noteTime = Number.isFinite(data?.time) ? data.time : (Number.isFinite(data?.finalNode?.time) ? data.finalNode.time : undefined)
         const roomNote = roomNoteInfoOf(inputs, roster)
-        return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime, ...(roomNote ?? {}) }] }
+        return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime, ...(progressTexts.length ? { progress: true } : {}), ...(roomNote ?? {}) }] }
       })()
     : { lines: [], notes: [] }
   const bgSummaryLines = bgSummaryData.lines
@@ -1203,7 +1208,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
       // time makes one Elapsed show settled + running.
       ...(liveThink ? { at: typeof liveAnchorTime === 'number' ? liveAnchorTime - (thinking !== undefined ? (ms ?? 0) : 0) : undefined } : { ms }),
     }) : null,
-    texts.length ? h(Bubbles, { texts, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ''}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === undefined ? data.time : undefined, textInteractionSource }) : null,
+    texts.length ? h(Bubbles, { texts, originalTexts: ownBotChat && !isNonUserOwnTurn && rawTexts.length !== texts.length ? rawTexts : undefined, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ''}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === undefined ? data.time : undefined, textInteractionSource }) : null,
     mentionLightbox && ui.ImageLightbox ? h(ui.ImageLightbox, {
       src: mentionLightbox.src,
       alt: mentionLightbox.alt,
@@ -1665,7 +1670,7 @@ export function StepActivityFold({ lines = [], notes = [], defaultOpen = false, 
   const noteCount = safeNotes.length
   const totalCount = count + noteCount
   const latestStep = count > 0 ? String(safeLines.at(-1) ?? '').replace(/`/g, '').trim() : ''
-  const latestNote = noteCount > 0
+  const latestNote = noteCount > 0 && !safeNotes.at(-1).progress && !isStandalonePassText(safeNotes.at(-1).preview) && !isStandalonePassText(safeNotes.at(-1).text)
     ? String(safeNotes.at(-1)?.preview || safeNotes.at(-1).text.trim().split(/\r?\n/u).find(line => line.trim() !== '') || '').replace(/`/g, '').trim()
     : ''
   const latestPreview = latestNote || latestStep

@@ -767,3 +767,46 @@ test('one question reply shares its step grouping key only while the same answer
   answer.source = { kind: 'user' }
   assert.equal(key(answer), answer.source)
 })
+
+test('真人私聊的独立 [PASS] 归入工作步骤，保留正文、引用和侧栏预览', async () => {
+  const { cells, renderIn } = await loadCellsEnv()
+  const { publicTurnContent, previewOf } = await import('../src/client/text.js')
+  const bot = { id: 'b', name: 'Bot' }
+  const roster = { bots: [bot], byId: { b: bot }, roomsById: {}, exchangeTurns: {}, prefs: {} }
+  const text = value => ({ kind: 'text', text: value })
+  const user = [{ seq: 1, source: { kind: 'user' }, content: [{ type: 'text', text: '请核对' }] }]
+  const body = '核'.repeat(374)
+  const prior = { turn: 1, step: 6, status: 'settled', finalNode: { seq: 6 }, blocks: [text(body), { kind: 'tool-call', name: 'read_file' }] }
+  const tool = { root: { turn: 1, kind: 'tool-result', callId: 'c', name: 'read_file', argsRaw: '{}', callSeq: 7, seq: 8 } }
+  const literal = 'Delivery notes in Example.js\n\n引用 [PASS]。\n\n~~~txt\n[PASS]\n~~~'
+  for (const [status, previous, tail, visible, count] of [
+    ['running', true, ['[PA'], [body], 0],
+    ['running', true, [' [PASS]\n'], [body], 0],
+    ['settled', true, [' [PASS]\n'], [body], 1],
+    ['settled', false, ['[PASS]'], [], 1],
+    ['settled', false, [literal, '[PASS]'], [literal], 1],
+    ['running', false, ['[PASS] is quoted'], ['[PASS] is quoted'], 0],
+  ]) {
+    const last = { turn: 1, step: 9, status, blocks: [{ kind: 'reasoning', text: '核对' }, ...tail.map(text)] }
+    if (status === 'settled') last.finalNode = { seq: 9 }
+    const steps = previous ? [prior, last] : [last], tools = previous ? [tool] : []
+    const location = { turn: { turn: 1, status: status === 'running' ? 'open' : 'closed' } }
+    const hooks = { sessionId: 'b', useRoster: pick => pick(roster), useUi: pick => pick({}), useTurnContext: () => [],
+      useTurnTrigger: () => [], useTurnUser: () => user, useTurnSteps: () => steps, useTurnTools: () => tools, actions: { noteLive() {} } }
+    const trees = [...steps, ...tools].map(data => {
+      const key = String(data.step ?? 'tool')
+      return renderIn(key, () => (data.root ? cells.ToolCell : cells.AssistantCell)({ ...hooks, node: { key, data, location } })).tree
+    })
+    const nodes = name => trees.flatMap(tree => findAll(tree, n => n.type?.name === name))
+    assert.deepEqual(nodes('Bubbles').flatMap(n => [...n.props.texts]), visible)
+    const folds = nodes('StepActivityFold')
+    assert.deepEqual(folds.flatMap(n => n.props.notes.map(note => note.text)), count ? ['[PASS]'] : [])
+    if (count) assert.equal(renderIn('fold', () => cells.StepActivityFold(folds[0].props)).tree.props['data-own-note-preview'], '')
+    const data = { user, 'assistant-step': steps, 'tool-call': tools }
+    const chat = { nodes: { turnDataSource: (_, kind) => ({ getSnapshot: () => data[kind] ?? [] }) } }
+    const result = publicTurnContent(chat, 1, roster, 'b')
+    assert.equal(result.response, visible.at(-1) ?? '')
+    const list = { byId: { b: { projectionValues: { turnOutline: [{ turn: 1, response: '[PASS]' }] } } } }
+    assert.equal(previewOf(list, 'b', [], [], () => result), (visible.at(-1) ?? '请核对').replace(/\s+/g, ' '))
+  }
+})
