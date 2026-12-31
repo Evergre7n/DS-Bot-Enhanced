@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.114 - Show valid task review options
+
+- Check the current task and its dependencies before suggesting a retry or a request for user input. Check again when saving the decision.
+- Give the original issuer the waiting category during review. Keep private details out of department coordination and preserve existing authority, pause and resume checks.
+
 ## v18.45.113 - Preserve background alert bodies
 
 - Keep the full notification when delivering a single alert, including messages excluded from coalescing.

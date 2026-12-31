@@ -1484,3 +1484,118 @@ test('unclaimed review: history is not opened when there is no eligible ticket',
   assert.equal(opened,0)
   assert.equal(calls.length,0)
 })
+
+for (const mode of ['external','coordinate','partial','dependency','work','lead-work','missing','user','approval','paused']) {
+  test('coordination scope - ' + mode, async t => {
+    let at = Date.now(), target, child
+    t.mock.method(Date,'now',()=>at)
+    const lead = mode==='coordinate' || mode==='lead-work', work = mode==='work' || mode==='lead-work'
+    const retry = work || mode==='missing'
+    const {rt,bot,store,idle,calls,add} = await setup(t,async({agent,rt})=>{
+      const use = async args => JSON.parse(await rt.teamTools[0].execute(args,{agent}))
+      if (lead) await assert.rejects(use({action:'get',id:target}))
+      else assert.equal((await use({action:'get',id:target})).id,target)
+      const decide = (decision,waitKind,fields={})=>use({action:'intervene',decision,waitKind,...fields})
+      if (retry) {
+        await assert.rejects(decide('retry','external'))
+        assert.deepEqual(await decide('retry','capacity'),{decision:'retry'})
+      } else {
+        await assert.rejects(decide('retry','capacity'),/协调资格或任务状态已变化/)
+        await assert.rejects(decide('user','approval',{reason:'Check',releaseWhen:'Confirmed',reviewInMinutes:10}),/协调资格或任务状态已变化/)
+        if (child) {
+          assert.equal((await use({action:'get',id:child})).id,child)
+          await use({action:'waive',id:child,reason:'The requirement was cancelled'})
+          await assert.rejects(decide('defer','dependency',{reviewInMinutes:5}),/协调资格或任务状态已变化/)
+          return
+        }
+        if (!lead) {
+          const issuerView=await use({action:'get',id:target})
+          assert.equal(issuerView.blockage,undefined)
+          assert.equal(issuerView.reason,'Private hold')
+          assert.equal((await rt.board.store.get({user:true},target)).blockage.kind,'external')
+        }
+        assert.equal((await decide('defer','external',{reviewInMinutes:6})).decision,'defer')
+      }
+      await assert.rejects(decide('refer','external'))
+    })
+    bot.sectionId='unit'
+    const member={id:'hidden-actor',sessionId:'other',model:bot.model,sectionId:'unit'}
+    rt.state.bots[member.id]=member
+    rt.botOf=id=>rt.state.bots[id]
+    rt.chatOf=id=>rt.botOf(id)?.sessionId
+    rt.selfOf=sid=>sid==='other'?member.id:sid==='seat'?bot.id:undefined
+    if (lead) await writeFile(join(rt.home,'board-routing-v1.json'),JSON.stringify({
+      version:1,approvals:[],leaders:[{botId:member.id,leaderId:bot.id,sectionId:'unit'}]}))
+    const local={botId:member.id,sessionId:member.sessionId}
+    const parentId=mode==='dependency'?await add():undefined
+    const {id}=await store.offer({...local,parentId,source:lead?'user':'bot',issuerId:lead?undefined:bot.id,
+      inputId:'task',messageId:'source',title:'Private assignment',steps:mode==='partial'||work?['A','B']:[]})
+    target=parentId??id
+    if (parentId) {
+      child=id
+      await store.act(actor,{action:'block',id:parentId,waitKind:'dependency',afterTaskId:id,allSteps:true,
+        reason:'Wait for confirmation',releaseWhen:'Child approved',reviewInMinutes:10})
+      await rt.board.stopped(member.id,['task'],'Withdrawn')
+    } else {
+      await store.act(local,{id,action:'register'})
+      const receipt={id,inputId:'task',messageId:'source',runId:'work',turn:1,sessionId:'other',checkedAt:at}
+      await store.admit(local,receipt)
+      if (!retry) await store.act(local,{id,action:'block',reason:'Private hold',releaseWhen:'Verified',
+        waitKind:['user','approval'].includes(mode)?mode:'external',reviewInMinutes:1,
+        ...(mode==='partial'?{blockedIndexes:[1]}:{allSteps:true})})
+      if (work) await store.act(local,{id,action:'step',index:0,outcome:'First result'})
+      await store.closeout(local,[receipt])
+      if (mode==='paused') await store.act({user:true},{action:'pause',id})
+      if (work || mode==='partial') {
+        const [row]=await store.drive.scan()
+        assert.equal(row.kind,'work')
+        assert.deepEqual(row.indexes,[work?1:0])
+        const ticket=await store.drive.reserve(row)
+        assert.equal((await store.drive.begin(ticket,member.id,'other')).kind,'work')
+        assert.equal(await store.drive.finish(ticket,'ok'),'stalled')
+      }
+      at+=retry||mode==='partial'?300000:60000
+    }
+    const current=()=>store.get({user:true},target)
+    const before=await current()
+    if (mode==='external') {
+      assert.equal(before.status,'blocked')
+      assert.deepEqual([before.blockage.all,before.blockage.incomplete,before.blockage.indexes],[true,false,[]])
+      assert.equal(before.blockage.reviewAt,at)
+    }
+    await rt.board.pollDrive()
+    if (['user','approval','paused'].includes(mode)) {
+      assert.equal(calls.length,0)
+      assert.deepEqual(await store.drive.scan(),[])
+      assert.equal(before.followUp.state,mode==='paused'?'control':'decision')
+      return
+    }
+    await idle()
+    assert.equal(calls.length,1)
+    const after=await current(), [prompt]=calls
+    assert.deepEqual(after.blockage,before.blockage)
+    assert.deepEqual(after.steps,before.steps)
+    assert.equal(after.runs.length,before.runs.length)
+    assert.doesNotMatch(prompt,/Private assignment|Private hold|hidden-actor/)
+    if (lead) assert.ok(!prompt.includes(target))
+    if (parentId) {
+      assert.match(prompt,/waive/)
+      assert.equal((await store.get(actor,child)).required,false)
+    } else if (retry) {
+      assert.equal(after.followUp.kind,'work')
+    } else {
+      assert.equal(after.followUp.state,'scheduled')
+      assert.equal(after.followUp.at,at+360000)
+    }
+    assert.match(prompt,/task_board intervene/)
+    assert.match(prompt,/defer.+refer/)
+    assert.equal(prompt.includes('retry（'),retry)
+    assert.equal(prompt.includes('可选 user'),mode==='work')
+    if (mode==='external'||mode==='partial') assert.match(prompt,/waitKind=external/)
+    if (mode==='dependency') {
+      assert.match(prompt,/waitKind=dependency/)
+      assert.match(prompt,/未豁免时/)
+    }
+    if (lead) assert.doesNotMatch(prompt,/waitKind=external|原等待条件/)
+  })
+}

@@ -779,7 +779,7 @@ export function install(rt) {
     description: 'Rate each task via score(id,importance,urgency) or both scores on first plan/step/progress/block/submit. Follow 60/40 rank at safe boundaries. nextTask() reads this turn only. list(scope), get(id), register(id), decline(id,reason), backlog, backfill(confirmed=true,record_kind,record_id,room_seq or message_id), link(id,record_kind,record_id) for background/group_task/group_todo/schedule. plan(id,steps), start(id), step(id,zero-based index,outcome), progress(id,outcome), block(id,reason,releaseWhen,waitKind,reviewInMinutes,blockedIndexes or allSteps), resume(id) only when cleared, checkpoint(id,controlId,reason). Check checklist.openIndexes and remainingRequired before submit(id,summary,evidence). Verified user tasks only: submit with complete:true or complete(id,deliveryId) if get(id).canComplete. Never self-complete peer work. Issuer: verify get(id) then accept(id,deliveryId) or rework(id,deliveryId,reason) for that submission. Rework sends on the same card. For stoppedRequired, get parent and check dependencies. Only issuer can waive(child id,reason).',
     parameters: {
       action: { type: 'string', required: true },
-      decision: { type:'string', description:'intervene only on assigned coordination turns with waitKind. retry requires capacity. defer requires reviewInMinutes. refer escalates. user is issuer-only with waitKind user/approval, reason and reviewInMinutes.' },
+      decision: { type:'string', description:'intervene with waitKind only as offered this turn. retry requires capacity and no blockage. defer requires reviewInMinutes. refer requests escalation. user is issuer-only with waitKind user/approval, reason, releaseWhen and reviewInMinutes.' },
       scope: { type:'string', description:'get: work for compact current work, omit for full history. list: open (default), next (ranked runnable). In this chat: mine (my unfinished), active (all unfinished), blocked, reviews (my decisions), completions (my submitted user tasks), history (closed), all.' },
       importance: { type:'number', description:'Impact, integer 0-100.' },
       urgency: { type:'number', description:'Time pressure, integer 0-100 before deadline floor.' },
@@ -789,7 +789,7 @@ export function install(rt) {
       summary: { type: 'string', description: 'Verified result, max ' + SUMMARY_LIMIT + ' UTF-16 units. Details in evidence.' },
       evidence: { ...strings, description:'Each must prove this delivery: message:<id>, workspace-relative file:<path>, https URL or message:next only for this reply and task. For message:next repeat summary in final answer. No unrelated results.' }, reason: { type: 'string', description:'UTF-16 units: rework non-empty <=' + SUMMARY_LIMIT + ', block <=' + OUTCOME_LIMIT + ', issuer decision user <=1000.' },
       waitKind: { type:'string', enum:['external','approval','user','dependency','capacity'], description:'Match block/intervene. Time never releases external holds.' },
-      releaseWhen: { type:'string', description:'block only: verifiable resume condition.' },
+      releaseWhen: { type:'string', description:'block or intervene decision user: verifiable resume condition.' },
       blockedIndexes: { type:'array', items:{ type:'number' }, description:'Non-empty blocked step indexes (zero-based). Omit for allSteps:true or no checklist. Continue others.' },
       allSteps: { type:'boolean', description:'True only if no independent work remains.' },
       afterTaskId: { type:'string', description:'dependency block requires exact open required child ID. For verified outside conditions use external.' },
@@ -1847,9 +1847,14 @@ export function install(rt) {
   }
 
   function driveNotice(run) {
-    const {result:r}=run.dispatch
+    const {result:r,ticket}=run.dispatch
+    const hint=store.drive.decisionHint(ticket)
     const intro='[task_board] 本轮仅处理已获授权的原卡。没有新授权。不要代发消息、重跑已完成步骤或把本轮回复作为交付证据。'
-    const decide='用 task_board intervene 只记录一次决定，省略 id。waitKind 选 capacity、external、dependency、approval 或 user。decision 可选 retry（只重排已有权限的独立工作，waitKind 为 capacity）、defer（同时给 reviewInMinutes）或 refer（交下一级核实）。'
+    const decide='用 task_board intervene 只记录一次决定，省略 id。'+
+      (hint?.waitKind?'原等待条件仍在，填 waitKind='+hint.waitKind+'。复查到期不解除等待。':'waitKind 选 capacity、external、dependency、approval 或 user。')+
+      'decision 可选 '+
+      (hint?.canRetry?'retry（只重排已有权限的独立工作，waitKind 为 capacity）、':'')+
+      'defer（填正整数 reviewInMinutes）或 refer（请求转交核实）。'
     if(r.kind==='coordinate') return intro+'受托的归口协调。完成 '+r.done+'/'+r.total+'，问题类别 '+r.reason+
       '。仅按现有分工处理协调，不查阅原卡或私聊，不代替执行或审批。'+decide
     const read='用 task_board get(id="'+r.id+'") 核对原指令、补充要求和当前版本。'
@@ -1860,9 +1865,10 @@ export function install(rt) {
     if(r.kind==='resolve') {
       // 只有本轮返回的已终止子卡可以解除依赖。逾期复查不授予父卡或列表访问权。
       const scope=r.children?.length
-        ? '仅对本次指定的子卡核对依赖，不查父卡或列表。原要求确已取消才可对相应子卡用 waive(id,reason)。'
+        ? '仅对本次指定的子卡核对依赖，不查父卡或列表。原要求确已取消才可对相应子卡用 waive(id,reason)。未豁免时，'
         : '仅查本卡，不查父卡、其他卡或列表。核对阻塞范围，不得更改依赖。'
-      return intro+read+scope+decide+'原派单方确实需用户决定时才可选 user，并填 reason、releaseWhen、reviewInMinutes。'
+      return intro+read+scope+decide+
+        (hint?.canRequestUser?'原派单方确实需用户决定时才可选 user，waitKind 为 user 或 approval，并填 reason、releaseWhen、reviewInMinutes。':'')
     }
     return intro+read+'仅推进仍未交付且当前可做的步骤，先核对已完成结果。'+
       (r.reviewFirst?'先核实审核内容。仅通过后用 step(index:0,reviewPassed:true,outcome) 记录，还须核对外部条件。':'')+

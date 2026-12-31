@@ -1152,3 +1152,86 @@ for(const outcome of ['stopped','failed','ok']) {
     assert.equal((await reopened.get(user,id)).status,'blocked')
   })
 }
+
+for(const mode of ['old','changed','same','distinct']) {
+  test('coordination scope - review routing '+mode,async t=>{
+    const {store,drive,add,open,policy,home,advance}=await setup(t)
+    if(mode==='same') policy.leader=()=> 'issuer'
+    const id=await add({source:'bot',issuerId:'issuer'})
+    await store.act(owner,{action:'block',id,waitKind:'external',allSteps:true,
+      reason:'Awaiting confirmation',releaseWhen:'Received and verified',reviewInMinutes:1})
+    advance(59999)
+    assert.deepEqual(await drive.scan(),[])
+    advance(1)
+    let board=store
+    if(mode==='old') {
+      await store.settled(true)
+      const file=join(home,'task-board-v1.json')
+      const data=JSON.parse(await readFile(file,'utf8'))
+      delete data.cards[0].flowVersion
+      await writeFile(file,JSON.stringify(data))
+      board=open()
+      const [old]=await board.drive.audit()
+      assert.equal(old.state,'verify')
+      policy.approvals.set(id,'mismatch')
+      assert.deepEqual(await board.drive.scan(),[])
+      policy.approvals.set(id,old.version)
+    }
+    const [row]=await board.drive.scan()
+    assert.equal(row.reason,'overdue')
+    const ticket=await board.drive.reserve(row)
+    assert.equal((await board.drive.begin(ticket,'issuer','issuer')).kind,'resolve')
+    const act=args=>board.drive.intervene(ticket,'issuer','issuer',args)
+    const later={decision:'defer',waitKind:'external',reviewInMinutes:6}
+    await assert.rejects(act({decision:'retry',waitKind:'capacity'}))
+    await assert.rejects(act({...later,reviewInMinutes:0}))
+    if(mode==='old'||mode==='changed') {
+      if(mode==='old') policy.approvals.delete(id)
+      else await store.act(user,{action:'edit',id,notes:'A new requirement'})
+      await assert.rejects(act(later))
+      await board.drive.finish(ticket,'ok')
+      assert.equal((await board.get(user,id)).status,'blocked')
+      return
+    }
+    await act(later)
+    await assert.rejects(act(later))
+    await board.drive.finish(ticket,'ok')
+    advance(359999)
+    assert.deepEqual(await board.drive.scan(),[])
+    advance(1)
+    const [next]=await board.drive.scan()
+    assert.equal(next.kind,mode==='same'?'resolve':'coordinate')
+    const claim=await board.drive.reserve(next)
+    await board.drive.begin(claim,next.actor,next.sessionId)
+    await assert.rejects(board.drive.intervene(claim,next.actor,next.sessionId,{decision:'retry',waitKind:'capacity'}))
+    await board.drive.finish(claim,'ok')
+    advance(300000)
+    assert.deepEqual(await board.drive.scan(),[])
+    const result=await board.get(user,id)
+    assert.equal(result.followUp.state,'unassigned')
+    assert.equal(result.status,'blocked')
+    assert.equal(result.blockage.kind,'external')
+    assert.equal(result.runs.length,1)
+  })
+}
+
+test('coordination scope - invalid historical wait categories stay private',async t=>{
+  const {store,open,add,advance,home}=await setup(t)
+  const id=await add({source:'bot',issuerId:'issuer'})
+  await store.act(owner,{id,action:'block',reason:'Waiting',allSteps:true,waitKind:'external',
+    releaseWhen:'Verified',reviewInMinutes:1})
+  await store.settled(true)
+  const path=join(home,'task-board-v1.json')
+  const data=JSON.parse(await readFile(path,'utf8'))
+  data.cards[0].blockage.kind='Private malformed category'
+  await writeFile(path,JSON.stringify(data))
+  advance(60000)
+  const {drive}=open()
+  const [row]=await drive.scan()
+  assert.equal(row.kind,'resolve')
+  const claim=await drive.reserve(row)
+  const result=await drive.begin(claim,row.actor,row.sessionId)
+  assert.doesNotMatch(JSON.stringify(result),/Private malformed category/)
+  await assert.rejects(drive.intervene(claim,row.actor,row.sessionId,{decision:'retry',waitKind:'capacity'}))
+  await drive.finish(claim,'ok')
+})

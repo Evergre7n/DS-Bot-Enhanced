@@ -8,6 +8,7 @@ const same = (record,ticket) => record && ticket?.token && record.token === tick
   record.actor === ticket.actor && record.sessionId === ticket.sessionId
 const regular = new Set(['work','release','finish','review'])
 const minutes = 60000
+const waitKinds = ['external','user','approval','capacity','dependency']
 
 // 只在确实完成步骤、交付版本变化、收到新要求或依赖解除后开始下一段。
 // 编辑、调分、同义进展、重复唤醒和普通心跳都不提供新的执行许可。
@@ -147,6 +148,19 @@ function issuerDecision(card,children,order,action) {
     event?.action==='intervene' && event.by===card.issuerId && event.at===order.decision.at &&
     event.detail===action+'/'+order.decision.kind &&
     taskVersion({...card,events:card.events.slice(0,-1)},children)===order.version
+}
+
+// 提示与落盘共用卡片条件。提示不是凭据，写入时仍核对当前权限、版本和参数。
+function canRetry(card,children,drive,at) {
+  if(card.blockage) return false
+  const missingAt=unreportedPeer(card,children)
+  return drive.kind==='resolve' && drive.actor===card.issuerId && missingAt!==undefined && missingAt<=at ||
+    nextAction(card,children,at)?.kind==='work'
+}
+
+function canRequestUser(card,drive) {
+  return drive.kind==='resolve' && drive.actor===card.issuerId && ['doing','ready'].includes(card.status) &&
+    !card.blockage && !card.deliveries.length
 }
 
 export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible,isolated,deadline,skip,record,routing,savedReview}) {
@@ -332,6 +346,12 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
     })
   }
 
+  // 提示只跟随本次领取凭据，不进入协调结果、卡片或恢复记录。
+  const reviewHints=new WeakMap()
+  function decisionHint(ticket) {
+    return reviewHints.get(ticket)
+  }
+
   function begin(ticket,actor,sessionId) {
     return command(db=>{
       const raw=find(db,ticket.id), before=raw?.drive
@@ -352,9 +372,15 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
         record(card,'resume','host',at,'',false)
       }
       const {kind,reason,deliveryId,indexes}=item
+      const choices=kind==='resolve' || kind==='coordinate' ? {canRetry:canRetry(card,deps(db,card),drive,at)} : undefined
+      if(choices) reviewHints.set(ticket,choices)
       if(kind==='coordinate') {
         const steps=card.steps
         return {kind,reason,done:steps.filter(step=>step.done).length,total:steps.length}
+      }
+      if(kind==='resolve') {
+        choices.canRequestUser=canRequestUser(card,drive)
+        if(waitKinds.includes(card.blockage?.kind)) choices.waitKind=card.blockage.kind
       }
       return {kind,id:card.id,reason,deliveryId,indexes,children:item.children,reviewFirst:card.reviewFirst}
     })
@@ -425,23 +451,20 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       if(prior.parentId && (!parent || !open(parent) || parent.control || parent.command)) invalid()
       const {decision,waitKind,reviewInMinutes}=args
       if(!['retry','refer','defer','user'].includes(decision) ||
-         !['external','user','approval','capacity','dependency'].includes(waitKind)) {
+         !waitKinds.includes(waitKind)) {
         throw new Error('请明确协调决定和等待类别。')
       }
       const card=mutable(db,prior.id)
       const result={decision}
       if(decision==='retry') {
         // 只重排仍可做的步骤，等待授权、外部条件及待验收的结果不在此处放行。
-        const missingAt=unreportedPeer(card,children)
-        const reviewed=d.kind==='resolve' && actor===card.issuerId && missingAt!==undefined && missingAt<=at
-        if(waitKind!=='capacity' || card.blockage || !reviewed && nextAction(card,children,at)?.kind!=='work') invalid()
+        if(waitKind!=='capacity' || !canRetry(card,children,d,at)) invalid()
       } else if(decision==='defer' || decision==='user') {
         if(!Number.isSafeInteger(reviewInMinutes) || reviewInMinutes<=0 ||
            at+reviewInMinutes*minutes>8640000000000000) throw new Error('请指定正整数分钟后复核。')
         if(decision==='defer') result.reviewAt=at+reviewInMinutes*minutes
         else {
-          if(d.kind!=='resolve' || actor!==card.issuerId || !['user','approval'].includes(waitKind) ||
-             !['doing','ready'].includes(card.status) || card.blockage || card.deliveries.length ||
+          if(!canRequestUser(card,d) || !['user','approval'].includes(waitKind) ||
              typeof args.reason!=='string' || !args.reason.trim() || args.reason.length>1000) invalid()
           const plan=blockingPlan(card,{...args,reason:args.reason,allSteps:true},at,children)
           if(plan.incomplete || !plan.all) invalid()
@@ -511,6 +534,7 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
   }
 
   function finish(ticket,outcome) {
+    reviewHints.delete(ticket)
     return command(db=>{
       const current=find(db,ticket.id)
       if(!same(current?.drive,ticket) || current.drive.boot!==boot || !held(current.drive)) return
@@ -538,5 +562,5 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       return d.state
     })
   }
-  return {drive:{scan,audit,reserve,begin,finish,intervene,reconcileReviews},describe,validClaim,recordCloseout}
+  return {drive:{scan,audit,reserve,begin,decisionHint,finish,intervene,reconcileReviews},describe,validClaim,recordCloseout}
 }

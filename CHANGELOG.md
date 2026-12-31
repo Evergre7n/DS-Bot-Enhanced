@@ -2,6 +2,12 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.114] - 2026-12-31
+
+### Fixed
+
+- Offer only applicable decisions during task reviews. Do not suggest retrying work on hold or asking for a new decision when the original external condition still applies.
+
 ## [18.45.113] - 2026-12-31
 
 ### Fixed
