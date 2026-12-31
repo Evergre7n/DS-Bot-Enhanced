@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.121 - Memory retries and native tool feedback
+
+- Return selected provider failures to the memory module before generic stream retries. Retain cancellation, transport retry handling and redaction checks.
+- Extend the chat renderer to recognize repeated progress with inline labels during tool use. Keep the original notes available and leave standalone answers in the conversation.
+- Preserve the configured line range in the compact description for the bundled file reader. Keep the original invocation and validation rules.
+- Rebuild the chat bundle and add regression tests for all three changes.
+
 ## v18.45.120 - Separate progress notes from replies and check late recovery
 
 - Update the chat renderer, history display and conversation preview for control receipts. Keep their original records, quoted text and attachments intact.

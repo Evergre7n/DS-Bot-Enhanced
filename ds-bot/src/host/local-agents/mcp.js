@@ -107,6 +107,20 @@ function compactSchemaNode(node) {
   return out
 }
 
+// DSH 0.2.2-rc.1 的 readLimit 既是默认值也是上限。仅识别该工具，压缩前保留行窗信息。
+function compactReadDescription(entry) {
+  if (entry.name !== 'read' || entry.description !== 'Read a UTF-8 text file and return line-numbered content.') return
+  const schema = entry.inputSchema
+  const { file_path, offset, limit } = schema?.properties ?? {}
+  if (schema?.type !== 'object' || schema.required?.length !== 1 || schema.required[0] !== 'file_path'
+    || file_path?.type !== 'string' || file_path.description !== 'Path to read, resolved by the filesystem backend.'
+    || offset?.type !== 'number' || offset.description !== '1-based first line to return. Defaults to 1.'
+    || limit?.type !== 'number' || limit.maximum !== undefined || Object.keys(schema.properties).length !== 3) return
+  const cap = /^Maximum number of lines to return\. Defaults to ([1-9]\d*)\.$/.exec(limit.description)?.[1]
+  if (!Number.isSafeInteger(Number(cap))) return
+  return `Read numbered UTF-8 lines. Integer limit 1-${cap} (default ${cap}). Follow the next 1-based offset shown in the result.`
+}
+
 export function compactToolsPreserveAll(entries) {
   const ordered = [
     ...entries.filter(entry => CORE_ANTIGRAVITY_TOOL_PRIORITY.has(entry?.name)),
@@ -115,7 +129,7 @@ export function compactToolsPreserveAll(entries) {
   return ordered.map(entry => ({
     ...entry,
     description: entry.name === 'task_board' ? BOARD_HELP
-      : COMPACT_TOP_DESCRIPTIONS[entry.name] ?? trimText(entry.description ?? '', 160),
+      : compactReadDescription(entry) ?? COMPACT_TOP_DESCRIPTIONS[entry.name] ?? trimText(entry.description ?? '', 160),
     inputSchema: compactSchemaNode(entry.inputSchema),
   }))
 }

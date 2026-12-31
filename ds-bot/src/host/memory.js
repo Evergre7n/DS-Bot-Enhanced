@@ -67,6 +67,12 @@ const MODEL_TIMEOUT_MS = 240_000
 const LOCAL_MEMORY_TIDY_TIMEOUT_MS = 360_000
 const SUMMARY_MAX_TOKENS = 16_384
 const SUMMARY_RETRY_MAX_TOKENS = 32_768
+// 网关可能把空答报成 502，部分适配器只保留 SERVER。由记忆模块决定是否增加输出预算。
+const mayBeEmpty = failure => failure?.code === 'EMPTY_RESPONSE' || failure?.status === 502
+  || (failure?.code === 'SERVER' && failure.status === undefined)
+// 明确的服务不可用也交回路由回退，避免同一响应被两层重试消费。
+const handleMemoryFailure = failure => mayBeEmpty(failure) || (failure?.code === 'SERVER' && failure.status === 503)
+
 function providerFailure(failure) {
   const label = [failure?.code, failure?.status].filter(part => part !== undefined && part !== '').join(' ')
   return new Error(`The provider returned an error${label === '' ? '' : ` (${label})`}: ${failure?.message ?? 'no message'}`)
@@ -1375,17 +1381,15 @@ export function install(rt) {
         maxTokens,
         signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
       }
-      const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      const assembler = await (rt.assembleLlm
+        ? rt.assembleLlm(callOptions, { handleFailure: handleMemoryFailure })
+        : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff, handleFailure: handleMemoryFailure }))
       const finish = assembler.finish
       // A cancelled call is the caller's decision, not a route that may answer again.
       if (finish.kind === 'aborted') throw new Error(finish.failure?.message ?? 'aborted')
       if (finish.kind === 'error') {
         const failure = finish.failure
-        // A gateway can report empty output as 502. The pi-ai adapter
-        // classifies 5xx as SERVER without preserving the HTTP status.
-        const mayBeEmpty = failure?.code === 'EMPTY_RESPONSE' || failure?.status === 502
-          || (failure?.code === 'SERVER' && failure.status === undefined)
-        if (attempt !== 0 || !mayBeEmpty) throw providerFailure(failure)
+        if (attempt !== 0 || !mayBeEmpty(failure)) throw providerFailure(failure)
         continue
       }
       const reply = assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n').trim()

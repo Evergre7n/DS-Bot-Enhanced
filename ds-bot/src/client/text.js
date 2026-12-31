@@ -816,8 +816,8 @@ function passReceipt(text, running) {
 }
 
 // 只处理中文私聊中紧跟原生工具活动的短进度。交付、引文和有明确语言要求的消息保留原貌。
-const progressVerbs = 'Checking Monitoring Testing Comparing Reading Confirming Verifying Inspecting Running Reviewing Tracing Updating Retrying Preparing Analyzing Loading Waiting Opening Saving Collecting Validating Rechecking Applying Starting Resuming Unblocking'.split(' ')
-const progressStatement = /^(?:is|was|has|can|will|should|means|showed|shows|found|confirmed|detected|returned|revealed|reported|completed|succeeded|failed|passed|produced|requires|indicates)\b/iu
+const progressVerbs = 'Checking Monitoring Testing Comparing Reading Confirming Verifying Inspecting Running Reviewing Tracing Updating Retrying Preparing Analyzing Loading Waiting Opening Saving Collecting Validating Rechecking Applying Starting Resuming Unblocking Unthrottling'.split(' ')
+const progressStatement = /^(?:is|was|has|can|cannot|never|did|does|will|should|means|showed|shows|found|confirmed|detected|returned|revealed|reported|completed|succeeded|failed|passed|produced|requires|indicates)\b/iu
 const nativeActivity = b => b?.kind === 'reasoning' && isToolActionBlock(b)
 function nativeProgress(blocks, inputs, running) {
   if (!Array.isArray(blocks) || blocks.length < 2) return
@@ -834,7 +834,19 @@ function nativeProgress(blocks, inputs, running) {
     seen.add(block.text)
     const line = block.text.trim()
     if (!nativeActivity(blocks[i-1]) || !line ||
-        /[\x60\r\n\u3400-\u9fff*"“”]|https?:\/\/|\]\(|\b\w+\.[a-z]{2,8}\b/iu.test(line)) continue
+        /[\r\n\u3400-\u9fff"“”‘\u2019]|(?:^|\W)'|'(?:\W|$)|https?:\/\/|\]\(|\b\w+\.[a-z]{2,8}\b|\b_[^_]+_\b/iu.test(line)) continue
+    // 仅在判断时略过行内编号和标签，小结保留原文。代码、引文和独立断言继续显示。
+    const plain = line.includes('\x60') ? line.replace(/\x60[#A-Za-z0-9][A-Za-z0-9 _/:.#-]{0,63}\x60/gu, 'x') : line
+    if (/\b(?:fail(?:ed|ure|ures)?|error|warning|critical|denied|blocked|cancelled|canceled|cannot|never|rejected|approval|permission|requires|urgent|missing|unavailable)\b/iu.test(line)) continue
+    if (plain.includes('\x60') || /^\w+ x (?:is|was|has|failed|completed|passed|cannot|never|did|does)\b/iu.test(plain)) continue
+    // 已有连续过程消息且本步最终给出中文答复时，合并夹在工具间的确认与下一步播报。
+    if (!running && candidates.size >= 2 && nativeActivity(blocks[i+1]) &&
+        /^Confirmed [^.!?]+\. Now [a-z]+ing [^.!?]+\.$/u.test(plain) &&
+        blocks.at(-1)?.kind === 'text' && /[\u3400-\u9fff]/u.test(blocks.at(-1).text)) {
+      candidates.add(block.text)
+      continue
+    }
+    if (line.includes('*')) continue
     const next = blocks[i+1]
     const pending = running && (!next || (i + 2 === blocks.length && next.kind === 'reasoning' &&
       ['', '▸'].includes(String(next.text ?? '').trim())))

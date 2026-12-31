@@ -2,6 +2,14 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.121] - 2026-12-31
+
+### Fixed
+
+- Let memory operations handle empty replies and provider failures through their own retry and fallback policy. Avoid retrying the same failed response in two layers.
+- Keep short progress updates with inline labels in the expandable work log of Chinese chats. Preserve the full original text, failure notices and explicit language requests.
+- Show the file reader's line limit and starting offset in the compact native tool list.
+
 ## [18.45.120] - 2026-12-31
 
 ### Fixed

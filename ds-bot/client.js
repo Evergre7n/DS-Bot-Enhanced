@@ -20115,8 +20115,8 @@ function passReceipt(text, running) {
   const value = text.trim();
   return isStandalonePassText(value) || running && value.length > 0 && "[PASS]".startsWith(value);
 }
-var progressVerbs = "Checking Monitoring Testing Comparing Reading Confirming Verifying Inspecting Running Reviewing Tracing Updating Retrying Preparing Analyzing Loading Waiting Opening Saving Collecting Validating Rechecking Applying Starting Resuming Unblocking".split(" ");
-var progressStatement = /^(?:is|was|has|can|will|should|means|showed|shows|found|confirmed|detected|returned|revealed|reported|completed|succeeded|failed|passed|produced|requires|indicates)\b/iu;
+var progressVerbs = "Checking Monitoring Testing Comparing Reading Confirming Verifying Inspecting Running Reviewing Tracing Updating Retrying Preparing Analyzing Loading Waiting Opening Saving Collecting Validating Rechecking Applying Starting Resuming Unblocking Unthrottling".split(" ");
+var progressStatement = /^(?:is|was|has|can|cannot|never|did|does|will|should|means|showed|shows|found|confirmed|detected|returned|revealed|reported|completed|succeeded|failed|passed|produced|requires|indicates)\b/iu;
 var nativeActivity = (b) => b?.kind === "reasoning" && isToolActionBlock(b);
 function nativeProgress(blocks, inputs, running) {
   if (!Array.isArray(blocks) || blocks.length < 2) return;
@@ -20135,7 +20135,15 @@ function nativeProgress(blocks, inputs, running) {
     }
     seen.add(block.text);
     const line = block.text.trim();
-    if (!nativeActivity(blocks[i - 1]) || !line || /[\x60\r\n\u3400-\u9fff*"“”]|https?:\/\/|\]\(|\b\w+\.[a-z]{2,8}\b/iu.test(line)) continue;
+    if (!nativeActivity(blocks[i - 1]) || !line || /[\r\n\u3400-\u9fff"“”‘\u2019]|(?:^|\W)'|'(?:\W|$)|https?:\/\/|\]\(|\b\w+\.[a-z]{2,8}\b|\b_[^_]+_\b/iu.test(line)) continue;
+    const plain = line.includes("`") ? line.replace(/\x60[#A-Za-z0-9][A-Za-z0-9 _/:.#-]{0,63}\x60/gu, "x") : line;
+    if (/\b(?:fail(?:ed|ure|ures)?|error|warning|critical|denied|blocked|cancelled|canceled|cannot|never|rejected|approval|permission|requires|urgent|missing|unavailable)\b/iu.test(line)) continue;
+    if (plain.includes("`") || /^\w+ x (?:is|was|has|failed|completed|passed|cannot|never|did|does)\b/iu.test(plain)) continue;
+    if (!running && candidates.size >= 2 && nativeActivity(blocks[i + 1]) && /^Confirmed [^.!?]+\. Now [a-z]+ing [^.!?]+\.$/u.test(plain) && blocks.at(-1)?.kind === "text" && /[\u3400-\u9fff]/u.test(blocks.at(-1).text)) {
+      candidates.add(block.text);
+      continue;
+    }
+    if (line.includes("*")) continue;
     const next = blocks[i + 1];
     const pending2 = running && (!next || i + 2 === blocks.length && next.kind === "reasoning" && ["", "▸"].includes(String(next.text ?? "").trim()));
     const space = line.indexOf(" ");

@@ -99,7 +99,7 @@ function canRetryPolicy(policy, code, retry) {
 // bypass the agent loop's `agent/request-error` hook, so `dsh-llm-retry` never sees
 // their transport, stream-idle or malformed-response failures. Retry those transient codes on the same
 // route with the provider's own retry policy, discarding partial chunks from failed attempts.
-export async function assembleLlmStream(ctx, options, { signal, backoff, random = Math.random } = {}) {
+export async function assembleLlmStream(ctx, options, { signal, backoff, random = Math.random, handleFailure } = {}) {
   const service = serviceOf(ctx, 'llm')
   if (service === undefined) throw Object.assign(new Error('DS Bot is shutting down'), { code: 'ABORTED', failure: { code: 'ABORTED', message: 'DS Bot is shutting down' } })
   const fused = options.signal && signal ? AbortSignal.any([options.signal, signal]) : (options.signal ?? signal)
@@ -127,6 +127,8 @@ export async function assembleLlmStream(ctx, options, { signal, backoff, random 
     const finish = assembler.finish
     if (finish.kind !== 'error' || fused?.aborted) return assembler
     const failure = finish.failure
+    // 调用方自己处理的完成错误不在这里以相同参数重试。流抛出的传输异常仍走原策略。
+    if (handleFailure?.(failure)) return assembler
     const code = failure?.code
     if (contentReviewCode(failure) || (!TRANSIENT_LLM_CODES.has(code) && !isTransientUpstreamTimeout(failure))) return assembler
     const policy = retryPolicyOf(ctx, options.provider)
@@ -1120,7 +1122,7 @@ export function install(rt) {
 
   const lifetime = new AbortController()
   ctx.effect?.(() => () => { closing = true; lifetime.abort() }, 'ds-bot: auxiliary llm retry')
-  const assembleLlm = options => assembleLlmStream(ctx, options, { signal: lifetime.signal, backoff: rt.config?.llmRetryBackoff })
+  const assembleLlm = (options, { handleFailure } = {}) => assembleLlmStream(ctx, options, { signal: lifetime.signal, backoff: rt.config?.llmRetryBackoff, handleFailure })
 
   Object.assign(rt, {
     // Work that starts while the host runs can ask whether the host is still there.
