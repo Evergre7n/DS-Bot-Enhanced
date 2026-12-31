@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.117] - 2026-12-31
+
+### Fixed
+
+- Report incomplete or malformed API responses in desktop diagnostics even when a background refresh handles the error. Keep the response body out of the report.
+- Record failed native tools, commands that could not start and nonzero exits from active ACP sessions. A repeated receipt for the same call no longer needs a separate report.
+
 ## [18.45.116] - 2026-12-31
 
 ### Fixed

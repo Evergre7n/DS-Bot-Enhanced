@@ -942,6 +942,8 @@ export class AcpEngine {
         // 历史工具记录用于展示，当前请求仅使用其实际观测到的工具状态。
         if (watch && typeof id === 'string' && id) {
           const prior = watch.toolStates.get(id)
+          // 跨请求只接受重新开立的同号调用，旧回执不能归到当前请求。
+          if (prior === undefined && known && update.sessionUpdate !== 'tool_call') watch.closedReceipts?.add(id)
           const status = update.status ?? (update.sessionUpdate === 'tool_call' && prior === undefined ? 'pending' : undefined)
           if (status && prior !== status && !['completed', 'failed', 'cancelled'].includes(prior)) {
             watch.toolStates.set(id, status)
@@ -969,6 +971,23 @@ export class AcpEngine {
         if (receipt && peer && watch && session.running && typeof id === 'string' && id && !known?.[COMMAND_CHECKED]) {
           call[COMMAND_CHECKED] = true
           session.onCommandReceipt?.(receipt.outcome)
+        }
+        // 仅收当前请求的原生回执。团队工具由宿主自己的 tool/result 记账。
+        if (session.onAcpFailure && peer && this.peer === peer && session.running && !session.dead &&
+            watch?.closedReceipts && !watch.cancelledOrPreempted && !watch.signal.aborted &&
+            typeof id === 'string' && id && !watch.closedReceipts.has(id)) {
+          if (team || update.status === 'cancelled') watch.closedReceipts.add(id)
+          else if (update.status === 'failed' || update.status === 'completed') {
+            const outcome = call.kind === 'execute' ? (receipt ?? commandResult(update))?.outcome : undefined
+            const code = outcome === 'nonzero' ? 'ACP_COMMAND_NONZERO' : outcome === 'core' ? 'ACP_COMMAND_LAUNCH_FAILED'
+              : update.status === 'failed' ? 'ACP_TOOL_FAILED' : undefined
+            // completed 可先到，缺少退出码时仍允许同一调用补交最终退出回执。
+            if (code || outcome === 'ok') watch.closedReceipts.add(id)
+            if (code) {
+              try { session.onAcpFailure(code) }
+              catch { console.error('[ds-bot] ACP diagnostic write failed') }
+            }
+          }
         }
         const result = receipt?.message
         if (result && !known?.[COMMAND_RESULT_REPORTED]) {
@@ -1245,6 +1264,11 @@ export class AcpEngine {
           if (!active) return
           active = false
           watch?.approvals.delete(id)
+          // 拒绝由原生权限回执记录，取消也不算工具执行失败。
+          if (typeof nativeCallId === 'string' && !controller?.signal.aborted &&
+              (optionId === null || options.some(option => option.optionId === optionId && ['reject_once','reject_always'].includes(option.kind)))) {
+            watch?.closedReceipts?.add(nativeCallId)
+          }
           watch?.progress()
           session.nativePermissions?.delete(id)
           session.nativeTerminalReview?.progress()
@@ -2040,6 +2064,8 @@ export class AcpEngine {
       peer,
       approvals: new Set(),
       toolStates: new Map(),
+      signal: attemptSignal,
+      closedReceipts: new Set(),
       toolNotes: new Map(),
       cancelledOrPreempted: false,
       settledPromise,

@@ -2504,11 +2504,19 @@ export class LocalAgentAdapter extends LlmAdapter {
         system: live.spec.kind === 'claude' ? instructions : undefined,
       }
       if (live.route === 'local-opencode' || live.spec.nativeMiniMax === true) await this.deps.flushRecords?.()
+      const recordFailure = live.spec.kind === 'acp' && !live.spec.nativeAntigravity && !aside
+        ? this.deps.acpFailure?.(live.route, live.spec, sessionId) : undefined
       const recordCommand = live.spec.kind === 'acp' && live.spec.custom && !aside
         ? this.deps.commandCheck?.(live.route, live.spec, sessionId) : undefined
       try {
         live.engineSession = await live.engine.open(live.contextKey ?? sessionId, openArgs)
           .catch((error) => { throw toLlmError(error, live) })
+        if (live.spec.kind === 'acp' && !live.spec.nativeAntigravity) {
+          const session = live.engineSession
+          session.onAcpFailure = recordFailure && (code => {
+            if (!live.dead && !live.closing && !this.disposed && session === live.engineSession) recordFailure(code)
+          })
+        }
         if (recordCommand) {
           const session = live.engineSession
           session.onCommandReceipt = outcome => {

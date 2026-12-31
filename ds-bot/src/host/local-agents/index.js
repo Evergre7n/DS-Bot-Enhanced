@@ -150,24 +150,40 @@ export async function prefetchLocalModels(routes, probe, stopped) {
 // 统计属于本机当前注册项。仅记录执行器明确返回的类别，配置替换、席位变更后旧回执失效。
 export function createCommandChecks(rt, entries) {
   const results = new WeakMap()
-  function bind(route, spec, sessionId) {
-    if (!spec?.custom || !sessionId) return
-    const agent = entries().find(item => customRoute(item.id) === route)
+  function scope(route, spec, sessionId) {
+    if (!spec || !sessionId) return
+    const agent = spec.custom ? entries().find(item => customRoute(item.id) === route) : undefined
     const owner = rt.selfOf?.(sessionId)
     const current = () => {
       const bot = owner && rt.botOf?.(owner)
       return !!bot && rt.selfOf(sessionId) === owner && !rt.isPrivate?.(owner) && !rt.isIsolatedForUnify?.(bot) &&
-        !bot.private && !bot.isPrivate && entries().includes(agent)
+        !bot.private && !bot.isPrivate && (!spec.custom || entries().includes(agent))
     }
-    if (!agent || agent.command !== spec.command || JSON.stringify(agent.args ?? []) !== JSON.stringify(spec.args ?? []) ||
-        !current()) return
+    if (spec.custom && (!agent || agent.command !== spec.command || JSON.stringify(agent.args ?? []) !== JSON.stringify(spec.args ?? []))) return
+    if (current()) return { agent, current }
+  }
+  function bindFailure(route, spec, sessionId) {
+    if (spec?.kind !== 'acp' || spec.nativeAntigravity || (!spec.custom && engineOfRoute(route)?.kind !== 'acp') ||
+        typeof rt.isPrivate !== 'function' || typeof rt.noteFailure !== 'function') return
+    const binding = scope(route, spec, sessionId)
+    if (!binding) return
+    return code => {
+      if (!['ACP_COMMAND_NONZERO','ACP_COMMAND_LAUNCH_FAILED','ACP_TOOL_FAILED'].includes(code) || !binding.current()) return
+      rt.noteFailure({ source: 'turn', level: 'error', sessionId, code, text: code })
+    }
+  }
+  function bind(route, spec, sessionId) {
+    if (!spec?.custom) return
+    const binding = scope(route, spec, sessionId)
+    if (!binding) return
+    const { agent, current } = binding
     return kind => {
       if (!['core','nonzero','ok'].includes(kind) || !current()) return
       const previous = results.get(agent)
       results.set(agent, { last:kind, coreFailures:(previous?.coreFailures ?? 0) + Number(kind === 'core') })
     }
   }
-  return { bind, read(agent, localSettings) {
+  return { bind, bindFailure, read(agent, localSettings) {
     const receipt = localSettings === true && results.get(agent)
     return receipt ? { ...receipt } : undefined
   } }
@@ -346,6 +362,7 @@ export function install(rt) {
     mcpSecret,
     customAgents,
     commandCheck: commandChecks.bind,
+    acpFailure: commandChecks.bindFailure,
     findExecutable,
     agyAccountId: () => agyAccounts.cachedAccountId(),
     ensureAgyAccountId: () => agyAccounts.ensureCurrentAccountId(),

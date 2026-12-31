@@ -313,3 +313,53 @@ test('异常退出时通道关闭不抛出或自动重试，已收到的主进�
   ])
   assert.equal(clock.timers.size, 0)
 })
+
+// 轮询的调用方可能吞掉错误。直接串联实际请求函数、客户端诊断、预加载桥和主进程记录。
+function withResponse(fetch) {
+  const ui = setup()
+  const api = readFileSync(new URL('../src/client/api.js', import.meta.url), 'utf8')
+  const code = api.replace(/^import .*$/gm, '').replace(/^export /gm, '')
+  const call = runInNewContext(code + '\n;call', { fetch, ...ui.client, t: x => x, hostText: x => x }, { timeout: 1500 })
+  return { ...ui, call }
+}
+
+for (const [index, body] of ['<html>secret_content', '{"ok":true,"value":"private', 'null', '{}', '{"ok":"false","value":"private"}'].entries()) {
+  test('响应体损坏或协议异常只报告一次，保留失败 ' + index, async () => {
+    const { call, lines, calls, client } = withResponse(async () => new Response(body))
+    const err = await call('poll').then(() => undefined, error => error)
+    assert.equal(err?.code, 'INVALID_RESPONSE')
+    assert.equal(client.clientErrors().length, 1)
+    client.quietly('outer')(err)
+    assert.equal(client.clientErrors()[0].text, 'poll: Request failed')
+    assert.deepEqual(lines, [['renderer', 'DS_BOT_UI_ERROR CLIENT\n']])
+    assert.doesNotMatch(JSON.stringify([calls, lines, err, client.clientErrors()]), /private|secret_content/)
+  })
+}
+
+test('响应体中断不漏报，主动取消不算故障，成功仍只交付一次', async () => {
+  const abort = Object.assign(new Error('cancel'), { name: 'AbortError' })
+  const signal = { aborted: true, reason: new Error('superseded') }
+  for (const error of [abort, signal.reason]) {
+    const { call, lines } = withResponse(async () => ({ ok: true, json: async () => { throw error } }))
+    await assert.rejects(call('poll', {}, error === abort ? undefined : signal), e => e === error)
+    assert.deepEqual(lines, [])
+  }
+  const ok = withResponse(async () => new Response('{"ok":true,"value":0}'))
+  assert.equal(await ok.call('poll'), 0)
+  assert.deepEqual(ok.lines, [])
+  const bad = withResponse(async () => ({ ok: true, json: async () => { throw new TypeError('private') } }))
+  await assert.rejects(bad.call('poll'), { code: 'INVALID_RESPONSE' })
+  assert.equal(bad.lines.length, 1)
+})
+
+test('服务器正常拒绝仍交给当前界面，HTTP 和内部错误各保留原码', async () => {
+  for (const [response, code, count] of [
+    [new Response('{"ok":false,"error":{"code":"bot/refused"}}'), 'bot/refused', 0],
+    [new Response('{"ok":false,"error":{"code":"bot/internal"}}'), 'bot/internal', 1],
+    [new Response('', { status: 502 }), 'HTTP_502', 1],
+  ]) {
+    const { call, lines } = withResponse(async () => response)
+    await assert.rejects(call('poll'), { code })
+    assert.equal(lines.length, count)
+  }
+})

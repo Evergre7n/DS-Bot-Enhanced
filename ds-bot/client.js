@@ -17698,7 +17698,16 @@ var call = async (endpoint, payload, signal) => {
     noteClientError(endpoint, error);
     throw error;
   }
-  const result = await response.json();
+  let result;
+  try {
+    result = await response.json();
+    if (typeof result?.ok !== "boolean") throw new Error();
+  } catch (error) {
+    if (error?.name === "AbortError" || signal?.aborted && error === signal.reason) throw error;
+    const invalid = Object.assign(new Error(t("Request failed")), { code: "INVALID_RESPONSE" });
+    noteClientError(endpoint, invalid);
+    throw invalid;
+  }
   if (!result.ok) {
     const code = result.error?.code ?? "bot/error";
     const message = hostText(result.error?.message ?? "Request failed");
