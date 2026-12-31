@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.119 - Recheck peer reply history after a read timeout
+
+- Allow a single fresh read of the same history segment on an explicit timeout. Dispose of the first snapshot before a second read and keep the original sender, sequence and receipt checks.
+- Record the timeout without logging the request or session identifier. A canceled operation, read-only session or ambiguous reply does not authorize another delivery.
+- Add isolated tests for shared reads, delayed receipts, cancellation, incomplete sequences and conflicting senders.
+
 ## v18.45.118 - Protect memory review diagnostics and clarify task submission
 
 - Limit review warnings to predefined reasons, operation names and selected failure codes. Cover the diagnostic file, recent entries and exported reports with synthetic tests. This change leaves existing logs and memory records intact.

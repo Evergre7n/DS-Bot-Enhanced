@@ -2268,12 +2268,27 @@ export function install(rt) {
     }
     const query = ctx.get('sessionQuery')
     if (typeof query?.observeSession !== 'function') return
-    const signal = AbortSignal.timeout(RESUME_LOG_TIMEOUT_MS)
-    const cut = await query.observeSession(id,{ signal,projectionMode:'none' })
-    try {
-      if (signal.aborted || cut.header?.id !== id || !Number.isSafeInteger(cut.cursor)) return
-      return replyIndex(cut.events,cut.cursor)
-    } finally { cut[Symbol.dispose]?.() }
+    // 同一个在途核对最多补读一次。只重试观察超时，不把残缺快照、归属冲突或普通取消当作超时。
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (stopped || rt.readOnly() !== undefined) return
+      const signal = AbortSignal.timeout(RESUME_LOG_TIMEOUT_MS)
+      let cut, timedOut = false
+      try {
+        cut = await query.observeSession(id,{ signal,projectionMode:'none' })
+      } catch (error) {
+        if (!signal.aborted && error?.name !== 'TimeoutError' && error?.code !== 'ETIMEDOUT') throw error
+        timedOut = true
+      }
+      try {
+        if (!timedOut && !signal.aborted) {
+          if (stopped || rt.readOnly() !== undefined || cut?.header?.id !== id || !Number.isSafeInteger(cut.cursor)) return
+          return replyIndex(cut.events,cut.cursor)
+        }
+      } finally { cut?.[Symbol.dispose]?.() }
+      if (attempt || stopped || rt.readOnly() !== undefined) return
+      rt.noteFailure?.({ level:'warn', source:'turn', code:'PEER_RECOVERY_READ_TIMEOUT',
+        text:'Peer recovery history read timed out. Retrying once.' })
+    }
   }
   async function hasReply(id,exchangeId,owner) {
     let rows

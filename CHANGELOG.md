@@ -2,6 +2,12 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.119] - 2026-12-31
+
+### Fixed
+
+- Retry a timed-out history read once when checking whether a Bot has already answered an interrupted request. Share the read across simultaneous checks. Retain the checkpoint when history is still incomplete or conflicting.
+
 ## [18.45.118] - 2026-12-31
 
 ### Fixed
