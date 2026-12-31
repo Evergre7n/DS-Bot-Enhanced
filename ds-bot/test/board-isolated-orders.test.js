@@ -333,3 +333,25 @@ test('group orders from a non-admin, other room, or revoked seat never authorize
   assert.equal(ticket.status,'pending')
   assert.equal(ticket.runs.length,0)
 })
+
+test('the issuing seat stops receiving an acceptance prompt once an isolated order is done',async t=>{
+  const { board, seat, store } = await team(t)
+  const owner=seat('recipient'), sender=seat('issuer')
+  await owner.run(request())
+  const [{id}]=await store.list(user)
+  const summary='private delivery text'
+  await owner.act({action:'submit',id,summary,evidence:['message:next']})
+  owner.emit('assistant/message',{turn:1,message:{id:'private-evidence',content:[{type:'text',text:summary}]}})
+  owner.emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await board.settled(true)
+  const detail=await sender.act({action:'get',id})
+  assert.match(detail.next,/original channel/)
+  const {deliveryId}=detail
+  assert.ok(deliveryId)
+  await sender.act({action:'accept',id,deliveryId})
+  const final=await sender.act({action:'get',id})
+  assert.deepEqual(Object.keys(final).sort(),['id','next','status','title'])
+  assert.equal(final.status,'done')
+  assert.equal(final.next,'已验收，无需重复操作。')
+  assert.doesNotMatch(JSON.stringify(final),/recipient|private-evidence|private delivery|sessionId|exchange|authorized-room/)
+})

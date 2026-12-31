@@ -625,3 +625,23 @@ test('missing child: prompt and lookup preserve the same correction instructions
   await assert.rejects(exec({id,action:'resume'}),/outcome/)
   assert.equal((await exec({id,action:'resume',outcome:'Published report checked.'})).status,'doing')
 })
+
+test('late reply after review keeps an accepted delivery read-only', async t => {
+  const {store, issuer, id, exec, deliveryId} = await issuedReview(t)
+  const live = await exec({action:'get',id})
+  assert.equal(live.next, undefined)
+  assert.equal(live.deliveryId,deliveryId)
+  assert.equal((await exec({action:'accept',id,deliveryId})).status,'done')
+  const before = await store.get(issuer,id)
+  for (const scope of [undefined,'work']) {
+    const detail = await exec(scope ? {action:'get',id,scope} : {action:'get',id})
+    assert.equal(detail.status,'done')
+    assert.equal(detail.deliveryId,undefined)
+    assert.equal(detail.reviewRef,undefined)
+    assert.equal(detail.next,'已验收，无需重复操作。')
+    assert.ok(detail.deliveries.at(-1).acceptedAt)
+    assert.doesNotMatch(JSON.stringify(detail),/message:secret/)
+  }
+  await assert.rejects(exec({action:'accept',id,deliveryId}),/not awaiting review/i)
+  assert.deepEqual(await store.get(issuer,id),before)
+})

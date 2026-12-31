@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.116] - 2026-12-31
+
+### Fixed
+
+- Recognize a late private rework request when the original issuer has already accepted the exact replacement. Verify the saved request and the worker's tool results before closing the redundant turn.
+- Tell the issuing Bot when a delivery is already accepted, including for isolated orders. Keep duplicate approvals blocked.
+
 ## [18.45.115] - 2026-12-31
 
 ### Fixed

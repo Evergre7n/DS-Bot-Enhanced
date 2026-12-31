@@ -706,7 +706,7 @@ export function install(rt) {
     if (card.isolatedOrder) {
       const { id, title, status, deliveryId, steps, progress, reportDue, control } = card
       if (card.botId !== who.botId) return { id, title, status, deliveryId,
-        next:'Verify the result in the original channel before accepting this delivery. Private evidence stays there.' }
+        next:status === 'done' ? '已验收，无需重复操作。' : 'Verify the result in the original channel before accepting this delivery. Private evidence stays there.' }
       // 接单工具不转发授权群、签发席、历史事件、会话或任何父卡元数据。
       return { id, title, status, steps, progress, reportDue, control, additions:card.additions.map(({ text }) => ({ text })) }
     }
@@ -736,6 +736,7 @@ export function install(rt) {
     const links = roomId ? card.links.filter(ref => ['group_todo','group_task'].includes(ref.kind)) : []
     return resolveLinks(rt, { id, botId, issuerId, roomId, title, criteria, status, priority, dueAt, steps, dependencies,
       progress, lastProgressAt, parentId, required, reason, delivery, deliveryId:card.deliveryId, waiver, links, deliveries,
+      ...(status === 'done' && issuerId === who.botId && deliveries.at(-1)?.acceptedAt ? { next:'已验收，无需重复操作。' } : {}),
       ...(card.command?.type === 'rework' && card.command.by === who.botId
         ? { dispatchWarning:'Rework dispatch unconfirmed. Verify receipt before taking further action. Do not resend.' } : {}),
       ...(card.evidenceWarning ? { evidenceWarning:card.evidenceWarning } : {}),
@@ -1814,6 +1815,115 @@ export function install(rt) {
       '本次恢复未重复执行。')
   }
 
+  function verifiedManualRework(events, run, message, card, start, proof) {
+    // 同一轮须先核对待开工卡，再开工、提交。只接纳原派单席的普通私聊回信。
+    if (!Array.isArray(events)) return false
+    const id = card.id, key = card.lastCommand.inputId
+    const begin = events.findLastIndex(e => e.type === 'turn/start' && e.time <= start && e.data.turn < run.turn)
+    if (begin < 0 || !Number.isSafeInteger(events[begin].time)) return false
+    const turn = events[begin].data.turn
+    let reply, pending, ready, opened, finished, current, original
+    const seen = new Set()
+    for (let i=0; i<events.length; i++) {
+      const {type,data,time} = events[i]
+      if (type === 'user/message' && (data.id === message.id || data.source?.exchangeId === key)) {
+        if (!finished || !current || original || data.id !== message.id || !reworkEnvelope(rt,card,data,false)) return false
+        original = true
+      }
+      if (i <= begin) continue
+      if (finished) {
+        if (type === 'turn/start' && data.turn === run.turn) current = true
+        if (current && (type === 'turn/end' || type === 'tool/call')) return false
+        continue
+      }
+      if (type === 'turn/start') return false
+      if (type === 'user/message') {
+        const s = data.source
+        if (boardContext(s) || modelNotice(s)) continue
+        if (reply || s?.kind !== 'bot' || s.role !== 'reply' || s.form !== 'relay' ||
+            s.senderSessionId !== card.issuerId || s.senderPart !== rt.chatOf(card.issuerId) ||
+            (s.senderChatSessionId && s.senderChatSessionId !== s.senderPart) ||
+            s.senderName !== rt.botOf(card.issuerId)?.name || !s.exchangeId || s.replyTo === key ||
+            s.roomId || s.senderRoomId || s.audience || s.peerNotice || s.resumed) return false
+        reply = true
+      } else if (type === 'tool/call' && !opened && data.name === 'task_board') {
+        if (!reply || !data.callId || pending || seen.has(data.callId) || data.turn !== turn ||
+            typeof data.arguments !== 'string' || data.arguments.length > 65536) return false
+        let args
+        try { args = JSON.parse(data.arguments) } catch { return false }
+        if (args?.id !== id || !['get','start'].includes(args?.action)) continue
+        if (args.action === 'start' && !ready) return false
+        seen.add(data.callId)
+        pending = { id:data.callId, action:args.action, time }
+      } else if (type === 'tool/result' && pending) {
+        const m = data.message
+        if (m?.toolCallId !== pending.id || m.source?.kind !== 'tool' || m.source.callId !== pending.id ||
+            data.turn !== turn || data.error || m.isError !== false || m.role !== 'tool' ||
+            m.content?.length !== 1 || m.content[0]?.type !== 'text' ||
+            !Number.isSafeInteger(time) || !Number.isSafeInteger(pending.time) || time < pending.time) return false
+        let result
+        try { result = JSON.parse(m.content[0].text) } catch { return false }
+        if (result?.id !== id) return false
+        if (pending.action === 'get') {
+          if (result.status !== 'ready' || time > start) return false
+          ready = time
+        } else {
+          if (result.status !== 'doing' || pending.time < ready || pending.time > start || time < start || time > proof.at) return false
+          opened = i
+        }
+        pending = undefined
+      } else if (type === 'turn/end') {
+        if (!opened || data.turn !== turn || data.reason?.kind !== 'completed' ||
+            !Number.isSafeInteger(time) || time < proof.at ||
+            !submittedBeforeExit(events,opened,i,card,{turn,at:start},proof)) return false
+        finished = true
+      }
+    }
+    return original === true
+  }
+
+  // 返工原件排队时，同一执行席可能已在先到的回信中手动开工、交付并获验收。
+  // 此时不会有返工原件的准入行，只认原派单人对最新版本的明确验收。
+  function acceptedManualRework(agent, run, message, card, receipt) {
+    const src = message.source, cmd = card.lastCommand
+    const { botId, issuerId, sessionId } = card
+    if (cmd?.type !== 'rework' || !cmd.inputId || cmd.inputId !== cmd.id || cmd.by !== issuerId || cmd.error ||
+        !issuerId || issuerId === botId || card.isolatedOrder || card.waiver || card.additions.length ||
+        card.inputId === cmd.id || card.runs.some(row => row.inputId === cmd.id) ||
+        !canResumeSeat(rt.botOf(botId)) || !canResumeSeat(rt.botOf(issuerId)) ||
+        rt.selfOf(sessionId) !== botId || agent.session.id !== sessionId ||
+        !reworkEnvelope(rt,card,message,false) || rt.state.canceledDirectReplies?.[card.inputId] ||
+        rt.state.canceledDirectReplies?.[cmd.id] || rt.state.abandonedWorks?.[cmd.id]) return
+    const previous = card.deliveries.at(-2), proof = card.deliveries.at(-1)
+    if (!previous?.id || previous.id !== cmd.deliveryId || previous.inputId !== cmd.id ||
+        previous.reason !== cmd.reason || previous.acceptedAt || previous.sessionId !== sessionId ||
+        !proof?.id || proof.id === previous.id || proof.sessionId !== sessionId || proof.returnedAt ||
+        proof.inputId || !proof.evidence?.length || proof.evidence.includes('message:next') ||
+        card.deliveries.filter(d => d.inputId === cmd.id).length !== 1) return
+    const tail = card.events.slice(-6)
+    if (tail.length !== 6 || card.events.filter(e => e.action === 'rework-sent' && e.detail === cmd.id).length !== 1) return
+    const start = tail[3].at
+    const expected = [
+      ['submit','review',botId,previous.at,previous.id],
+      ['rework','review',issuerId,cmd.at,cmd.reason],
+      ['rework-sent','ready',issuerId,previous.returnedAt,cmd.id],
+      ['start','doing',botId,start,''],
+      ['submit','review',botId,proof.at,proof.id],
+      ['accept','done',issuerId,proof.acceptedAt,proof.id],
+    ]
+    if (tail.some(({action,status,by,at,detail},i) => {
+      const e = expected[i]
+      return action !== e[0] || status !== e[1] || by !== e[2] || at !== e[3] || detail !== e[4] ||
+        !Number.isSafeInteger(at) || (i && at < tail[i-1].at)
+    }) || proof.acceptedAt > receipt.checkedAt) return
+    const sent = rt.exchangeOf?.(cmd.id,issuerId,botId)
+    if (sent?.id !== cmd.id || sent.from !== issuerId || sent.to !== botId || sent.role !== 'request' ||
+        sent.roomId || sent.parentExchangeId || sent.replyTo || sent.audience || sent.files?.length ||
+        sent.images?.length || sent.length !== undefined || sent.text !== commandText(card,cmd)) return
+    if (!verifiedManualRework(agent.session.snapshotEvents(),run,message,card,start,proof)) return
+    if (rt.noteAcceptedOrder?.(agent.session,run.turn,src,start)) throw new Clarify('[PASS]')
+  }
+
   // 仅对发单席已验收的私聊原件静默收尾。重启件须先通过原有中断和交付核验。
   function acceptedOrder(agent, run, message, who, card, receipt, diagnostic) {
     const src = message.source, input = src.exchangeId, issuer = src.senderSessionId
@@ -1828,6 +1938,9 @@ export function install(rt) {
         card.botId !== who.botId || card.issuerId !== issuer || card.roomId || card.sessionId !== agent.id ||
         card.delivery !== 'delivered' || card.control || card.command || card.proposal || card.reportDue ||
         card.links.length || card.dependencies.some(item => item.required && !item.done)) return
+    if (!restart && card.lastCommand?.inputId === input && src.peerRequest && src.replyOptional) {
+      return acceptedManualRework(agent,run,message,card,receipt)
+    }
     const rows = card.runs.filter(row => row.inputId === input)
     const [row] = rows, proof = card.deliveries.at(-1)
     const added = card.additions.filter(item => item.inputId === input)
@@ -2295,6 +2408,14 @@ export function install(rt) {
     if (!canEnforce(provider)) {
       await store.delivery(known.map(card => card.id), 'unsupported', { reason:'接入端尚未通过登记验证' })
       hold('接入端尚未通过登记验证。')
+    }
+    if (single && relay && !source.resumed && !source.retried && known.length === 1 &&
+        follow?.status === 'done' && cmd?.type === 'rework' && follow.lastCommand?.inputId === inputId) {
+      const receipt = await checkIn(agent,run,follow.id)
+      const current = await store.get(scoped(agent),follow.id)
+      if (current?.lastCommand?.inputId === inputId && follow.deliveries.at(-1)?.id === current.deliveries.at(-1)?.id) {
+        acceptedOrder(agent,run,message,who,current,receipt,diagnostic)
+      }
     }
     if (single && known.length === 1 && source.resumed) {
       const [card] = known

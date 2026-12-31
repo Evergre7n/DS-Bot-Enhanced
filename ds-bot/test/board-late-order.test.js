@@ -1787,3 +1787,171 @@ test('late mandatory reply needs an unchanged assignment, route and submission',
     assert.equal(h.outgoing.length,0)
   })
 })
+
+// 正式返工信还在收件箱。执行席在较早到达的普通私聊回信回合直接办理原卡，没有这封信的接单记录。
+async function queuedPrivateRework(t,{returns=1,accept=true}={}) {
+  const h=await host(t)
+  const {rt,agent,agents,ctx,events,outgoing,pending}=h
+  const {store}=rt.board
+  const issuer=agents.get('chat-a'), tool=ctx.registeredTools.get('task_board')
+  issuer.session.snapshotEvents=()=>[]
+  const emit=(type,data)=>{
+    const event={type,data,seq:events.length,time:Date.now()}
+    events.push(event)
+    for (const fn of ctx.listeners.get('session/event')) fn(agent.session,event)
+    return event
+  }
+  const enter=turn=>{
+    const message=structuredClone(agent.inbox.nextTurn.shift())
+    emit('turn/start',{turn})
+    emit('user/message',message)
+    return message
+  }
+  const invoke=message=>rt.board.beforeModel(agent,{provider:'direct-api',sessionId:agent.id,messages:[message]})
+  const finish=async turn=>{
+    const end=emit('turn/end',{turn,reason:{kind:'completed'}})
+    await Promise.all(pending)
+    await rt.board.settled()
+    return end
+  }
+  const text='请核对本月报表并提交结果'
+  const route={fromId:'a',toId:'b',fromPart:issuer.id,fromSessionId:issuer.id}
+  await rt.deliver({...route,role:'request',text,exchangeId:'original',independentRequest:true,
+    boardAssignment:{assignment:true,text,senderSessionId:issuer.id}})
+  await invoke(enter(1))
+  const [card]=await store.list({user:true},{ownerId:'b'})
+  const id=card.id, read=()=>store.get({user:true},id)
+  const command=async args=>JSON.parse(await tool.execute({id,...args},{agent:issuer}))
+  const act=async (turn,action,options={})=>{
+    const callId=action+'-'+turn, args={id,action,...options}
+    emit('tool/call',{turn,name:'task_board',callId,arguments:JSON.stringify(args)})
+    const text=await tool.execute(args,{agent,callId})
+    const receipt=emit('tool/result',{turn,message:{role:'tool',toolCallId:callId,source:{kind:'tool',callId},
+      isError:false,content:[{type:'text',text}]}})
+    const result=JSON.parse(text)
+    assert.equal(result.id,id)
+    return {receipt,result}
+  }
+  const submit=turn=>act(turn,'submit',{summary:'核对报表第 '+turn+' 版，汇总金额与明细一致。',evidence:['https://example.test/report/'+turn]})
+  const turn=returns+1
+  for(let n=1;n<turn;n++){
+    const {result}=await submit(n)
+    assert.equal(result.status,'review')
+    await finish(n)
+    if(n===returns) await rt.deliver({...route,role:'reply',exchangeId:'earlier-reply',...(returns === 1 ? {replyTo:'other-question'} : {}),text:'已核对上次询问。'})
+    const receipt=await command({action:'rework',reason:'补核明细 '+n,deliveryId:result.deliveryId})
+    assert.equal(receipt.receiptSaved,true)
+    if(n<returns) await invoke(enter(n+1))
+  }
+  const reply=enter(turn)
+  assert.equal(reply.source.role,'reply')
+  if(returns===3) assert.equal(reply.source.replyTo,undefined)
+  assert.equal(agent.inbox.nextTurn.length,1)
+  const [queued]=agent.inbox.nextTurn
+  await invoke(reply)
+  const got=await act(turn,'get')
+  assert.equal(got.result.status,'ready')
+  const started=await act(turn,'start')
+  assert.equal(started.result.status,'doing')
+  const {receipt:submitted,result}=await submit(turn)
+  assert.equal(result.status,'review')
+  const end=await finish(turn)
+  if(accept) await command({action:'accept',deliveryId:result.deliveryId})
+  const before=await read()
+  assert.equal(before.status,accept?'done':'review')
+  const key=before.lastCommand.inputId
+  assert.equal(key,before.lastCommand.id)
+  assert.equal(before.deliveries.at(-2).inputId,key)
+  assert.equal(before.deliveries.at(-1).id,result.deliveryId)
+  assert.equal(before.runs.some(row=>row.inputId===key),false)
+  assert.equal(agent.inbox.nextTurn[0],queued)
+  const message=enter(turn+1)
+  assert.equal(message.source.exchangeId,key)
+  assert.equal(message.source.senderSessionId,before.issuerId)
+  assert.equal(message.source.senderName,rt.botOf(before.issuerId).name)
+  assert.equal(message.source.peerRequest,true)
+  assert.equal(message.source.replyOptional,true)
+  assert.equal(message.source.unifiedBrain,true)
+  assert.equal(message.source.resumed,undefined)
+  outgoing.length=0
+  return {...h,read,tool,before,message,turn:turn+1,reply,got:got.receipt,started:started.receipt,submitted,end,
+    invoke:()=>invoke(message),finish,emit}
+}
+
+for(const returns of [1,3]) test('queued private rework: accepted before original delivery after '+returns+' returns',async t=>{
+  const h=await queuedPrivateRework(t,{returns})
+  const {rt,tool,agent,before,turn,message,ledger}=h
+  const tail=before.events.slice(-6)
+  assert.deepEqual(tail.map(e=>[e.action,e.status,e.by]),[
+    ['submit','review','b'],['rework','review','a'],['rework-sent','ready','a'],
+    ['start','doing','b'],['submit','review','b'],['accept','done','a']
+  ])
+  assert.equal(tail[3].detail,'')
+  assert.equal(tail[5].detail,before.deliveries.at(-1).id)
+  const saved=structuredClone(ledger)
+  const note=t.mock.method(rt,'noteAcceptedOrder')
+  const read=t.mock.method(tool,'execute')
+  const answer=await h.invoke()
+  assert.equal(answer.clarification[1].text,'[PASS]')
+  assert.deepEqual(read.mock.calls.map(c=>c.arguments[0]),[{action:'get',id:before.id}])
+  assert.equal(read.mock.calls[0].arguments[1].agent,agent)
+  assert.equal(note.mock.callCount(),1)
+  const call=note.mock.calls[0]
+  assert.equal(call.arguments[0],agent.session)
+  assert.deepEqual(call.arguments.slice(1),[turn,message.source,tail[3].at])
+  assert.equal(call.result,true)
+  h.emit('assistant/message',{turn,message:{role:'assistant',id:'silent',content:[{type:'text',text:answer.clarification[1].text}]}})
+  await h.finish(turn)
+  assert.deepEqual(h.outgoing,[])
+  assert.deepEqual(ledger,saved)
+  assert.deepEqual(await h.read(),before)
+  assert.equal((await rt.board.store.list({user:true})).length,1)
+  assert.equal(rt.board.warnings.size,0)
+})
+
+test('queued private rework: no silent receipt before issuer acceptance',async t=>{
+  const h=await queuedPrivateRework(t,{accept:false})
+  const note=t.mock.method(h.rt,'noteAcceptedOrder')
+  await assert.rejects(h.invoke(),/registration receipt is required/)
+  assert.equal(note.mock.callCount(),0)
+  assert.deepEqual(await h.read(),h.before)
+  assert.deepEqual(h.outgoing,[])
+})
+
+test('queued private rework: incomplete or conflicting evidence keeps the gate closed',async t=>{
+  const cases={
+    'different sender':h=>{h.message.source.senderSessionId='b'},
+    'different sender name':h=>{h.message.source.senderName='Owner'},
+    'mandatory response':h=>{h.message.source.replyOptional=false},
+    'changed request':h=>{h.message.content[0].text+=' changed'},
+    'changed original dispatch':h=>{h.ledger.find(r=>r.id===h.message.source.exchangeId && r.role==='request').text+=' changed'},
+    'no delivered marker':h=>{
+      const index=h.ledger.findIndex(r=>r.id===h.message.source.exchangeId && r.event==='delivered')
+      assert.ok(index>=0)
+      h.ledger.splice(index,1)
+    },
+    'unverified get':h=>{h.got.data.message.isError=true},
+    'wrong start target':h=>{
+      const call=h.events.find(e=>e.type==='tool/call' && e.data.callId===h.started.data.message.toolCallId)
+      call.data.arguments=JSON.stringify({action:'start',id:'different'})
+    },
+    'no start receipt':h=>{h.started.data.message.toolCallId='unrelated'},
+    'no submission receipt':h=>{h.submitted.data.message.isError=true},
+    'submission for prior version':h=>{
+      const block=h.submitted.data.message.content[0]
+      block.text=JSON.stringify({...JSON.parse(block.text),deliveryId:h.before.deliveries.at(-2).id})
+    },
+    'incomplete submission turn':h=>{h.end.data.reason={kind:'error'}},
+    'reused private rework request':h=>{h.reply.source.exchangeId=h.message.source.exchangeId},
+    'unsettled child':h=>{h.rt.state.works.child={parent:h.message.source.exchangeId}},
+    'cancelled by issuer':h=>{h.rt.state.canceledDirectReplies={[h.message.source.exchangeId]:true}}
+  }
+  for(const [name,change] of Object.entries(cases)) await t.test(name,async t=>{
+    const h=await queuedPrivateRework(t)
+    change(h)
+    const gate=name==='different sender' ? /派单身份不符/ : /任务已结束，未重复执行/
+    await assert.rejects(h.invoke(),gate)
+    assert.deepEqual(await h.read(),h.before)
+    assert.deepEqual(h.outgoing,[])
+  })
+})

@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.116 - Handle a queued rework request after acceptance
+
+- Verify the original message and its route, the matching card history, the completed work turn and the issuer's acceptance before acknowledging a delayed rework message.
+- Clarify the final state on the issuing Bot's task details. Preserve the existing review controls and the visibility of isolated evidence.
+
 ## v18.45.115 - Recognize a delivery made while recovery was queued
 
 - Match the original request, conversation, issuer, interruption, successful tool receipts and the pending delivery before returning a status receipt.
