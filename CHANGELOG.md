@@ -2,6 +2,12 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.112] - 2026-12-31
+
+### Fixed
+
+- When a private notice from the task issuer arrives after a newer submission, show the current delivery status to its owner. Keep the full notice and prevent stale reminders from prompting duplicate submissions.
+
 ## [18.45.111] - 2026-12-31
 
 ### Fixed

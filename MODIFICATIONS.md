@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.112 - Account for submissions made while a notice waits
+
+- Match the original issuer, owner, private conversation, exact notice and a single task reference.
+- Compare the notice timestamp with the latest delivery before giving the owner a short reminder. Keep ordinary messages and unrelated tasks unchanged.
+- Preserve review permissions, the original queue and all delivery records. The check runs within the existing turn.
+
 ## v18.45.111 - Recover unclaimed task reviews
 
 - Reconcile withdrawn review markers with the original private conversation when the host starts or the reviewer next becomes active.

@@ -1422,6 +1422,7 @@ export function install(rt) {
       run.stopReceipt = false
       run.fresh = event.data?.id
       if (!modelNotice(event.data?.source)) run.lastInput = run.fresh
+      run.queuedNotice = event.data.source?.peerNotice === true ? event.time : undefined
       const peer = privateReply(event.data)
       run.reply = peer && Number.isSafeInteger(run.turn) && generations.get(session) === run.id
         ? { ...peer, at:event.time } : undefined
@@ -2344,6 +2345,36 @@ export function install(rt) {
     return { id:message.id, sender:src.senderSessionId, session:src.senderChatSessionId,
       exchange:src.exchangeId, input:src.replyTo }
   }
+  // 原派单方的单向通知可能在交付前排队、交付后才入场。只提示已发生的提交，不消费通知。
+  function noticeHint(run,agent,last) {
+    const s = last?.source
+    if (!run.queuedNotice || !Number.isSafeInteger(run.turn) || run.fresh !== last?.id ||
+        run.cards.size || run.pending.size || run.consumed.size || run.dispatch || run.binding.size ||
+        !canEnforce(run.provider) || runs.get(agent.id) !== run || generations.get(agent.session) !== run.id ||
+        rt.taskOwners?.has(agent.id) || rt.groupOwners?.has(agent.id) || rt.pastOwners?.has(agent.id) ||
+        last.role !== 'user' || s?.kind !== 'bot' || s.role !== 'reply' || s.form !== 'relay' ||
+        s.peerNotice !== true || !s.exchangeId || s.replyTo || s.parentExchangeId || s.work || s.workAlert ||
+        s.roomId || s.senderRoomId || s.audience || s.abandoned || s.resumed || s.retried || s.deferred ||
+        last.content?.length !== 1 || last.content[0].type !== 'text') return ''
+    const issuer = s.senderSessionId, who = principal(agent)
+    const text = last.content[0].text
+    if (!issuer || !rt.botOf(issuer) || issuer === who.botId || who.roomId ||
+        rt.chatOf(who.botId) !== agent.id || !s.senderPart || rt.chatOf(issuer) !== s.senderPart ||
+        s.senderChatSessionId && s.senderChatSessionId !== s.senderPart ||
+        boardIsolated(rt,issuer) || boardIsolated(rt,who.botId) ||
+        typeof text !== 'string' || text.indexOf('\n') < 1) return ''
+    const body = text.slice(text.indexOf('\n') + 1)
+    const id = taskReference(body)
+    if (!id || rt.state.canceledDirectReplies?.[s.exchangeId]) return ''
+    const note = rt.exchangeOf?.(s.exchangeId,issuer,who.botId)
+    if (note?.peerNotice !== true || note.role !== 'reply' || note.from !== issuer || note.to !== who.botId ||
+        note.roomId || note.replyTo || note.audience || note.text !== body) return ''
+    const status = store.deliveryAfterNotice(who,agent.id,issuer,id,note.time,run.queuedNotice)
+    if (!status) return ''
+    run.queuedNotice = undefined
+    return '[task_board] ' + id + ' 在通知排队后已提交' + (status === 'done' ? '并已验收' : '') +
+      '。勿重复执行或提交。若有新要求，先用 get 核对原卡。\n'
+  }
   function reviewContext(run,agent,last) {
     const receipt = run.reply
     if (!receipt || !canEnforce(run.provider) || rt.taskOwners?.has(agent.id) ||
@@ -2521,6 +2552,9 @@ export function install(rt) {
         if (run.cards.size) {
           const who = principal(agent)
           for (const cardId of run.cards) if (!run.reads.has(cardId)) await checkIn(agent,run,cardId,who.roomId)
+        }
+        if (run.queuedNotice && !options.signal?.aborted && last?.source?.peerNotice) {
+          try { prior = noticeHint(run,agent,last) } catch (e) { warn('notice:' + id,rt.selfOf(id),e) }
         }
         if (last && ['bot','user','user-question-reply'].includes(last.source?.kind)) {
           await checkReports(agent,run,last.source?.roomId).catch(e => warn('closeout:' + id,rt.selfOf(id),e))

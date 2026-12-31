@@ -1805,6 +1805,18 @@ export function createTaskBoard({
     return target
   }
 
+  // 单向通知仅允许原收件席看到自己原卡的交付状态，避免构造整张卡的历史及关联信息。
+  function deliveryAfterNotice(who, sessionId, issuer, id, sent, received) {
+    const card = committed && find(committed,id)
+    if (!card || !visible(card,who) || card.isolatedOrder || card.roomId || card.source !== 'bot' ||
+        card.botId !== who.botId || card.issuerId !== issuer || card.sessionId !== sessionId ||
+        card.control || card.command || card.delivery !== 'delivered' || !['review','done'].includes(card.status)) return
+    const proof = card.deliveries.at(-1)
+    if (proof?.id && proof.sessionId === sessionId && !proof.returnedAt &&
+        [sent,received,proof.at,card.registeredAt].every(Number.isSafeInteger) &&
+        card.registeredAt <= sent && sent < proof.at && proof.at <= received &&
+        (card.status === 'review' ? !proof.acceptedAt : Number.isSafeInteger(proof.acceptedAt))) return card.status
+  }
   function controlState(id) {
     const card = committed && find(committed, id)
     return card && { status: card.status, type: card.control?.type, controlId: card.control?.id }
@@ -1821,6 +1833,6 @@ export function createTaskBoard({
       noticeReview(db,card) && 'notice' || related(db,card,{user:true})?.foldedInto && 'linked' ||
       reminderOnly(db,card,{botId:card.botId,roomId:card.roomId}) && 'linked',
   })
-  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, peerReplyState, retainedRequestKeys, offer, delivery, extend, admit, restartAssignment, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, hasCompletions, readReceipt,
+  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, peerReplyState, retainedRequestKeys, offer, delivery, extend, admit, restartAssignment, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, deliveryAfterNotice, hasCompletions, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

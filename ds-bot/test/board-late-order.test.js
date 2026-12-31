@@ -1584,3 +1584,97 @@ test('late rework: unproven late delivery cannot settle a recovery',async t=>{
     assert.deepEqual(await h.read(),h.before)
   })
 })
+
+test('a delayed private notice names only the recipient’s newer verified submission',async t=>{
+ const {rt,ctx,agent,agents,events}=await host(t)
+ const {store}=rt.board
+ rt.botOf('b').model='direct-api/test'
+ agents.get('chat-a').session.snapshotEvents=()=>[]
+ const emit=(type,data)=>{
+   const event={type,data,time:Date.now(),seq:events.length}
+   events.push(event)
+   for(const fn of ctx.listeners.get('session/event'))fn(agent.session,event)
+ }
+ const invoke=(m,signal)=>rt.board.beforeModel(agent,{sessionId:agent.id,provider:'direct-api',messages:[m],signal})
+ const base={fromId:'a',toId:'b',fromPart:'chat-a',fromSessionId:'chat-a'}
+ const text='请核对本月报表并提交结果'
+ await rt.deliver({...base,exchangeId:'original',text,role:'request',independentRequest:true,
+    boardAssignment:{assignment:true,text,senderSessionId:'chat-a'}})
+ const earlier=agent.inbox.nextTurn.shift()
+ emit('turn/start',{turn:1})
+ emit('user/message',earlier)
+ await invoke(earlier)
+ const [card]=await store.list({user:true},{ownerId:'b'})
+ const originalId=card.id
+ const body='请核对 '+card.id+' 原交付。'
+ const enqueue=async (text,id)=>{
+   await rt.deliver({...base,role:'reply',peerNotice:true,text,exchangeId:id})
+   const m=agent.inbox.nextTurn.shift()
+   assert.ok(m?.source.peerNotice)
+   return m
+ }
+ const queued=await enqueue(body,'prior-note')
+ const record=rt.exchangeOf('prior-note','a','b')
+ assert.equal(record.peerNotice,true)
+ assert.equal(record.text,body)
+ const multi=await enqueue(body+'另看 T-000000000000。','mixed-note')
+ const unrelated=await enqueue('另行沟通。','unrelated')
+ await new Promise(resolve=>setTimeout(resolve,5))
+ const result=await store.act({botId:'b'},{id:card.id,action:'submit',sessionId:agent.id,
+   summary:'Result ready.',evidence:['https://example.test/totals']})
+ assert.ok(result.deliveries[0].at>record.time)
+ emit('turn/end',{turn:1,reason:{kind:'completed'}})
+ await rt.board.settled()
+ const newer=await enqueue(body,'later-note')
+ const proof=result.deliveries[0]
+ const status=(session,issued,sent,received)=>store.deliveryAfterNotice({botId:'b'},session,issued,originalId,sent,received)
+ assert.equal(status('chat-b','a',record.time,proof.at),'review')
+ assert.equal(status('another','a',record.time,proof.at),undefined)
+ assert.equal(status('chat-b','other',record.time,proof.at),undefined)
+ assert.equal(status('chat-b','a',proof.at,proof.at),undefined)
+ assert.equal(status('chat-b','a',record.time,proof.at-1),undefined)
+ const show=async(m,signal)=>{
+   const n=events.length+1
+   emit('turn/start',{turn:n})
+   emit('user/message',m)
+   const value=await invoke(m,signal)
+   emit('turn/end',{turn:n,reason:{kind:'completed'}})
+   await rt.board.settled()
+   return value
+ }
+ const prior=await show(queued)
+ assert.match(prior,/\[task_board\].*已提交/)
+ assert.ok(prior.includes(originalId))
+ assert.ok(!prior.includes('Result ready.')&&!prior.includes('https://')&&!prior.includes('原交付'))
+ assert.equal(await show(newer),'')
+ assert.equal(await show(unrelated),'')
+ assert.equal(await show(multi),'')
+ await store.act({botId:'a'},{id:card.id,action:'accept',deliveryId:result.deliveries[0].id})
+ const accepted=await show(queued)
+ assert.match(accepted,/\[task_board\].*已验收/)
+ const variants=[
+   {replyTo:'parent'},{senderSessionId:'b'},{senderPart:'other-chat'},{roomId:'room'},{senderRoomId:'room'},
+   {audience:'user'},{work:'work'},{workAlert:true},{abandoned:true},{resumed:true},{retried:true},{deferred:true},
+   {peerNotice:false},{exchangeId:'missing'},{exchangeId:'later-note'},{senderChatSessionId:'elsewhere'}
+ ]
+ for(const changes of variants) {
+   const m=structuredClone(queued)
+   Object.assign(m.source,changes)
+   assert.equal(await show(m),'',JSON.stringify(changes))
+ }
+ const changed=structuredClone(queued)
+ changed.content[0].text+='changed'
+ assert.equal(await show(changed),'')
+ assert.equal(await show(queued,AbortSignal.abort()),'')
+ rt.state.canceledDirectReplies={'prior-note':true}
+ assert.equal(await show(queued),'')
+ delete rt.state.canceledDirectReplies
+ const redirected=structuredClone(queued)
+ redirected.source.senderPart='moved'
+ assert.equal(await show(redirected),'')
+ const final=await store.get({user:true},card.id)
+ assert.equal(final.status,'done')
+ assert.equal(final.runs.length,1)
+ assert.equal(final.deliveries.length,1)
+ assert.equal((await store.list({user:true},{ownerId:'b'})).length,1)
+})
