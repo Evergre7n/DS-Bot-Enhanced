@@ -3,8 +3,11 @@ import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { afterEach, test } from 'node:test'
 import { install } from '../src/host/dsh-update.js'
+import { repoSlug } from '../src/host/update.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+const REPO = repoSlug(PKG) ?? 'Fei2411/DS-Bot'
+const NEWER_BOT = `${Number(PKG.version.split('.')[0]) + 1}.0.0`
 const flush = async () => { for (let index = 0; index < 8; index += 1) await Promise.resolve() }
 const realFetch = globalThis.fetch
 afterEach(() => { globalThis.fetch = realFetch })
@@ -51,8 +54,8 @@ function fakeChild(code) {
 
 const registryLatest = dsBot => ({ [`https://registry.npmjs.org/${PKG.name}/latest`]: { version: PKG.version, dsBot } })
 const githubLatest = (tag, manifest) => ({
-  'https://api.github.com/repos/Fei2411/DS-Bot/releases/latest': { tag_name: tag },
-  [`https://raw.githubusercontent.com/Fei2411/DS-Bot/${tag}/ds-bot/package.json`]: manifest,
+  [`https://api.github.com/repos/${REPO}/releases/latest`]: { tag_name: tag },
+  [`https://raw.githubusercontent.com/${REPO}/${tag}/ds-bot/package.json`]: manifest,
 })
 
 test('the newest released bot declares the verified DSH, offered to an older npm install', async () => {
@@ -90,21 +93,21 @@ test('the running version matching the verified one offers nothing', async () =>
 })
 
 test('a minBot newer than the running bot gates the DSH update until the bot goes first', async () => {
-  const { rt } = start({ source: `${PKG.name}@^${PKG.version}`, answers: registryLatest({ verifiedDsh: '9.9.9', minBot: '9.9.9' }) })
+  const { rt } = start({ source: `${PKG.name}@^${PKG.version}`, answers: registryLatest({ verifiedDsh: '9.9.9', minBot: NEWER_BOT }) })
   const view = await rt.dshUpdateCheck()
   assert.equal(view.available, false)
-  assert.equal(view.blockedBy, '9.9.9')
+  assert.equal(view.blockedBy, NEWER_BOT)
   assert.throws(() => rt.dshUpdateStart(), /No DSH update/)
 })
 
 test('a git or local install asks the public repo\'s latest release for its declaration', async () => {
-  for (const source of ['github:Fei2411/DS-Bot#v0.1.0&path:/ds-bot', 'link:/work/ds-bot', undefined]) {
+  for (const source of [`github:${REPO}#v0.1.0&path:/ds-bot`, 'link:/work/ds-bot', undefined]) {
     const { rt, fetched } = start({ source, answers: githubLatest('v9.0.0', { dsBot: { verifiedDsh: '8.8.8' } }) })
     const view = await rt.dshUpdateCheck()
     assert.equal(view.verified, '8.8.8')
     assert.deepEqual(fetched, [
-      'https://api.github.com/repos/Fei2411/DS-Bot/releases/latest',
-      'https://raw.githubusercontent.com/Fei2411/DS-Bot/v9.0.0/ds-bot/package.json',
+      `https://api.github.com/repos/${REPO}/releases/latest`,
+      `https://raw.githubusercontent.com/${REPO}/v9.0.0/ds-bot/package.json`,
     ])
   }
 })

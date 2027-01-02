@@ -11,16 +11,19 @@ const bundle = await build({
 })
 const ISSUES = 'https://github.com/Fei2411/DS-Bot/issues/new'
 
-// Settings → Feedback in a window whose `open` is `open`, with every state change kept.
-function page(window) {
+// Settings → Feedback: Enhanced 保存本地脱敏诊断报告并关闭外发公开 GitHub 提单。
+function page(window, { clipboardOk = true } = {}) {
   const notes = []
+  const copied = []
+  const downloads = []
+  const blobs = []
   const react = {
-  createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
-  useContext: ctx => ctx.value,
-  useMemo: make => make(),
-  useCallback: fn => fn,
-  useId: () => 'dv-id',
-  useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
+    createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
+    useContext: ctx => ctx.value,
+    useMemo: make => make(),
+    useCallback: fn => fn,
+    useId: () => 'dv-id',
+    useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
     Fragment: 'fragment',
     useState: initial => [initial, (next) => { if (typeof next === 'string') notes.push(next) }],
@@ -28,23 +31,38 @@ function page(window) {
     useRef: current => ({ current }),
     useLayoutEffect: () => {},
   }
+  const fakeUrl = Object.assign(function FakeURL(...args) { return new URL(...args) }, {
+    createObjectURL: (blob) => { blobs.push(blob); return `blob:local-${blobs.length}` },
+    revokeObjectURL: () => {},
+  })
+  const document = {
+    createElement: (tag) => {
+      const el = { tag, href: '', download: '', click() { downloads.push({ href: this.href, download: this.download }) } }
+      return el
+    },
+  }
   const module = { exports: {} }
   runInNewContext(bundle.outputFiles[0].text, {
-    module, exports: module.exports, window, URL, URLSearchParams, setTimeout, clearTimeout,
-    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    module, exports: module.exports, window, document, Blob, URL: fakeUrl, URLSearchParams, setTimeout, clearTimeout,
+    navigator: clipboardOk
+      ? { clipboard: { writeText: (text) => { copied.push(text); return Promise.resolve() } } }
+      : { clipboard: { writeText: () => Promise.reject(new Error('denied')) } },
     require: (name) => {
       if (name === 'react') return react
       if (name === 'react-dom' || name === '@deepseek-ai/dsh-client-ui-primitives') return {}
       throw new Error(`no platform module ${name}`)
     },
   })
-  const actions = { diagnostics: async () => ({ markdown: '| DS Bot | 0.1.6 |', issuesUrl: ISSUES, entries: [], total: 0 }) }
+  const actions = { diagnostics: async () => ({ markdown: '| DS Bot | 18.45.127 |', issuesUrl: ISSUES, entries: [], total: 0 }) }
   let pending
   const run = (promise) => { pending = promise; return promise }
   const tree = module.exports.FeedbackPage({ actions, run, Section: 'section', Row: 'row' })
   const find = node => (Array.isArray(node) ? node.flatMap(find) : node && typeof node === 'object' ? [...(node.props?.className === 'bt-fb-primary' ? [node] : []), ...find(node.children)] : [])
   return {
     notes,
+    copied,
+    downloads,
+    blobs,
     report: async () => {
       find(tree)[0].props.onClick()
       await pending
@@ -52,33 +70,28 @@ function page(window) {
   }
 }
 
-// 公开#182: the Desktop hands only an http(s) address to the system browser and returns
-// null for every window.open. The blank window reserved for the issue got nothing, and
-// the page said the browser blocked the new window.
-test('on the Desktop, "Report on GitHub" hands the issue address to the system browser', async () => {
+test('Enhanced primary feedback button saves local report & copies without opening GitHub', async () => {
   const opened = []
   const window = { dshDesktop: { protocolVersion: 1 }, open: (url = '') => { opened.push(String(url)); return null } }
-  const { notes, report } = page(window)
+  const { notes, copied, downloads, blobs, report } = page(window, { clipboardOk: true })
   await report()
-  assert.equal(opened.length, 1)
-  assert.ok(opened[0].startsWith(`${ISSUES}?template=bug.yml`))
-  assert.equal(notes.some(note => /blocked the new window/.test(note)), false)
-  assert.ok(notes.includes('Opened a new GitHub issue with the diagnostics filled in. Check it before you submit.'))
+  assert.equal(opened.length, 0)
+  assert.equal(downloads.length, 1)
+  assert.match(downloads[0].download, /^ds-bot-local-report-.*\.md$/)
+  assert.equal(copied.length, 1)
+  assert.match(copied[0], /\| DS Bot \| 18\.45\.127 \|/)
+  assert.match(await blobs[0].text(), /### Diagnostics/)
+  assert.ok(notes.some(n => n.includes('已保存本地诊断报告并复制到剪贴板（公开 GitHub 提单已关闭）')))
 })
 
-test('in a browser, the window reserved in the click gets the issue address', async () => {
-  const reserved = { location: { href: '' } }
-  const window = { open: () => reserved }
-  const { notes, report } = page(window)
+test('Enhanced local report still downloads when clipboard write is unavailable', async () => {
+  const opened = []
+  const window = { open: (url = '') => { opened.push(String(url)); return {} } }
+  const { notes, copied, downloads, report } = page(window, { clipboardOk: false })
   await report()
-  assert.equal(reserved.opener, null)
-  assert.ok(reserved.location.href.startsWith(`${ISSUES}?template=bug.yml`))
-  assert.ok(notes.includes('Opened a new GitHub issue with the diagnostics filled in. Check it before you submit.'))
-})
-
-test('in a browser that blocks the window, the page offers the link instead', async () => {
-  const { notes, report } = page({ open: () => null })
-  await report()
-  assert.ok(notes.includes('The browser blocked the new window.'))
-  assert.ok(notes.some(note => note.startsWith(`${ISSUES}?template=bug.yml`)))
+  assert.equal(opened.length, 0)
+  assert.equal(copied.length, 0)
+  assert.equal(downloads.length, 1)
+  assert.match(downloads[0].download, /^ds-bot-local-report-.*\.md$/)
+  assert.ok(notes.some(n => n.includes('已保存本地诊断报告（公开 GitHub 提单已关闭）')))
 })
