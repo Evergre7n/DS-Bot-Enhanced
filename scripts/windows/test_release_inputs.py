@@ -5,8 +5,8 @@ import tarfile
 import tempfile
 import unittest
 
-from assemble import (RUNTIME, RUNTIME_FILES, SHELL, SHELL_COMMON, SHELL_VARIANTS, TEXT_PATCHES,
-                      apply_text_patch, shell_overlays)
+from assemble import (PLUGIN, RUNTIME, RUNTIME_FILES, SHELL, SHELL_COMMON, SHELL_VARIANTS, TEXT_PATCHES,
+                      apply_text_patch, integrity, read_asar, replace_files, shell_overlays)
 from installer import verify_stage
 from release_inputs import (ARCHIVE, BASE_HASH, BASE_VERSION, PRODUCT, STAMP, fingerprint_payload,
                             payload_files, read_source, sha)
@@ -180,6 +180,49 @@ class StageTest(unittest.TestCase):
         hp = (root / 'optional-electron-shell-patches/host-process.mjs').read_text(encoding='utf-8')
         self.assertIn('const unpackedFresh =', hp)
         self.assertIn('const useNativeNode = Boolean(nativeNode && unpackedFresh)', hp)
+
+    def test_replace_files_updates_unpacked_office_js_and_rejects_other_unpacked(self):
+        import struct
+        with tempfile.TemporaryDirectory() as td:
+            res = Path(td) / 'resources'
+            res.mkdir()
+            asar = res / 'app.asar'
+            unpacked = res / 'app.asar.unpacked'
+            old_office = b'console.log("old-office")\n'
+            new_office = b'console.log("new-office-4992-4994")\n'
+            other_bin = b'native-bin'
+            (unpacked / PLUGIN / 'src/host').mkdir(parents=True)
+            (unpacked / PLUGIN / 'office.js').write_bytes(old_office)
+            (unpacked / PLUGIN / 'src/host/other.node').write_bytes(other_bin)
+            packed_pkg = b'{"version":"0.3.10"}\n'
+            header = {
+                'files': {
+                    'package.json': {'offset': '0', 'size': len(packed_pkg), 'integrity': integrity(packed_pkg)},
+                    'node_modules': {'files': {'ds-bot': {'files': {
+                        'office.js': {'unpacked': True, 'size': len(old_office), 'integrity': integrity(old_office)},
+                        'src': {'files': {'host': {'files': {
+                            'other.node': {'unpacked': True, 'size': len(other_bin), 'integrity': integrity(other_bin)},
+                        }}}},
+                    }}}},
+                },
+            }
+            head = json.dumps(header, separators=(',', ':')).encode('utf-8')
+            padded = (len(head) + 3) & ~3
+            asar.write_bytes(struct.pack('<4I', 4, 8 + padded, 4 + padded, len(head)) + head + bytes(padded - len(head)) + packed_pkg)
+
+            # 允许更新 unpacked office.js 并同步刷新 asar 元数据
+            replace_files(asar, {PLUGIN + 'office.js': new_office})
+            self.assertEqual((unpacked / PLUGIN / 'office.js').read_bytes(), new_office)
+            chk, _ = read_asar(asar)
+            ent = chk['files']['node_modules']['files']['ds-bot']['files']['office.js']
+            self.assertEqual(ent['size'], len(new_office))
+            self.assertEqual(ent['integrity'], integrity(new_office))
+
+            # 其余 unpacked 资产依然 fail-closed 拒绝覆写
+            with self.assertRaisesRegex(ValueError, 'Refusing to replace unpacked file'):
+                replace_files(asar, {PLUGIN + 'src/host/other.node': b'tampered'})
+            with self.assertRaisesRegex(ValueError, 'Unexpected addition'):
+                replace_files(asar, {'other.node': b'tampered'})
 
 
 if __name__ == '__main__':

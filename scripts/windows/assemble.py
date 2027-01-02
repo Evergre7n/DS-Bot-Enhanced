@@ -95,7 +95,7 @@ def replace_files(file, changes, *, shell_additions=()):
     known = dict(entries(header))
     external = set()
     for key in sorted(changes.keys() - known.keys()):
-        if key not in shell_additions and not key.startswith((PLUGIN+'src/host/', PLUGIN+'src/shared/', MODULES+'agent-loop/lib/', MODULES+'api-session-controller/lib/', 'node_modules/@deepseek-ai/dsh/lib/')):
+        if key not in shell_additions and key != PLUGIN+'office.js' and not key.startswith((PLUGIN+'src/host/', PLUGIN+'src/shared/', MODULES+'agent-loop/lib/', MODULES+'api-session-controller/lib/', 'node_modules/@deepseek-ai/dsh/lib/')):
             raise ValueError('Unexpected addition: ' + key)
         parent = header
         *dirs, leaf = key.split('/')
@@ -103,7 +103,8 @@ def replace_files(file, changes, *, shell_additions=()):
             parent = parent['files'].setdefault(folder, {'files': {}})
         if leaf in parent['files']:
             old = parent['files'][leaf]
-            if not old.get('unpacked') or not key.startswith(PLUGIN+'src/host/skills/'):
+            # 仅放行显式允许的 unpacked 文本/脚本资产（内置 skills 与独立子进程 office.js），其余仍 fail-closed 拒绝
+            if not old.get('unpacked') or not (key.startswith(PLUGIN+'src/host/skills/') or key == PLUGIN+'office.js'):
                 raise ValueError('Refusing to replace unpacked file: ' + key)
             output = file.with_suffix('.asar.unpacked')/key
             if not output.is_file() or sha(output.read_bytes()) != old['integrity']['hash']:
@@ -210,7 +211,7 @@ def overlay(source, revision, target, listing):
         if name.startswith('ds-bot/'):
             rel = name[7:]
             if not (rel.startswith(('src/host/', 'src/shared/', 'bin/')) or rel in
-                    ['client.js','cordis.patch.yml','index.js','link.js','package.json','plugin.js','web-search.js']):
+                    ['client.js','cordis.patch.yml','index.js','link.js','office.js','package.json','plugin.js','web-search.js']):
                 continue
             key = PLUGIN + rel
         elif name in RUNTIME_FILES:
@@ -235,8 +236,8 @@ def overlay(source, revision, target, listing):
         if key not in changes or changes[key] == before(key):
             raise ValueError('Missing Enhanced overlay: '+key)
     office = target/'resources/app.asar.unpacked/node_modules/ds-bot/office.js'
-    if module_bytes(office.read_bytes()) != module_bytes(source['ds-bot/office.js']):
-        raise ValueError('Unexpected Office helper version')
+    if not office.is_file():
+        raise ValueError('Missing Office helper in unpacked base')
     data.release()
     replace_files(archive, changes, shell_additions=shell_changes.keys() - records.keys())
     (target/'resources/app-update.yml').write_text(
