@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { PENDING_FILE, record } from '../src/host/memory-pending.js'
+import { MAX_BYTES, PENDING_FILE, record } from '../src/host/memory-pending.js'
 import { fakeContext } from './fake-ctx.js'
 
 const TEAM = {
@@ -322,8 +322,8 @@ test('a change that would not fit in the record is refused, and the memory still
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
   mkdirSync(join(home, 'memory', 'bots', 'b2'), { recursive: true })
-  // A memory file that was edited by hand and is far past its size.
-  const huge = `# Memory\n\n- Teas and a long story about the tea [added: 2026-10-23]\n${'x'.repeat(1_200_000)}\n\n## Index\n`
+  // A memory file that was edited by hand and is far past MAX_BYTES (4 MiB).
+  const huge = `# Memory\n\n- Teas and a long story about the tea [added: 2026-10-23]\n${'x'.repeat(MAX_BYTES + 100_000)}\n\n## Index\n`
   writeFileSync(join(home, 'memory', 'bots', 'b2', 'MEMORY.md'), huge)
   const { tool, read, stop } = start({ home })
   t.after(() => stop())

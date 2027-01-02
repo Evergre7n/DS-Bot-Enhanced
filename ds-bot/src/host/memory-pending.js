@@ -21,7 +21,8 @@ export const PENDING_FILE = 'pending.json'
 const PENDING = 'memory/pending'
 // A change is one entry, so its record stays small; a larger one was not written by
 // this.
-const MAX_BYTES = 4 * 1_048_576
+// 导出 MAX_BYTES 供单元测试与调用方共享同一权威 4 MiB 上限，避免测试夹具阈值与实现漂移。
+export const MAX_BYTES = 4 * 1_048_576
 
 export function pendingPath(root) {
   return join(root, PENDING_FILE)
