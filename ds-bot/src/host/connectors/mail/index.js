@@ -553,7 +553,8 @@ export function install(rt, host) {
     pending.listener?.close()
     const client = googleClient()
     const tokens = await exchange(pending.discovery, { client_id: client.id, client_secret: client.secret }, { code, codeVerifier: pending.codeVerifier, redirectUri: pending.redirectUri, iss: url?.searchParams.get('iss') ?? undefined }, { fetch: rt.config.mail?.fetch })
-    const email = pending.address || await googleEmail(tokens.access_token)
+    // Fail closed (#4916): 必须经 Google userinfo 核验实际授权邮箱，禁止回退信任未校验的表单地址覆盖他人凭据。
+    const email = await googleEmail(tokens.access_token)
     const id = `g${randomUUID().slice(0, 8)}`
     const account = { id, address: email, provider: 'gmail', auth: 'google', createdAt: Date.now() }
     state.connectors = { ...(state.connectors ?? {}), mail: { ...state.connectors?.mail, accounts: { ...accounts(), [id]: account } } }
@@ -564,10 +565,24 @@ export function install(rt, host) {
     return mailView()
   }
   async function googleEmail(token) {
-    const response = await (rt.config.mail?.fetch ?? fetch)('https://openidconnect.googleapis.com/v1/userinfo', { headers: { Authorization: `Bearer ${token}` } })
-    const body = await response.json().catch(() => ({}))
-    if (typeof body.email !== 'string') throw new Error('Google did not say which account this is')
-    return body.email.toLowerCase()
+    if (typeof token !== 'string' || token.trim() === '') {
+      throw new Error('Google did not say which account this is')
+    }
+    const response = await (rt.config.mail?.fetch ?? fetch)('https://openidconnect.googleapis.com/v1/userinfo', {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(20_000),
+    })
+    if (!response.ok) {
+      await response.body?.cancel?.().catch(() => {})
+      throw new Error(`Google userinfo answered ${response.status}`)
+    }
+    const body = await response.json().catch(() => null)
+    const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Google did not say which account this is')
+    if (body.email_verified === false || body.verified_email === false) {
+      throw new Error('Google did not say which account this is')
+    }
+    return email
   }
 
   const mailView = () => ({
