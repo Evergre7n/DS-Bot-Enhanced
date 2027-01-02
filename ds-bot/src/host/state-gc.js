@@ -316,12 +316,10 @@ export function install(rt) {
 
   rt.ctx.effect(() => {
     let lastIndexMaintAt = 0
-    let orphanTmpSwept = false
     const runSweep = () => {
       if (rt.readOnly?.() !== undefined) return
       void rt.load().then(async () => {
-        if (!orphanTmpSwept && typeof rt.home === 'string' && rt.home !== '') {
-          orphanTmpSwept = true
+        if (typeof rt.home === 'string' && rt.home !== '') {
           await sweepOrphanTempFiles(rt.home).catch(() => {})
         }
         try { await rt.board?.store?.preparePeerWork?.() }
