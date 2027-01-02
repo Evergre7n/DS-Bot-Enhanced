@@ -71,17 +71,19 @@ test('a nullable union keeps the type of its non-null branch and loses the null 
   assert.deepEqual(plain.properties.tag, { type: 'integer', enum: [1] })
 })
 
-test('refs and const are removed, as the local agent bridge already did', () => {
+test('local refs are inlined before $defs and const are removed (#4985)', () => {
   const plain = plainToolSchema({
     type: 'object',
     $defs: { name: { type: 'string' } },
     properties: {
       name: { $ref: '#/$defs/name' },
+      missing: { $ref: '#/$defs/missing' },
       kind: { const: 'row' },
     },
   })
   assert.equal(plain.$defs, undefined)
-  assert.deepEqual(plain.properties.name, {})
+  assert.deepEqual(plain.properties.name, { type: 'string' })
+  assert.deepEqual(plain.properties.missing, {})
   assert.deepEqual(plain.properties.kind, {})
 })
 

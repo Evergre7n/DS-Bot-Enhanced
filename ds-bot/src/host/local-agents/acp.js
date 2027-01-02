@@ -12,6 +12,7 @@ import { JsonRpcPeer, wireProcess, EventQueue, writeJsonRpcMessage } from './jso
 import { parseContextWindow } from '../../shared/context-window.js'
 import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
 import { acpMode } from './engines.js'
+import { windowsStdioBaseEnv } from './win-stdio-env.js'
 import { ensureCursorOpening } from './cursor-opening.js'
 import { bindCursorPermission } from './cursor-policy.js'
 import {
@@ -3060,6 +3061,7 @@ async function serversFor(mcp, agentName, nativeManagedPipe = false, mode = 'htt
       command: runtimeNode.command,
       args: [await dshBridgePath()],
       env: [
+        ...windowsStdioBaseEnv(),
         ...(runtimeNode.isElectron ? [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] : []),
         { name: 'DSBOT_MCP_URL', value: mcp.url },
         { name: 'DSBOT_MCP_TOKEN', value: mcp.token },
@@ -3075,6 +3077,7 @@ async function serversFor(mcp, agentName, nativeManagedPipe = false, mode = 'htt
       command: runtimeNode.command,
       args: [stdioBridgePath()],
       env: [
+        ...windowsStdioBaseEnv(),
         ...(runtimeNode.isElectron ? [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] : []),
         { name: 'DSBOT_MCP_URL', value: mcp.url },
         { name: 'DSBOT_MCP_TOKEN', value: mcp.token },

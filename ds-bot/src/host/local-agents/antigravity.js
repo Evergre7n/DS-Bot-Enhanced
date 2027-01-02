@@ -2,6 +2,7 @@
 // The Agent Client Protocol engine dedicated to native Antigravity: one child
 // process per workspace folder (`cwdPerProcess`), ACP over stdio, with preflight
 // workspace verification, Hydrogen XHigh selection witness, and transcript status witness.
+import { windowsStdioBaseEnv } from './win-stdio-env.js'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir, userInfo } from 'node:os'
@@ -1812,6 +1813,7 @@ export function serversFor(mcp, mode = 'http') {
       command,
       args: [stdioBridgePath()],
       env: [
+        ...windowsStdioBaseEnv(),
         ...(electronAsNode ? [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] : []),
         ...(hasPipe ? [] : [{ name: 'DSBOT_MCP_URL', value: mcp.url }]),
         { name: 'DSBOT_MCP_TOKEN', value: mcp.token },

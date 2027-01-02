@@ -1,5 +1,6 @@
 // Modified from upstream Fei-Craft/DS-Bot (Apache-2.0): local performance, reliability & privacy enhancements (see MODIFICATIONS.md).
 import { restrictPipeToCurrentUser } from './mcp-pipe-acl.js'
+import { plainToolSchema } from '../tool-schema.js'
 import { REVIEW_TEXT_LIMIT } from '../../shared/board-stats.js'
 // The loopback MCP server: one per CLI session, Streamable HTTP on 127.0.0.1
 // with a random port and a per-session bearer token. It serves only the DS
@@ -157,22 +158,11 @@ export function compactToolsForAntigravity(entries) {
 }
 
 // Several CLIs refuse schemas with unions, refs or const, so every schema is
-// flattened to plain JSON Schema before tools/list.
+// flattened to plain JSON Schema (with local $ref/$defs inlined first) before tools/list.
 export function flattenSchema(node) {
   if (node === null || typeof node !== 'object') return node
   if (Array.isArray(node)) return node.map(flattenSchema)
-  const out = {}
-  for (const [key, value] of Object.entries(node)) {
-    if (key === '$ref' || key === '$defs' || key === 'definitions' || key === 'const') continue
-    if (key === 'oneOf' || key === 'anyOf' || key === 'allOf') {
-      const branches = Array.isArray(value) ? value : []
-      const first = branches.find(branch => branch?.type !== 'null')
-      if (first !== undefined) Object.assign(out, flattenSchema(first))
-      continue
-    }
-    out[key] = flattenSchema(value)
-  }
-  return out
+  return plainToolSchema(node)
 }
 
 export class LoopbackMcp {

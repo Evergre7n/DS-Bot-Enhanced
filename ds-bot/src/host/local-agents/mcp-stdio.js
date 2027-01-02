@@ -4,6 +4,7 @@
 // pipes). Keep zero relative imports so packaged builds can copy this single file out
 // of app.asar for native CLIs, while `bin/ds-bot-mcp.mjs` can import it directly.
 import { request as httpRequest } from 'node:http'
+import { isIP } from 'node:net'
 import { existsSync } from 'node:fs'
 import { Readable } from 'node:stream'
 import { createHash } from 'node:crypto'
@@ -16,6 +17,23 @@ const hostPid = Number.parseInt(process.env.DSBOT_MCP_HOST_PID ?? '', 10)
 const persistentPipe = process.env.DSBOT_MCP_PERSISTENT_PIPE === '1'
 
 if ((!url && !pipe) || !token) process.exit(1)
+
+// 环回 MCP 地址强制加入 NO_PROXY，防止外部 CLI 开启 NODE_USE_ENV_PROXY=1 + HTTP_PROXY
+// 时把 127.0.0.1 / localhost 流量误导至代理导致 fetch failed（upstream #4963）。
+if (url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase()
+    const isLoopback = host === 'localhost'
+      || host === '::1'
+      || host === '[::1]'
+      || (isIP(host) === 4 && host.startsWith('127.'))
+    if (isLoopback) {
+      const bypass = host === '::1' || host === '[::1]' ? '::1,[::1]' : host
+      process.env.NO_PROXY = bypass
+      if (process.platform !== 'win32') process.env.no_proxy = bypass
+    }
+  } catch {}
+}
 
 if (pipe !== undefined) {
   const prefix = String.raw`\\.\pipe\dsbot-mcp-`
