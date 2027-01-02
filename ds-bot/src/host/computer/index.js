@@ -663,7 +663,7 @@ export function install(rt) {
     try { def = ctx.tools?.get?.(exec.name, exec.agent) } catch { return }
     const props = def?.inputSchema?.properties ?? def?.parameters?.properties ?? def?.schema?.properties
     if (props === null || typeof props !== 'object' || !('session' in props)) return
-    exec.arguments = { ...(exec.arguments ?? {}), session: driverSessionOf(botId) }
+    exec.arguments = { ...exec.arguments, session: driverSessionOf(botId) }
   }
   // Driver sessions end after five idle minutes and ordinary calls never revive
   // them (#1821): a Bot back after a pause starts the session its call will use,
@@ -916,7 +916,7 @@ export function install(rt) {
       injectDriverSession(exec, call, bot.id)
       // Windows 后台级别启动应用默认补齐 start_minimized:true，避免无意弹出前台窗口抢焦点
       if (process.platform === 'win32' && call.method === 'launch_app' && level === 'background' && exec.arguments?.start_minimized === undefined) {
-        exec.arguments = { ...(exec.arguments ?? {}), start_minimized: true }
+        exec.arguments = { ...exec.arguments, start_minimized: true }
       }
       await ensureDriverSession(exec, call)
       await ensureDriverCursorOff(exec, bot.id)

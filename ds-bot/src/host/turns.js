@@ -337,7 +337,7 @@ export function resolveStrandedColleagueReply({
   // 模式 1：显式同事交付头（如 【OpsBot3 → OpsBot1｜...】、[AGY1 -> AGY0 | ...]、【致 Step1】、首行 AGY0：...）
   for (let i = 0; i < nonEmptyLines.length; i += 1) {
     const ln = nonEmptyLines[i]
-    const mPair = /^(?:[*#\s>-]*)(?:【|\[)\s*@?([A-Za-z0-9_\u4e00-\u9fa5]{2,24})\s*(?:→|->|—>|=>|⟶|~>|\s+to\s+|致|回复)\s*@?([A-Za-z0-9_\u4e00-\u9fa5]{2,24})(?=\s|$|[|｜:：\]】·—\-])/iu.exec(ln)
+    const mPair = /^(?:[*#\s>-]*)(?:【|\[)\s*@?([A-Za-z0-9_\u4e00-\u9fa5]{2,24})\s*(?:→|->|—>|=>|⟶|~>|\s+to\s+|致|回复)\s*@?([A-Za-z0-9_\u4e00-\u9fa5]{2,24})(?=\s|$|[|｜:：\]】·—-])/iu.exec(ln)
     if (mPair) {
       const lhs = mPair[1].trim().toLowerCase()
       const selfLower = String(selfBot.name ?? '').trim().toLowerCase()
@@ -346,7 +346,7 @@ export function resolveStrandedColleagueReply({
         if (targetBot) break
       }
     }
-    const mDirect = /^(?:[*#\s>-]*)(?:【|\[)\s*(?:致|回复|To)\s*@?([A-Za-z0-9_\u4e00-\u9fa5]{2,24})(?=\s|$|[|｜:：\]】·—\-])/iu.exec(ln)
+    const mDirect = /^(?:[*#\s>-]*)(?:【|\[)\s*(?:致|回复|To)\s*@?([A-Za-z0-9_\u4e00-\u9fa5]{2,24})(?=\s|$|[|｜:：\]】·—-])/iu.exec(ln)
     if (mDirect) {
       targetBot = findUniqueBotByName(mDirect[1])
       if (targetBot) break

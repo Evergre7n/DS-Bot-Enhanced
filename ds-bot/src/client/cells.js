@@ -866,7 +866,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
         } else {
           const noteTime = Number.isFinite(step?.time) ? step.time : (Number.isFinite(step?.finalNode?.time) ? step.finalNode.time : undefined)
           const roomNote = roomNoteInfoOf(inputs, roster)
-          bgNotes = [{ text: fullText, preview: clipped, time: noteTime, ...(progressTexts.length ? { progress: true } : {}), ...(roomNote ?? {}) }]
+          bgNotes = [{ text: fullText, preview: clipped, time: noteTime, ...(progressTexts.length ? { progress: true } : {}), ...roomNote }]
         }
       }
     }
@@ -1104,7 +1104,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
         }
         const noteTime = Number.isFinite(data?.time) ? data.time : (Number.isFinite(data?.finalNode?.time) ? data.finalNode.time : undefined)
         const roomNote = roomNoteInfoOf(inputs, roster)
-        return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime, ...(progressTexts.length ? { progress: true } : {}), ...(roomNote ?? {}) }] }
+        return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime, ...(progressTexts.length ? { progress: true } : {}), ...roomNote }] }
       })()
     : { lines: [], notes: [] }
   const bgSummaryLines = bgSummaryData.lines

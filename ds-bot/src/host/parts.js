@@ -400,7 +400,7 @@ export function normalizeHandoffNote(raw, names = DEFAULT_NOTE_SECTION_NAMES, { 
     let inFence = false
     for (let i = 0; i < lines.length; i += 1) {
       const trimmed = lines[i].trim()
-      if (/^```/.test(trimmed)) {
+      if (trimmed.startsWith('```')) {
         inFence = !inFence
         continue
       }

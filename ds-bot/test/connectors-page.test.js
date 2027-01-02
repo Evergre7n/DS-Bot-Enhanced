@@ -30,7 +30,7 @@ const expand = (node) => {
   if (Array.isArray(node)) return node.map(expand)
   if (typeof node !== 'object') return node
   if (typeof node.type === 'function') return expand(node.type(node.props))
-  return { ...node, props: { ...(node.props ?? {}), children: expand(node.props?.children) } }
+  return { ...node, props: { ...node.props, children: expand(node.props?.children) } }
 }
 let active = () => expand(MailCatalogRow(props))
 const rerender = () => { idx = 0; concrete = active() }
@@ -39,7 +39,7 @@ const react = {
   useContext: ctx => ctx.value,
   useCallback: fn => fn,
   useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
-  createElement: (type, p, ...children) => ({ type, props: { ...(p ?? {}), children } }),
+  createElement: (type, p, ...children) => ({ type, props: { ...p, children } }),
   Fragment: 'fragment',
   useEffect() {}, useLayoutEffect() {},
   useState: (init) => {

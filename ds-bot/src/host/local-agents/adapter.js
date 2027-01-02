@@ -714,7 +714,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         ...(live.agyAccountId ? {
           agyAccountId: live.agyAccountId,
           agySessionsByAccount: {
-            ...(existing.agySessionsByAccount ?? {}),
+            ...existing.agySessionsByAccount,
             ...(live.cliSessionId ? {
               [live.agyAccountId]: {
                 cliSessionId: live.cliSessionId,
@@ -3754,7 +3754,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const existing = this.deps.record(key) ?? {}
     const keepExistingCp = existing.nativeCheckpoint?.state === 'completed' || existing.nativeCheckpoint?.state === 'delivered'
-    const mergedPreempt = { ...(existing.preemptedContinuations ?? {}), ...live.preemptedContinuations }
+    const mergedPreempt = { ...existing.preemptedContinuations, ...live.preemptedContinuations }
     this.deps.saveRecord(key, {
       ...existing,
       hostSessionId: live.sessionId,

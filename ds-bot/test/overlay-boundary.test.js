@@ -40,7 +40,7 @@ function createRuntime() {
     Fragment: Symbol('Fragment'),
     createElement: (type, props, ...children) => ({
       type,
-      props: { ...(props ?? {}), ...(children.length === 1 ? { children: children[0] } : children.length > 1 ? { children } : {}) },
+      props: { ...props, ...(children.length === 1 ? { children: children[0] } : children.length > 1 ? { children } : {}) },
     }),
     createContext: value => ({ Provider: 'Provider', value }),
     useContext: context => context.value,

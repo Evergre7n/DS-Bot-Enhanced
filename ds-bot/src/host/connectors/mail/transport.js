@@ -213,7 +213,7 @@ export function connectGmail(account, deps = {}) {
   const send = async (path, init = {}) => {
     const response = await (deps.fetch ?? fetch)(`https://gmail.googleapis.com/gmail/v1/users/me${path}`, {
       ...init,
-      headers: { Authorization: `Bearer ${deps.token()}`, 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+      headers: { Authorization: `Bearer ${deps.token()}`, 'Content-Type': 'application/json', ...init.headers },
     })
     if (response.status === 401 && deps.refresh) {
       if (await deps.refresh() === true) return send(path, init)

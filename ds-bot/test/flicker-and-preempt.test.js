@@ -102,7 +102,7 @@ async function loadClientModules() {
 function expandTree(node) {
   if (node === null || node === undefined || typeof node !== 'object') return node
   if (typeof node.type === 'function') {
-    return expandTree(node.type({ ...(node.props ?? {}), children: node.children }))
+    return expandTree(node.type({ ...node.props, children: node.children }))
   }
   return {
     ...node,

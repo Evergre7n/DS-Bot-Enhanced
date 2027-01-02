@@ -295,7 +295,7 @@ export function skillProblem(proposal, { skills, learned, limit = LEARNING.learn
 
 export function install(rt) {
   const { ctx, config, home, state } = rt
-  const settings = { ...LEARNING, ...(config.learningTimes ?? {}) }
+  const settings = { ...LEARNING, ...config.learningTimes }
   const on = config.learning !== false && config.memory !== false
   const view = () => ({})
   if (!on) {

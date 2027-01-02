@@ -297,7 +297,7 @@ export function nativeHarnessRoot() {
 }
 
 export const cursorSelection = (value) => {
-  const match = /^([^\[\]]+)(?:\[([^\[\]]*)\])?$/.exec(value ?? '')
+  const match = /^([^[\]]+)(?:\[([^[\]]*)\])?$/.exec(value ?? '')
   if (!match) throw new Error(`Invalid Cursor model id: ${value}`)
   const parameters = []
   for (const item of (match[2] ?? '').split(',').filter(Boolean)) {
@@ -667,7 +667,7 @@ export class AcpEngine {
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
     this.bin = bin
     const cursorGate = this.route === 'local-cursor-cli'
-    if (cursorGate) this.cursorPreferences ??= await cursorPreferenceDirectory({ ...process.env, ...(this.engine.env ?? {}) })
+    if (cursorGate) this.cursorPreferences ??= await cursorPreferenceDirectory({ ...process.env, ...this.engine.env })
     if (cursorGate) this.cursorGateBoot = randomUUID()
     const command = cursorGate ? join(this.harnessRoot, 'runtime', 'node.exe') : bin
     const args = cursorGate ? [join(this.harnessRoot, 'bridges', 'harness-launch.mjs'), 'cursor', ...(this.engine.args ?? [])] : (this.engine.args ?? [])
@@ -676,8 +676,8 @@ export class AcpEngine {
     }
     const nativeEnvironment = cleanEnv({
       ...(this.engine.nativeZcode ? { DSBOT_ZCODE_HOST_EFFORT: '1' } : {}),
-      ...(this.engine.env ?? {}),
-      ...(this.openCodeProject?.env ?? {}),
+      ...this.engine.env,
+      ...this.openCodeProject?.env,
       ...zcodeProjectEnvironment(this.engine, this.projectScopeRoot),
       ...minimaxProjectEnvironment(this.engine, this.minimaxScopeRoot),
       ...(cursorGate ? {

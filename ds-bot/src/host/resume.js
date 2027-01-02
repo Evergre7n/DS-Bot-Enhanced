@@ -281,7 +281,7 @@ function interruptedSchedule(events, sessionId, authorizedIds, activeTurn, prepa
     const hasOutput = segments.some(x => x.events.some(e => e.type === 'assistant/message' && JSON.stringify(e.data.message?.content ?? []).includes('text')))
     if (calls.length || hasOutput) return { state: 'unknown', reason: 'prior-output-or-tool-effects', turn: t.turn, originMessageId: input.data.id }
     const last = t.events.filter(e => e.type !== 'turn/end' && e.type !== 'session/end-seed').at(-1)
-    const routing = { ...(source.routing ?? {}), originTurn: origin, patrolQuiet: source.routing?.patrolQuiet ?? source.kind === 'schedule', opened: true, joined: [], later: [], texts: [], shown: 0, answers: false, toolCount: 0 }
+    const routing = { ...source.routing, originTurn: origin, patrolQuiet: source.routing?.patrolQuiet ?? source.kind === 'schedule', opened: true, joined: [], later: [], texts: [], shown: 0, answers: false, toolCount: 0 }
     return { state: 'recoverable', turn: t.turn, inputMessageId: input.data.id, originMessageId: stableOriginMessageId, message: { id: cid, role: 'user', source: { kind: 'dsbot-continuation', version: 1, sessionId, originTurn: origin, previousTurn: t.turn, sourceClass: 'schedule', lane: source.lane ?? 'public', routing, history: { prefixEndSeq: source.history?.prefixEndSeq ?? last.seq, resumedTurns: [...(source.history?.resumedTurns ?? []), t.turn] }, scheduleRecovery: { version: 1, originMessageId: stableOriginMessageId, previousInputMessageId: input.data.id } }, content: [{ type: 'text', text: `Resume the interrupted scheduled task from turn ${t.turn}. No external action or assistant output was recorded. Continue only this original occurrence; preserve its audience and do not create or resend a scheduled request.` }] } }
   }
   return { state: 'none' }
@@ -2083,7 +2083,7 @@ export function install(rt) {
             rt.noteFailure?.({ source:'turn', level:'warn', code:'WORK_REVIEW_STALE', sessionId,
               text:'原派单或收件会话已变化，旧复核提示未转投，原任务保留现状。' })
             forgetQueued(args.exchangeId)
-          } else if (error?.code === 'PEER_RECEIPT_PAYLOAD_UNVERIFIED' || /^Unknown Bot /u.test(String(error?.message ?? ''))) {
+          } else if (error?.code === 'PEER_RECEIPT_PAYLOAD_UNVERIFIED' || String(error?.message ?? '').startsWith('Unknown Bot ')) {
             rt.warn('ds-bot: retiring unrecoverable queued delivery for %s (%s): %s', sessionId, args.exchangeId, error?.message ?? error)
             if (args.exchangeId) forgetQueued(args.exchangeId)
           } else {

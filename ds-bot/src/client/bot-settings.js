@@ -138,7 +138,7 @@ function AvatarEditor({ bot, actions, run, onClose, leaving = false }) {
   const ref = useRef(null)
   const fileRef = useRef(null)
   const upload = (file) => {
-    if (file) void run(avatarImage(file).then(image => actions.updateBot(bot.id, { avatar: { ...(bot.avatar ?? {}), image } })))
+    if (file) void run(avatarImage(file).then(image => actions.updateBot(bot.id, { avatar: { ...bot.avatar, image } })))
   }
   useEffect(() => {
     const onDown = (event) => {

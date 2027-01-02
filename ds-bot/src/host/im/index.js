@@ -1554,7 +1554,7 @@ export function install(rt) {
       let pruned = false
       for (const [cardKey, entries] of Object.entries(data.cards)) {
         if (openCard(cardKey)) continue
-        const droppable = entries.length === 0 || entries.every(entry => entry.answer !== undefined
+        const droppable = entries.every(entry => entry.answer !== undefined
           && (entry.edited === true || entry.messageId === undefined || !editable || conn.chats?.[entry.chatKey] === undefined))
         const recentCode = entries.some(entry => entry.code !== undefined && Number(entry.code.slice(1)) > data.viewCodeSeq - RECENT_VIEW_CODES_KEEP)
         if (droppable && !recentCode) {

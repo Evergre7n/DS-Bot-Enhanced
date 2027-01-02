@@ -23,7 +23,7 @@ function makeMinimalAdapter(overrides = {}) {
     groupOwners: new Set(),
     taskOwners: new Set(),
     ctx: new Map([['agents', new Map()]]),
-    ...(overrides.rt ?? {}),
+    ...overrides.rt,
   }
   const adapter = new LocalAgentAdapter({
     rt,
@@ -31,7 +31,7 @@ function makeMinimalAdapter(overrides = {}) {
     spawnEngine: () => { throw new Error('unused') },
     record: () => ({}),
     saveRecord: () => {},
-    ...(overrides.deps ?? {}),
+    ...overrides.deps,
   })
   return { adapter, rt }
 }

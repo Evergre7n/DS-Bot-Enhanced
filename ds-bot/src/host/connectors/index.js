@@ -142,7 +142,7 @@ export function install(rt) {
     if (entry === undefined || !hasCredential(id)) return undefined
     let url = entry.custom?.url ?? entry.remote?.url
     if (url === undefined) return undefined
-    const headers = { ...(entry.headers ?? {}) }
+    const headers = { ...entry.headers }
     // An added server keeps the headers the user typed; its sign-in token goes on top.
     for (const [name, raw] of Object.entries(entry.custom?.headers ?? {})) {
       headers[name] = String(raw).replace(SECRET_REF, (_m, n) => rt.secretValue(n) ?? '')
@@ -386,7 +386,7 @@ export function install(rt) {
     remove: [tokenSecretOf(id), refreshSecretOf(id), clientSecretOf(id), keySecretOf(id)],
   })
   const saveState = async (id, patch) => {
-    state.connectors = { ...(state.connectors ?? {}), [id]: { ...state.connectors?.[id], ...patch } }
+    state.connectors = { ...state.connectors, [id]: { ...state.connectors?.[id], ...patch } }
     await rt.save()
   }
 
@@ -608,7 +608,7 @@ export function install(rt) {
       const discovery = await oauth.discover(remote)
       if (!current()) return
       if (discovery.metadata === undefined) throw new Error('This service does not publish OAuth sign-in metadata')
-      state.connectors = { ...(state.connectors ?? {}), [id]: { ...state.connectors?.[id], oauth: { authorizationServerUrl: discovery.authorizationServerUrl, resource: discovery.resource, scope: discovery.scope } } }
+      state.connectors = { ...state.connectors, [id]: { ...state.connectors?.[id], oauth: { authorizationServerUrl: discovery.authorizationServerUrl, resource: discovery.resource, scope: discovery.scope } } }
       await rt.save()
       if (current()) await startBrowserFlow(id, entry, { discovery, current })
     } catch (error) {

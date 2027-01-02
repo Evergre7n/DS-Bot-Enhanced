@@ -265,11 +265,11 @@ export function fixPackage(pkg) {
   // below 0x80000000, deterministically.
   const paraIds = new Set()
   for (const name of pkg.parts.keys()) {
-    if (!/^word\//.test(name) || !name.endsWith('.xml')) continue
+    if (!name.startsWith('word/') || !name.endsWith('.xml')) continue
     try { for (const p of elementsOf(parseXml(pkg.get(name)).documentElement, 'w:p')) paraIds.add(p.getAttribute('w14:paraId')) } catch { /* malformed stays */ }
   }
   for (const name of pkg.parts.keys()) {
-    if (!/^word\//.test(name) || !name.endsWith('.xml')) continue
+    if (!name.startsWith('word/') || !name.endsWith('.xml')) continue
     let doc
     try { doc = parseXml(pkg.get(name)) } catch { continue }
     const seen = new Set(); let dirty = false

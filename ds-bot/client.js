@@ -32488,7 +32488,7 @@ function AvatarEditor({ bot, actions, run: run2, onClose, leaving = false }) {
   const ref = (0, import_react28.useRef)(null);
   const fileRef = (0, import_react28.useRef)(null);
   const upload = (file) => {
-    if (file) void run2(avatarImage(file).then((image) => actions.updateBot(bot.id, { avatar: { ...bot.avatar ?? {}, image } })));
+    if (file) void run2(avatarImage(file).then((image) => actions.updateBot(bot.id, { avatar: { ...bot.avatar, image } })));
   };
   (0, import_react28.useEffect)(() => {
     const onDown = (event) => {
@@ -35636,7 +35636,7 @@ function coalesceTurnStepItems({ steps, tools, ownBotChat, isNonUserOwnTurn, inp
         } else {
           const noteTime = Number.isFinite(step?.time) ? step.time : Number.isFinite(step?.finalNode?.time) ? step.finalNode.time : void 0;
           const roomNote = roomNoteInfoOf(inputs, roster);
-          bgNotes = [{ text: fullText, preview: clipped, time: noteTime, ...progressTexts.length ? { progress: true } : {}, ...roomNote ?? {} }];
+          bgNotes = [{ text: fullText, preview: clipped, time: noteTime, ...progressTexts.length ? { progress: true } : {}, ...roomNote }];
         }
       }
     }
@@ -35830,7 +35830,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
     }
     const noteTime = Number.isFinite(data?.time) ? data.time : Number.isFinite(data?.finalNode?.time) ? data.finalNode.time : void 0;
     const roomNote = roomNoteInfoOf(inputs, roster);
-    return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime, ...progressTexts.length ? { progress: true } : {}, ...roomNote ?? {} }] };
+    return { lines: [], notes: [{ text: fullText, preview: clipped, time: noteTime, ...progressTexts.length ? { progress: true } : {}, ...roomNote }] };
   })() : { lines: [], notes: [] };
   const bgSummaryLines = bgSummaryData.lines;
   const rawBgNotes = bgSummaryData.notes;
@@ -60662,7 +60662,7 @@ function lineDiff(before, after) {
   if (midA.length * midB.length > DIFF_CELLS) {
     rows3.push(...midA.map((line) => ({ kind: "removed", line })), ...midB.map((_, j) => added(j)));
   } else {
-    const keep = Array.from({ length: midA.length + 1 }, () => new Array(midB.length + 1).fill(0));
+    const keep = Array.from({ length: midA.length + 1 }, () => Array.from({ length: midB.length + 1 }, () => 0));
     for (let i2 = midA.length - 1; i2 >= 0; i2--) {
       for (let j2 = midB.length - 1; j2 >= 0; j2--) {
         keep[i2][j2] = midA[i2] === midB[j2] ? keep[i2 + 1][j2 + 1] + 1 : Math.max(keep[i2 + 1][j2], keep[i2][j2 + 1]);
@@ -62608,7 +62608,7 @@ function StopPrivateApproval({ approval, disabled, start, Button: Button2, label
 
 // src/client/index.js
 var inject = ["sessions", "uiWorkspace", "uiConversation", "slots", "theme", "layout"];
-var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || /^Win/u.test(globalThis.navigator?.platform ?? "");
+var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || (globalThis.navigator?.platform ?? "").startsWith("Win");
 function apply(ctx) {
   ctx.effect(observeUiErrors, "ds-bot: desktop error markers");
   ctx.effect(() => installLocale(ctx.get("locale")), "ds-bot: interface copy");

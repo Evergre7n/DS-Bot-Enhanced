@@ -59,7 +59,7 @@ export function slimIndexEvent(event) {
   }
 }
 
-const likeOf = term => `%${term.replace(/[\%_]/g, char => `\\${char}`)}%`
+const likeOf = term => `%${term.replace(/[%_]/g, char => `\\${char}`)}%`
 // Each term is a quoted FTS5 phrase when trigrams can match it, else a LIKE filter.
 export function termQuery(terms, sessions, limit, hidden, newest = false, ownChat = false) {
   const ftsTable = ownChat ? 'own_lines' : 'lines'

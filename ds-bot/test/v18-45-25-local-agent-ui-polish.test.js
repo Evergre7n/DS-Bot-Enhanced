@@ -89,7 +89,7 @@ test('CliList and LocalAgentsPage merge MiniMax Code into custom route, show off
     if (Array.isArray(node)) return node.map(expand)
     if (typeof node !== 'object') return node
     if (typeof node.type === 'function') return expand(node.type(node.props))
-    return { ...node, props: { ...(node.props ?? {}), children: expand(node.props?.children) } }
+    return { ...node, props: { ...node.props, children: expand(node.props?.children) } }
   }
   const flatten = (node, out = []) => {
     if (node === null || node === undefined || node === false || node === true) return out
@@ -114,7 +114,7 @@ test('CliList and LocalAgentsPage merge MiniMax Code into custom route, show off
     useContext: ctx => ctx.value,
     useCallback: fn => fn,
     useSyncExternalStore: (_s, g) => g(),
-    createElement: (type, p, ...children) => ({ type, props: { ...(p ?? {}), children } }),
+    createElement: (type, p, ...children) => ({ type, props: { ...p, children } }),
     Fragment: 'fragment',
     useEffect() {}, useLayoutEffect() {},
     useState: (init) => {
@@ -401,7 +401,7 @@ test('i18n browser fallback and ds-bot:locale-ready restore Chinese step fold la
     useEffect() {},
     useLayoutEffect() {},
     useSyncExternalStore: (_s, g) => g(),
-    createElement: (type, p, ...children) => ({ type, props: { ...(p ?? {}), children } }),
+    createElement: (type, p, ...children) => ({ type, props: { ...p, children } }),
     Fragment: 'fragment',
     memo: fn => fn,
   }

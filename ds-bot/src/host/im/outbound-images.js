@@ -16,7 +16,7 @@ const isRemoteTarget = (target) => {
   if (value === '') return true
   // Windows drive path (C:\ or C:/) and file:// URLs are local; all other schemes are remote.
   if (/^[a-z]:[\\/]/i.test(value) || /^file:\/\//i.test(value)) return false
-  if (/^\/\//.test(value)) return true
+  if (value.startsWith('//')) return true
   return /^[a-z][a-z0-9+.-]*:/i.test(value)
 }
 

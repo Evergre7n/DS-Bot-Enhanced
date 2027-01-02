@@ -313,7 +313,7 @@ export function install(rt) {
       const agySpec = engineOfRoute('local-antigravity', customAgents())
       const bin = agySpec ? findEngineExecutable(agySpec, name => findExecutable(name)) : undefined
       const cwd = mkdtempSync(join(tmpdir(), 'dsb-agy-login-'))
-      return runAgyCliLogin({ bin, cwd, env: antigravityEnv({ ...(agySpec?.env ?? {}), AGY_UNIFIED_LOGIN: '0' }) })
+      return runAgyCliLogin({ bin, cwd, env: antigravityEnv({ ...agySpec?.env, AGY_UNIFIED_LOGIN: '0' }) })
         .finally(() => { try { rmSync(cwd, { recursive: true, force: true }) } catch {} })
     },
     // v18.45.49: onAgyAccountChanged already marks busy native Antigravity workers with

@@ -102,7 +102,7 @@ async function loadCellsEnv() {
 function expandTree(node, env, slotPrefix = 'sub') {
   if (node === null || node === undefined || typeof node !== 'object') return node
   if (typeof node.type === 'function') {
-    const { tree } = env.renderIn(`${slotPrefix}:${node.type.name || 'anon'}`, () => node.type({ ...(node.props ?? {}), children: node.children }))
+    const { tree } = env.renderIn(`${slotPrefix}:${node.type.name || 'anon'}`, () => node.type({ ...node.props, children: node.children }))
     return expandTree(tree, env, `${slotPrefix}:c`)
   }
   return {

@@ -534,7 +534,7 @@ export function install(rt) {
     } else if (served.some(entry => entry.id === model)) return accept()
     // 给已配置的 Cursor 模型去掉旧档位时保留原有的上下文和快速模式。只承认已列记录的这种投影。
     if (!cursorVariant && provider === 'local-cursor-cli' && served.some(entry => {
-      const match = /^([^\[\]]+)\[([^\[\]]+)\]$/.exec(entry.id)
+      const match = /^([^[\]]+)\[([^[\]]+)\]$/.exec(entry.id)
       if (!match) return false
       const kept = match[2].split(',').filter(field => !/^(?:reasoning_effort|effort|reasoning)=/.test(field.trim()))
       return model === (kept.length ? match[1] + '[' + kept.join(',') + ']' : match[1])
@@ -1095,7 +1095,7 @@ export function install(rt) {
     if (!info || typeof info !== 'object') return info
     const override = customContextWindowOf({ provider, model })
     if (override === undefined) return info
-    return { ...info, context: { ...(info.context ?? {}), contextWindow: override } }
+    return { ...info, context: { ...info.context, contextWindow: override } }
   }
   const initialLlm = serviceOf(ctx, 'llm')
   if (initialLlm && initialLlm[CONTEXT_WINDOW_WRAP] === undefined) {

@@ -210,7 +210,7 @@ export function toolImageContext(session, callId) {
   const message=session.deriveEventMessage?.(event);if(!message)continue;
   for(const block of message.content??[]){
    const a=block?.attachment;
-   if(block?.type!=='image'||!/^sha256:[a-f0-9]{64}$/.test(a?.attachmentId??'')||!/^image\//.test(a.mediaType??'')||!(a.width>0&&a.height>0&&a.bytes>0))continue;
+   if(block?.type!=='image'||!/^sha256:[a-f0-9]{64}$/.test(a?.attachmentId??'')||!(a.mediaType??'').startsWith('image/')||!(a.width>0&&a.height>0&&a.bytes>0))continue;
    images.set(a.attachmentId,{attachment:structuredClone(a),sourceSeq:event.seq,sourceMessageId:message.id});
   }
  }

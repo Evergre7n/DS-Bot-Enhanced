@@ -7222,14 +7222,14 @@ function fixPackage(pkg) {
   }
   const paraIds = /* @__PURE__ */ new Set();
   for (const name of pkg.parts.keys()) {
-    if (!/^word\//.test(name) || !name.endsWith(".xml")) continue;
+    if (!name.startsWith("word/") || !name.endsWith(".xml")) continue;
     try {
       for (const p of elementsOf(parseXml(pkg.get(name)).documentElement, "w:p")) paraIds.add(p.getAttribute("w14:paraId"));
     } catch {
     }
   }
   for (const name of pkg.parts.keys()) {
-    if (!/^word\//.test(name) || !name.endsWith(".xml")) continue;
+    if (!name.startsWith("word/") || !name.endsWith(".xml")) continue;
     let doc;
     try {
       doc = parseXml(pkg.get(name));
@@ -8493,8 +8493,8 @@ function cellValue(c, shared, fmt, epoch = 25569) {
   if (t === "s" && value !== void 0) value = shared[Number(value)] ?? `#SST${value}`;
   else if (t === "b") value = value === "1";
   else if (t === "str" || t === "inlineStr") value = t === "inlineStr" ? spreadsheetText(childOfLocal(c, "is")) : value;
-  else if (t === "e") value = value;
-  else if (value !== void 0 && (fmt.get(Number(c.getAttribute("s") ?? 0)) === "date" || dateLike(fmt.get(Number(c.getAttribute("s") ?? 0)), Number(value))) && !Number.isNaN(Number(value))) {
+  else if (t === "e") {
+  } else if (value !== void 0 && (fmt.get(Number(c.getAttribute("s") ?? 0)) === "date" || dateLike(fmt.get(Number(c.getAttribute("s") ?? 0)), Number(value))) && !Number.isNaN(Number(value))) {
     const days = Number(value) - epoch;
     value = new Date(days * 864e5).toISOString().slice(0, value.includes(".") ? 19 : 10);
   }
