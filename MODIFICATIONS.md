@@ -4,6 +4,13 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.126 - Suspended-turn preemption fix, IM/schedule/OAuth/MCP security hardening, office/schema ports & orphan `.tmp` sweeper
+
+- Settle externally aborted `suspended` native turns in `ds-bot/src/host/local-agents/adapter.js` (`liveFor`, `streamOnLive` `openCall` restricted to interactive tools, `sendInput` orphaned non-interactive pending cleanup, `drain` ACP cancel-queue resumption) with 4-scenario regression coverage.
+- Classify explicit no-reply one-way archive/record/addendum notices as `chat` in `ds-bot/src/host/board-intake.js` while keeping directive/action guards intact.
+- Port upstream `#4907`/`#4957`/`#4962` (IM SSRF/3xx/filename/WS hardening), `#4908` (`schedule_delete` isolation & unowned fail-closed), `#4916` (Mail OAuth `userinfo` verification), `#4963` (Windows stdio MCP minimal env & loopback `NO_PROXY`), `#4992`/`#4994` (XLSX `<rPh>` & DOCX fields/`AlternateContent`, rebuilt `ds-bot/office.js`), and `#4993` (`tool-schema.js` local `$ref/$defs` inlining).
+- Add startup allowlisted orphan `.tmp` sweeper (`ds-bot/src/host/orphan-tmp-sweep.js` + `state-gc.js`), support unpacked `ds-bot/office.js` updates in `scripts/windows/assemble.py`, align `memory-pending.test.js` with exported `MAX_BYTES`, and clear 56 `oxlint` warnings.
+
 ## v18.45.125 - Short-TTL cold-read memoization and archived resumed-turn zero-hydration guard
 
 - Replace the `COLD_LOG_MEMO_MAX_EVENTS = 2500` exclusion in `optional-dsh-runtime-patches/patched-session-persistence-jsonl/index.js` with `COLD_LOG_MEMO_MAX_ENTRIES = 2` and a `15s` unref'd auto-eviction TTL (`coldLogMemoTimers`) so large multi-thousand-event logs decode once per paginated history scan instead of re-decompressing per page and timing out (`RESUME_HISTORY_UNKNOWN`), while still releasing 100% of cold heap shortly after reading.

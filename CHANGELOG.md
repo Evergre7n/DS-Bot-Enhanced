@@ -2,6 +2,15 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.126] - 2027-01-02
+
+### Fixed
+
+- Fix suspended-turn `STEER_CUT` preemption message loss in `ds-bot/src/host/local-agents/adapter.js`: settle externally aborted `suspended` native turns in `liveFor()` before entering the next turn so delayed `TURN_ABORTED_BY_USER` errors cannot kill a new user message, restrict non-Codex `openCall` user-reply matching strictly to interactive tools (`ask_user`, `show_view`, `browser_handoff`, `computer_handoff`) so ordinary host MCP calls (`task_board`, `read_own_chat`, etc.) cannot swallow a new user message, clear orphaned non-interactive pending entries on ACP preemption in `sendInput()`, and broaden `drain()` cancelled-turn queue resumption across all ACP adapters.
+- Fix `ds-bot/src/host/board-intake.js` (`informational()`) so explicit no-reply one-way archive/record/addendum notices classify as `chat` instead of creating zombie task cards while preserving all directive and action-sentence guards.
+- Port upstream `Fei-Craft/DS-Bot` security and stability fixes (`#4907`/`#4957`/`#4962` IM platform SSRF allowlist, hop-by-hop 3xx redirect validation, cross-origin sensitive-header stripping, filename traversal/CRLF sanitization, and `null`/array WS frame immunity across DingTalk/QQ/WeCom; `#4908` `schedule_delete` same-owner isolation & unowned Bot fail-closed; `#4916` Google Mail OAuth fail-closed `userinfo` verification; `#4963` Windows stdio MCP minimal system env & loopback `NO_PROXY`; `#4992` XLSX `<rPh>` skipping; `#4994` DOCX field/AlternateContent deduplication; `#4993` `plainToolSchema` local `$ref/$defs` inlining).
+- Add allowlisted, `lstat`-guarded, dead-PID-verified startup orphan `.tmp` sweeper (`orphan-tmp-sweep.js` via `state-gc.js`), fix `scripts/windows/assemble.py` unpacked `ds-bot/office.js` integrity updates, export `MAX_BYTES` to fix legacy `memory-pending.test.js`, and clear 56 zero-risk `oxlint` warnings (`160 -> 100`, `0 errors`).
+
 ## [18.45.125] - 2027-01-02
 
 ### Fixed
