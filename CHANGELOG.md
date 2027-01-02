@@ -2,6 +2,22 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.127] - 2027-01-02
+
+### Added
+
+- Add safe idle-agent cold eviction module (`ds-bot/src/host/agent-evict.js`, wired via `state-gc.js` and `local-agents/index.js`) that captures native `ctx.agents.create`/`resume` `{ agent, dispose }` handles without patching upstream DSH packages, evicting idle archived segments (>=5m) and cold non-main Bot sessions (>=45m) behind 8 safety gates plus a post-flush `seq` race check (permanently protects Main Bots; instant kill switch via `DSBOT_DISABLE_AGENT_EVICT=1`).
+
+### Fixed
+
+- Optimize `ds-bot/src/host/task-board.js` (`withDeadlines()`) to skip closed/archived and reminder cards before regex deadline parsing and parent-activity aggregation (49.5x faster `countsOnly` P99 on 2,504 production cards: `50.985 ms -> 1.029 ms`).
+- Fix `ds-bot/src/host/models.js` (`agent/request-error`) latent `TypeError: Cannot read properties of undefined (reading 'count')` across 429, upstream timeout, and `MALFORMED_RESPONSE` retry buckets when `turn` and `step` are both `undefined`.
+- Fix one-off side-channel text asks (`memory tidy` / `review` / `summary`) in `adapter.js`, `acp.js`, and `memory-copy.js`: inject `ONE_OFF_NO_TOOLS_GUARD`, pick lowest reasoning effort via `pickLowestEffort`, and hard-reject ACP permission requests on `ephemeral` sessions (eliminating 360s timeouts and QuickJS crashes).
+- Fix `ds-bot/src/host/local-agents/adapter.js` (`preemptNativeTurnForHuman()`) 12-second settle stall when the underlying engine is already idle (`12,015 ms -> 6.99 ms`).
+- Extend `ds-bot/src/host/resume.js` `inflight.json` transient Windows `EPERM` rename backoff to 6 attempts and schedule a 600ms `.unref()` background retry cleared cleanly on stop.
+- Port upstream `#4965` (`ds-bot/src/host/browser/session.js` & `refs.js`) for button-triggered `filechooser` uploads in `browser_upload`, write-target re-inspection before click, unexpected download cancellation, and `unknownByOrigin` lock.
+- Resolve 5 historical test drifts (`history.test.js`, `earlier-body.test.js` Windows CRLF, `dsh-update.test.js` dynamic version/repo slug, `doctor.test.js` cross-platform fake pnpm, and `feedback.test.js` local-only privacy diagnostics verification).
+
 ## [18.45.126] - 2027-01-02
 
 ### Fixed

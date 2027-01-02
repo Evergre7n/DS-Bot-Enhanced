@@ -4,6 +4,14 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.127 - Safe idle-agent cold eviction, 49.5x board countsOnly speedup, models.js null-guard, one-off side-ask no-tools guard & upstream #4965
+
+- Add `ds-bot/src/host/agent-evict.js` (wired via `state-gc.js` / `local-agents/index.js`) for 8-gate safe cold eviction of idle archived segments (>=5m) and cold non-main Bot sessions (>=45m) with post-flush `seq` race check and `DSBOT_DISABLE_AGENT_EVICT=1` kill switch.
+- Skip closed/reminder cards in `ds-bot/src/host/task-board.js::withDeadlines()` for a 49.5x `countsOnly` P99 speedup (`50.985 ms -> 1.029 ms` on 2,504 cards).
+- Guard `undefined` retry buckets in `ds-bot/src/host/models.js` (`!rl ||`, `!tr ||`, `!retries ||`) when `turn` and `step` are both `undefined`.
+- Harden one-off side-channel asks (`adapter.js`, `acp.js`, `memory-copy.js`) with `ONE_OFF_NO_TOOLS_GUARD`, `pickLowestEffort`, and `ephemeral` ACP permission hard-reject; fix `preemptNativeTurnForHuman()` 12s idle settle stall.
+- Extend `resume.js` `inflight.json` Windows `EPERM` backoff (6 attempts) + 600ms `.unref()` background retry; port upstream `#4965` (`browser_upload` button file-chooser + safe write-target check); resolve 5 historical test drifts (`history`, `earlier-body`, `dsh-update`, `doctor`, `feedback`).
+
 ## v18.45.126 - Suspended-turn preemption fix, IM/schedule/OAuth/MCP security hardening, office/schema ports & orphan `.tmp` sweeper
 
 - Settle externally aborted `suspended` native turns in `ds-bot/src/host/local-agents/adapter.js` (`liveFor`, `streamOnLive` `openCall` restricted to interactive tools, `sendInput` orphaned non-interactive pending cleanup, `drain` ACP cancel-queue resumption) with 4-scenario regression coverage.
