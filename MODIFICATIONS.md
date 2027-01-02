@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.128 - Zombie recoveryTurns & peer wait reaping, blocked-card continuation hints, periodic orphan .tmp sweep & test debt cleanup
+
+- Add read-only `isPeerWorkTerminal()` in `task-board.js` / `board-runtime.js` and wire silent reaping into `resume.js` and `handoffs.js` (`STALE_CANCELLED_WORK_TTL_MS = 24h`, `activeHeld` guard, and cancelled-card Phase-3 phantom-release block) so already-closed peer waits (`done` or `>=24h cancelled`) and ancient archived `recoveryTurns` retire cleanly with zero phantom replies while protecting active works, `<24h` cancelled drafts, and isolated seats.
+- Add `continuationBlockedHint()` in `board-runtime.js` for host-interrupted blocked cards across Direct and all engines while keeping true `blocked` state and `get -> resume` flow.
+- Run `sweepOrphanTempFiles` in the 30-minute periodic `state-gc.js` tick in addition to `+20s` boot; fix `test/diagnostics.test.js` (`21/21 PASS`) and remove 6 `oxlint` warnings in `dev/shots-local-agents.mjs` (`100 -> 94`).
+
 ## v18.45.127 - Safe idle-agent cold eviction, 49.5x board countsOnly speedup, models.js null-guard, one-off side-ask no-tools guard & upstream #4965
 
 - Add `ds-bot/src/host/agent-evict.js` (wired via `state-gc.js` / `local-agents/index.js`) for 8-gate safe cold eviction of idle archived segments (>=5m) and cold non-main Bot sessions (>=45m) with post-flush `seq` race check and `DSBOT_DISABLE_AGENT_EVICT=1` kill switch.

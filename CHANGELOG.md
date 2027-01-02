@@ -2,6 +2,15 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.128] - 2027-01-03
+
+### Fixed
+
+- Retire zombie `inflight.json` `recoveryTurns` and dead `state.works` peer waits (`等 XXX 交回`) when all associated non-isolated board cards are already closed (`done` or `>=24h cancelled` without active attachments/notices) across `task-board.js` (`isPeerWorkTerminal`), `board-runtime.js`, `resume.js`, and `handoffs.js`, eliminating immortal stale waits without ever sending phantom replies while protecting active works, `<24h` cancelled drafts, and isolated seats.
+- Add Layer-1 host-interrupted blocked-card continuation hints (`board-runtime.js::continuationBlockedHint`) so Direct and all-engine Bots receive explicit recovery guidance on blocked cards while preserving true `status='blocked'` and `get -> resume` semantics.
+- Run periodic orphan `.tmp` sweeps inside the 30-minute `state-gc.js` tick (not only at `+20s` boot) so dead-PID `.tmp` files created during graceful shutdown clean up automatically after 10 minutes without requiring another restart.
+- Resolve historical `test/diagnostics.test.js` drift (`21/21 PASS`) and clean 6 `eslint(no-unused-expressions)` warnings in `dev/shots-local-agents.mjs` (`oxlint`: `100 -> 94 warnings / 0 errors`).
+
 ## [18.45.127] - 2027-01-02
 
 ### Added
