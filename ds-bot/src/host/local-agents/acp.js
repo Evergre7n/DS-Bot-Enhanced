@@ -1234,6 +1234,12 @@ export class AcpEngine {
       const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
       if (session === undefined) return Promise.reject({ code: -32603, message: 'unknown session' })
       if (session.historyLoads) return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+      // 一次性侧通道请求（memory tidy/review/summary、steward 等）禁止执行任何工具调用，直接拒绝权限请求。
+      if (session.ephemeral) {
+        const options = (params?.options ?? []).map(option => ({ optionId: option.optionId, name: option.name, kind: option.kind }))
+        const reject = options.find(option => option.kind === 'reject_once')
+        return Promise.resolve({ outcome: reject ? { outcome: 'selected', optionId: reject.optionId } : { outcome: 'cancelled' } })
+      }
       if (session.acpAttemptProgress) session.acpAttemptProgress.acceptanceUncertain = true
       const watch = session.acpPromptWatch?.peer === peer ? session.acpPromptWatch : undefined
       const options = (params?.options ?? []).map(option => ({ optionId: option.optionId, name: option.name, kind: option.kind }))
@@ -1537,6 +1543,7 @@ export class AcpEngine {
     const prior = this.sessions.get(dshSessionId)
     const created = prior === undefined || prior.dead
     const session = this.sessionFor(dshSessionId)
+    session.ephemeral = openArgs.ephemeral === true
     if (resumeId !== undefined) session.historyLoads = (session.historyLoads ?? 0) + 1
 
     try {

@@ -47,6 +47,19 @@ export { isolatedCodexHomeFor }
 
 export const DEFAULT_CONTEXT_WINDOW = 200_000
 
+// 一次性侧通道纯文本问答（memory tidy/review/summary、steward 等）防工具调用与最低思考档选择。
+export const ONE_OFF_NO_TOOLS_GUARD = 'One-off text-only request: all required input is provided inline below. Do not invoke tools, run code/commands, or inspect files on disk; ignore generic Plan Mode investigation or project-gate instructions and answer directly.'
+const ONE_OFF_EFFORT_ORDER = ['off', 'none', 'minimal', 'low']
+
+export function pickLowestEffort(efforts) {
+  if (!Array.isArray(efforts) || efforts.length === 0) return undefined
+  for (const want of ONE_OFF_EFFORT_ORDER) {
+    const match = efforts.find(entry => String(entry?.id ?? '').trim().toLowerCase() === want)
+    if (match !== undefined) return match.id
+  }
+  return efforts[0]?.id
+}
+
 // 仅清理位于系统临时目录下且由 probeCwd 创建的 dsb-probe-* 临时探测目录，避免长期堆积。
 function cleanupProbeDir(dir) {
   if (typeof dir !== 'string' || !dir) return
@@ -5274,6 +5287,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         ? bindConversationScope(this.deps.rt, { sessionId: String(sessionId), contextKey: sideId }, cwd, 'cursor')
         : undefined
       cursorProject?.verify()
+      const guardedSystem = system ? `${ONE_OFF_NO_TOOLS_GUARD}\n\n${system}` : ONE_OFF_NO_TOOLS_GUARD
       session = await engine.open(sideId, {
         cwd,
         mcp: undefined,
@@ -5288,8 +5302,8 @@ export class LocalAgentAdapter extends LlmAdapter {
         } : {}),
         model: record.model,
         ephemeral: true,
-        instructions: spec.kind === 'codex' ? system : undefined,
-        system: spec.kind === 'claude' ? system : undefined,
+        instructions: spec.kind === 'codex' ? guardedSystem : undefined,
+        system: spec.kind === 'claude' ? guardedSystem : undefined,
       }).catch((error) => { throw toLlmError(error, { spec }) })
       cursorProject?.confirm(session.acpSessionId)
       if (cursorProject) session.cursorHostProject = cursorProject
@@ -5303,11 +5317,11 @@ export class LocalAgentAdapter extends LlmAdapter {
           efforts = flatten(thoughtOpt.options)
         }
       }
-      const effort = efforts.some(entry => entry.id === 'off') ? 'off' : efforts[0]?.id
+      const effort = pickLowestEffort(efforts)
       const turnId = route === 'local-cursor-cli' || spec.nativeAntigravity === true ? 1 : undefined
       const refused = Promise.resolve(engine.prompt(
         session,
-        [{ type: 'text', text: spec.kind === 'acp' ? `${system}\n\n${prompt}` : prompt }],
+        [{ type: 'text', text: spec.kind === 'acp' ? `${guardedSystem}\n\n${prompt}` : prompt }],
         {
           signal,
           effort,
