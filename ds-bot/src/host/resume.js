@@ -630,10 +630,12 @@ export function install(rt) {
   let stopped = false
   let latest
   let due = false
+  let retryTimer
   let quietVersion = 0, writeOK = true, quietSaving = false
   const persist = () => {
     // Only the host that saves the team runs its work again.
     if (stopped || rt.readOnly() !== undefined) return
+    if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
     if (globalThis[Symbol.for('ds-bot.quiet-exit.v1')] && !quietSaving) quietVersion++
     latest = JSON.stringify({ turns, queued, scheduleRecoveries, ...(Object.keys(scheduleReviews).length ? { scheduleReviews } : {}), recoveryTurns: [...pendingRecoveryTurns.values(), ...unknownRecoveryTurns] })
     // One write waits at a time and takes the latest notes, so a busy round does not
@@ -653,11 +655,18 @@ export function install(rt) {
           writeOK = true
           break
         } catch (error) {
-          if (!['EBUSY', 'EPERM', 'EACCES'].includes(error.code) || attempt === 4) throw error
-          await new Promise(resolve => setTimeout(resolve, 25 * (2 ** attempt)))
+          if (!['EBUSY', 'EPERM', 'EACCES'].includes(error.code) || attempt === 6) throw error
+          await new Promise(resolve => setTimeout(resolve, Math.min(400, 25 * (2 ** attempt))))
         }
       }
-    }).catch(error => { writeOK = false; rt.warn('ds-bot: noting running turns failed: %s', error) })
+    }).catch(error => {
+      writeOK = false
+      if (['EBUSY', 'EPERM', 'EACCES'].includes(error?.code) && !stopped && retryTimer === undefined) {
+        retryTimer = setTimeout(() => { retryTimer = undefined; persist() }, 600)
+        retryTimer.unref?.()
+      }
+      rt.warn('ds-bot: noting running turns failed: %s', error)
+    })
   }
   const update = (id, change) => {
     const next = change(turns[id])
@@ -3145,6 +3154,8 @@ export function install(rt) {
       stopped = true
       stopQuiet?.()
       clearTimeout(timer)
+      clearTimeout(retryTimer)
+      retryTimer = undefined
       return writing
     }
   }, 'ds-bot: resume interrupted turns')
