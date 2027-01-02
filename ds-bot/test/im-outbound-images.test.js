@@ -412,9 +412,28 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
   await rt.imEndpoint('im-chat', { id: conn.id, chatKey: 'c-grp', target: { roomId: 'r1' } })
   events.length = 0
 
+  const sessionLogs = new Map()
+  const sessionTurns = new Map()
+  const sessionObj = (sessionId) => {
+    if (!sessionLogs.has(sessionId)) sessionLogs.set(sessionId, [])
+    const log = sessionLogs.get(sessionId)
+    return {
+      id: sessionId,
+      get seq() { return log.length },
+      snapshotEvents: (from = 0) => log.slice(from),
+    }
+  }
   const emitEvent = (sessionId, type, data) => {
+    const sess = sessionObj(sessionId)
+    const log = sessionLogs.get(sessionId)
+    if (type === 'turn/start' && Number.isInteger(data?.turn)) sessionTurns.set(sessionId, data.turn)
+    const enriched = type === 'assistant/message' && data?.turn === undefined && sessionTurns.has(sessionId)
+      ? { ...data, turn: sessionTurns.get(sessionId) }
+      : data
+    const ev = { seq: log.length + 1, type, data: enriched, time: Date.now() }
+    log.push(ev)
     for (const listener of ctx.listeners.get('session/event') ?? []) {
-      if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
+      if (listener.length >= 2) listener(sess, ev)
     }
   }
 
@@ -423,7 +442,7 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
   await fake.handlers.onMessage({ chat: { key: 'c-dm', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'make charts', images: [], files: [], mentioned: false, messageId: 'm2' })
   const rpcId = prompts.at(-1).requestId
   emitEvent('a', 'turn/start', { turn: 1 })
-  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'make charts' }], source: { rpcId } })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'make charts' }], source: { kind: 'user', rpcId } })
   // Fail the 2nd image with a permanent error so it lands in failedSends for im-retry.
   imageFails.push(undefined, Object.assign(new Error('upload rejected'), { permanent: true }))
   emitEvent('a', 'assistant/message', {
@@ -462,7 +481,7 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
   await fake.handlers.onMessage({ chat: { key: 'c-grp', kind: 'group', title: 'Ops' }, sender: { id: 'u1', name: 'Fei' }, text: 'plot it', images: [], files: [], mentioned: true, messageId: 'm3' })
   const grpRpc = prompts.at(-1).requestId
   emitEvent('r1', 'turn/start', { turn: 1 })
-  emitEvent('r1', 'user/message', { content: [{ type: 'text', text: 'plot it' }], source: { rpcId: grpRpc } })
+  emitEvent('r1', 'user/message', { content: [{ type: 'text', text: 'plot it' }], source: { kind: 'user', rpcId: grpRpc } })
   rt.logRoom(rt.roomOf('r1'), { who: 'Writer', botId: 'b', text: '~~~md\n![Fake](./ignored.png)\n~~~\n![Plot](./plot.png)' })
   await until(() => events.filter(e => e.chat === 'c-grp').length === 2)
   assert.deepEqual(events.map(e => [e.kind, e.kind === 'text' ? e.text : e.name]), [
@@ -482,7 +501,7 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
   await fake.handlers.onMessage({ chat: { key: 'c-dm', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'hold', images: [], files: [], mentioned: false, messageId: 'm4' })
   const holdRpc = prompts.at(-1).requestId
   emitEvent('a', 'turn/start', { turn: 3 })
-  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'hold' }], source: { rpcId: holdRpc } })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'hold' }], source: { kind: 'user', rpcId: holdRpc } })
   emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'Secret ![A](./output/a.png)' }] } })
   await until(() => releaseRead !== undefined)
   await rt.imEndpoint('im-unpair', { id: conn.id, senderId: 'u1' })
