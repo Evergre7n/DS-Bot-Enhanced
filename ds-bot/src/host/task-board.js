@@ -101,6 +101,8 @@ function deadline(card) {
 function* withDeadlines(db) {
   const parents = index(db).children
   for (const card of db.cards) {
+    // boardStats 会直接跳过所有已归档终态与提醒卡；提前过滤避免每轮 countsOnly 对数千张历史终态卡重复做正则与父子聚合。
+    if (card.reminderOf || closed(card)) continue
     const dueAt = deadline(card)
     const lastProgressAt = parents.has(card.id) ? parentActivity(db,card,deps(db,card)).lastProgressAt : card.lastProgressAt
     yield dueAt === card.dueAt && lastProgressAt === card.lastProgressAt ? card : { ...card, dueAt, lastProgressAt }
