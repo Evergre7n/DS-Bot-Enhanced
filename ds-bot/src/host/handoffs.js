@@ -588,6 +588,7 @@ export function install(rt) {
   // still exists cannot be told apart from a DSH that cannot read Sessions, and a
   // running child must not be given up on a guess.
   const STALE_WORK_GRACE_MS = 15 * 60_000
+  const STALE_CANCELLED_WORK_TTL_MS = 24 * 60 * 60_000
   const WORK_RECONCILE_INTERVAL_MS = 5 * 60_000
   const ACTIVE_BG_TASK_STATUSES = new Set(['running', 'waiting_work', 'waiting_approval'])
 
@@ -728,6 +729,18 @@ export function install(rt) {
         }
       }
 
+      const isBoardWorkReapable = (workId, w) => {
+        if (!w || w.room !== undefined || w.fromRoom !== undefined || w.child !== undefined || !w.from || !w.to) return false
+        const terminal = rt.board?.isPeerWorkTerminal?.(workId, w.from, w.to)
+        if (terminal === 'done') return !w.privateReplyAttachments && !pendingNotice(w)
+        if (terminal === 'cancelled') {
+          return typeof w.at === 'number' && now - w.at >= STALE_CANCELLED_WORK_TTL_MS
+            && !w.privateReplyAttachments && !pendingNotice(w)
+        }
+        return false
+      }
+      const activeHeld = (workId, w) => typeof w?.held === 'string' && w.held.trim() !== '' && !isBoardWorkReapable(workId, w)
+
       const hasAliveAncestorOrSelf = (startId) => {
         const seen = new Set()
         for (let cur = startId; cur !== undefined && !seen.has(cur); cur = works()[cur]?.parent) {
@@ -735,7 +748,7 @@ export function install(rt) {
           const w = works()[cur]
           if (!w) break
           if (protectedIds.has(cur)
-            || (typeof w.held === 'string' && w.held.trim() !== '')
+            || activeHeld(cur, w)
             || (typeof w.at === 'number' && now - w.at < graceMs)) {
             return true
           }
@@ -755,13 +768,14 @@ export function install(rt) {
         if (!cancelPeerWait(id, work, parent)) protectedIds.add(id)
       }
       for (const [id, work] of Object.entries(works())) {
-        // 已读只证明收到了子项取消通知，不能把上级的旧稿放行。
-        if (!hasCancelledChild(work)) continue
+        // 已读只证明收到了子项取消通知，不能把上级的旧稿放行；超 24h 且已终态的僵尸根单除外。
+        if (!hasCancelledChild(work) || isBoardWorkReapable(id, work)) continue
         protectedIds.add(id)
         liveWorkIds.add(id)
       }
       for (const id of cancelledOrders) {
         const held = works()[id]
+        if (isBoardWorkReapable(id, held)) continue
         if (held?.progress?.length || held?.results?.length || held?.privateReplyAttachments) protectedIds.add(id)
       }
       const parentsWithPrunedChild = new Set()
@@ -774,7 +788,7 @@ export function install(rt) {
             dirty = true
             passChanged = true
           }
-          const hasHeld = typeof work.held === 'string' && work.held.trim() !== ''
+          const hasHeld = activeHeld(id, work)
           const aliveSelf = protectedIds.has(id)
             || hasHeld
             || (typeof work.at === 'number' && now - work.at < graceMs)
@@ -792,7 +806,7 @@ export function install(rt) {
             const parentId = work.parent
             const parentWork = parentId !== undefined ? works()[parentId] : undefined
             if (parentWork !== undefined && Array.isArray(parentWork.open) && parentWork.open.includes(id)) {
-              const parentHasHeld = typeof parentWork.held === 'string' && parentWork.held.trim() !== ''
+              const parentHasHeld = activeHeld(parentId, parentWork)
               const upstreamWaiting = parentHasHeld || hasAliveAncestorOrSelf(parentId)
               if (upstreamWaiting) {
                 if (!parentHasHeld && parentWork.to !== undefined && rt.botOf(parentWork.to) !== undefined) {
@@ -839,8 +853,9 @@ export function install(rt) {
         for (const [id, work] of Object.entries(works())) {
           if (work === undefined) continue
           const openLen = Array.isArray(work.open) ? work.open.length : 0
-          const hasHeld = typeof work.held === 'string' && work.held.trim() !== ''
-          if (openLen !== 0 || !hasHeld || work.needsFreshReply || invalidBackgroundReceipt(work.held) || liveWorkIds.has(id)) continue
+          const hasHeld = activeHeld(id, work)
+          if (openLen !== 0 || !hasHeld || work.needsFreshReply || invalidBackgroundReceipt(work.held) || liveWorkIds.has(id)
+              || rt.board?.isPeerWorkTerminal?.(id, work.from, work.to) === 'cancelled') continue
           // If the recipient still has a queued/inbox message for this work (e.g. a normal reply
           // not yet consumed), wait for that turn unless we just pruned its last orphan child.
           if (inflightIds.has(id) && !parentsWithPrunedChild.has(id)) continue

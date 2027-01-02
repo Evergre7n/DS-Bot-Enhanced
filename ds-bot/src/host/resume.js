@@ -1091,16 +1091,27 @@ export function install(rt) {
     for (const [key, row] of pendingRecoveryTurns) {
       const sid = row?.sessionId
       const botId = row?.record?.botId
+      const trig = row?.record?.trigger
+      if (trig?.role === 'request' && typeof trig.exchangeId === 'string' && trig.exchangeId
+          && trig.senderSessionId && botId
+          && rt.board?.isPeerWorkTerminal?.(trig.exchangeId, trig.senderSessionId, botId)) {
+        // 原派单在看板上已全部终态（done/cancelled/ended），不再把僵尸 recoveryTurns 永久保活进 protectedIds。
+        pendingRecoveryTurns.delete(key)
+        prunedSuperseded = true
+        continue
+      }
       if (!isActiveRecoverySession(sid, botId)) {
         // A superseded historical part with no running turn, no queued delivery, and no inbox
         // items must never keep stale work IDs immortal in `protectedIds` (e.g. ZCode1 part 103).
-        if (row?.record?.scheduleOrigin && Object.keys(scheduleRecoveries[sid] ?? {}).length === 0) {
+        const noSched = Object.keys(scheduleRecoveries[sid] ?? {}).length === 0
+        const noLiveWork = !trig?.exchangeId || !rt.ownsWork?.(botId, trig.exchangeId)
+        if (noSched && (row?.record?.scheduleOrigin || noLiveWork)) {
           pendingRecoveryTurns.delete(key)
           prunedSuperseded = true
         }
         continue
       }
-      collectRefIds(ids, row?.record?.trigger)
+      collectRefIds(ids, trig)
     }
     if (prunedSuperseded) persist()
     for (const row of unknownRecoveryTurns) collectRefIds(ids, row?.record?.trigger)
@@ -2679,6 +2690,9 @@ export function install(rt) {
       const delivered = await deliveredAnswer(record.botId, sender, workId)
       if (delivered.answered) {
         if (owns) rt.closeWork?.(workId, name, delivered.text || rt.answerText(workId, '', name))
+        return true
+      }
+      if (sender && record.botId && rt.board?.isPeerWorkTerminal?.(workId, sender, record.botId)) {
         return true
       }
       return false

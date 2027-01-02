@@ -1067,6 +1067,27 @@ export function createTaskBoard({
     }
     return false
   }
+  // 仅基于已提交快照判断原派单在看板上的全部关联卡是否均已终态（'done' / 'cancelled' / false），
+  // 用于安全退役残留 recoveryTurns 与僵尸 state.works（隔离席位、群卡、无卡、存在任意未结卡或 control 时一律返回 false）。
+  function isPeerWorkTerminal(inputId, issuerId, botId) {
+    const db = committed
+    if (!db || typeof inputId !== 'string' || !inputId || !issuerId || !botId || issuerId === botId) return false
+    if (isolated(issuerId) || isolated(botId)) return false
+    const rows = index(db).byIssuer.get(issuerId)
+    if (!rows?.length) return false
+    let matched = 0
+    let allDone = true
+    for (const i of rows) {
+      const card = db.cards[i]
+      if (!card || card.isolatedOrder || card.source !== 'bot' || card.roomId) continue
+      if (card.botId !== botId || card.issuerId !== issuerId || card.inputId !== inputId) continue
+      if (card.control || !closed(card)) return false
+      if (card.status !== 'done') allDone = false
+      matched += 1
+    }
+    if (matched === 0) return false
+    return allDone ? 'done' : 'cancelled'
+  }
   function checklistFinished(db, card) {
     if (!card.steps.every(s => s.done)) return false
     const required = deps(db,card).filter(c => c.required)
@@ -1856,6 +1877,6 @@ export function createTaskBoard({
       noticeReview(db,card) && 'notice' || related(db,card,{user:true})?.foldedInto && 'linked' ||
       reminderOnly(db,card,{botId:card.botId,roomId:card.roomId}) && 'linked',
   })
-  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, peerReplyState, hasPendingReviewReply, retainedRequestKeys, offer, delivery, extend, admit, restartAssignment, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, deliveryAfterNotice, hasCompletions, readReceipt,
+  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, peerReplyState, hasPendingReviewReply, isPeerWorkTerminal, retainedRequestKeys, offer, delivery, extend, admit, restartAssignment, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, deliveryAfterNotice, hasCompletions, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }
