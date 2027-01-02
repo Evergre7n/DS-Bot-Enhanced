@@ -3,6 +3,8 @@
 // Safely prunes terminal/orphan records without touching active turns, pending approvals,
 // open works, or recent segments.
 
+import { sweepOrphanTempFiles } from './orphan-tmp-sweep.js'
+
 const SIX_HOURS_MS = 6 * 3_600_000
 const ONE_DAY_MS = 24 * 3_600_000
 const SEVEN_DAYS_MS = 7 * ONE_DAY_MS
@@ -312,9 +314,14 @@ export function install(rt) {
 
   rt.ctx.effect(() => {
     let lastIndexMaintAt = 0
+    let orphanTmpSwept = false
     const runSweep = () => {
       if (rt.readOnly?.() !== undefined) return
       void rt.load().then(async () => {
+        if (!orphanTmpSwept && typeof rt.home === 'string' && rt.home !== '') {
+          orphanTmpSwept = true
+          await sweepOrphanTempFiles(rt.home).catch(() => {})
+        }
         try { await rt.board?.store?.preparePeerWork?.() }
         catch { rt.warn?.('ds-bot: task board: 看板暂不可用，本轮暂缓淘汰请求身份。') }
         const now = Date.now()
