@@ -1063,6 +1063,10 @@ export class AgyAccountManager {
     })
   }
 
+  isLoginInProgress() {
+    return this.loginInProgress === true
+  }
+
   // v18.45.53: sign an account into a slot with DS Bot's own (refreshable) CLI credential. The previous
   // selection stays active unless it was missing or held an unrefreshable desktop token.
   loginSlot(slot) {
@@ -1079,49 +1083,55 @@ export class AgyAccountManager {
         const target = restoreTarget ?? before
         if (target) await this.backend.writeCred(target).catch(() => {})
       }
-      if (typeof this.backend.deleteCred === 'function') await this.backend.deleteCred().catch(() => {})
-      let cred = null
+      // 标记槽位登录进行中，覆盖 deleteCred() 到凭据写回/回滚全窗口，避免并发模型发现探测空 CredMan 误报 -32000。
+      this.loginInProgress = true
       try {
-        await this.loginRunner()
-        cred = await this.backend.readCred()
-      } catch (error) {
-        await putBack()
-        throw error
-      }
-      const identity = cred ? parseCredentialIdentity(cred.blob) : null
-      if (!cred || !identity) {
-        await putBack()
-        throw new Error('Antigravity sign-in was not completed')
-      }
-      const other = slot === 'A' ? 'B' : 'A'
-      if (this.slots[other]?.accountId === identity.accountId) this.slots[other] = null
-      this.slots[slot] = { slot, ...(await this.encryptCredSnapshot(cred, identity, { tokenOrigin: 'cli' })) }
-      this.cooldownUntil.delete(identity.accountId)
-      const keepPrevious = Boolean(restoreTarget && previousSlot && previousSlot !== slot && this.slots[previousSlot]
-        && this.slots[previousSlot].accountId === restoreTarget.identity.accountId
-        && this.slots[previousSlot].tokenOrigin !== 'unified')
-      const prevActive = this.activeAccountId
-      if (keepPrevious) {
-        await this.backend.writeCred(restoreTarget)
-        this.activeAccountId = restoreTarget.identity.accountId
-        this.activeMask = restoreTarget.identity.mask
-        this.activeSlot = previousSlot
-      } else {
-        this.activeAccountId = identity.accountId
-        this.activeMask = identity.mask
-        this.activeSlot = slot
-        this.preferredSlot = slot
-        this.preferredAccountId = identity.accountId
-      }
-      this.signedIn = true
-      this.initialized = true
-      await this.persistVault()
-      if (prevActive !== this.activeAccountId) {
+        if (typeof this.backend.deleteCred === 'function') await this.backend.deleteCred().catch(() => {})
+        let cred = null
         try {
-          await this.onAccountChanged?.({ previousAccountId: prevActive, accountId: this.activeAccountId, slot: this.activeSlot, reason: 'manual-switch' })
-        } catch {}
+          await this.loginRunner()
+          cred = await this.backend.readCred()
+        } catch (error) {
+          await putBack()
+          throw error
+        }
+        const identity = cred ? parseCredentialIdentity(cred.blob) : null
+        if (!cred || !identity) {
+          await putBack()
+          throw new Error('Antigravity sign-in was not completed')
+        }
+        const other = slot === 'A' ? 'B' : 'A'
+        if (this.slots[other]?.accountId === identity.accountId) this.slots[other] = null
+        this.slots[slot] = { slot, ...(await this.encryptCredSnapshot(cred, identity, { tokenOrigin: 'cli' })) }
+        this.cooldownUntil.delete(identity.accountId)
+        const keepPrevious = Boolean(restoreTarget && previousSlot && previousSlot !== slot && this.slots[previousSlot]
+          && this.slots[previousSlot].accountId === restoreTarget.identity.accountId
+          && this.slots[previousSlot].tokenOrigin !== 'unified')
+        const prevActive = this.activeAccountId
+        if (keepPrevious) {
+          await this.backend.writeCred(restoreTarget)
+          this.activeAccountId = restoreTarget.identity.accountId
+          this.activeMask = restoreTarget.identity.mask
+          this.activeSlot = previousSlot
+        } else {
+          this.activeAccountId = identity.accountId
+          this.activeMask = identity.mask
+          this.activeSlot = slot
+          this.preferredSlot = slot
+          this.preferredAccountId = identity.accountId
+        }
+        this.signedIn = true
+        this.initialized = true
+        await this.persistVault()
+        if (prevActive !== this.activeAccountId) {
+          try {
+            await this.onAccountChanged?.({ previousAccountId: prevActive, accountId: this.activeAccountId, slot: this.activeSlot, reason: 'manual-switch' })
+          } catch {}
+        }
+        return this.statusView()
+      } finally {
+        this.loginInProgress = false
       }
-      return this.statusView()
     })
   }
 

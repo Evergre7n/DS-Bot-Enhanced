@@ -348,11 +348,18 @@ export class LocalAgentAdapter extends LlmAdapter {
     return warning === undefined ? { models } : { models, warning }
   }
 
-  async askModels(route, { stampChanged = false, fresh = false } = {}) {
-    const engine = this.engine(route)
+  async askModels(route, { stampChanged = false, fresh = false, _retriedSignin = false } = {}) {
     const spec = engineOf(route, this.deps.customAgents())
+    // Antigravity 槽位登录期间 CredMan 处于临时清空调测窗口，跳过本次模型发现以避免误报 -32000 认证告警。
+    if (spec?.nativeAntigravity === true && this.deps.agyLoginInProgress?.() === true) {
+      return this.modelCache.get(route)?.length
+        ? undefined
+        : { kind: 'native-model-discovery-deferred', reason: 'sign-in-in-progress' }
+    }
+    const engine = this.engine(route)
     const probeDir = this.deps.probeCwd()
     let warning
+    let retryAfterFailover = false
     try {
       const models = await engine.listModels({ cwd: probeDir, mcp: undefined, ...(fresh ? { fresh: true } : {}) })
       if (models?.some(model => model.id !== 'default')) {
@@ -372,23 +379,50 @@ export class LocalAgentAdapter extends LlmAdapter {
         this.modelCacheStamps.delete(route)
       }
     } catch (error) {
-      ;(this.lastModelDiscoveryError ??= new Map()).set(route, error)
-      const code = error?.code
-      this.deps.rt?.warn?.(
-        'ds-bot: local agent %s model discovery failed (%s): %s',
-        route,
-        String(code ?? error?.name ?? 'error'),
-        String(error?.message ?? error).slice(0, 240),
-      )
-      warning = {
-        kind: 'native-model-discovery-failed',
-        ...(Number.isInteger(code) && code >= -32768 && code <= -32000 ? { nativeCode: code } : {}),
+      const mapped = spec?.nativeAntigravity === true ? toLlmError(error, { spec, engine }) : undefined
+      if (spec?.nativeAntigravity === true && this.deps.agyLoginInProgress?.() === true && mapped?.code === 'LOCAL_AGENT_SIGNIN') {
+        warning = this.modelCache.get(route)?.length
+          ? undefined
+          : { kind: 'native-model-discovery-deferred', reason: 'sign-in-in-progress' }
+      } else if (!_retriedSignin && spec?.nativeAntigravity === true && mapped?.code === 'LOCAL_AGENT_SIGNIN') {
+        const prevId = this.deps.agyAccountId?.()
+        let nextId = await this.deps.ensureAgyAccountId?.().catch(() => undefined)
+        if (!nextId || nextId === prevId) {
+          const lastFailoverAt = this.agySigninFailoverAt?.get(route) ?? 0
+          if (Date.now() - lastFailoverAt > 60_000 && typeof this.deps.failoverAgyAccount === 'function') {
+            ;(this.agySigninFailoverAt ??= new Map()).set(route, Date.now())
+            await this.deps.failoverAgyAccount(prevId, 'LOCAL_AGENT_SIGNIN', mapped.message).catch(() => undefined)
+            nextId = this.deps.agyAccountId?.()
+          }
+        }
+        if (nextId && nextId !== prevId) {
+          this.modelCache.delete(route)
+          engine?.clearModelCache?.()
+          retryAfterFailover = true
+        }
+      }
+      if (!retryAfterFailover && warning === undefined) {
+        ;(this.lastModelDiscoveryError ??= new Map()).set(route, error)
+        const code = error?.code
+        this.deps.rt?.warn?.(
+          'ds-bot: local agent %s model discovery failed (%s): %s',
+          route,
+          String(code ?? error?.name ?? 'error'),
+          String(error?.message ?? error).slice(0, 240),
+        )
+        warning = {
+          kind: 'native-model-discovery-failed',
+          ...(Number.isInteger(code) && code >= -32768 && code <= -32000 ? { nativeCode: code } : {}),
+        }
       }
     }
     const engineKeptAlive = this.engineInUse(engine, route)
     if (!engineKeptAlive) await engine.close?.().catch(() => {})
     if (engine.usesIsolatedCatalogWorker?.() === true || spec?.cwdPerProcess === true || !engineKeptAlive) {
       cleanupProbeDir(probeDir)
+    }
+    if (retryAfterFailover) {
+      return this.askModels(route, { stampChanged, fresh: true, _retriedSignin: true })
     }
     return warning
   }

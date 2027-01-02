@@ -230,7 +230,11 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, use
   const place = useMemo(() => {
     if (!shown || !button.current) return null
     const rect = button.current.getBoundingClientRect()
-    return { left: rect.left, bottom: viewBottom() - rect.top + 8 }
+    return {
+      left: rect.left, bottom: viewBottom() - rect.top + 8,
+      maxHeight: Math.max(0, rect.top - (window.visualViewport?.offsetTop ?? 0) - 20),
+      maxWidth: Math.max(180, window.innerWidth - rect.left - 12),
+    }
   }, [shown, open, tick])
   const target = roster.byId?.[sessionId]?.id ?? roster.roomsById?.[sessionId]?.id
   if (sessionId === undefined || target === undefined) return null
@@ -267,7 +271,7 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, use
       title: canPeerReply ? peerReplyLabel : t('Add'),
       'aria-haspopup': 'menu', 'aria-expanded': Boolean(open), onMouseDown: keepComposerFocus, onClick: toggle,
     }, h(PlusIcon)),
-    canPeerReply ? h('button', { type: 'button', className: 'bt-peer-reply-intent', onClick: toggle, 'aria-label': t('Colleague reply audience for this message') }, peerReplyLabel) : null,
+    canPeerReply ? h('button', { type: 'button', className: 'bt-peer-reply-intent', title: peerReplyLabel, onClick: toggle, 'aria-label': t('Colleague reply audience for this message') }, peerReplyLabel) : null,
     shown ? createPortal(h('div', {
       ref: menu, className: 'bt-menu bt-menu-up bt-plus-menu', role: 'menu', 'aria-label': t('Add'),
       style: place ?? {}, 'data-leaving': leaving || undefined,

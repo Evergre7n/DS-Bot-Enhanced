@@ -199,6 +199,22 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
     return route(card,lead,'coordinate',reason)
   }
 
+  // 原派单席亲自退回的必需子卡，只复核它约定的依赖。归口的撤销、失效或替换不提供新权限。
+  function issuerFollowUp(db,card,order) {
+    if(card.required!==true || !card.parentId || card.waiver || order.decision.kind!=='dependency' ||
+       order.escalated!=='resolve' || !order.token || !order.boot || order.previous ||
+       ![order.at,order.started,order.decision.at,order.ended].every(Number.isSafeInteger) ||
+       order.at>order.started || order.started>order.decision.at || order.decision.at>order.ended ||
+       card.events.at(-1)?.status!=='blocked') return false
+    return issuerParent(db,card,order.sessionId,order.decision.at)
+  }
+  function issuerParent(db,card,sessionId,since) {
+    const parent=find(db,card.parentId)
+    return parent?.status==='doing' && parent.botId===card.issuerId && !parent.control && !parent.command &&
+      !parent.isolatedOrder && !parent.blockage && !parent.proposal && !parent.roomId &&
+      parent.sessionId===sessionId && routing.unassignedSince?.(card.botId,since)
+  }
+
   function inspect(db,card,at,claim) {
     if(!routing || !['pending','paused','doing','ready','blocked','review'].includes(card.status)) return
     if(card.isolatedOrder || isolated(card.botId) || card.issuerId && isolated(card.issuerId)) return {state:'isolated'}
@@ -266,10 +282,14 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
        Number.isSafeInteger(order.notBefore) && order.notBefore===order.decision.reviewAt &&
        order.notBefore>order.decision.at && order.notBefore<=at && !card.roomId &&
        card.issuerId && card.issuerId!==card.botId && order.actor===card.issuerId &&
-       routing.leader?.(card.botId)===card.issuerId && routing.session(card.issuerId)===order.sessionId &&
-       issuerDecision(card,children,order,'defer')) {
-      const reason=failedRun?'failed-run':reviewAt!==undefined?'missing-progress':'overdue'
-      return {...info,...route(card,card.issuerId,'resolve',reason)}
+       routing.session(card.issuerId)===order.sessionId && issuerDecision(card,children,order,'defer')) {
+      if(routing.leader?.(card.botId)===card.issuerId) {
+        const reason=failedRun?'failed-run':reviewAt!==undefined?'missing-progress':'overdue'
+        return {...info,...route(card,card.issuerId,'resolve',reason)}
+      }
+      if(reworkFailure && issuerFollowUp(db,card,order)) {
+        return {...info,...route(card,card.issuerId,'resolve','failed-run'),reviewSince:order.decision.at}
+      }
     }
     if(reviewAt!==undefined) {
       if(!enabled(card.issuerId)) return {...info,state:'unassigned',reason:'missing-progress'}
@@ -333,7 +353,8 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       const at=now()
       const current=rows(db,at).find(item=>item.actor===row.actor)
       if(!current || current.id!==row.id || current.kind!==row.kind ||
-         current.sessionId!==row.sessionId || current.version!==row.version) return
+         current.sessionId!==row.sessionId || current.version!==row.version ||
+         current.reviewSince!==row.reviewSince || current.reviewSince!==undefined && !routing.stillCurrent?.()) return
       const card=mutable(db,current.id)
       const {id,key,version,actor,sessionId,kind,roomId}=current
       const token=randomUUID()
@@ -342,7 +363,8 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
         escalated:!regular.has(kind)?kind:previous?.key===key?previous.escalated:undefined,
         unclaimedRetry:previous?.key===key ? previous.unclaimedRetry : undefined,
         previous:previous && {...previous,previous:undefined}}
-      return {id,actor,sessionId,kind,roomId,token,owner:card.botId,verified:card.flowVersion!==1?version:undefined}
+      return {id,actor,sessionId,kind,roomId,token,owner:card.botId,verified:card.flowVersion!==1?version:undefined,
+        ...(current.reviewSince!==undefined?{reviewSince:current.reviewSince}:{})}
     })
   }
 
@@ -360,7 +382,8 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
       // 排队和真正开工之间可能调分、到期或插入急件。只在开始前换单，不打断已工作的席位。
       const at=now(), item=rows(db,at,raw)[0]
       if(item?.id!==raw.id || item.version!==before.version || item.actor!==actor ||
-        item.sessionId!==sessionId || item.kind!==before.kind || item.roomId!==ticket.roomId) return
+        item.sessionId!==sessionId || item.kind!==before.kind || item.roomId!==ticket.roomId ||
+        item.reviewSince!==ticket.reviewSince || item.reviewSince!==undefined && !routing.stillCurrent?.()) return
       const card=mutable(db,raw.id), drive=card.drive
       drive.state='running'
       drive.started=at
@@ -417,6 +440,8 @@ export function createBoardDrive({read,command,find,mutable,deps,now,bot,visible
        d.kind!=='coordinate' && (!visible(card,who) || card.roomId!==who.roomId) || !open(card) ||
        routing.session(d.actor,who.roomId)!==d.sessionId ||
        ticket.verified && routing.approvals.get(card.id)!==ticket.verified) return false
+    if(ticket.reviewSince!==undefined && (!issuerParent(db,card,d.sessionId,ticket.reviewSince) ||
+       !routing.stillCurrent?.())) return false
     if(d.kind==='coordinate') return !ticket.roomId && !card.control && !card.command &&
       routing.leader?.(card.botId)===d.actor && ![card.botId,card.issuerId].includes(d.actor) &&
       sameAuthority(card,d.kind) && versionsOf(card,deps(db,card)).version===d.version

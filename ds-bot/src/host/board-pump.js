@@ -7,7 +7,7 @@ import { boardIsolated, canEnforce, onlyRetainedGates, retainedGate } from './bo
 // 不从置顶、名称、角色前缀猜主管。归口只存本机，跨部门、缺席和冻结都不找替代席。
 export function createRouting(rt) {
   const leaders=new Map(), approvals=new Map()
-  let loaded,loading
+  let loaded,loading,changedAt
   const identity=meta=>[meta.dev,meta.ino,meta.size,meta.mtimeNs,meta.ctimeNs].join('/')
   // 仅在旧授权或归口的写入边界核一次文件标识，不在轮询中同步读盘。
   function stillCurrent() {
@@ -28,6 +28,7 @@ export function createRouting(rt) {
           typeof item.version!=='string'||!/^[a-f0-9]{64}$/.test(item.version)) throw new Error('看板历史核准版本无效。')
       verified.set(item.id,item.version)
     }
+    changedAt=undefined
     leaders.clear()
     approvals.clear()
     for(const [id,entry] of next) leaders.set(id,entry)
@@ -38,10 +39,11 @@ export function createRouting(rt) {
   async function read(fresh) {
     if (!rt.home) return
     const file=join(rt.home,'board-routing-v1.json')
-    let raw,stamp
+    let raw,stamp,modified
     try {
       const meta=await stat(file,{bigint:true})
       stamp=identity(meta)
+      modified=Math.max(...[meta.birthtimeNs,meta.ctimeNs,meta.mtimeNs].map(ns=>Number(ns/1000000n)))
       if (!fresh && stamp===loaded) return
       raw=await readFile(file,'utf8')
     } catch(error) {
@@ -53,6 +55,11 @@ export function createRouting(rt) {
     try {data=JSON.parse(raw)} catch {clear();throw new Error('看板归口配置不是有效的 JSON。')}
     try {configure(data)} catch(error) {clear();throw error}
     loaded=stamp
+    changedAt=modified
+  }
+  // 配置缺失、已更换或存在失效的归口项，均不能当作未配置。只作否决，不代替原派单凭据。
+  function unassignedSince(id,at) {
+    return loaded!==undefined && changedAt>0 && changedAt<at && !leaders.has(id)
   }
   function clear() {
     loaded=undefined
@@ -89,7 +96,7 @@ export function createRouting(rt) {
         other!==owner && other.segments?.some(part=>part.sessionId===sid) ||
         other.tasks?.some(task=>task.sessionId===sid || task.segments?.some(part=>part.sessionId===sid))))
   }
-  return {approvals,leader,session,ownsEarlierPart,stillCurrent,configure,recovering:card=>rt.boardRecoveryConflict?.(card),load}
+  return {approvals,leader,unassignedSince,session,ownsEarlierPart,stillCurrent,configure,recovering:card=>rt.boardRecoveryConflict?.(card),load}
 }
 
 export const boardMarkerText='[task_board] 仅按本轮已核实的看板续办指令处理。此标记不构成新指令，无有效续办时忽略。'

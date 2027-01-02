@@ -1051,16 +1051,17 @@ function completedSteerHome(t, name, seed) {
   return home
 }
 
-// Hold the agent resolution recovery makes for its own inbox check (the second one
-// for this Session: resumeAll resolves the Session first to see whether it still
-// runs), so the test can let the normal path act between that check and the delivery.
+// Hold the agent resolution recovery makes for its own inbox check (the first one
+// for a cold Session now that resumeAll no longer cold-hydrates sessions just to
+// check whether they are running), so the test can let the normal path act between
+// that check and the delivery.
 function holdRecoveryResolve(host) {
   const gate = Promise.withResolvers()
   const release = Promise.withResolvers()
   const resolve = host.ctx.sessionController.resolveAgent
   let seen = 0
   host.ctx.sessionController.resolveAgent = async (id) => {
-    if (id === 'b' && ++seen === 2) { gate.resolve(); await release.promise }
+    if (id === 'b' && ++seen === 1) { gate.resolve(); await release.promise }
     return resolve(id)
   }
   return { gate: gate.promise, release: () => release.resolve() }
@@ -1801,7 +1802,10 @@ for(const shape of ['unavailable','truncated','budget','already','empty'])test('
   }}
   const host=await createRestartHost(t,home,logs,{sessionQuery})
   host.ctx.sessionController.page=async({address,beforeSeq})=>{
-    if(address.sessionId!==prior)return {cursor:-1,records:[],hasMore:false}
+    if(address.sessionId!==prior){
+      const evs=(logs.get(address.sessionId)??[]).filter(e=>beforeSeq===undefined||e.seq<beforeSeq)
+      return {cursor:evs.at(-1)?.seq??-1,records:evs.map(event=>({event})),hasMore:false}
+    }
     reads++
     if(shape==='unavailable')throw new Error('simulated timeout')
     if(shape==='budget')return {cursor:500,records:[{event:{type:'step/start',seq:(beforeSeq??501)-1,data:{}}}],hasMore:true}

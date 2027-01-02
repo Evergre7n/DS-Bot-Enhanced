@@ -1235,3 +1235,131 @@ test('coordination scope - invalid historical wait categories stay private',asyn
   await assert.rejects(drive.intervene(claim,row.actor,row.sessionId,{decision:'retry',waitKind:'capacity'}))
   await drive.finish(claim,'ok')
 })
+
+async function childReviewDue(t,leader,waitKind='dependency') {
+  const env=await failedRework(t,1,true)
+  const {store,drive,open,id,parentId,roster,home,policy,advance,issuer}=env
+  const {createRouting}=await import('../src/host/board-pump.js')
+  for(const seat of roster.values()) seat.sectionId='one'
+  const route=createRouting({home,botOf:id=>roster.get(id)})
+  const file=join(home,'board-routing-v1.json')
+  const apply=async (leaderId,after)=>{
+    const leaders=leaderId?[{botId:'worker',sectionId:'one',leaderId}]:[]
+    await writeFile(file,JSON.stringify({version:1,leaders,approvals:[]}))
+    if(after) {
+      const {utimes}=await import('node:fs/promises')
+      await utimes(file,new Date(after),new Date(after))
+    }
+    await route.load(true)
+  }
+  await apply(leader)
+  Object.assign(policy,{leader:route.leader,unassignedSince:route.unassignedSince,stillCurrent:route.stillCurrent})
+  advance(Math.max(0,Date.now()+1000-1800000000000))
+  await store.admit(issuer,{id:parentId,runId:'p',inputId:'parent',sessionId:'issuer',turn:1,messageId:'p'})
+  assert.equal((await store.get(user,parentId)).status,'doing')
+  const [row]=await drive.scan()
+  assert.deepEqual([row.id,row.actor,row.kind,row.reason],[id,'issuer','resolve','failed-run'])
+  const ticket=await drive.reserve(row)
+  assert.equal((await drive.begin(ticket,'issuer','issuer')).reason,'failed-run')
+  const decision=await drive.intervene(ticket,'issuer','issuer',{decision:'defer',waitKind,reviewInMinutes:15})
+  assert.equal(await drive.finish(ticket,'ok'),'stalled')
+  await store.settled(true)
+  advance(899999)
+  assert.deepEqual(await drive.scan(),[])
+  const before=(await drive.audit()).find(r=>r.id===id)
+  assert.deepEqual([before.state,before.at],['scheduled',decision.reviewAt])
+  advance(1)
+  return {...env,file,apply,route,decision,live:open()}
+}
+
+test('private failed revision permits one due issuer check, never a worker retry',async t=>{
+  const {id,live,advance,open,issuer}=await childReviewDue(t)
+  const {drive}=live
+  const before=await live.get(user,id)
+  const rows=await drive.scan()
+  assert.deepEqual(rows.map(r=>[r.id,r.actor,r.kind,r.reason]),[[id,'issuer','resolve','failed-run']])
+  const tickets=(await Promise.all([drive.reserve(rows[0]),drive.reserve(rows[0])])).filter(Boolean)
+  assert.equal(tickets.length,1)
+  const [ticket]=tickets
+  assert.equal(await drive.begin(ticket,'worker','worker'),undefined)
+  const job=await drive.begin(ticket,'issuer','issuer')
+  assert.deepEqual([job.reason,job.deliveryId,job.indexes,job.children],['failed-run',undefined,undefined,undefined])
+  assert.equal(drive.decisionHint(ticket).canRetry,false)
+  await assert.rejects(drive.intervene(ticket,'issuer','issuer',{decision:'retry',waitKind:'capacity'}))
+  await assert.rejects(live.act(issuer,{id,action:'accept',deliveryId:before.deliveries[0].id},undefined,undefined,ticket))
+  assert.equal(await drive.finish(ticket,'ok'),'stalled')
+  await live.settled(true)
+  advance(3600000)
+  assert.deepEqual(await open().drive.scan(),[])
+  const after=await live.get(user,id)
+  assert.equal(after.status,'blocked')
+  for(const k of ['runs','deliveries','steps','events']) assert.deepEqual(after[k],before[k])
+})
+
+test('private failed revision requires a verified active parent, original card, issuer and due event',async t=>{
+  const {id,parentId,home,open,roster,policy}=await childReviewDue(t)
+  const path=join(home,'task-board-v1.json')
+  const snapshot=JSON.parse(await readFile(path,'utf8'))
+  const scan=async()=>(await open().drive.scan()).filter(r=>r.id===id)
+  assert.equal((await scan()).length,1)
+  const invalid={
+    legacy:c=>delete c.flowVersion, paused:c=>c.status='paused', stopped:c=>c.drive.state='stopped',
+    wait:c=>c.blockage={kind:'user'}, approved:c=>c.deliveries[0].acceptedAt=c.createdAt,
+    approval:c=>c.blockage={kind:'approval'}, isolated:c=>c.isolatedOrder=true,
+    veto:c=>c.control={type:'cancel'}, stale:c=>c.notes='New instructions',
+    optional:c=>c.required=false, waived:c=>c.waiver='not needed', parent:(_,p)=>p.status='paused',
+    parentOwner:(_,p)=>p.botId='peer', parentHold:(_,p)=>p.status='blocked',
+    isolatedParent:(_,p)=>p.isolatedOrder=true, parentControl:(_,p)=>p.control={type:'pause'},
+    noScope:c=>delete c.drive.escalated, held:c=>c.drive.previous={state:'running'},
+    actor:c=>c.drive.actor='chief', session:c=>c.drive.sessionId='other',
+    changed:c=>c.drive.version='a'.repeat(64), event:c=>c.events.at(-1).by='worker',
+    staleDeadline:c=>c.drive.notBefore++, noStart:c=>delete c.drive.started,
+    laterStart:c=>c.drive.started=c.drive.decision.at+1, noFinish:c=>delete c.drive.ended,
+    alteredKind:c=>c.drive.decision.kind='external', rejected:c=>c.drive.state='failed',
+  }
+  for(const [name,change] of Object.entries(invalid)) {
+    const data=structuredClone(snapshot)
+    change(data.cards.find(c=>c.id===id),data.cards.find(c=>c.id===parentId))
+    await writeFile(path,JSON.stringify(data))
+    assert.deepEqual(await scan(),[],name)
+  }
+  await writeFile(path,JSON.stringify(snapshot))
+  for(const actor of ['issuer','worker'])for(const flag of ['frozen','disabled','archived']){
+    roster.get(actor)[flag]=true
+    assert.deepEqual(await scan(),[],actor+flag)
+    delete roster.get(actor)[flag]
+  }
+  policy.recovering=()=>true
+  assert.deepEqual(await scan(),[])
+  delete policy.recovering
+  assert.equal((await scan()).length,1)
+})
+
+for(const mode of ['other','removed','mismatch','missing','corrupt','external','reserve','begin','decide']){
+  test('private failed revision rejects changed scope: '+mode,async t=>{
+    const lead=mode==='removed'?'issuer':['other','mismatch'].includes(mode)?'chief':undefined
+    const {live,roster,apply,route,file,decision}=await childReviewDue(t,lead,mode==='external'?'external':'dependency')
+    const {drive}=live
+    if(mode==='removed')await apply(undefined,decision.reviewAt)
+    if(mode==='mismatch')roster.get('chief').sectionId='two'
+    if(mode==='missing'){await rm(file);await route.load(true)}
+    if(mode==='corrupt'){await writeFile(file,'{');await assert.rejects(route.load(true))}
+    if(!['reserve','begin','decide'].includes(mode))return assert.deepEqual(await drive.scan(),[])
+    const [row]=await drive.scan()
+    assert.equal(row?.kind,'resolve')
+    if(mode==='reserve'){
+      await writeFile(file,'{}')
+      return assert.equal(await drive.reserve(row),undefined)
+    }
+    const ticket=await drive.reserve(row)
+    if(mode==='begin'){
+      await writeFile(file,'{}')
+      assert.equal(await drive.begin(ticket,'issuer','issuer'),undefined)
+      return drive.finish(ticket,'withdrawn')
+    }
+    assert.equal((await drive.begin(ticket,'issuer','issuer')).reason,'failed-run')
+    await apply('chief',decision.reviewAt)
+    await assert.rejects(drive.intervene(ticket,'issuer','issuer',{decision:'defer',waitKind:'dependency',reviewInMinutes:15}))
+    await drive.finish(ticket,'stopped')
+  })
+}

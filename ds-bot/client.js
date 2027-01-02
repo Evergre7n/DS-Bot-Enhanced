@@ -22431,8 +22431,12 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 .bt-plus:active{scale:.9}
 .bt-plus svg{width:14px;height:14px;transition:${spring(SPRING_POP, "rotate")}}
 .bt-plus[aria-expanded=true] svg{rotate:45deg}
-.bt-peer-reply-intent{border:0;border-radius:8px;padding:4px 7px;font-size:12px;background:var(--bt-glass-bg);color:var(--bt-ink);white-space:nowrap}
-.bt-plus-menu{min-width:180px}
+[data-composer-card] [class*="_tools"]:has(.bt-peer-reply-intent){max-width:calc(100% - 136px)}
+@media (max-width:600px){
+[data-composer-card] [class*="_tools"]:has(.bt-peer-reply-intent){max-width:calc(100% - 64px)}
+}
+.bt-peer-reply-intent{min-width:0;min-height:28px;overflow:hidden;text-overflow:ellipsis;border:0;border-radius:8px;padding:4px 7px;font-size:12px;background:var(--bt-glass-bg);color:var(--bt-ink);white-space:nowrap}
+.bt-plus-menu{min-width:180px;overflow-wrap:anywhere}
 .bt-held-panel{position:fixed;inset:auto;margin:0;padding:12px;box-sizing:border-box;overflow:auto;overscroll-behavior:contain;z-index:110;background:var(--bt-main,#fff);color:var(--bt-ink,#191b21);border:1px solid var(--bt-line-2);border-radius:14px;box-shadow:0 8px 28px rgba(0,0,0,.18);font:13px/1.45 var(--bt-font,system-ui);text-align:left}
 .bt-held-panel:popover-open{display:flex;flex-direction:column}
 .bt-held-head,.bt-held-row{display:flex;gap:8px;align-items:center}
@@ -53373,7 +53377,12 @@ function ComposerPlus({ sessionId, inputActions, useInput, useRoster, useWork, a
   const place = (0, import_react67.useMemo)(() => {
     if (!shown || !button.current) return null;
     const rect = button.current.getBoundingClientRect();
-    return { left: rect.left, bottom: viewBottom() - rect.top + 8 };
+    return {
+      left: rect.left,
+      bottom: viewBottom() - rect.top + 8,
+      maxHeight: Math.max(0, rect.top - (window.visualViewport?.offsetTop ?? 0) - 20),
+      maxWidth: Math.max(180, window.innerWidth - rect.left - 12)
+    };
   }, [shown, open, tick]);
   const target = roster.byId?.[sessionId]?.id ?? roster.roomsById?.[sessionId]?.id;
   if (sessionId === void 0 || target === void 0) return null;
@@ -53418,7 +53427,7 @@ function ComposerPlus({ sessionId, inputActions, useInput, useRoster, useWork, a
       onMouseDown: keepComposerFocus,
       onClick: toggle
     }, (0, import_react67.createElement)(PlusIcon)),
-    canPeerReply ? (0, import_react67.createElement)("button", { type: "button", className: "bt-peer-reply-intent", onClick: toggle, "aria-label": t("Colleague reply audience for this message") }, peerReplyLabel) : null,
+    canPeerReply ? (0, import_react67.createElement)("button", { type: "button", className: "bt-peer-reply-intent", title: peerReplyLabel, onClick: toggle, "aria-label": t("Colleague reply audience for this message") }, peerReplyLabel) : null,
     shown ? (0, import_react_dom11.createPortal)((0, import_react67.createElement)(
       "div",
       {
@@ -61991,7 +62000,7 @@ function QueueDock({ sessionId, useRoster, hooks, useSession, useProjection, upd
 }
 var QUEUE_CSS = `
 .bt-queue-dock{box-sizing:border-box;width:calc(100% - var(--dsh-composer-side-clearance,0px) - var(--dsh-composer-side-clearance,0px) - var(--dsh-composer-dock-inset,0px) - var(--dsh-composer-dock-inset,0px));max-width:calc(var(--dsh-composer-card-max-width,748px) - var(--dsh-composer-dock-inset,0px) - var(--dsh-composer-dock-inset,0px));margin:0 auto calc(0px - var(--dsh-composer-stack-gap,8px) - 3px);padding:0 var(--dsh-composer-dock-inset,0px);flex:none}
-.bt-queue-panel{position:relative;isolation:isolate;width:100%;padding:2px 0;border-radius:var(--dsw-radius-lg,14px) var(--dsw-radius-lg,14px) 0 0;overflow:hidden}
+.bt-queue-panel{container-type:inline-size;position:relative;isolation:isolate;width:100%;padding:2px 0;border-radius:var(--dsw-radius-lg,14px) var(--dsw-radius-lg,14px) 0 0;overflow:hidden}
 .bt-queue-panel:before{z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu,var(--bt-main));backdrop-filter:var(--dsw-menu-backdrop-filter,none);content:"";pointer-events:none;position:absolute;inset:0}
 .bt-queue-panel:after{border:.5px solid var(--bt-line-2);border-bottom:none;border-radius:inherit;content:"";pointer-events:none;position:absolute;inset:0}
 .bt-queue-head{box-sizing:border-box;width:100%;height:36px;border:0;border-radius:var(--dsw-radius-md,10px);background:none;color:var(--bt-ink);text-align:left;font:inherit;cursor:pointer;display:flex;align-items:center;gap:10px;padding:4px 12px}
@@ -62005,6 +62014,17 @@ var QUEUE_CSS = `
 .bt-queue-row+.bt-queue-row{box-shadow:inset 0 1px 0 var(--bt-line)}
 .bt-queue-attachments{flex:none;min-width:0;max-width:55%;display:flex;gap:4px;overflow:hidden}
 .bt-queue-pending .bt-queue-attachments{flex-shrink:1}
+@container (max-width:420px){
+.bt-queue-row:has(.bt-queue-attachments){gap:4px;padding-left:6px}
+.bt-queue-row:has(.bt-queue-attachments) .bt-queue-actions{gap:2px}
+.bt-queue-attachments{flex-shrink:1}
+.bt-queue-attachments+.bt-queue-preview:not(:empty){flex-basis:36px;min-width:36px}
+.bt-queue-attachments .bt-queue-file{min-width:0}
+.bt-queue-thumb{flex:none}
+}
+@container (max-width:300px){
+.bt-queue-filesize{display:none}
+}
 .bt-queue-file{box-sizing:border-box;height:24px;min-width:74px;flex:0 180px;border:.5px solid var(--bt-line);border-radius:var(--dsw-radius-sm,6px);background:var(--bt-main);display:inline-flex;align-items:center;gap:4px;padding:0 6px;overflow:hidden}
 .bt-queue-fileicon{flex:none;width:16px;height:16px;color:var(--bt-ink-3);display:inline-flex}
 .bt-queue-filename{min-width:0;flex:auto;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

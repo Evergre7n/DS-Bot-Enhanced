@@ -2,6 +2,17 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.124] - 2027-01-02
+
+### Fixed
+
+- Eliminate two P0 host JS-heap OOM paths: `learning.js` now resolves session folders via zero-decompression `sessionPersistence.stat()` instead of permanently hydrating historical sessions with `resolveAgent()`, caps per-Bot pending history, bounds `partLines` scan pages, and persists progress incrementally per Bot; `resume.js` no longer cold-hydrates inactive sessions solely to check `status === 'running'`, breaks the archived-segment `scheduleRecoveries`/`scheduleOrigin` deadlock, and pre-checks archived segments via disposable cold snapshots.
+- Bound `dsh-session-persistence-jsonl` `coldLogMemo` by event count (`<= 2500`), drop cached entries on write-open handoff, and release the write handle's `primed` reference after the initial full read.
+- Guard `local-antigravity` model discovery during `loginSlot()` OAuth windows so concurrent probes do not read an empty Credential Manager and emit spurious `-32000: Authentication required` errors, and add throttled sign-in failover inside `askModels()`.
+- Allow an original issuer to receive one follow-up review ticket after a deferred required-child rework failure when no department routing leader is assigned (`board-drive.js` / `board-pump.js`).
+- Add opt-in, immutable-ID-based coordinator Main Bot engine switching (`coordinatorEngineSwitchIds` / `DSBOT_COORDINATOR_ENGINE_SWITCH_IDS`) keeping self-moves, other Main Bots, read-only seats, and protected/isolated seats strictly user-only, and guard `followEngine()` async rejections.
+- Fix narrow-viewport composer toolbar crowding, 16-member `+` menu top clipping, and queue-dock file preview sizing (`styles.js`, `composer.js`, `queue-dock.js`, rebuilt `client.js`).
+
 ## [18.45.121] - 2026-12-31
 
 ### Fixed

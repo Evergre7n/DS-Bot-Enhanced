@@ -708,3 +708,39 @@ test('only prefixed routes count as local agents on the page', () => {
   assert.deepEqual(badgeOf('local-acp-a1'), ['AC', 'rose'])
   assert.equal(badgeOf('codex-cli'), undefined)
 })
+
+test('configured coordinator Main Bot may switch another regular Bot engine while preserving strict boundaries', async (t) => {
+  const privDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-priv-seat-')))
+  t.after(() => rmSync(privDir, { recursive: true, force: true, maxRetries: 5 }))
+  const saved = team({
+    m2: { id: 'm2', name: 'Main2', role: 'Lead', sessionId: 'm2', createdAt: 3, model: DS, appliedModel: DS },
+    ro: { id: 'ro', name: 'ReadOnlySeat', role: 'Guest', sessionId: 'ro', createdAt: 4, model: DS, appliedModel: DS, permission: 'read-only' },
+    iso: { id: 'iso', name: 'IsolatedSeat', role: 'Iso', sessionId: 'iso', createdAt: 5, model: DS, appliedModel: DS },
+    priv: { id: 'priv', name: 'PrivateSeat', role: 'Priv', sessionId: 'priv', createdAt: 6, model: DS, appliedModel: DS, private: true, workDir: privDir },
+  })
+  saved.mainBotIds = ['a', 'm2']
+  saved.coordinatorEngineSwitchIds = ['a']
+  saved.isolatedBotIds = ['iso']
+  const env = await start(t, { saved })
+
+  // Configured coordinator Main Bot (a) can switch a regular Bot (b) across engines.
+  assert.match(await env.tool('update_bot', { bot: 'Writer', model: CLI }, 'a'), /Updated Writer/)
+  assert.equal(env.state().bots.b.model, CLI)
+
+  // Self-move stays user-only even for configured coordinator.
+  assert.match(await env.tool('update_bot', { model: CLI }, 'a'), /Only the user can change what Chief runs on/)
+  assert.equal(env.state().bots.a.model, DS)
+
+  // Moving another Main Bot stays user-only.
+  assert.match(await env.tool('update_bot', { bot: 'Main2', model: CLI }, 'a'), /Only the user can change what Main2 runs on/)
+  assert.equal(env.state().bots.m2.model, DS)
+
+  // Moving read-only, isolated, or private/protected Bots stays user-only.
+  assert.match(await env.tool('update_bot', { bot: 'ReadOnlySeat', model: CLI }, 'a'), /Only the user can change what ReadOnlySeat runs on/)
+  assert.match(await env.tool('update_bot', { bot: 'IsolatedSeat', model: CLI }, 'a'), /Only the user can change what IsolatedSeat runs on/)
+  assert.match(await env.tool('update_bot', { bot: 'PrivateSeat', model: CLI }, 'a'), /Only the user can change what PrivateSeat runs on/)
+
+  // Another Main Bot (m2) not in coordinatorEngineSwitchIds cannot switch engines even if it tries.
+  assert.match(await env.tool('update_bot', { bot: 'Writer', model: CLI2 }, 'm2'), /Only the user can change what Writer runs on/)
+  assert.equal(env.state().bots.b.model, CLI)
+})

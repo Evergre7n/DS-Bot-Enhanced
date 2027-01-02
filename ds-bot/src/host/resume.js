@@ -1553,6 +1553,37 @@ export function install(rt) {
   async function resumeTurn(sessionId, record) {
     if (record.trigger?.role === 'board' && record.trigger.exchangeId?.startsWith('board-')) return true
     if (record.scheduleOrigin) return false
+    // 已归档的历史旧分段若当前不在内存，先用只读冷观察判断终态或不可恢复态，避免将其永久挂入 V8 堆。
+    const isColdArchivedSegment = !ctx.get('agents')?.get?.(sessionId)
+      && !rt.isBotSession(sessionId)
+      && Boolean(rt.pastOwners?.has?.(sessionId))
+      && !rt.taskOwners?.has?.(sessionId)
+    if (isColdArchivedSegment && typeof ctx.get('sessionQuery')?.observeSession === 'function') {
+      try {
+        const snapshot = await ctx.get('sessionQuery').observeSession(sessionId, { signal: AbortSignal.timeout(RESUME_LOG_TIMEOUT_MS) })
+        try {
+          const coldEvents = snapshot.events ?? []
+          if (settledDirectRecord(coldEvents, sessionId, record)) return true
+          const coldStart = coldEvents.findLastIndex(ev => ev.type === 'turn/start' &&
+            (Number.isSafeInteger(record.turn) ? ev.data.turn === record.turn : ev.time === record.since))
+          if (coldStart < 0) {
+            rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'QUEUE_TURN_HISTORY_UNKNOWN',
+              text: 'Interrupted turn retained because its original start could not be proven; no work was repeated.', sessionId })
+            return false
+          }
+          const coldLater = coldEvents.slice(coldStart + 1)
+          const coldBoundary = coldLater.findIndex(ev => ev.type === 'turn/start')
+          const coldSeg = coldBoundary < 0 ? coldLater : coldLater.slice(0, coldBoundary)
+          const coldEnd = coldSeg.find(ev => ev.type === 'turn/end')?.data?.reason
+          // 归档旧段已自然终态且非异常退出，不再冷唤醒驻留内存。
+          if (coldEnd && !(coldEnd.kind === 'aborted' && coldEnd.reason?.kind === 'disposed')) return true
+        } finally {
+          snapshot[Symbol.dispose]?.()
+        }
+      } catch {
+        // 冷读失败则回退到原路径
+      }
+    }
     const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
     if (!agent) return false
     const events = agent.session.snapshotEvents()
@@ -2936,7 +2967,7 @@ export function install(rt) {
           const first = firstObserved?.get(sessionId)
           if (first?.type === 'turn/end' && (record.turn === undefined || first.turn === record.turn)) {
             if (await settleEnded(sessionId, record, first) === true) { pendingRecoveryTurns.delete(key); persist() }
-          } else if (first === undefined && (await rt.resolveAgent(sessionId).catch(() => undefined))?.status === 'running') {
+          } else if (first === undefined && ctx.get('agents')?.get?.(sessionId) !== undefined && (await rt.resolveAgent(sessionId).catch(() => undefined))?.status === 'running') {
             keepTaskSessions.add(sessionId)
             continue
           } else if (first === undefined && record.roomId === undefined && record.trigger !== undefined) {
@@ -2982,7 +3013,25 @@ export function install(rt) {
         }
         if (stopped) return
         const inboxRecovered = await recoverMemberInbox(sessionId, upgrade, false, { activeRecovery: hasActiveRecovery })
-        if (inboxRecovered !== false && Object.keys(scheduleRecoveries[sessionId] ?? {}).length === 0) {
+        // 已切段归档的历史旧分段不会被 recoverMemberInbox 投递，打破其 scheduleRecoveries / scheduleOrigin 永久残留死锁。
+        const isArchivedPast = !rt.isBotSession(sessionId) && Boolean(rt.pastOwners?.has?.(sessionId)) && !rt.taskOwners?.has?.(sessionId)
+        if (isArchivedPast) {
+          let retiredArchived = false
+          if (scheduleRecoveries[sessionId] && Object.keys(scheduleRecoveries[sessionId]).length > 0) {
+            delete scheduleRecoveries[sessionId]
+            retiredArchived = true
+          }
+          for (const [key, { record }] of recordsOf(sessionId)) {
+            if (record?.scheduleOrigin) {
+              pendingRecoveryTurns.delete(key)
+              retiredArchived = true
+            }
+          }
+          if (retiredArchived) {
+            rt.warn?.('ds-bot: retired stale schedule recovery records on archived segment %s', sessionId)
+            persist()
+          }
+        } else if (inboxRecovered !== false && Object.keys(scheduleRecoveries[sessionId] ?? {}).length === 0) {
           let retiredSched = false
           for (const [key, { record }] of recordsOf(sessionId)) {
             if (record?.scheduleOrigin) {

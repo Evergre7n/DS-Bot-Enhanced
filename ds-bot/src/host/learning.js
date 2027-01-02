@@ -365,7 +365,15 @@ export function install(rt) {
     const botId = rt.chatOwners.get(id)
     if (since === undefined || botId === undefined || Date.now() - since < settings.minTurnMs) return
     const pending = data().pending
-    pending[botId] = [...new Set([...(pending[botId] ?? []), id])]
+    const activeChat = rt.chatOf?.(botId)
+    const merged = [...new Set([...(pending[botId] ?? []), id])]
+    // 仅保留当前活跃会话与最近 2 个分段，防止历史归档段在 pending 中无界堆积。
+    if (merged.length > 3) {
+      const tail = merged.filter(sid => sid !== activeChat).slice(-2)
+      pending[botId] = activeChat && merged.includes(activeChat) ? [...tail, activeChat] : merged.slice(-3)
+    } else {
+      pending[botId] = merged
+    }
     noted.set(id, (noted.get(id) ?? 0) + 1)
     void persist()
   })
@@ -381,7 +389,8 @@ export function install(rt) {
     let userUsed = 0
     let overBudget = false
     let through
-    for await (const line of rt.partLines(sessionId, AbortSignal.timeout(settings.readMs), { pages: Infinity })) {
+    const maxPages = settings.scanPages ?? 24
+    for await (const line of rt.partLines(sessionId, AbortSignal.timeout(settings.readMs), { pages: maxPages })) {
       through ??= line.seq
       if (cursor !== undefined && line.seq <= cursor) break
       const text = clip(line.text, line.who === 'user' ? settings.userLineMax : settings.botLineMax)
@@ -524,6 +533,19 @@ export function install(rt) {
     if (queue.records.length === 0) delete data().agentsPending[folder]
   }
 
+  // 仅读取会话目录（cwd），优先走活内存或 sessionPersistence.stat() 单帧头读，绝不通过 resolveAgent 把历史旧段永久加载进 V8 堆。
+  async function folderOfSession(sessionId) {
+    const live = ctx.get('agents')?.get?.(sessionId)
+    if (live?.session !== undefined) return rt.sessionFolder(live.session)
+    const persistence = ctx.get('sessionPersistence')
+    if (typeof persistence?.stat === 'function') {
+      const info = await persistence.stat(sessionId)
+      return info?.header !== undefined ? rt.sessionFolder({ id: sessionId, header: info.header }) : undefined
+    }
+    const agent = await rt.resolveAgent(sessionId)
+    return rt.sessionFolder(agent.session)
+  }
+
   // One pass over every Bot with a long turn since the last one. A Bot with a
   // proposal still waiting is skipped: its chat is read again in the next pass.
   let running
@@ -539,11 +561,19 @@ export function install(rt) {
         const bot = rt.botOf(botId)
         if (bot === undefined) {
           delete store.pending[botId]
+          await persist()
           continue
         }
         if (waitingFor(botId).length > 0) continue
-        const sessions = [...pendingSessions]
-        const notedAtStart = new Map(sessions.map(sessionId => [sessionId, noted.get(sessionId)]))
+        // 裁剪超量历史归档积压：仅保留当前活跃段 + 最近 2 段，避免旧积压把宿主拉爆。
+        const activeChat = rt.chatOf?.(botId)
+        const allPending = [...pendingSessions]
+        const sessions = allPending.length > 3
+          ? (activeChat && allPending.includes(activeChat)
+            ? [...allPending.filter(sid => sid !== activeChat).slice(-2), activeChat]
+            : allPending.slice(-3))
+          : allPending
+        const notedAtStart = new Map(allPending.map(sessionId => [sessionId, noted.get(sessionId)]))
         try {
           const read = []
           for (const sessionId of sessions) read.push({ sessionId, ...await linesSince(sessionId) })
@@ -558,8 +588,7 @@ export function install(rt) {
           if (config.agentsMd !== false) {
             for (const entry of read) {
               try {
-                const agent = await rt.resolveAgent(entry.sessionId)
-                const reported = rt.sessionFolder(agent.session)
+                const reported = await folderOfSession(entry.sessionId)
                 if (!reported) continue
                 const folder = await rt.real(reported)
                 try { await rt.workFolder(folder) } catch { continue }
@@ -575,8 +604,11 @@ export function install(rt) {
             !notedAtStart.has(sessionId) || noted.get(sessionId) !== notedAtStart.get(sessionId))
           if (remaining.length === 0) delete store.pending[botId]
           else store.pending[botId] = remaining
+          // 每处理完一个 Bot 立即增量落盘，避免长批中途异常导致下次重头全量重跑。
+          await persist()
         } catch (error) {
           rt.warn('ds-bot: the learning review of %s failed: %s', bot.name, error?.message ?? error)
+          await persist()
           continue
         }
       }

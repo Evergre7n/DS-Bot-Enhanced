@@ -68,7 +68,10 @@ var JsonlSessionHandle = class {
 		options?.signal?.throwIfAborted();
 		let result;
 		const primed = this.state.primed;
-		if (primed !== void 0) if (this.access === "write") result = this.readPrimed(primed, offset, length);
+		if (primed !== void 0) if (this.access === "write") {
+			result = this.readPrimed(primed, offset, length);
+			if (offset === 0 && length >= primed.events.length) this.state.primed = void 0;
+		}
 		else {
 			const currentPath = await this.storage.resolveCurrentLog(this.id, options?.signal);
 			if (currentPath === void 0) result = this.readPrimed(primed, offset, length);
@@ -2288,6 +2291,7 @@ async function prepareCatalogFacts(parentId, sources, compression, signal) {
 * log, so the memo only needs the sessions in flight between those steps.
 */
 const COLD_LOG_MEMO_MAX_ENTRIES = 4;
+const COLD_LOG_MEMO_MAX_EVENTS = 2500;
 const DEFAULT_COMPRESSION = "zstd";
 /**
 * Internal scheduling constant, not deployment configuration: balance
@@ -2536,6 +2540,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 			if (prepared.status === "prepared") stored = await this.publishStoredMigration(id, prepared);
 			else stored = prepared;
 			options?.signal?.throwIfAborted();
+			this.coldLogMemo.delete(id);
 			return this.tracker.adopt(new JsonlSessionHandle(this, id, stored.meta, "write", {
 				cursor: stored.events.length,
 				materialized: true,
@@ -2960,6 +2965,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	/** Insert one parsed log into the bounded handoff cache. */
 	memoizeStoredLog(id, stored) {
 		this.coldLogMemo.delete(id);
+		if (Array.isArray(stored?.events) && stored.events.length > COLD_LOG_MEMO_MAX_EVENTS) return;
 		this.coldLogMemo.set(id, stored);
 		for (const oldest of this.coldLogMemo.keys()) {
 			if (this.coldLogMemo.size <= COLD_LOG_MEMO_MAX_ENTRIES) break;

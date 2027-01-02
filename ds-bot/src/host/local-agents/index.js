@@ -365,6 +365,7 @@ export function install(rt) {
     acpFailure: commandChecks.bindFailure,
     findExecutable,
     agyAccountId: () => agyAccounts.cachedAccountId(),
+    agyLoginInProgress: () => agyAccounts.isLoginInProgress(),
     ensureAgyAccountId: () => agyAccounts.ensureCurrentAccountId(),
     failoverAgyAccount: (failedId, reasonCode, detail) => agyAccounts.failoverFromAccount(failedId, reasonCode, detail),
     spawnEngine: (kind, route, spec) => spawnEngine(

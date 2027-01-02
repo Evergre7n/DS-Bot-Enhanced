@@ -4,6 +4,16 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.124 - Host OOM elimination, deferred rework review, Antigravity login guard and narrow-window composer
+
+- Replace `resolveAgent()` folder lookups in `ds-bot/src/host/learning.js` with `sessionPersistence.stat()` header reads, persist learning state incrementally per Bot, cap pending session depth, and bound `partLines` scan pages.
+- Avoid cold-hydrating inactive sessions in `ds-bot/src/host/resume.js` startup running-state checks, retire stale `scheduleRecoveries`/`scheduleOrigin` entries deadlocked on archived past segments, and pre-check archived segments via disposable `sessionQuery.observeSession()` snapshots.
+- Cap `coldLogMemo` in `optional-dsh-runtime-patches/patched-session-persistence-jsonl/index.js` at `2500` events, evict on write-open handoff, and clear `state.primed` once consumed by the initial write-handle read.
+- Add `isLoginInProgress()` gating in `ds-bot/src/host/local-agents/agy-accounts.js` and `adapter.js` so `askModels()` defers during OAuth credential replacement and applies throttled sign-in failover outside login windows.
+- Enable original-issuer follow-up review tickets for deferred required-child rework failures when the assignee has no configured department routing leader (`board-drive.js`, `board-pump.js`).
+- Add explicitly configured immutable-ID coordinator Main Bot engine-switching support (`roster.js`, `tools.js`) preserving user-only boundaries for self-moves, other Main Bots, read-only seats, and protected/isolated seats, with `followEngine()` rejection logging.
+- Apply narrow-viewport composer, `+` menu viewport bounds, and queue-dock container query fixes (`styles.js`, `composer.js`, `queue-dock.js`), rebuild `ds-bot/client.js`, and add dedicated regression tests (`learning-oom-guard.test.js`, `resume-oom-guard.test.js`, `agy-login-discovery-guard.test.js`, `board-drive.test.js`, `run-mode.test.js`).
+
 ## v18.45.121 - Memory retries and native tool feedback
 
 - Return selected provider failures to the memory module before generic stream retries. Retain cancellation, transport retry handling and redaction checks.

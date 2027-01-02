@@ -13,6 +13,31 @@ import { parseContextWindow } from '../shared/context-window.js'
 const BROWSER_GRANT_KINDS = new Set(['post', 'upload', 'download', 'delete', '*'])
 const HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$/
 
+// 解析显式配置的协同主 Bot 跨引擎切换白名单与隔离席位集合（仅认不可变 Bot ID，不按可变显示名授信）。
+function parseConfiguredBotIdSet(stateList, envName) {
+  const out = new Set()
+  if (Array.isArray(stateList)) {
+    for (const item of stateList) {
+      if (typeof item === 'string' && item.trim() !== '') out.add(item.trim())
+    }
+  }
+  const raw = process.env[envName]
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim()
+      if (trimmed !== '') out.add(trimmed)
+    }
+  }
+  return out
+}
+
+function coordinatorCanSwitchEngine(state, actorId, targetId) {
+  const allowed = parseConfiguredBotIdSet(state?.coordinatorEngineSwitchIds, 'DSBOT_COORDINATOR_ENGINE_SWITCH_IDS')
+  if (!allowed.has(actorId)) return false
+  const isolated = parseConfiguredBotIdSet(state?.isolatedBotIds, 'DSBOT_ISOLATED_BOT_IDS')
+  return !isolated.has(targetId)
+}
+
 const OWN_RULES = 'Where your instructions say otherwise, follow them.'
 const writeIn = language => `Write in ${language ?? 'the user\'s language if known; otherwise Chinese'}.`
 // The first Main Bot's greeting when the user wrote before it had a model that works.
@@ -493,8 +518,17 @@ export function install(rt) {
     const engineBefore = rt.engineOf === undefined ? undefined : rt.engineOfBot(bot) ?? 'model'
     if (modelRef === null && engineBefore !== undefined && engineBefore !== 'model') throw new Error(`${bot.name} runs on a local agent and keeps a model of it`)
     const engineChanged = !!modelRef && engineBefore !== undefined && rt.engineOf(modelRef) !== engineBefore
-    if (engineChanged && actorId !== undefined) throw new Error(`Only the user can change what ${bot.name} runs on, in the Bot's settings`)
-    if (engineChanged && patch.changeEngine !== true) throw new Error(`Changing what ${bot.name} runs on needs a confirmation in the Bot's settings`)
+    // 仅显式配置的协同主 Bot（按不可变 ID）可切换非主/非只读/非受保护/非隔离席位的运行引擎。
+    const engineSwitchByCoordinator = engineChanged
+      && actorId !== undefined
+      && actorId !== bot.id
+      && !rt.isMain(bot.id)
+      && !isProtectedBot(bot)
+      && bot.permission !== 'read-only'
+      && rt.isMain(actorId)
+      && coordinatorCanSwitchEngine(state, actorId, bot.id)
+    if (engineChanged && actorId !== undefined && !engineSwitchByCoordinator) throw new Error(`Only the user can change what ${bot.name} runs on, in the Bot's settings`)
+    if (engineChanged && patch.changeEngine !== true && !engineSwitchByCoordinator) throw new Error(`Changing what ${bot.name} runs on needs a confirmation in the Bot's settings`)
     const effortRef = modelRef === undefined ? bot.model ?? bot.appliedModel : modelRef ?? bot.appliedModel
     let effortId
     let resetIncompatibleEffort = false
@@ -608,7 +642,7 @@ export function install(rt) {
         throw Object.assign(new Error('The model settings were saved, but the active model could not be confirmed.', { cause }), { code: 'bot/model-application-unconfirmed' })
       }
     }
-    if (engineChanged) void rt.followEngine(bot.id)
+    if (engineChanged) void rt.followEngine(bot.id).catch(error => rt.warn('ds-bot: %s did not follow its new engine: %s', bot.name, error?.message ?? error))
     if (moved) void rt.followFolder({ botId: bot.id })
     if (modelChanged && bot.blocked === undefined) await releaseKickoff(bot)
     if (titleError !== undefined) throw titleError
