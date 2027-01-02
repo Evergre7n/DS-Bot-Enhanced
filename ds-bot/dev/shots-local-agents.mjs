@@ -47,9 +47,9 @@ if (main && !main.model && await card.isVisible().catch(() => false)) {
 // Settings -> Local agents.
 await clickSel('.bt-account')
 await page.waitForTimeout(600)
-await clickText('Bot settings') || await clickText('Bot 设置')
+if (!await clickText('Bot settings')) await clickText('Bot 设置')
 await page.waitForTimeout(1000)
-await clickText('Local agents', '.bt-settings-nav') || await clickText('本地 Agent', '.bt-settings-nav')
+if (!await clickText('Local agents', '.bt-settings-nav')) await clickText('本地 Agent', '.bt-settings-nav')
 await page.waitForTimeout(2500)
 await shot('settings-local-agents')
 
@@ -75,18 +75,18 @@ state = await api('state', {})
 const kai = state.bots.find(bot => bot.name === 'Kai')
 const upd = await api('update-bot', { id: kai.id, model: 'acp-fake/default' })
 console.log('update-bot:', JSON.stringify(upd).slice(0, 120))
-await clickSel(`.bt-row[data-bot-id="${kai.id}"]`) || await clickSel(`.bt-tile[data-bot-id="${kai.id}"]`)
+if (!await clickSel(`.bt-row[data-bot-id="${kai.id}"]`)) await clickSel(`.bt-tile[data-bot-id="${kai.id}"]`)
 await page.waitForTimeout(1500)
 
 // Model picker showing the local-agent routes.
-await clickText('conversation details') || await clickText('详情')
+if (!await clickText('conversation details')) await clickText('详情')
 await page.waitForTimeout(800)
 await clickSel('.bt-panel .bt-model-trigger')
 await page.waitForTimeout(1200)
 await shot('model-picker-local-routes')
 await page.keyboard.press('Escape')
 await page.waitForTimeout(600)
-await clickText('Close') || await clickText('关闭')
+if (!await clickText('Close')) await clickText('关闭')
 await page.waitForTimeout(600)
 
 // Chat: streamed text plus thought rows and the badge.
@@ -99,7 +99,7 @@ await page.waitForTimeout(8000)
 await shot('abot-chat-badge-thoughts')
 
 // Sessions control in the details drawer.
-await clickText('conversation details') || await clickText('详情')
+if (!await clickText('conversation details')) await clickText('详情')
 await page.waitForTimeout(800)
 await shot('abot-sessions')
 

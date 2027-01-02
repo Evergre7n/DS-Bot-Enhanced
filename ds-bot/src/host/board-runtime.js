@@ -16,6 +16,24 @@ import { boardContext, boardIsolated, canEnforce, continuationSource, decide, po
 
 // 部分原生工具目录压缩了字段说明，接单和补报时也要给出同一组限制。
 const reportLimits = 'Use short sentences. Max outcome ' + OUTCOME_LIMIT + ', summary ' + SUMMARY_LIMIT + ' UTF-16 units. Details in evidence. '
+
+function isHostInterruptedBlocked(card) {
+  if (!card || card.status !== 'blocked' || card.blockage || card.control) return false
+  const ev = card.events?.findLast?.(e => !['score', 'edit', 'intervene'].includes(e.action))
+  return ev?.action === 'block' && ev.by === 'host'
+}
+
+export function continuationBlockedHint(cards) {
+  if (!Array.isArray(cards) || !cards.length) return ''
+  const lines = cards.map(card => {
+    const steps = Array.isArray(card.steps) ? card.steps : []
+    const doneIdx = steps.flatMap((s, i) => (s?.done ? [i] : []))
+    const openIdx = steps.flatMap((s, i) => (s?.done ? [] : [i]))
+    const reason = String(card.reason || 'Host interrupted the prior turn.').replace(/\s+/g, ' ').slice(0, 120)
+    return `${card.id} (status=blocked by host; reason="${reason}"; doneSteps=[${doneIdx.join(',')}]; openSteps=[${openIdx.join(',')}])`
+  })
+  return `\n[Task board recovery note] The interrupted turn left ${lines.length} host-blocked task(s): ${lines.join('; ')}. Call task_board get(id) to verify persisted files and prior tool receipts, then call resume(id, outcome) before step/progress/submit. Do not re-run completed steps or unverified side-effectful tools.`
+}
 const strings = { type: 'array', items: { type: 'string' } }
 // 只返回本次写入后的清单快照。子任务计入总进度，但不能用 step 代为勾选。
 function checklistReceipt(card, who, args) {
@@ -2805,7 +2823,15 @@ export function install(rt) {
       const who = principal(agent)
       const rows = await store.list(who, { compact: true, filter: card => card.botId === who.botId &&
         card.runs.some(item => item.sessionId === id && (item.turn === last.source.originTurn || item.recovery?.turn === last.source.originTurn)) })
-      for (const card of rows) run.cards.add(card.id)
+      const hostBlocked = []
+      for (const row of rows) {
+        run.cards.add(row.id)
+        if (row.status === 'blocked' && !row.control) {
+          const full = await store.get(who, row.id, true).catch(() => undefined)
+          if (isHostInterruptedBlocked(full)) hostBlocked.push(full)
+        }
+      }
+      if (hostBlocked.length) run.continuationBlocked = hostBlocked
       run.consumed.add(last.id)
     }
     if (!run.pending.size) {
@@ -2814,6 +2840,9 @@ export function install(rt) {
         if (run.cards.size) {
           const who = principal(agent)
           for (const cardId of run.cards) if (!run.reads.has(cardId)) await checkIn(agent,run,cardId,who.roomId)
+        }
+        if (run.continuationBlocked?.length && last?.source?.kind === 'dsbot-continuation') {
+          prior = continuationBlockedHint(run.continuationBlocked)
         }
         if (run.queuedNotice && !options.signal?.aborted && last?.source?.peerNotice) {
           try { prior = noticeHint(run,agent,last) } catch (e) { warn('notice:' + id,rt.selfOf(id),e) }
