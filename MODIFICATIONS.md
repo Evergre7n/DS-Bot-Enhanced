@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.129 - Fix 0-delivery done peerReplyState zombie pin & retire >72h resumed orphan recoveryTurns
+
+- Fix `task-board.js::peerReplyState()` so `status === 'done'` cards without `deliveries[]` return `'submitted'` instead of `'restricted'`, and restrict `openPeerWork(cards, includeCancelled)` so `includeCancelled` yields only `cancelled` cards rather than all closed `done` cards.
+- Retire `>=72h` already-`resumed` orphan `recoveryTurns` in `resume.js::referencedInflightWorkIds()` when unreferenced by `scheduleRecoveries`, `state.works`, running turns, and open board cards.
+
 ## v18.45.128 - Zombie recoveryTurns & peer wait reaping, blocked-card continuation hints, periodic orphan .tmp sweep & test debt cleanup
 
 - Add read-only `isPeerWorkTerminal()` in `task-board.js` / `board-runtime.js` and wire silent reaping into `resume.js` and `handoffs.js` (`STALE_CANCELLED_WORK_TTL_MS = 24h`, `activeHeld` guard, and cancelled-card Phase-3 phantom-release block) so already-closed peer waits (`done` or `>=24h cancelled`) and ancient archived `recoveryTurns` retire cleanly with zero phantom replies while protecting active works, `<24h` cancelled drafts, and isolated seats.

@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.129] - 2027-01-03
+
+### Fixed
+
+- Fix `ds-bot/src/host/task-board.js` (`peerReplyState` & `openPeerWork`): treat closed `status === 'done'` cards with zero `deliveries` (e.g. directly closed or state-cleaned cards) as `'submitted'` rather than `'restricted'`, and only yield `cancelled` cards when `includeCancelled: true` is requested instead of re-scanning all closed `done` cards—eliminating the last class of permanent `等 XXX 交回` zombie waits (e.g. `AGY0 -> DS5`) on closed peer cards.
+- Retire ancient (`>=72h`) already-`resumed` orphan `inflight.json.recoveryTurns` entries in `ds-bot/src/host/resume.js::referencedInflightWorkIds()` when they have no `scheduleRecoveries`, no active `state.works`, no running same turn, and no open board card, eliminating recurring multi-minute startup `tier2` log rescans.
+
 ## [18.45.128] - 2027-01-03
 
 ### Fixed
