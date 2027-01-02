@@ -248,7 +248,7 @@ export function install(rt) {
     if (isTransient429Failure(failure)) {
       const routeKey = `${payload.provider ?? ''}/${payload.model ?? ''}`
       let rl = rateLimitRetries.get(agent)
-      if (rl?.turn !== turn || rl?.step !== step) {
+      if (!rl || rl.turn !== turn || rl.step !== step) {
         rl = { turn, step, count: 0 }
         rateLimitRetries.set(agent, rl)
       }
@@ -269,7 +269,7 @@ export function install(rt) {
     // Rescue 30-40 step colleague turns from transient PI_AI_ERROR ("上游超时" / 502 / 504 / ECONNRESET)
     if (decided === undefined && isTransientUpstreamTimeout(failure)) {
       let tr = timeoutRetries.get(agent)
-      if (tr?.turn !== turn || tr?.step !== step) {
+      if (!tr || tr.turn !== turn || tr.step !== step) {
         tr = { turn, step, count: 0 }
         timeoutRetries.set(agent, tr)
       }
@@ -285,7 +285,7 @@ export function install(rt) {
 
     if (decided !== undefined || failure?.code !== 'MALFORMED_RESPONSE') return decided
     let retries = malformedRetries.get(agent)
-    if (retries?.turn !== turn || retries?.step !== step) {
+    if (!retries || retries.turn !== turn || retries.step !== step) {
       retries = { turn, step, count: 0 }
       malformedRetries.set(agent, retries)
     }
