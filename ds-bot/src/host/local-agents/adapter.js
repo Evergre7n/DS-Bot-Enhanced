@@ -4209,13 +4209,14 @@ export class LocalAgentAdapter extends LlmAdapter {
       flushPending()
       const settledInQueue = live.events.some(ev => ev?.type === 'done' || ev?.type === 'error')
       const engineBusy = Boolean(
-        live.engineSession?.running === true
+        (live.promptInFlight ?? 0) > 0
+        || live.engineSession?.running === true
         || live.engineSession?.promptPending === true
         || live.engineSession?.acpPromptWatch !== undefined
         || live.engineSession?.starting === true
         || live.engineSession?.turnStatus === 'inProgress',
       )
-      if (settledInQueue || (!engineBusy && live.state === 'idle')) break
+      if (settledInQueue || !engineBusy) break
       if (!recancelled && live.engineSession !== undefined && Date.now() >= recancelAt) {
         recancelled = true
         try {
