@@ -4,6 +4,11 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.130 - ACP_UPSTREAM_TRANSPORT (MiniMax 500) automatic fallback wake-up & IM outbound displayItems session fix
+
+- Extend `ds-bot/src/host/turns.js` (`UPSTREAM_RETRY_CODES`, `UPSTREAM_TRANSIENT_MESSAGE_RE`, `miniMaxSignIn`, `buildUpstreamContinueText`, and board-turn handling) so transient ACP/native upstream transport failures (e.g. `ACP_UPSTREAM_TRANSPORT` MiniMax 500) arm `upstreamRetry` automatic wake-up (including board-driven turns and bootstrap adoption) with `task_board get(id) -> resume(id)` guidance, while excluding auth errors and isolated seats.
+- Fix `ds-bot/src/host/im/index.js` to pass `session` into `rt.displayItems(session.id, [event], session)` so private IM replies and workspace images are delivered reliably (`test/im-outbound-images.test.js` `12/12 PASS`).
+
 ## v18.45.129 - Fix 0-delivery done peerReplyState zombie pin & retire >72h resumed orphan recoveryTurns
 
 - Fix `task-board.js::peerReplyState()` so `status === 'done'` cards without `deliveries[]` return `'submitted'` instead of `'restricted'`, and restrict `openPeerWork(cards, includeCancelled)` so `includeCancelled` yields only `cancelled` cards rather than all closed `done` cards.

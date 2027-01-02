@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.130] - 2027-01-03
+
+### Fixed
+
+- Add automatic fallback wake-up for transient ACP/native/DSH upstream transport failures (`ACP_UPSTREAM_TRANSPORT`, `ACP_UPSTREAM_TIMEOUT`, `UPSTREAM_TIMEOUT`, `TRANSPORT`, `SERVER`, `NATIVE_TIMEOUT`, `NATIVE_FIRST_TOKEN_FAILED`, and generic `Internal server error` payloads such as MiniMax Code Runtime 500) in `ds-bot/src/host/turns.js`—covering peer requests, user turns, board-driven turns, and post-restart bootstrap adoption (`30s -> 60s -> 120s -> 5m -> 10m -> 15m` exponential backoff, single-flight pool probe, and host-blocked card `get(id) -> resume(id)` guidance) while continuing to exclude MiniMax auth/OAuth errors and physically isolated seats.
+- Fix `ds-bot/src/host/im/index.js` (`session/event` outbound listener) omitting the `session` argument when calling `rt.displayItems(session.id, [event], session)`, which caused ordinary private IM replies and outbound workspace images to be silently dropped; resolve `test/im-outbound-images.test.js` (`12/12 PASS`).
+
 ## [18.45.129] - 2027-01-03
 
 ### Fixed
