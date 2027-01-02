@@ -53,15 +53,17 @@ export const NON_RETRYABLE_UPSTREAM_CODES = new Set([
   'SHUTDOWN_CLOSED', 'NATIVE_CONTINUATION_UNVERIFIED', 'PEER_RECEIPT_PAYLOAD_UNVERIFIED',
 ])
 export const UPSTREAM_RETRY_CODES = new Set([
-  'UPSTREAM_ERROR', 'ACP_UPSTREAM_ERROR', 'SERVER_ERROR', 'SERVICE_UNAVAILABLE',
+  'UPSTREAM_ERROR', 'ACP_UPSTREAM_ERROR', 'ACP_UPSTREAM_TRANSPORT', 'ACP_UPSTREAM_TIMEOUT',
+  'UPSTREAM_TIMEOUT', 'TRANSPORT', 'SERVER', 'SERVER_ERROR', 'SERVICE_UNAVAILABLE',
   'BAD_GATEWAY', 'GATEWAY_TIMEOUT', 'OVERLOADED', 'RATE_LIMIT', 'TOO_MANY_REQUESTS',
-  'TIMEOUT', 'REQUEST_TIMEOUT', 'ACP_PROGRESS_TIMEOUT', 'EXECUTION_STALLED_TIMEOUT',
+  'TIMEOUT', 'REQUEST_TIMEOUT', 'NATIVE_TIMEOUT', 'NATIVE_FIRST_TOKEN_FAILED',
+  'ACP_PROGRESS_TIMEOUT', 'EXECUTION_STALLED_TIMEOUT',
   'LOCAL_AGENT_NETWORK_DISCONNECTED', 'SSH_NETWORK_DISCONNECTED', 'NETWORK_ERROR',
   'FETCH_FAILED', 'EMPTY_RESPONSE', 'LOCAL_AGENT_EMPTY_RESPONSE', 'REMOTE_PROCESS_EXIT_NONZERO', 'LOCAL_AGENT_EXIT',
   'SESSION_BUSY', 'ACP_BUSY', 'NATIVE_DISPATCH_UNCONFIRMED',
   'ERR_STREAM_PREMATURE_CLOSE', 'UND_ERR_SOCKET', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT',
 ])
-const UPSTREAM_TRANSIENT_MESSAGE_RE = /\b(?:50[0234]|429|408|no healthy upstream|service unavailable|bad gateway|gateway timeout|overloaded|temporarily unavailable|upstream\b[\s\S]{0,60}?(?:error|failed|unavailable|timeout)|rate[\s_-]*limit|too many requests|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|EPIPE|broken pipe|connection reset|socket hang up|fetch failed|network (?:error|issue|disconnected)|timed?\s*out|progress stall|stalled|empty (?:response|reply)|exited (?:during|unexpectedly|with code)|wallet-floor|grant-unavailable|bad_response_status_code|server_error|reader dead|stream (?:closed|aborted|destroyed|ended)|controller is already closed|premature close|body timeout|headers timeout|unexpected end of (?:json|stream|input)|cloudflare|52[0-6])\b/i
+const UPSTREAM_TRANSIENT_MESSAGE_RE = /\b(?:50[0234]|429|408|internal server error|no healthy upstream|service unavailable|bad gateway|gateway timeout|overloaded|temporarily unavailable|upstream\b[\s\S]{0,60}?(?:error|failed|unavailable|timeout)|rate[\s_-]*limit|too many requests|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|EPIPE|broken pipe|connection reset|socket hang up|fetch failed|network (?:error|issue|disconnected)|timed?\s*out|progress stall|stalled|empty (?:response|reply)|exited (?:during|unexpectedly|with code)|wallet-floor|grant-unavailable|bad_response_status_code|server_error|reader dead|stream (?:closed|aborted|destroyed|ended)|controller is already closed|premature close|body timeout|headers timeout|unexpected end of (?:json|stream|input)|cloudflare|52[0-6])\b/i
 const NON_RETRYABLE_MESSAGE_RE = /\b(?:invalid[\s_-]*api[\s_-]*key|incorrect[\s_-]*api[\s_-]*key|authentication[\s_-]*failed|unauthorized|not signed in|not logged in|caller does not have permission|content[\s_-]*(?:policy|review|filter)|context[\s_-]*(?:length|window)[\s_-]*exceeded|prompt is too long|did not produce a verified reply after reading its required documents)\b/i
 
 export function upstreamBackoffMs(attempts) {
@@ -72,7 +74,7 @@ export function upstreamBackoffMs(attempts) {
 // 接入层已对尚未开始工作的短暂同步延迟执行有限重试。回合最终仍收到
 // 本地解析器的登录错误时，继续轮询同一凭据无法恢复，还会让原派单方一直等待。
 function miniMaxSignIn(code, message) {
-  return code === 'ACP_UPSTREAM_ERROR' && typeof message === 'string' &&
+  return (code === 'ACP_UPSTREAM_ERROR' || code === 'ACP_UPSTREAM_TRANSPORT') && typeof message === 'string' &&
     /^(?:Internal error:\s*)?MiniMax Code Runtime failed:\s*(?:invalid access token|LocalModelResolver:\s*managed OAuth bearer is not synced for provider ["']minimax["'])\.?$/i.test(message.trim())
 }
 
@@ -119,7 +121,7 @@ export function buildUpstreamContinueText(code, attempts = 1, { recoveredBySibli
   const suffix = hasHeldPeers
     ? ' Write your full answer as your final text reply so DS Bot can deliver it automatically to the waiting colleague request.'
     : ''
-  return `Your previous turn was interrupted by a transient upstream error (${tag})${recoveredBySibling ? ' and the upstream channel has just recovered' : ''}. Before taking any action, inspect the conversation and workspace state to verify which tool calls, file edits, or messages already succeeded. Do NOT repeat completed irreversible side effects; resume from the exact unfinished step and complete any pending work.${suffix}`
+  return `Your previous turn was interrupted by a transient upstream error (${tag})${recoveredBySibling ? ' and the upstream channel has just recovered' : ''}. Before taking any action, inspect the conversation and workspace state to verify which tool calls, file edits, or messages already succeeded. Do NOT repeat completed irreversible side effects; if your active task-board card was auto-marked blocked by the host due to this error, inspect it with task_board get(id), call task_board resume(id) once safe, and resume from the exact unfinished step to complete any pending work.${suffix}`
 }
 
 function clonePeerSource(src) {
@@ -2793,8 +2795,9 @@ export function install(rt) {
           const blockedNow = blockBot(id, session, failure, turn)
           if (blockedNow && owner !== undefined && info?.role === 'kickoff') rt.holdKickoffAgain(owner)
           if (groupOwner !== undefined) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'failed', code: failure.code, ...(failure.status ? { status: failure.status } : {}) })
-          if (retryBot && ownsRetry && info?.role !== 'board') {
+          if (retryBot && ownsRetry) {
             const selfBot = retryBot
+            const isBoardTurn = info?.role === 'board'
             if (selfBot !== undefined && !isPhysicallyIsolatedBot(selfBot) && !blockedNow && selfBot.blocked === undefined
               && isUpstreamRecoverableFailure(failure)) {
               const prev = selfBot.upstreamRetry
@@ -2802,13 +2805,15 @@ export function install(rt) {
               const now = Date.now()
               const delayMs = upstreamBackoffMs(attempts)
               const poolKey = upstreamPoolKeyOf(selfBot, route?.provider, route?.model) || selfBot.id
-              const asker = singleInput && !speaksInGroup(id, info) ? peerAskerOf(info) : undefined
-              const internalTurn = prev?.internalTurn !== undefined && !asker
-                ? prev.internalTurn === true
-                : Boolean(patrolQuiet || peerReceiptQuiet || upstreamAutoContinueInternal
-                  || (info !== undefined && !answersUser(info) && info.kind !== 'user'))
+              const asker = !isBoardTurn && singleInput && !speaksInGroup(id, info) ? peerAskerOf(info) : undefined
+              const internalTurn = isBoardTurn
+                ? true
+                : (prev?.internalTurn !== undefined && !asker
+                  ? prev.internalTurn === true
+                  : Boolean(patrolQuiet || peerReceiptQuiet || upstreamAutoContinueInternal
+                    || (info !== undefined && !answersUser(info) && info.kind !== 'user')))
               // 合并到同一模型回合的其他发件人仍走各自的失败通知，不能等下一份正文群发。
-              const target = hasHeld ? priorTarget : asker
+              const target = isBoardTurn ? undefined : (hasHeld ? priorTarget : asker)
               if (target && !hasHeld && info?.role === 'request' && info.senderSessionId === target.senderSessionId
                 && info.senderChatSessionId !== undefined) target.senderChatSessionId = info.senderChatSessionId
               const standalone = hasHeld ? prior.standalone : target && !rt.ownsWork?.(owner, target.exchangeId)
