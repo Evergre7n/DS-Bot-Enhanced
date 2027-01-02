@@ -4,6 +4,12 @@ Evergre7n’s original modifications are licensed under [Banthropic 1.0](LICENSE
 
 Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 
+## v18.45.125 - Short-TTL cold-read memoization and archived resumed-turn zero-hydration guard
+
+- Replace the `COLD_LOG_MEMO_MAX_EVENTS = 2500` exclusion in `optional-dsh-runtime-patches/patched-session-persistence-jsonl/index.js` with `COLD_LOG_MEMO_MAX_ENTRIES = 2` and a `15s` unref'd auto-eviction TTL (`coldLogMemoTimers`) so large multi-thousand-event logs decode once per paginated history scan instead of re-decompressing per page and timing out (`RESUME_HISTORY_UNKNOWN`), while still releasing 100% of cold heap shortly after reading.
+- Extend `ds-bot/src/host/resume.js` cold archived-segment pre-checking to handle `yielded`, settled `recoveryLineage` (`stopped`/`claimed`), and ineligible or already-superseded `record.resumed` records without calling `rt.resolveAgent()` on archived past segments.
+- Include `Object.keys(scheduleRecoveries)` in `resumeAll()` startup reconciliation ids so orphan archived schedule recoveries retire cleanly, and silence routine archived-segment retirement warnings.
+
 ## v18.45.124 - Host OOM elimination, deferred rework review, Antigravity login guard and narrow-window composer
 
 - Replace `resolveAgent()` folder lookups in `ds-bot/src/host/learning.js` with `sessionPersistence.stat()` header reads, persist learning state incrementally per Bot, cap pending session depth, and bound `partLines` scan pages.

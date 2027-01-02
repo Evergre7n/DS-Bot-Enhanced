@@ -1553,7 +1553,8 @@ export function install(rt) {
   async function resumeTurn(sessionId, record) {
     if (record.trigger?.role === 'board' && record.trigger.exchangeId?.startsWith('board-')) return true
     if (record.scheduleOrigin) return false
-    // 已归档的历史旧分段若当前不在内存，先用只读冷观察判断终态或不可恢复态，避免将其永久挂入 V8 堆。
+    // 已归档的历史旧分段若当前不在内存，先用只读冷观察判断终态、已续接或不可续跑的历史留审记录，
+    // 避免把已切段归档的历史大段永久挂入 ctx.get('agents') 驻留 V8 堆。
     const isColdArchivedSegment = !ctx.get('agents')?.get?.(sessionId)
       && !rt.isBotSession(sessionId)
       && Boolean(rt.pastOwners?.has?.(sessionId))
@@ -1571,12 +1572,29 @@ export function install(rt) {
               text: 'Interrupted turn retained because its original start could not be proven; no work was repeated.', sessionId })
             return false
           }
+          const coldNum = coldEvents[coldStart].data.turn
           const coldLater = coldEvents.slice(coldStart + 1)
           const coldBoundary = coldLater.findIndex(ev => ev.type === 'turn/start')
           const coldSeg = coldBoundary < 0 ? coldLater : coldLater.slice(0, coldBoundary)
           const coldEnd = coldSeg.find(ev => ev.type === 'turn/end')?.data?.reason
+          if (coldEnd?.kind === 'yielded') {
+            rt.noteFailure?.({ level: 'warn', source: 'turn', code: 'QUEUE_YIELDED_CONTINUATION_UNKNOWN', sessionId,
+              text: 'The original yielded turn has no confirmed continuation. It is retained for review.' })
+            return false
+          }
           // 归档旧段已自然终态且非异常退出，不再冷唤醒驻留内存。
           if (coldEnd && !(coldEnd.kind === 'aborted' && coldEnd.reason?.kind === 'disposed')) return true
+          const coldLineage = recoveryLineage(sessionId, { ...record, turn: coldNum }, coldSeg, coldLater)
+          if (coldLineage.stopped || coldLineage.claimed) return true
+          // 已切段归档旧段上的历史 resumed 记录：不满足 restartReceipt 门槛或后续已开过新回合（restartTrail 必返 false），
+          // 原逻辑水合 Agent 后同样无条件 return false；在此直接保留记录并跳过 resolveAgent，杜绝 GB 级僵尸驻留。
+          if (record.resumed) {
+            const src = record.trigger
+            const ineligibleBoardRestart = src?.role !== 'request' || !src.senderSessionId || !src.exchangeId
+              || src.peerRequest || src.senderRoomId || src.abandoned || src.work || src.audience || src.retried
+              || record.approval !== undefined || record.scheduleInputId || !rt.board?.restartReceipt
+            if (ineligibleBoardRestart || coldBoundary >= 0) return false
+          }
         } finally {
           snapshot[Symbol.dispose]?.()
         }
@@ -2889,6 +2907,7 @@ export function install(rt) {
     }
     const ids = [...new Set([
       ...[...pendingRecoveryTurns.values()].map(row => row.sessionId),
+      ...Object.keys(scheduleRecoveries),
       ...deliveries.keys(),
       ...Object.keys(upgrade),
       ...rt.chatOwners.keys(),
@@ -3028,7 +3047,6 @@ export function install(rt) {
             }
           }
           if (retiredArchived) {
-            rt.warn?.('ds-bot: retired stale schedule recovery records on archived segment %s', sessionId)
             persist()
           }
         } else if (inboxRecovered !== false && Object.keys(scheduleRecoveries[sessionId] ?? {}).length === 0) {

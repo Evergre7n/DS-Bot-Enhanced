@@ -2,6 +2,13 @@
 
 All notable changes to DS Bot are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes.
 
+## [18.45.125] - 2027-01-02
+
+### Fixed
+
+- Fix large-session paginated cold-read regression introduced in `18.45.124` (`RESUME_HISTORY_UNKNOWN` timeouts): replace the `2500`-event `coldLogMemo` exclusion in `dsh-session-persistence-jsonl` with a bounded `2`-entry LRU cache and `15s` unref'd auto-eviction TTL, preserving single-decode pagination while guaranteeing zero resident heap retention after cold scans.
+- Prevent `resume.js` startup recovery from cold-hydrating archived past segments on historical `disposed` + `resumed` records whose subsequent turns or board-restart preconditions prove no re-delivery can occur, include orphan `scheduleRecoveries` keys in startup reconciliation so deadlocked archived schedule entries retire cleanly without noisy `warn` logs, and expand regression coverage.
+
 ## [18.45.124] - 2027-01-02
 
 ### Fixed

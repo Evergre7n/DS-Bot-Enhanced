@@ -2290,8 +2290,8 @@ async function prepareCatalogFacts(parentId, sources, compression, signal) {
 * observation and the resume that immediately follows it reuse one parsed
 * log, so the memo only needs the sessions in flight between those steps.
 */
-const COLD_LOG_MEMO_MAX_ENTRIES = 4;
-const COLD_LOG_MEMO_MAX_EVENTS = 2500;
+const COLD_LOG_MEMO_MAX_ENTRIES = 2;
+const COLD_LOG_MEMO_TTL_MS = 15_000;
 const DEFAULT_COMPRESSION = "zstd";
 /**
 * Internal scheduling constant, not deployment configuration: balance
@@ -2428,6 +2428,8 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	* revision guard.
 	*/
 	coldLogMemo = /* @__PURE__ */ new Map();
+	coldLogMemoTimers = /* @__PURE__ */ new Map();
+	coldLogMemoTtlMs = COLD_LOG_MEMO_TTL_MS;
 	/** One joinable decode/migration operation per selected historical Session file revision. */
 	migrationPreparations = /* @__PURE__ */ new Map();
 	/** Persistent-backed header memo keyed by artifact path and guarded by stat fileRevision. */
@@ -2540,7 +2542,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 			if (prepared.status === "prepared") stored = await this.publishStoredMigration(id, prepared);
 			else stored = prepared;
 			options?.signal?.throwIfAborted();
-			this.coldLogMemo.delete(id);
+			this.deleteColdLogMemo(id);
 			return this.tracker.adopt(new JsonlSessionHandle(this, id, stored.meta, "write", {
 				cursor: stored.events.length,
 				materialized: true,
@@ -2768,8 +2770,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		const probe = fileRevision(await stat(selected.sourcePath, { bigint: true }));
 		const memoized = this.coldLogMemo.get(id);
 		if (memoized?.status === "current" && memoized.revision === probe) {
-			this.coldLogMemo.delete(id);
-			this.coldLogMemo.set(id, memoized);
+			this.touchColdLogMemo(id, memoized);
 			return memoized;
 		}
 		const current = await readStableJsonlFile(selected.sourcePath, signal);
@@ -2783,11 +2784,10 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 			try {
 				await memoized.validateRelatedSources();
 			} catch (error) {
-				this.coldLogMemo.delete(id);
+				this.deleteColdLogMemo(id);
 				throw this.generationFailure(id, selected, error);
 			}
-			this.coldLogMemo.delete(id);
-			this.coldLogMemo.set(id, memoized);
+			this.touchColdLogMemo(id, memoized);
 			return memoized;
 		}
 		return this.prepareStoredMigration(id, selected, signal);
@@ -2876,7 +2876,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 			identity = await migration.value.publish();
 		} catch (error) {
 			/* v8 ignore else -- a newer preparation may have replaced this stale cache entry. */
-			if (this.coldLogMemo.get(id) === stored) this.coldLogMemo.delete(id);
+			if (this.coldLogMemo.get(id) === stored) this.deleteColdLogMemo(id);
 			throw this.generationFailure(id, migration.source, error);
 		}
 		const published = {
@@ -2914,8 +2914,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		const probe = fileRevision(await stat(path, { bigint: true }));
 		const memoized = this.coldLogMemo.get(expectedId);
 		if (memoized?.status === "current" && memoized.revision === probe) {
-			this.coldLogMemo.delete(expectedId);
-			this.coldLogMemo.set(expectedId, memoized);
+			this.touchColdLogMemo(expectedId, memoized);
 			return memoized;
 		}
 		const { bytes, identity } = await readStableJsonlFile(path, signal);
@@ -2962,14 +2961,34 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		this.memoizeStoredLog(expectedId, stored);
 		return stored;
 	}
-	/** Insert one parsed log into the bounded handoff cache. */
-	memoizeStoredLog(id, stored) {
+	/** Drop one cold-read memo entry and its eviction timer. */
+	deleteColdLogMemo(id) {
+		const timer = this.coldLogMemoTimers.get(id);
+		if (timer !== void 0) {
+			clearTimeout(timer);
+			this.coldLogMemoTimers.delete(id);
+		}
 		this.coldLogMemo.delete(id);
-		if (Array.isArray(stored?.events) && stored.events.length > COLD_LOG_MEMO_MAX_EVENTS) return;
+	}
+	/** Refresh LRU position and short TTL timer for one cold-read memo entry. */
+	touchColdLogMemo(id, stored) {
+		this.deleteColdLogMemo(id);
 		this.coldLogMemo.set(id, stored);
+		const ttlMs = this.coldLogMemoTtlMs;
+		if (Number.isFinite(ttlMs) && ttlMs > 0) {
+			const timer = setTimeout(() => {
+				if (this.coldLogMemoTimers.get(id) === timer) this.deleteColdLogMemo(id);
+			}, ttlMs);
+			timer.unref?.();
+			this.coldLogMemoTimers.set(id, timer);
+		}
+	}
+	/** Insert one parsed log into the bounded handoff cache (with short TTL auto-eviction). */
+	memoizeStoredLog(id, stored) {
+		this.touchColdLogMemo(id, stored);
 		for (const oldest of this.coldLogMemo.keys()) {
 			if (this.coldLogMemo.size <= COLD_LOG_MEMO_MAX_ENTRIES) break;
-			this.coldLogMemo.delete(oldest);
+			this.deleteColdLogMemo(oldest);
 		}
 	}
 	/**
@@ -2998,7 +3017,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	* @param inheritedEventCount - the exact fork-inherited prefix length written into a materializing header line.
 	*/
 	async persistBatch(header, events, isMaterialized, inheritedEventCount) {
-		this.coldLogMemo.delete(header.id);
+		this.deleteColdLogMemo(header.id);
 		await this.ensureRootEncoding();
 		if (isMaterialized) await this.appendLines(header, events);
 		else {
@@ -3012,7 +3031,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	* @param inheritedEventCount - the exact fork-inherited prefix length written into the header line.
 	*/
 	async persistHeader(header, inheritedEventCount) {
-		this.coldLogMemo.delete(header.id);
+		this.deleteColdLogMemo(header.id);
 		await this.ensureRootEncoding();
 		await this.materialize(header, inheritedEventCount, []);
 		this.tracker.materialized(header.id);
@@ -3023,7 +3042,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	* @param truncateTo - the byte offset the artifact is truncated to.
 	*/
 	async truncateTornTail(header, truncateTo) {
-		this.coldLogMemo.delete(header.id);
+		this.deleteColdLogMemo(header.id);
 		await this.repair(header, truncateTo);
 		this.ctx.logger.warn(`${this.name}: session "${header.id}" recovered from a torn tail; incomplete tail bytes were discarded`);
 	}
