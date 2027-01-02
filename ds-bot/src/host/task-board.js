@@ -1808,7 +1808,7 @@ export function createTaskBoard({
       if (c.control || ['paused','blocked'].includes(c.status)) stopped = true
       else if (c.status === 'cancelled') cancelled = true
       else if (active(c)) open = true
-      else if (['review','done'].includes(c.status) && c.deliveries?.length) submitted = true
+      else if (c.status === 'done' || (c.status === 'review' && c.deliveries?.length)) submitted = true
       else stopped = true
     }
     if (stopped) return 'restricted'
@@ -1824,7 +1824,7 @@ export function createTaskBoard({
   }
   function *openPeerWork(cards, includeCancelled) {
     for (const card of cards) {
-      if ((active(card) || card.status === 'paused' || includeCancelled) && verifiedPeer(card)) {
+      if ((active(card) || card.status === 'paused' || (includeCancelled && card.status === 'cancelled')) && verifiedPeer(card)) {
         yield { id:card.inputId, from:card.issuerId, to:card.botId }
       }
     }

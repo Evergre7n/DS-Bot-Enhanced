@@ -180,3 +180,90 @@ test('retires zombie recoveryTurns & state.works for done/72h-cancelled cards wi
   const remIds = (savedInf.recoveryTurns ?? []).map(r => r.record?.trigger?.exchangeId)
   assert.deepEqual(remIds, ['ex-active-doing'])
 })
+
+test('reaps 0-delivery done verifiedPeer card (T-2d0497e2c551) + 78h cancelled parent and ancient >72h resumed orphan recoveryTurns while keeping <72h resumed turns', async t => {
+  const { home, rt, boardStore, delivered } = await makeFixture(t, { isolatedIds: ['moss6'] })
+  const now = Date.now()
+  const ago78h = now - 78 * 3600_000
+  const ago10h = now - 10 * 3600_000
+
+  // 构造真实 0-delivery verifiedPeer done 卡（类似用户授权状态清理/直接结单后的 T-2d0497e2c551）+ 78h cancelled 父单（T-7eae0676be40）
+  const [zeroDelDone] = await boardStore.offer([{
+    botId: 'ds5', issuerId: 'agy0', source: 'bot', sessionId: 'ds5', inputId: 'ex-zero-del-done', title: 'BLIND15 T2T4', delivery: 'delivered',
+  }])
+  await boardStore.act({ botId: 'ds5', sessionId: 'ds5' }, { id: zeroDelDone.id, action: 'register' })
+  await boardStore.act({ botId: 'ds5', sessionId: 'ds5' }, { id: zeroDelDone.id, action: 'start' })
+
+  const [parentCancel] = await boardStore.offer([{
+    botId: 'agy0', issuerId: 'chief', source: 'bot', sessionId: 'agy0', inputId: 'ex-parent-cancel', title: 'Chief umbrella', delivery: 'delivered',
+  }])
+  await boardStore.act({ botId: 'agy0', sessionId: 'agy0' }, { id: parentCancel.id, action: 'register' })
+  await boardStore.act({ user: true }, { id: parentCancel.id, action: 'cancel', reason: 'superseded' })
+  const pCtrl = (await boardStore.get({ user: true }, parentCancel.id)).control
+  if (pCtrl) await boardStore.act({ botId: 'agy0', sessionId: 'agy0' }, { id: parentCancel.id, action: 'checkpoint', controlId: pCtrl.id, reason: 'superseded' })
+  await boardStore.shutdown()
+
+  // 模拟离线状态清理 / 历史直结：将 zeroDelDone 直接置 done 且 deliveries=[]，保留 verifiedPeer 所需的 runs，然后重新冷加载看板
+  const boardPath = join(home, 'task-board-v1.json')
+  const rawBoard = JSON.parse(await readFile(boardPath, 'utf8'))
+  const targetCard = rawBoard.cards.find(c => c.id === zeroDelDone.id)
+  assert.ok(targetCard)
+  targetCard.status = 'done'
+  targetCard.deliveries = []
+  targetCard.runs = [{ inputId: 'ex-zero-del-done', checkedAt: ago78h, sessionId: 'ds5', turn: 343 }]
+  rawBoard.revision += 1
+  await writeFile(boardPath, JSON.stringify(rawBoard))
+
+  const reloadedBoard = createTaskBoard({
+    home,
+    bot: id => rt.state.bots[id],
+    inRoom: () => true,
+    isolated: id => id === 'moss6',
+    isolatedOrder: c => c.isolatedOrder === 'direct:agy0:moss6',
+  })
+  rt.board = { store: reloadedBoard, isPeerWorkTerminal: reloadedBoard.isPeerWorkTerminal }
+
+  await reloadedBoard.preparePeerWork()
+  // 关键断言：0-delivery done 卡 peerReplyState 必须为 'submitted' 而非 'restricted'，且 openPeerWork({ includeCancelled: true }) 不再产出 done 卡
+  assert.equal(reloadedBoard.peerReplyState('ex-zero-del-done', 'agy0', 'ds5'), 'submitted')
+  const pendingIds = [...reloadedBoard.pendingPeerWork({ includeCancelled: true })].map(r => r.id)
+  assert.ok(!pendingIds.includes('ex-zero-del-done'), 'done card must not be yielded by pendingPeerWork')
+
+  await writeFile(join(home, 'inflight.json'), JSON.stringify({
+    turns: {},
+    queued: {},
+    scheduleRecoveries: {},
+    recoveryTurns: [
+      { sessionId: 'ds5', record: { botId: 'ds5', turn: 66, since: ago78h, resumed: true, trigger: { role: 'resume', exchangeId: 'resume:ds5:65' } } },
+      { sessionId: 'ds5', record: { botId: 'ds5', turn: 77, since: ago78h, resumed: true, trigger: { role: 'request', exchangeId: 'ex-preboard-ancient', senderSessionId: 'agy0' } } },
+      { sessionId: 'ds5', record: { botId: 'ds5', turn: 440, since: ago10h, resumed: true, trigger: { role: 'request', exchangeId: 'ex-recent-resumed', senderSessionId: 'agy0' } } },
+    ],
+  }))
+
+  rt.state.works = {
+    'ex-parent-cancel': { from: 'chief', to: 'agy0', at: ago78h, open: ['ex-zero-del-done'], held: 'stale parent draft', results: [{ id: 'r0', text: 'old' }] },
+    'ex-zero-del-done': { from: 'agy0', to: 'ds5', parent: 'ex-parent-cancel', at: ago78h, open: [], results: [] },
+  }
+
+  installHandoffs(rt)
+  installResume(rt)
+  t.after(() => rt.ctx.dispose())
+
+  for (let i = 0; i < 250 && rt.referencedInflightWorkIds() === null; i++) {
+    await new Promise(r => setTimeout(r, 20))
+  }
+  assert.notEqual(rt.referencedInflightWorkIds(), null)
+  await reloadedBoard.preparePeerWork()
+  rt.reconcileLostWorks()
+
+  // 0-delivery done 子卡与 78h cancelled 父卡均彻底清除且零幽灵回信
+  assert.equal(rt.state.works['ex-zero-del-done'], undefined)
+  assert.equal(rt.state.works['ex-parent-cancel'], undefined)
+  assert.equal(delivered.length, 0)
+
+  // >72h 孤儿 resumed recoveryTurns 自动退役，<72h 的 recent resumed 完好保留
+  await new Promise(r => setTimeout(r, 60))
+  const savedInf = JSON.parse(await readFile(join(home, 'inflight.json'), 'utf8'))
+  const remIds = (savedInf.recoveryTurns ?? []).map(r => r.record?.trigger?.exchangeId)
+  assert.deepEqual(remIds, ['ex-recent-resumed'])
+})

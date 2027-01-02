@@ -1088,6 +1088,8 @@ export function install(rt) {
       for (const item of list) collectRefIds(ids, item?.args)
     }
     let prunedSuperseded = false
+    const nowMs = Date.now()
+    const ANCIENT_RESUMED_RECOVERY_TTL_MS = 72 * 60 * 60_000
     for (const [key, row] of pendingRecoveryTurns) {
       const sid = row?.sessionId
       const botId = row?.record?.botId
@@ -1109,6 +1111,21 @@ export function install(rt) {
           pendingRecoveryTurns.delete(key)
           prunedSuperseded = true
         }
+        continue
+      }
+      const noSched = Object.keys(scheduleRecoveries[sid] ?? {}).length === 0
+      const noLiveWork = (!trig?.exchangeId || !rt.ownsWork?.(botId, trig.exchangeId))
+        && (!trig?.work || !rt.ownsWork?.(botId, trig.work))
+      const runningSameTurn = turns[sid] !== undefined && turns[sid]?.turn === row?.record?.turn
+      const boardState = trig?.role === 'request' && typeof trig.exchangeId === 'string' && trig.exchangeId && trig.senderSessionId && botId
+        ? rt.board?.store?.peerReplyState?.(trig.exchangeId, trig.senderSessionId, botId)
+        : undefined
+      const boardOpen = boardState === 'open' || boardState === 'partial' || boardState === 'restricted' || boardState === 'unavailable'
+      if (noSched && noLiveWork && !runningSameTurn && !boardOpen && row?.record?.resumed === true
+          && typeof row?.record?.since === 'number' && nowMs - row.record.since >= ANCIENT_RESUMED_RECOVERY_TTL_MS) {
+        // 超过 72h、已标记 resumed 且无活跃 state.works / 看板未结卡 / scheduleRecoveries 归属的远古孤儿恢复记录安全退役。
+        pendingRecoveryTurns.delete(key)
+        prunedSuperseded = true
         continue
       }
       collectRefIds(ids, trig)
