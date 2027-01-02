@@ -7,6 +7,7 @@ Audited against upstream `Fei-Craft/DS-Bot` tag `v0.3.10` (`Apache-2.0`).
 ## v18.45.127 - Safe idle-agent cold eviction, 49.5x board countsOnly speedup, models.js null-guard, one-off side-ask no-tools guard & upstream #4965
 
 - Add `ds-bot/src/host/agent-evict.js` (wired via `state-gc.js` / `local-agents/index.js`) for 8-gate safe cold eviction of idle archived segments (>=5m) and cold non-main Bot sessions (>=45m) with post-flush `seq` race check and `DSBOT_DISABLE_AGENT_EVICT=1` kill switch.
+- Prioritize verified board `review` submission replies (`boardReviewPriority` via `task-board.js::hasPendingReviewReply`, `delivery.js`, `resume.js::movePendingToIndex`, `board-flow.js::chooseWork`) ahead of queued schedules/reports/notices/ordinary peer traffic in the issuer's serial queue with a 3-turn anti-starvation cap, strictly below human & `mainBotPriority` tiers and excluding isolated seats.
 - Skip closed/reminder cards in `ds-bot/src/host/task-board.js::withDeadlines()` for a 49.5x `countsOnly` P99 speedup (`50.985 ms -> 1.029 ms` on 2,504 cards).
 - Guard `undefined` retry buckets in `ds-bot/src/host/models.js` (`!rl ||`, `!tr ||`, `!retries ||`) when `turn` and `step` are both `undefined`.
 - Harden one-off side-channel asks (`adapter.js`, `acp.js`, `memory-copy.js`) with `ONE_OFF_NO_TOOLS_GUARD`, `pickLowestEffort`, and `ephemeral` ACP permission hard-reject; fix `preemptNativeTurnForHuman()` 12s idle settle stall.

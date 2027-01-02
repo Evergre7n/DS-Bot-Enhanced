@@ -1046,6 +1046,27 @@ export function createTaskBoard({
     const delivery = match.deliveries[0]
     if (delivery.sessionId === sessionId && Number.isSafeInteger(delivery.at) && delivery.at <= at) return match.id
   }
+  // 仅基于已提交快照的派单人索引核验是否存在未验收/未退回的正式 review 交付，
+  // 覆盖首轮与返工多轮交付（零写盘、隔离席位一律排除）。
+  function hasPendingReviewReply({ issuerId, botId, replyTo } = {}) {
+    const db = committed
+    if (!db || !issuerId || !botId || issuerId === botId || typeof replyTo !== 'string' || !replyTo) return false
+    if (isolated(issuerId) || isolated(botId)) return false
+    const rows = index(db).byIssuer.get(issuerId)
+    if (!rows?.length) return false
+    for (const i of rows) {
+      const card = db.cards[i]
+      if (!card || card.isolatedOrder || card.source !== 'bot' || card.roomId) continue
+      if (card.botId !== botId || card.issuerId !== issuerId || card.status !== 'review' || card.control) continue
+      const last = card.deliveries?.at(-1)
+      if (!last?.id || last.acceptedAt || last.returnedAt || last.completedAt) continue
+      if (card.inputId === replyTo
+          || card.lastCommand?.inputId === replyTo
+          || card.runs?.some(r => r.inputId === replyTo)
+          || card.additions?.some(a => a.inputId === replyTo)) return true
+    }
+    return false
+  }
   function checklistFinished(db, card) {
     if (!card.steps.every(s => s.done)) return false
     const required = deps(db,card).filter(c => c.required)
@@ -1835,6 +1856,6 @@ export function createTaskBoard({
       noticeReview(db,card) && 'notice' || related(db,card,{user:true})?.foldedInto && 'linked' ||
       reminderOnly(db,card,{botId:card.botId,roomId:card.roomId}) && 'linked',
   })
-  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, peerReplyState, retainedRequestKeys, offer, delivery, extend, admit, restartAssignment, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, deliveryAfterNotice, hasCompletions, readReceipt,
+  return { drive, noticeTarget, preparePeerWork, pendingPeerWork, peerReplyState, hasPendingReviewReply, retainedRequestKeys, offer, delivery, extend, admit, restartAssignment, interrupted, reconcileExits, noteInterrupted, act, complete, list, get, controlState, executionOrder, nextPage, linked, workspace, checksFor, closeout, reportState, reviewPage, reviewForReply, deliveryAfterNotice, hasCompletions, readReceipt,
     settled, shutdown, sequence: () => sequence }
 }

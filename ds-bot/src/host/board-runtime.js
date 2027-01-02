@@ -3208,7 +3208,7 @@ export function install(rt) {
     return beforeModel(agents?.get?.(options.sessionId), options)
   }
   const change = writing(api.handle)
-  rt.board = { store, beforeModel, beforeLocal, warnings, canNotifyParent, transmit:writing(transmit), stopped:writing(stopped), withdrawn,
+  rt.board = { store, beforeModel, beforeLocal, warnings, canNotifyParent, hasPendingReviewReply: store.hasPendingReviewReply, transmit:writing(transmit), stopped:writing(stopped), withdrawn,
     roomInputs:writing(roomInputs), stopRoomOffers:writing(stopRoomOffers), roomLine, settled, shutdown, sequence, attach:writing(attach),
     reconcileExit:writing(reconcileExit), completedRework, restartReceipt, startDrive, pollDrive:pump.poll,
     ownsRoomContinuation(id,info) {

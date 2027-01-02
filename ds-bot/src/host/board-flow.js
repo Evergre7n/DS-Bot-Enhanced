@@ -1,4 +1,4 @@
-import { rankTasks, taskScore } from '../shared/board-stats.js'
+import { taskScore } from '../shared/board-stats.js'
 
 export const FAILED_RUN_REASON = '执行回合异常结束，请核对失败原因和已完成的步骤。'
 const text = value => typeof value === 'string' && Boolean(value.trim())
@@ -47,7 +47,15 @@ export function blockingPlan(card,args,now,children = []) {
 }
 
 export function chooseWork(rows,now) {
-  return rankTasks(rows,now).map(row => ({...row,score:taskScore(row,now).score}))
+  const ranked = rows.map(card => ({ card, score:taskScore(card,now).score }))
+  ranked.sort((a,b) =>
+    b.score - a.score
+    || (a.card.dueAt ?? Infinity) - (b.card.dueAt ?? Infinity)
+    || Number(b.card.kind === 'review') - Number(a.card.kind === 'review')
+    || a.card.createdAt - b.card.createdAt
+    || (Number.isSafeInteger(a.card.createdAt) && Number.isSafeInteger(b.card.createdAt)
+      ? (a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0) : 0))
+  return ranked.map(row => ({ ...row.card, score:row.score }))
 }
 
 // 在真正的派发点再校验归属、会话、控制请求与收据。此处只判断卡上仍有哪些实际工作。

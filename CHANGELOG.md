@@ -7,6 +7,7 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 ### Added
 
 - Add safe idle-agent cold eviction module (`ds-bot/src/host/agent-evict.js`, wired via `state-gc.js` and `local-agents/index.js`) that captures native `ctx.agents.create`/`resume` `{ agent, dispose }` handles without patching upstream DSH packages, evicting idle archived segments (>=5m) and cold non-main Bot sessions (>=45m) behind 8 safety gates plus a post-flush `seq` race check (permanently protects Main Bots; instant kill switch via `DSBOT_DISABLE_AGENT_EVICT=1`).
+- Add verified board `review` submission queue priority (`boardReviewPriority` in `delivery.js`, `task-board.js::hasPendingReviewReply`, `resume.js::movePendingToIndex`, and `board-flow.js::chooseWork`): pending worker `review` replies jump ahead of queued schedules, group reports, one-way notices, and ordinary peer messages in the issuer's serial queue with a 3-turn/item anti-starvation cap, while strictly staying behind human messages and `mainBotPriority` and excluding isolated seats.
 
 ### Fixed
 

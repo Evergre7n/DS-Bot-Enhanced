@@ -863,6 +863,27 @@ export function install(rt) {
       persist()
     }
   }
+  rt.movePendingToIndex = (sessionId, inbox, message, targetIndex = 0) => {
+    const idx = Math.max(0, Math.trunc(targetIndex))
+    if (idx === 0) return rt.movePendingToFront(sessionId, inbox, message)
+    const rows = inbox?.nextTurn
+    if (!Array.isArray(rows) || rows.length <= 1 || typeof inbox.splice !== 'function') return
+    const cur = rows.findIndex(row => row.id === message.id)
+    if (cur <= idx) return
+    // 原子区间替换 [idx .. cur]，把优先消息移至 idx 并保持同层及低层相对顺序；
+    // 每条被移消息按其自身 exchangeId 登记 moving，避免误触发 scheduleRecoveries / 撤回清理。
+    const slice = [message, ...rows.slice(idx, cur)]
+    for (const m of slice) moving.set(m.id, { inbox, exchangeId: m.source?.exchangeId })
+    try {
+      inbox.splice('next-turn', idx, cur - idx + 1, slice)
+    } catch (error) {
+      rt.warn('ds-bot: priority index move interrupted: %s', error)
+      return
+    } finally {
+      for (const m of slice) moving.delete(m.id)
+    }
+    syncPriority(sessionId, inbox.nextTurn)
+  }
   let cutoverCache = { stamp: '', sessions: null, error: false }
   const readCutoverSessions = () => {
     const fp = join(home, 'queue-cutover-v1.json')

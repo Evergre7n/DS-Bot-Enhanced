@@ -89,6 +89,28 @@ export const isSyntheticPeerFailure = (record, mark) => mark?.failureRequestId !
   || record?.workAlert === true || record?.abandoned === true
   || (typeof record?.text === 'string' && (record.text.trim() === '[PASS]' || SYNTHETIC_PEER_FAILURE.test(record.text)))
 
+// 看板待验收交单插队防饿死上限：连续 3 轮/条后主动让行 1 条最老的常规或定时消息。
+const REVIEW_PRIORITY_BURST_LIMIT = 3
+function recentReviewBurst(session) {
+  if (typeof session?.snapshotEvents !== 'function') return 0
+  const events = session.snapshotEvents()
+  let count = 0
+  let first
+  for (let i = events.length - 1; i >= 0 && count < REVIEW_PRIORITY_BURST_LIMIT; i -= 1) {
+    const { type, data } = events[i]
+    if (type === 'user/message' && data?.source?.kind === SOURCE_KIND && data.source.form === 'relay' && data.source.role !== 'board') {
+      first = data.source
+    }
+    if (type !== 'turn/start') continue
+    if (first) {
+      if (first.boardReviewPriority !== true) break
+      count += 1
+      first = undefined
+    }
+  }
+  return count
+}
+
 export function install(rt) {
   const { ctx, state } = rt
 
@@ -341,6 +363,12 @@ export function install(rt) {
       && priorityCaller !== undefined && priorityCaller !== toId && rt.isMain?.(priorityCaller) === true
       && !deferred && !resumed && !retried && !abandoned && (role !== 'reply' || notice)
     const targetSessionId = sessionId ?? rt.chatOf(toId)
+    const boardReviewPriority = role === 'reply' && !notice && !roomId && !fromRoomId
+      && audience !== 'user' && fromId !== undefined && fromId !== toId
+      && targetSessionId === rt.chatOf(toId) && !rt.groupOwners?.has?.(targetSessionId)
+      && !deferred && !resumed && !retried && !abandoned && !workAlert && !verifiedPeerReply
+      && typeof replyTo === 'string' && replyTo !== ''
+      && rt.board?.hasPendingReviewReply?.({ issuerId: toId, botId: fromId, replyTo }) === true
     const spec = { toId, role, roomId, taskId, recipientThread }
     const verifyOwner = agent => {
       if (rt.isBotSession && rt.selfOf) {
@@ -375,6 +403,7 @@ export function install(rt) {
       exchangeId,
       ...(role === 'room' && boardRefs?.length ? { boardRefs } : {}),
       ...(mainBotPriority ? { mainBotPriority: true } : {}),
+      ...(boardReviewPriority ? { boardReviewPriority: true } : {}),
       ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt: Math.trunc(expiresAt) } : {}),
       ...(autoRoutedNote ? { autoRoutedNote: true } : {}),
       ...(notice ? { peerNotice: true } : {}),
@@ -532,6 +561,22 @@ export function install(rt) {
       if (seen) throw Object.assign(new Error('Previously admitted quota recovery'), { code:'QUOTA_RETRY_REVIEW' })
     }
     const humanUrgentFollowup = audience === 'user' && (resumed === true || role === 'continue')
+    const isHumanTier = item => item?.source?.kind === 'user'
+      || item?.source?.kind === 'user-question-reply'
+      || (item?.source?.kind === 'bot' && item?.source?.audience === 'user' && (item?.source?.resumed === true || item?.source?.role === 'continue'))
+    const promoteToIndex = (msg, idx) => {
+      if (idx === 0) {
+        if (rt.movePendingToFront) rt.movePendingToFront(targetSessionId, agent.inbox, msg)
+        else if (agent.inbox.remove?.(msg.id)) agent.inbox.prepend('next-turn', msg)
+      } else if (idx > 0) {
+        if (rt.movePendingToIndex) rt.movePendingToIndex(targetSessionId, agent.inbox, msg, idx)
+        else if (typeof agent.inbox?.splice === 'function') {
+          const rows = agent.inbox.nextTurn ?? []
+          const cur = rows.findIndex(row => row.id === msg.id)
+          if (cur > idx) agent.inbox.splice('next-turn', idx, cur - idx + 1, [msg, ...rows.slice(idx, cur)])
+        }
+      }
+    }
     const enqueue = () => {
       verifyOwner(agent)
       if (steer) agent.steer(message)
@@ -541,15 +586,32 @@ export function install(rt) {
         agent.followup(message)
         const inNextTurn = agent.inbox.nextTurn ?? []
         if (inNextTurn.length > 1 && inNextTurn[0]?.id !== message.id) {
-          const isHumanTier = item => item?.source?.kind === 'user'
-            || item?.source?.kind === 'user-question-reply'
-            || (item?.source?.kind === 'bot' && item?.source?.audience === 'user' && (item?.source?.resumed === true || item?.source?.role === 'continue'))
           const afterHigher = inNextTurn.findIndex(item => item.id !== message.id
             && !isHumanTier(item)
             && (humanUrgentFollowup || item?.source?.mainBotPriority !== true))
-          if (afterHigher === 0) {
-            if (rt.movePendingToFront) rt.movePendingToFront(targetSessionId, agent.inbox, message)
-            else if (agent.inbox.remove(message.id)) agent.inbox.prepend('next-turn', message)
+          if (afterHigher >= 0 && afterHigher < inNextTurn.length - 1) promoteToIndex(message, afterHigher)
+        }
+      } else if (boardReviewPriority && typeof agent.inbox?.prepend === 'function') {
+        const before = agent.inbox.nextTurn ?? []
+        const firstLower = before.findIndex(item => !isHumanTier(item)
+          && item?.source?.mainBotPriority !== true
+          && item?.source?.boardReviewPriority !== true)
+        if (firstLower === -1) {
+          agent.followup(message)
+        } else {
+          const queuedReviews = before.slice(0, firstLower).filter(item => item?.source?.boardReviewPriority === true).length
+          const hasYielded = before.some(item => item?.source?.boardReviewPriority === false)
+          const used = recentReviewBurst(agent.session) + queuedReviews
+          if (hasYielded || used >= REVIEW_PRIORITY_BURST_LIMIT) {
+            agent.followup({ ...message, source: { ...message.source, boardReviewPriority: false } })
+          } else {
+            agent.followup(message)
+            const inNextTurn = agent.inbox.nextTurn ?? []
+            const insertAt = inNextTurn.findIndex(item => item.id !== message.id
+              && !isHumanTier(item)
+              && item?.source?.mainBotPriority !== true
+              && item?.source?.boardReviewPriority !== true)
+            if (insertAt >= 0 && insertAt < inNextTurn.length - 1) promoteToIndex(message, insertAt)
           }
         }
       } else agent.followup(message)
