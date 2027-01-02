@@ -1326,6 +1326,38 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.events.length = 0
         live.drainingCancelled = false
       }
+      // 若上一原生回合在非交互式宿主工具挂起（suspended）期间被 steer/cancel 外部中止（drain 已退出未调 stopTurn），
+      // 须清理其孤儿非停放 pending 并切入 stopping 排干旧回合延迟吐出的 TURN_ABORTED_BY_USER，
+      // 严禁新回合带着旧 pending / 旧 inputTurnId 撞上旧取消错误而直接吞掉用户消息。
+      if (live.state === 'suspended' && (live.spec.nativeAntigravity === true || live.route === 'local-cursor-cli' || live.spec.kind === 'acp')) {
+        const hasAbortedEvent = live.events.some(ev => (ev?.turnId === undefined || ev.turnId === live.inputTurnId)
+          && ev.type === 'error' && (ev.error?.code === 'TURN_ABORTED_BY_USER' || ev.error?.code === 'ABORTED'))
+        const onlyNonInteractivePending = [...live.pending.values()].every(entry => !entry?.nativeParking
+          && !entry?.nativePermissionRequest
+          && ![APPROVE_TOOL, 'ask_user', 'show_view', 'browser_handoff', 'computer_handoff'].includes(entry?.name))
+        const suspendedTurnAborted = live.engineSession?.activeToolAudit?.stopped === true
+          || hasAbortedEvent
+          || (live.pending.size > 0 && onlyNonInteractivePending && !this.isNativeEngineActive(live))
+        if (suspendedTurnAborted && onlyNonInteractivePending) {
+          const orphanReason = 'The previous suspended native turn was cancelled before its host tool calls completed.'
+          for (const [id, pending] of live.pending.entries()) {
+            if (pending?.nativeParking) continue
+            live.pending.delete(id)
+            pending.resolve?.({ text: orphanReason, isError: true })
+          }
+          if (live.spec.nativeAntigravity === true || live.route === 'local-cursor-cli') {
+            live.state = 'stopping'
+            live.stopped = true
+            live.queue.length = 0
+          } else if (!this.isNativeEngineActive(live)) {
+            live.events = live.events.filter(ev => !(ev?.type === 'error' && (ev.error?.code === 'TURN_ABORTED_BY_USER' || ev.error?.code === 'ABORTED')))
+            live.state = 'idle'
+            live.stopped = true
+            live.steeredPreempt = false
+            live.queue.length = 0
+          }
+        }
+      }
       if ((live.spec.kind === 'codex' || live.route === 'local-cursor-cli' || live.spec.nativeAntigravity === true) && live.state === 'stopping') {
         // Avoid hanging forever in stopping when the engine is already idle, and prune stale events from the stopped turnId.
         const stoppingTurnId = live.inputTurnId
@@ -2257,10 +2289,12 @@ export class LocalAgentAdapter extends LlmAdapter {
       resolvedToolMessage = message
     }
     const users = delta.filter(nativeUserInput)
+    // 只有真正等待用户文本回复的交互式工具（ask_user / show_view / browser_handoff / computer_handoff）
+    // 才能将用户下一条消息作为回答消费；普通宿主 MCP 工具（如 task_board / read_own_chat）严禁吞掉新消息。
     const openCall = [...live.pending.entries()].find(([, entry]) =>
       live.spec.kind === 'codex'
         ? entry.exposed && entry.turnId === live.engineSession?.turnId && (entry.name === 'ask_user' || entry.name === 'show_view')
-        : entry.name !== APPROVE_TOOL)
+        : ['ask_user', 'show_view', 'browser_handoff', 'computer_handoff'].includes(entry?.name))
     const remaining = []
     let answered = openCall === undefined
     for (const message of users) {
@@ -2938,6 +2972,21 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (live.stopped) {
       this.discardTurnOutput(live)
       live.stopped = false
+    }
+    // 若上一 ACP 回合在非交互式工具挂起（suspended）期间被更新的业务/真人输入抢占，
+    // 先结清归属旧输入的非停放非交互式 pending，避免挡住 canPreemptAcp 或导致新输入以 steeredPreempt=false 撞上旧取消错。
+    if (live.state === 'suspended' && (live.spec.kind === 'acp' || live.spec.nativeAntigravity === true)
+        && originalInputId !== undefined
+        && live.pending.size > 0
+        && (live.engineSession?.activeToolAudit?.stopped === true
+          || !this.isNativeEngineActive(live)
+          || live.nativePermissionResult?.originalInputId !== originalInputId)
+        && [...live.pending.values()].every(entry => !entry?.nativeParking && !entry?.nativePermissionRequest
+          && ![APPROVE_TOOL, 'ask_user', 'show_view', 'browser_handoff', 'computer_handoff'].includes(entry?.name))) {
+      for (const [id, pending] of live.pending.entries()) {
+        live.pending.delete(id)
+        pending.resolve?.({ text: 'The previous suspended native turn was preempted by a newer input.', isError: true })
+      }
     }
     // 若残留了非空闲幽灵状态（如孤儿后台工具调用提前终止后漏复位 suspended），但底层引擎实际已完全空闲，
     // 必须直接复位为 idle 正常发送 prompt，严禁将新消息推入队列死等一个永远不会到来的 done。
@@ -4724,8 +4773,8 @@ export class LocalAgentAdapter extends LlmAdapter {
             if (event.usage !== undefined) yield addUsage(event.usage)
             if (event.nativeToolCompleted === true) live.nativeProgress = true
             live.state = 'idle'
-            if ((cancellable || live.spec.nativeMiniMax === true) && ['aborted', 'cancelled'].includes(event.reason)) {
-              if (live.steeredPreempt === true && live.queue.length > 0 && !options.signal?.aborted) {
+            if ((cancellable || live.spec.nativeMiniMax === true || live.spec.kind === 'acp') && ['aborted', 'cancelled'].includes(event.reason)) {
+              if ((live.steeredPreempt === true || live.spec.kind === 'acp') && live.queue.length > 0 && !options.signal?.aborted) {
                 live.steeredPreempt = false
                 const next = live.queue.shift()
                 await this.sendInput(live, next?.nativeQueuedInput === true ? next.text : next, options.signal, options.reasoningEffort, next?.nativeQueuedInput === true ? next.originalInputId : undefined, undefined, undefined, next?.miniMaxHumanInputId)
@@ -4818,11 +4867,13 @@ export class LocalAgentAdapter extends LlmAdapter {
             const failure = toLlmError(event.error, live)
             // Native engines cancelled by a steer preemption may emit TURN_ABORTED_BY_USER / ABORTED error instead of done(cancelled);
             // dispatch the waiting queued steer input instead of surfacing the preempted turn's cancellation error.
-            if ((cancellable || live.spec.nativeMiniMax === true)
-                && live.steeredPreempt === true
+            const canResumeSteeredQueue = (cancellable || live.spec.nativeMiniMax === true || live.spec.kind === 'acp')
                 && live.queue.length > 0
                 && !options.signal?.aborted
-                && (failure.code === 'TURN_ABORTED_BY_USER' || failure.code === 'ABORTED')) {
+                && (failure.code === 'TURN_ABORTED_BY_USER' || failure.code === 'ABORTED')
+            if ((canResumeSteeredQueue
+                && live.steeredPreempt === true)
+                || (canResumeSteeredQueue && live.spec.kind === 'acp')) {
               live.steeredPreempt = false
               yield* closeBlocks()
               attemptThoughtChars = 0
