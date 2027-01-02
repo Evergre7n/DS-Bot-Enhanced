@@ -35,13 +35,16 @@ export function reminderText(text) {
 }
 
 const TIMING_KINDS = { at: 'at', every_seconds: 'every', daily: 'daily', weekly: 'weekly' }
-const OWN_TASK_TOOLS = ['schedule_edit', 'schedule_view']
+const OWN_TASK_TOOLS = ['schedule_edit', 'schedule_view', 'schedule_delete']
+const SCHEDULE_UNOWNED_DENIED_TOOLS = [...OWN_TASK_TOOLS, 'schedule_create']
 // DSH 0.2.2's list page: 100 by default, at most 500.
 const LIST_PAGE = 100
 const LIST_READ_LIMIT = 500
 const HISTORY_PAGE = 10
 const HISTORY_READ_LIMIT = 100
 const OTHER_TASK_REFUSAL = 'This task belongs to another chat. A Bot reads and changes only the tasks of its own chat.'
+const NO_OWNER_SCHEDULE_REFUSAL = 'This Bot session has no scheduled-task owner and cannot create, read, or change scheduled tasks.'
+const callerSessionId = exec => exec?.agent?.id ?? exec?.agent?.session?.id
 const sameOwner = (a, b) => a !== undefined && b !== undefined && a.botId === b.botId && a.roomId === b.roomId
 
 function turnEvidence(event) {
@@ -279,17 +282,23 @@ export function install(rt) {
 
   // DSH 0.2.2's task ids are Host-wide, so a Bot's schedule tools reach only the tasks
   // that deliver to its own chat, or to the same group place, in any of its parts.
+  // A Bot session with no schedule owner must fail closed rather than probing Host tasks or creating orphan schedules (#4908).
   ctx.on('tools/pre-execute', async (exec, next) => {
     const decision = await next()
-    if (decision.kind !== 'allow' || !OWN_TASK_TOOLS.includes(exec.name) || service === null || !hostWide(service)) return decision
+    if (decision.kind !== 'allow' || service === null) return decision
+    const isOwnTaskTool = OWN_TASK_TOOLS.includes(exec.name)
+    if (!isOwnTaskTool && exec.name !== 'schedule_create') return decision
     await rt.load()
-    const caller = exec.agent?.id
+    const caller = callerSessionId(exec)
     if (!rt.isBotSession(caller)) return decision
+    const own = ownerOf(caller)
+    if (own === undefined) return { kind: 'deny', reason: NO_OWNER_SCHEDULE_REFUSAL }
+    if (!isOwnTaskTool || !hostWide(service)) return decision
     const entry = (await service.catalog()).find(task => task.id === exec.arguments?.id)
     // An unknown id gets DSH's own not-found result.
     if (entry === undefined) return decision
     const target = sessionOf(entry)
-    if (target !== undefined && sameOwner(ownerOf(caller), ownerOf(target))) return decision
+    if (target !== undefined && sameOwner(own, ownerOf(target))) return decision
     return { kind: 'deny', reason: OTHER_TASK_REFUSAL }
   })
   // schedule_list pages over every Host task and cannot filter by Session, and only the
@@ -298,10 +307,26 @@ export function install(rt) {
   // range are dropped. A page whose tasks span more than one Host page comes back
   // short; total still counts all of the caller's tasks, so the next offset goes on.
   ctx.on('tools/execute', async function listOwnSchedules(exec, next) {
-    if (exec.name !== 'schedule_list' || service === null || !hostWide(service)) return next()
+    if (service === null) return next()
+    const isList = exec.name === 'schedule_list'
+    const isUnownedDenied = SCHEDULE_UNOWNED_DENIED_TOOLS.includes(exec.name)
+    if (!isList && !isUnownedDenied) return next()
     await rt.load()
-    const own = rt.isBotSession(exec.agent?.id) ? ownerOf(exec.agent.id) : undefined
-    if (own === undefined) return next()
+    const caller = callerSessionId(exec)
+    const isBot = rt.isBotSession(caller)
+    const own = isBot ? ownerOf(caller) : undefined
+    if (isBot && own === undefined) {
+      if (isList) {
+        const asked = exec.arguments ?? {}
+        const rawLimit = asked.limit ?? LIST_PAGE
+        const rawOffset = asked.offset ?? 0
+        const limit = Number.isSafeInteger(rawLimit) && rawLimit >= 1 && rawLimit <= LIST_READ_LIMIT ? rawLimit : LIST_PAGE
+        const offset = Number.isSafeInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0
+        return { isError: false, value: { items: [], shown: 0, total: 0, limit, offset } }
+      }
+      throw invalid(NO_OWNER_SCHEDULE_REFUSAL)
+    }
+    if (!isList || !isBot || !hostWide(service)) return next()
     const asked = exec.arguments ?? {}
     const limit = asked.limit ?? LIST_PAGE
     const offset = asked.offset ?? 0
