@@ -1012,6 +1012,7 @@ export function install(rt) {
     localAgentCompact: (sessionId, signal) => adapter.compact(String(sessionId), signal),
     localAgentNote: (sessionId, text, signal) => adapter.note(String(sessionId), text, signal),
     localAgentAsk: (sessionId, request) => adapter.ask(String(sessionId), request),
+    hasActiveLocalAgent: sessionId => adapter.hasActiveLive(sessionId),
     bindAgyQuestionCard: (sessionId, card) => adapter.bindAgyQuestionCard(sessionId, card),
     rejectAgyQuestionCard: (sessionId, card) => adapter.rejectAgyQuestionCard(sessionId, card),
     commitAgyQuestionCard: (sessionId, card, result) => adapter.commitAgyQuestionCard(sessionId, card, result),

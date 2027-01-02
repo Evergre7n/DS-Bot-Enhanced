@@ -5253,6 +5253,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     return this.trackNativeWork(() => this.askTracked(sessionId, options))
   }
 
+  hasActiveLive(sessionId) {
+    const id = String(sessionId)
+    for (const entry of this.live.values()) {
+      if (!entry.dead && (entry.sessionId === id || entry.contextKey === id)) return true
+    }
+    return false
+  }
+
   // 覆盖会话进入 live 之前、从 live 移除之后的异步操作。
   async trackNativeWork(work) {
     this.quietSideStarts = (this.quietSideStarts ?? 0) + 1

@@ -4,6 +4,7 @@
 // open works, or recent segments.
 
 import { sweepOrphanTempFiles } from './orphan-tmp-sweep.js'
+import { installAgentEvict } from './agent-evict.js'
 
 const SIX_HOURS_MS = 6 * 3_600_000
 const ONE_DAY_MS = 24 * 3_600_000
@@ -307,6 +308,7 @@ export function sweepStateGarbage(rt, now = Date.now()) {
 
 export function install(rt) {
   rt.sweepStateGarbage = (now) => sweepStateGarbage(rt, now)
+  const { evictIdleAgents } = installAgentEvict(rt)
   const gcEnabled = process.env.NODE_TEST_CONTEXT
     ? process.env.DS_BOT_APP === '1'
     : process.env.DSBOT_DISABLE_STATE_GC !== '1'
@@ -327,6 +329,7 @@ export function install(rt) {
         const now = Date.now()
         const { changed } = sweepStateGarbage(rt, now)
         if (changed) await rt.save().catch(() => {})
+        await evictIdleAgents(now).catch(() => {})
         if (now - lastIndexMaintAt >= SIX_HOURS_MS && typeof rt.maintainChatIndex === 'function') {
           lastIndexMaintAt = now
           await rt.maintainChatIndex({ now }).catch(() => {})
