@@ -7,8 +7,8 @@
 // NOTICE).
 import { chunkMarkdown } from '../format.js'
 import {
-  createChatQueue, detectImageMediaType, discardBody,
-  FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes,
+  createChatQueue, detectImageMediaType, discardBody, fetchTrustedMedia,
+  FILE_LIMIT, IMAGE_LIMIT, isTrustedUrl, mediaSignal, readCappedBytes, sanitizeFilename,
 } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
 
@@ -20,6 +20,19 @@ const IDLE_TIMEOUT = 10 * 60_000
 
 const gatewayBase = env => String(env.config?.gateway ?? env.config?.api ?? GATEWAY).replace(/\/+$/, '')
 const oapiBase = env => String(env.config?.oapi ?? env.config?.api ?? OAPI).replace(/\/+$/, '')
+const TRUSTED_WEBHOOK_HOSTS = /(^|\.)dingtalk\.com$/i
+const TRUSTED_MEDIA_HOSTS = /(^|\.)(dingtalk\.com|dingtalkapps\.com|aliyuncs\.com|alicdn\.com)$/i
+
+// 会话 webhook 会承载机器人完整回复 JSON，仅信任官方 HTTPS 钉钉域名或显式配置的自定义网关源（上游 #4907）。
+const isTrustedDingTalkWebhookUrl = (raw, env) => isTrustedUrl(raw, {
+  hosts: TRUSTED_WEBHOOK_HOSTS,
+  customBases: [env?.config?.oapi, env?.config?.api, env?.config?.gateway],
+})
+
+const isTrustedDingTalkMediaUrl = (raw, env) => isTrustedUrl(raw, {
+  hosts: TRUSTED_MEDIA_HOSTS,
+  customBases: [env?.config?.cdn, env?.config?.oapi, env?.config?.api, env?.config?.gateway],
+})
 
 export default {
   id: 'dingtalk',
@@ -69,13 +82,38 @@ export default {
       const chunks = chunkMarkdown(String(text ?? ''), TEXT_LIMIT)
       let messageId
       for (const chunk of chunks) {
-        const hook = sessionWebhooks.get(chat.key)
-        if (hook !== undefined && hook.until > Date.now()) {
-          const response = await env.fetch(hook.url, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ msgtype: 'markdown', markdown: { title: chunk.slice(0, 30), text: chunk } }),
-          })
+        let hook = sessionWebhooks.get(chat.key)
+        if (hook !== undefined && hook.until <= Date.now()) {
+          sessionWebhooks.delete(chat.key)
+          hook = undefined
+        }
+        const trustedHook = hook !== undefined ? isTrustedDingTalkWebhookUrl(hook.url, env) : undefined
+        if (hook !== undefined && trustedHook === undefined) {
+          if (sessionWebhooks.get(chat.key) === hook) sessionWebhooks.delete(chat.key)
+          env.log?.warn?.('ds-bot im: dingtalk session webhook failed trust check, falling back to the robot API')
+          hook = undefined
+        }
+        if (hook !== undefined) {
+          let response
+          try {
+            response = await env.fetch(trustedHook.href, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ msgtype: 'markdown', markdown: { title: chunk.slice(0, 30), text: chunk } }),
+              redirect: 'error',
+            })
+          } catch (error) {
+            if (/redirect/i.test(String(error?.cause?.message ?? error?.message ?? ''))) {
+              if (sessionWebhooks.get(chat.key) === hook) sessionWebhooks.delete(chat.key)
+              throw Object.assign(new Error('DingTalk session webhook returned an unexpected redirect'), { permanent: true, cause: error })
+            }
+            throw error
+          }
+          if (response.status >= 300 && response.status < 400) {
+            await discardBody(response)
+            if (sessionWebhooks.get(chat.key) === hook) sessionWebhooks.delete(chat.key)
+            throw Object.assign(new Error(`DingTalk session webhook returned an unexpected redirect (${response.status})`), { status: response.status, permanent: true })
+          }
           const body = await response.json().catch(() => ({}))
           if (body.errcode !== 0) throw Object.assign(new Error(String(body.errmsg ?? 'DingTalk refused the reply')), { permanent: true })
           messageId = String(body.processQueryKey ?? messageId ?? '')
@@ -105,8 +143,17 @@ export default {
         robotCode: String(robotCode || clientId),
       }, signal)
       const url = String(answer?.downloadUrl ?? '').trim()
-      if (!isHttpUrl(url)) return undefined
-      const response = await env.fetch(url, { signal })
+      if (url === '') return undefined
+      const fetched = await fetchTrustedMedia(url, {
+        fetch: env.fetch,
+        signal,
+        isTrusted: candidate => isTrustedDingTalkMediaUrl(candidate, env),
+      })
+      if (fetched.rejected !== undefined) {
+        env.log?.warn?.('ds-bot im: dingtalk attachment from untrusted URL (%s), skipped', fetched.rejected)
+        return undefined
+      }
+      const { response } = fetched
       if (!response.ok) {
         await discardBody(response)
         env.log?.warn?.('ds-bot im: dingtalk attachment download answered %s', response.status)
@@ -123,12 +170,18 @@ export default {
     const onCallback = async (headers, raw) => {
       let data
       try { data = JSON.parse(raw) } catch { return }
+      if (data === null || typeof data !== 'object' || Array.isArray(data)) { ack(headers, { ok: true }); return }
       if (data.text === undefined && !['text', 'richText', 'picture', 'file'].includes(data.msgtype)) { ack(headers, { ok: true }); return }
       const direct = data.conversationType === '1'
       const mentioned = direct ? false : data.isInAtList === true
       const key = String(direct ? data.senderStaffId ?? data.senderId ?? '' : data.conversationId ?? '')
-      if (data.sessionWebhook !== undefined) {
-        sessionWebhooks.set(key, { url: String(data.sessionWebhook), until: Date.now() + 20 * 60_000 })
+      if (data.sessionWebhook !== undefined && String(data.sessionWebhook).trim() !== '') {
+        const trustedWebhook = isTrustedDingTalkWebhookUrl(data.sessionWebhook, env)
+        if (trustedWebhook === undefined) {
+          env.log?.warn?.('ds-bot im: dingtalk callback carried untrusted sessionWebhook, ignored')
+        } else {
+          sessionWebhooks.set(key, { url: trustedWebhook.href, until: Date.now() + 20 * 60_000 })
+        }
       }
       const sender = String(data.senderStaffId ?? data.senderId ?? '')
       const robotCode = String(data.robotCode || clientId)
@@ -148,14 +201,14 @@ export default {
           if (code) pictureCodes.push(String(code))
         } else if (data.msgtype === 'file') {
           const code = content?.downloadCode
-          if (code) fileEntries.push({ code: String(code), name: String(content?.fileName ?? 'file') })
+          if (code) fileEntries.push({ code: String(code), name: sanitizeFilename(content?.fileName, 'file') })
         } else if (data.msgtype === 'richText' && Array.isArray(content?.richText)) {
           for (const part of content.richText) {
             if (!part || typeof part !== 'object') continue
             if (typeof part.text === 'string' && part.text.trim() !== '') texts.push(part.text.trim())
             const code = part.downloadCode ?? part.pictureDownloadCode
             if (code && (part.type === 'picture' || part.pictureDownloadCode !== undefined)) pictureCodes.push(String(code))
-            else if (code && part.type === 'file') fileEntries.push({ code: String(code), name: String(part.fileName ?? 'file') })
+            else if (code && part.type === 'file') fileEntries.push({ code: String(code), name: sanitizeFilename(part.fileName, 'file') })
           }
         }
         const images = []
@@ -268,6 +321,7 @@ export default {
         touch()
         let packet
         try { packet = JSON.parse(String(event.data)) } catch { return }
+        if (packet === null || typeof packet !== 'object' || Array.isArray(packet)) return
         const headers = packet.headers ?? {}
         if (packet.type === 'SYSTEM') {
           const disconnect = headers.topic === 'disconnect'
@@ -325,7 +379,7 @@ export default {
         const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
         const form = new FormData()
-        form.append('media', new Blob([bytes], { type: image.mediaType || 'image/png' }), image.name || 'image.png')
+        form.append('media', new Blob([bytes], { type: image.mediaType || 'image/png' }), sanitizeFilename(image?.name, 'image.png'))
         const upResp = await env.fetch(`${oapiBase(env)}/media/upload?access_token=${encodeURIComponent(await ensureToken())}&type=image`, {
           method: 'POST',
           body: form,

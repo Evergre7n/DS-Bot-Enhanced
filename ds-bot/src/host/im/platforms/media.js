@@ -21,6 +21,115 @@ export function isHttpUrl(raw) {
   }
 }
 
+// 统一强制执行 SSRF 边界：拒绝非 HTTP(S) 协议、拒绝嵌入 userinfo，允许显式配置的自定义 base 精确同源，否则仅允许官方白名单域名的默认 443 HTTPS。
+export function isTrustedUrl(raw, { hosts, customBases = [] } = {}) {
+  let parsed
+  try {
+    parsed = raw instanceof URL ? raw : new URL(String(raw ?? '').trim())
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+  if (parsed.username !== '' || parsed.password !== '') return undefined
+  for (const base of customBases) {
+    if (base === undefined || base === null || base === '') continue
+    try {
+      const candidate = base instanceof URL ? base : new URL(String(base).trim())
+      if ((candidate.protocol === 'http:' || candidate.protocol === 'https:')
+        && candidate.username === '' && candidate.password === ''
+        && candidate.origin === parsed.origin) {
+        return parsed
+      }
+    } catch { /* ignore malformed configured base */ }
+  }
+  if (parsed.protocol === 'https:'
+    && (parsed.port === '' || parsed.port === '443')
+    && hosts?.test(parsed.hostname) === true) {
+    return parsed
+  }
+  return undefined
+}
+
+const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization'])
+
+function stripSensitiveHeaders(headers) {
+  if (headers === undefined || headers === null) return undefined
+  const cleaned = {}
+  const entries = headers instanceof Headers
+    ? headers.entries()
+    : Array.isArray(headers)
+      ? headers
+      : Object.entries(headers)
+  for (const [key, value] of entries) {
+    if (!SENSITIVE_REDIRECT_HEADERS.has(String(key).toLowerCase())) cleaned[key] = value
+  }
+  return cleaned
+}
+
+function resolveTrustedCandidate(candidate, isTrusted) {
+  const result = isTrusted?.(candidate)
+  if (result instanceof URL) return result
+  if (result === true) {
+    try { return candidate instanceof URL ? candidate : new URL(String(candidate)) } catch { return undefined }
+  }
+  return undefined
+}
+
+// 逐跳手动校验 3xx 重定向目标，阻断受信任域名经重定向跳转到环回/内网/云元数据/降级地址，跨源时剥离敏感头。
+export async function fetchTrustedMedia(rawUrl, {
+  fetch: fetchImpl = (...args) => globalThis.fetch(...args),
+  signal,
+  isTrusted,
+  maxRedirects = 3,
+  headers,
+} = {}) {
+  let currentUrl = resolveTrustedCandidate(rawUrl, isTrusted)
+  if (currentUrl === undefined) return { rejected: 'untrusted' }
+  let sameOrigin = true
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    if (signal?.aborted) throw signal.reason
+    const reqHeaders = sameOrigin ? headers : stripSensitiveHeaders(headers)
+    const response = await fetchImpl(currentUrl.href, {
+      redirect: 'manual',
+      ...(reqHeaders !== undefined ? { headers: reqHeaders } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+    })
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers?.get?.('location')
+      await discardBody(response)
+      if (!location) return { rejected: 'redirect', status: response.status }
+      if (hop === maxRedirects) return { rejected: 'too-many-redirects', status: response.status }
+      let nextUrl
+      try {
+        nextUrl = new URL(location, currentUrl)
+      } catch {
+        return { rejected: 'untrusted-redirect', status: response.status }
+      }
+      const trusted = resolveTrustedCandidate(nextUrl, isTrusted)
+      if (trusted === undefined) return { rejected: 'untrusted-redirect', status: response.status, url: nextUrl.href }
+      if (trusted.origin !== currentUrl.origin) sameOrigin = false
+      currentUrl = trusted
+      continue
+    }
+    return { response, url: currentUrl }
+  }
+  return { rejected: 'too-many-redirects' }
+}
+
+// 剥离附件文件名中的路径分隔符、回车换行与空字节，并拒绝 `.`/`..`，防止路径穿越或 multipart 头注入。
+export function sanitizeFilename(raw, fallback = 'file') {
+  const base = String(raw ?? '').split(/[\\/]/).pop() ?? ''
+  const cleaned = base
+    .replaceAll('\r', '')
+    .replaceAll('\n', '')
+    .replaceAll('\0', '')
+    .replaceAll('/', '')
+    .replaceAll('\\', '')
+    .trim()
+  if (cleaned === '' || cleaned === '.' || cleaned === '..') return fallback
+  return cleaned
+}
+
 export function fileExtension(name) {
   const match = /\.([a-z0-9]+)$/i.exec(String(name ?? '').trim())
   return match ? match[1].toLowerCase() : ''

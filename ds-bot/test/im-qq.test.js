@@ -409,8 +409,8 @@ test('C2C and group messages download image and file attachments with magic-byte
   fake.media['/huge.png'] = { headers: { 'content-type': 'image/png', 'content-length': String(30 * 1024 * 1024) }, body: pngBytes }
   const messages = []
   const base = env(fake)
-  // Map protocol-relative //cdn.qq.test/img.bin onto the local fake HTTP server so we test real // normalization.
-  const fetch = (url, ...rest) => base.fetch(String(url).replace('https://cdn.qq.test', fake.api), ...rest)
+  // Map protocol-relative //multimedia.nt.qq.com.cn/img.bin onto the local fake HTTP server so we test real // normalization.
+  const fetch = (url, ...rest) => base.fetch(String(url).replace('https://multimedia.nt.qq.com.cn', fake.api), ...rest)
   const handle = qq.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
@@ -424,7 +424,7 @@ test('C2C and group messages download image and file attachments with magic-byte
       content: '看看这张图',
       author: { user_openid: 'u1' },
       attachments: [
-        { content_type: 'image/jpeg', filename: 'photo.jpg', url: '//cdn.qq.test/img.bin' },
+        { content_type: 'image/jpeg', filename: 'photo.jpg', url: '//multimedia.nt.qq.com.cn/img.bin' },
         { content_type: 'image/png', filename: 'huge.png', url: `${fake.api}/huge.png` },
         { content_type: 'application/pdf', filename: 'report.pdf', url: `${fake.api}/doc.pdf` },
       ],

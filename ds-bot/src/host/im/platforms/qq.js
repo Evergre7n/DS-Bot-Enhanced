@@ -7,8 +7,8 @@
 import { chunkMarkdown, toPlain } from '../format.js'
 import { toQqMarkdown } from '../qq-markdown.js'
 import {
-  createChatQueue, detectImageMediaType, discardBody, fileExtension,
-  FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes,
+  createChatQueue, detectImageMediaType, discardBody, fetchTrustedMedia, fileExtension,
+  FILE_LIMIT, IMAGE_LIMIT, isTrustedUrl, mediaSignal, readCappedBytes, sanitizeFilename,
 } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
 
@@ -23,18 +23,24 @@ const INTENTS = 1 << 25
 const delivered = new WeakMap()
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp'])
+const TRUSTED_MEDIA_HOSTS = /(^|\.)(qpic\.cn|gtimg\.cn|qq\.com|qq\.com\.cn|myqcloud\.com)$/i
 
-const attachmentUrl = (raw) => {
+const isTrustedQqMediaUrl = (raw, env) => isTrustedUrl(raw, {
+  hosts: TRUSTED_MEDIA_HOSTS,
+  customBases: [env?.config?.cdn, env?.config?.api],
+})
+
+const attachmentUrl = (raw, env) => {
   const value = String(raw ?? '').trim()
-  if (value === '') return ''
+  if (value === '') return undefined
   const normalized = value.startsWith('//') ? `https:${value}` : value
-  return isHttpUrl(normalized) ? normalized : ''
+  return isTrustedQqMediaUrl(normalized, env)
 }
 
 const isImageAttachment = (item) => {
   const ct = String(item?.content_type ?? '').split(';')[0].trim().toLowerCase()
   if (ct.startsWith('image/')) return true
-  return IMAGE_EXTS.has(fileExtension(item?.filename))
+  return IMAGE_EXTS.has(fileExtension(sanitizeFilename(item?.filename, '')))
 }
 
 const downloadAttachments = async (d, env, signal) => {
@@ -46,12 +52,27 @@ const downloadAttachments = async (d, env, signal) => {
     if (!item || typeof item !== 'object') continue
     const ct = String(item.content_type ?? '').toLowerCase()
     if (ct === 'voice') continue
-    const url = attachmentUrl(item.url)
-    if (url === '') continue
+    const rawUrl = String(item.url ?? '').trim()
+    if (rawUrl === '') continue
+    const trustedUrl = attachmentUrl(rawUrl, env)
+    if (trustedUrl === undefined) {
+      env.log?.warn?.('ds-bot im: qq attachment from untrusted URL, skipped')
+      continue
+    }
     const asImage = isImageAttachment(item)
     const limit = asImage ? IMAGE_LIMIT : FILE_LIMIT
+    const sig = mediaSignal(signal)
     try {
-      const response = await env.fetch(url, { signal: mediaSignal(signal) })
+      const fetched = await fetchTrustedMedia(trustedUrl, {
+        fetch: env.fetch,
+        signal: sig,
+        isTrusted: candidate => isTrustedQqMediaUrl(candidate, env),
+      })
+      if (fetched.rejected !== undefined) {
+        env.log?.warn?.('ds-bot im: qq attachment from untrusted URL (%s), skipped', fetched.rejected)
+        continue
+      }
+      const { response } = fetched
       if (!response.ok) {
         await discardBody(response)
         env.log?.warn?.('ds-bot im: qq attachment download answered %s', response.status)
@@ -67,7 +88,7 @@ const downloadAttachments = async (d, env, signal) => {
       if (mediaType !== undefined && got.bytes.length <= IMAGE_LIMIT) {
         images.push({ mediaType, data: got.bytes.toString('base64') })
       } else {
-        files.push({ name: String(item.filename || 'file'), data: got.bytes })
+        files.push({ name: sanitizeFilename(item.filename, 'file'), data: got.bytes })
       }
     } catch (error) {
       if (!signal?.aborted) env.log?.warn?.('ds-bot im: qq attachment download failed: %s', error?.message ?? error)
@@ -218,6 +239,7 @@ export default {
         if (stopped || generation !== gen) return
         let packet
         try { packet = JSON.parse(String(event.data)) } catch { return }
+        if (packet === null || typeof packet !== 'object' || Array.isArray(packet)) return
         if (Number.isSafeInteger(packet.s)) sequence = packet.s
         if (packet.op === 10) {
           scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000)

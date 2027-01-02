@@ -10,6 +10,9 @@
 // Node's built-in WebSocket sends those header names in lowercase.
 import { createDecipheriv } from 'node:crypto'
 import { chunkMarkdown } from '../format.js'
+import {
+  discardBody, fetchTrustedMedia, isHttpUrl, isTrustedUrl, mediaSignal, sanitizeFilename,
+} from './media.js'
 
 // Loaded on first WeCom check or connect so plugin startup skips `ws` when unused.
 let wsModule
@@ -25,6 +28,12 @@ const FILE_LIMIT = 100 * 1024 * 1024
 const IMAGE_LIMIT = 20 * 1024 * 1024
 
 const socketUrl = env => String(env.config?.gateway ?? env.config?.api ?? WSS).replace(/\/+$/, '')
+const TRUSTED_MEDIA_HOSTS = /(^|\.)(qpic\.cn|qq\.com|wecom\.work|myqcloud\.com)$/i
+
+const isTrustedWecomMediaUrl = (raw, env) => isTrustedUrl(raw, {
+  hosts: TRUSTED_MEDIA_HOSTS,
+  customBases: [env?.config?.cdn, env?.config?.api, env?.config?.gateway],
+})
 // Keep the cause on screen: a refused handshake reports its HTTP status here.
 const socketError = (error) => {
   const code = error?.code ?? error?.cause?.code
@@ -63,6 +72,7 @@ export default {
       socket.on('message', (data) => {
         let packet
         try { packet = JSON.parse(String(data)) } catch { return }
+        if (packet === null || typeof packet !== 'object' || Array.isArray(packet)) return
         if (packet.errcode === undefined) return
         if (packet.errcode === 0) finish(undefined, { id: botId, name: botId })
         else finish(new Error(String(packet.errmsg ?? `WeCom answered ${packet.errcode}`)))
@@ -115,6 +125,8 @@ export default {
       // there is to send on. A mixed message carries its words as items, so those
       // are gathered here rather than dropped: a caption is the whole instruction.
       const text = String(body.text?.content ?? body.voice?.content ?? '').trim()
+      const safeMsgId = sanitizeFilename(body.msgid, '')
+      const fallbackFileName = sanitizeFilename(`wecom-${safeMsgId || 'file'}`, 'wecom-file')
       const images = []
       const files = []
       if (body.msgtype === 'image' && body.image?.url !== undefined) {
@@ -126,7 +138,7 @@ export default {
         if (media?.url !== undefined) {
           const got = await downloadMedium(media, env, FILE_LIMIT).catch(error => error)
           if (got?.overLimit === true) env.log?.warn?.('ds-bot im: wecom %s is over the %d byte cap, skipped', body.msgtype, FILE_LIMIT)
-          else if (got?.bytes !== undefined) files.push({ name: got.name || `wecom-${body.msgid ?? 'file'}`, data: got.bytes })
+          else if (got?.bytes !== undefined) files.push({ name: sanitizeFilename(got.name, '') || fallbackFileName, data: got.bytes })
         }
       }
       // 图文混排: the words and the pictures of one message. Both matter — a picture
@@ -191,6 +203,7 @@ export default {
         if (stopped || generation !== gen) return
         let packet
         try { packet = JSON.parse(String(data)) } catch { return }
+        if (packet === null || typeof packet !== 'object' || Array.isArray(packet)) return
         if (packet.errcode !== undefined) {
           if (packet.errcode !== 0) {
             fail(String(packet.errmsg ?? `WeCom answered ${packet.errcode}`))
@@ -283,8 +296,26 @@ export default {
 // oversized attachment costs neither the buffer nor the decrypt. Checking the size
 // after buffering would have guarded nothing: the memory is already spent by then.
 async function downloadMedium(medium, env, limit) {
-  const response = await env.fetch(String(medium.url))
-  if (!response.ok) return undefined
+  const url = String(medium.url ?? '').trim()
+  if (!isHttpUrl(url)) {
+    env.log?.warn?.('ds-bot im: wecom media has invalid URL, skipped')
+    return undefined
+  }
+  const sig = mediaSignal(undefined)
+  const fetched = await fetchTrustedMedia(url, {
+    fetch: env.fetch,
+    signal: sig,
+    isTrusted: candidate => isTrustedWecomMediaUrl(candidate, env),
+  })
+  if (fetched.rejected !== undefined) {
+    env.log?.warn?.('ds-bot im: wecom media from untrusted URL (%s), skipped', fetched.rejected)
+    return undefined
+  }
+  const { response } = fetched
+  if (!response.ok) {
+    await discardBody(response)
+    return undefined
+  }
   const overLimit = () => Object.assign(new Error('over the media cap'), { overLimit: true })
   // A declared length settles it before a single chunk is pulled — but the body is
   // still an open transfer, so it is cancelled rather than left downloading.
@@ -296,7 +327,7 @@ async function downloadMedium(medium, env, limit) {
   const encrypted = await readCapped(response, limit, overLimit)
   const key = Buffer.from(String(medium.aeskey ?? ''), 'base64')
   if (key.length !== 32) return undefined
-  return { bytes: decryptMedia(encrypted, key), name: filenameOf(response.headers?.get?.('content-disposition')) }
+  return { bytes: decryptMedia(encrypted, key), name: sanitizeFilename(filenameOf(response.headers?.get?.('content-disposition')), '') }
 }
 
 // Reads the whole body, giving up as soon as the running total passes `limit`. A
@@ -346,14 +377,19 @@ function filenameOf(contentDisposition) {
   if (header === '') return ''
   const utf8 = header.match(/filename\*=UTF-8''([^;\s]+)/i)
   if (utf8 !== null) {
-    try { return decodeURIComponent(utf8[1]) } catch { /* a malformed escape keeps the plain name */ }
+    try {
+      const safe = sanitizeFilename(decodeURIComponent(utf8[1]), '')
+      if (safe !== '') return safe
+    } catch { /* a malformed escape keeps the plain name */ }
   }
   // A quoted filename may itself contain a semicolon, so it runs to its closing
   // quote; an unquoted one ends at the first semicolon, as the header grammar says.
   const plain = header.match(/(?:^|;)\s*filename\s*=\s*(?:"([^"]*)"|([^;\s]+))/i)
   const name = (plain?.[1] ?? plain?.[2] ?? '').trim()
   if (name === '') return ''
-  try { return decodeURIComponent(name) } catch { return name }
+  let decoded = name
+  try { decoded = decodeURIComponent(name) } catch { /* keep raw name */ }
+  return sanitizeFilename(decoded, '')
 }
 
 // WeCom does not say what an image is: declare what the bytes actually are, since a

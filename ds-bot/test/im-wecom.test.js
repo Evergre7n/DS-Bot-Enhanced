@@ -191,7 +191,7 @@ test('a file message arrives as bytes with the name from content-disposition', a
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-f' }, body: { msgid: 'm-f', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://cdn.invalid/f', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-f' }, body: { msgid: 'm-f', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://wwcdn.weixin.qq.com/f', aeskey: key.toString('base64') } } })
   const delivered = await until(() => messages.find(msg => msg.files?.length === 1))
   assert.ok(delivered, 'the file reached onMessage')
   assert.equal(delivered.files[0].name, '季度报告.pdf')
@@ -199,7 +199,7 @@ test('a file message arrives as bytes with the name from content-disposition', a
   // The header grammar allows a semicolon inside a quoted name, so the name must
   // not be cut there and lose its extension.
   disposition = 'attachment; filename="report;final.pdf"'
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-f2' }, body: { msgid: 'm-f2', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://cdn.invalid/f2', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-f2' }, body: { msgid: 'm-f2', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://wwcdn.weixin.qq.com/f2', aeskey: key.toString('base64') } } })
   const quoted = await until(() => messages.find(msg => msg.messageId === 'm-f2'))
   assert.equal(quoted.files[0].name, 'report;final.pdf')
 })
@@ -217,7 +217,7 @@ test('a video message arrives as a file, and a text message still carries none',
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-v' }, body: { msgid: 'm-v', msgtype: 'video', chattype: 'single', from: { userid: 'u1' }, video: { url: 'https://cdn.invalid/v', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-v' }, body: { msgid: 'm-v', msgtype: 'video', chattype: 'single', from: { userid: 'u1' }, video: { url: 'https://wwcdn.weixin.qq.com/v', aeskey: key.toString('base64') } } })
   fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-t' }, body: { msgid: 'm-t', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'hi' } } })
   await until(() => messages.length === 2)
   // A video has no name to find, so the message id stands in for one. Neither
@@ -268,7 +268,7 @@ test('a decrypted PNG is declared image/png across every padding length', async 
   const ws = await until(() => fake.sockets[0])
   for (const png of pngs) {
     current = png.encrypted
-    fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: `req-${png.id}` }, body: { msgid: png.id, msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: `https://cdn.invalid/${png.id}`, aeskey: key.toString('base64') } } })
+    fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: `req-${png.id}` }, body: { msgid: png.id, msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: `https://wwcdn.weixin.qq.com/${png.id}`, aeskey: key.toString('base64') } } })
     const arrived = await until(() => messages.find(msg => msg.messageId === png.id))
     assert.ok(arrived, `${png.id} arrived`)
     assert.equal(arrived.images.length, 1, `${png.id} kept its image`)
@@ -302,11 +302,11 @@ test('a JPEG keeps image/jpeg, and unknown bytes fall back on the name', async (
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-j' }, body: { msgid: 'm-jpeg', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/j', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-j' }, body: { msgid: 'm-jpeg', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://wwcdn.weixin.qq.com/j', aeskey: key.toString('base64') } } })
   const jpg = await until(() => messages.find(msg => msg.messageId === 'm-jpeg'))
   assert.equal(jpg.images[0].mediaType, 'image/jpeg')
   current = odd
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-o' }, body: { msgid: 'm-odd', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/o', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-o' }, body: { msgid: 'm-odd', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://wwcdn.weixin.qq.com/o', aeskey: key.toString('base64') } } })
   const unknown = await until(() => messages.find(msg => msg.messageId === 'm-odd'))
   assert.equal(unknown.images[0].mediaType, 'image/webp')
 })
@@ -346,7 +346,7 @@ test('an oversized file stops downloading early instead of buffering first', asy
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-big' }, body: { msgid: 'm-big', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://cdn.invalid/big', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-big' }, body: { msgid: 'm-big', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://wwcdn.weixin.qq.com/big', aeskey: key.toString('base64') } } })
   const delivered = await until(() => messages.find(msg => msg.messageId === 'm-big'))
   assert.ok(delivered, 'the frame still reached onMessage')
   assert.equal(delivered.files.length, 0, 'the oversized file was not attached')
@@ -362,7 +362,7 @@ test('an oversized file stops downloading early instead of buffering first', asy
     body: streamedBody(),
     arrayBuffer: async () => { throw new Error('the whole body must not be read') },
   })
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-huge' }, body: { msgid: 'm-huge', msgtype: 'video', chattype: 'single', from: { userid: 'u1' }, video: { url: 'https://cdn.invalid/huge', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-huge' }, body: { msgid: 'm-huge', msgtype: 'video', chattype: 'single', from: { userid: 'u1' }, video: { url: 'https://wwcdn.weixin.qq.com/huge', aeskey: key.toString('base64') } } })
   const huge = await until(() => messages.find(msg => msg.messageId === 'm-huge'))
   assert.equal(huge.files.length, 0)
   assert.equal(pulled, 0, 'content-length settled it without reading a byte')
@@ -382,7 +382,7 @@ test('a body with no stream is still capped after it is read whole', async (t) =
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-nostream' }, body: { msgid: 'm-nostream', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://cdn.invalid/ns', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-nostream' }, body: { msgid: 'm-nostream', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://wwcdn.weixin.qq.com/ns', aeskey: key.toString('base64') } } })
   const delivered = await until(() => messages.find(msg => msg.messageId === 'm-nostream'))
   assert.equal(delivered.files.length, 0, 'the no-stream fallback still refused it')
 })
@@ -405,7 +405,7 @@ test('a mixed message keeps its text items along with its images', async (t) => 
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
 
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-mix' }, body: { msgid: 'm-mix', msgtype: 'mixed', chattype: 'single', from: { userid: 'u1' }, mixed: { msg_item: [{ msgtype: 'text', text: { content: 'Summarize this chart' } }, { msgtype: 'image', image: { url: 'https://cdn.invalid/i', aeskey: key.toString('base64') } }, { msgtype: 'text', text: { content: 'in two lines' } }] } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-mix' }, body: { msgid: 'm-mix', msgtype: 'mixed', chattype: 'single', from: { userid: 'u1' }, mixed: { msg_item: [{ msgtype: 'text', text: { content: 'Summarize this chart' } }, { msgtype: 'image', image: { url: 'https://wwcdn.weixin.qq.com/i', aeskey: key.toString('base64') } }, { msgtype: 'text', text: { content: 'in two lines' } }] } } })
   const delivered = await until(() => messages.find(msg => msg.messageId === 'm-mix'))
   assert.equal(delivered.text, 'Summarize this chart\nin two lines')
   assert.equal(delivered.images.length, 1)
@@ -435,7 +435,7 @@ test('a declared oversized length cancels the response body', async (t) => {
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-cxl' }, body: { msgid: 'm-cxl', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://cdn.invalid/cxl', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-cxl' }, body: { msgid: 'm-cxl', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://wwcdn.weixin.qq.com/cxl', aeskey: key.toString('base64') } } })
   const delivered = await until(() => messages.find(msg => msg.messageId === 'm-cxl'))
   assert.equal(delivered.files.length, 0)
   assert.ok(cancelled, 'the rejected transfer was cancelled rather than left open')
